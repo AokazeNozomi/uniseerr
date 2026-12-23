@@ -439,20 +439,20 @@ packages:
     dependency: transitive
     description:
       path: "packages/uniseerr_dlsite"
-      ref: "1a97d75d3dc25a481efe66451b3c3a6f8418d902"
-      resolved-ref: "1a97d75d3dc25a481efe66451b3c3a6f8418d902"
+      ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
+      resolved-ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
       url: "https://github.com/AokazeNozomi/uniseerr_core.git"
     source: git
-    version: "0.1.1"
+    version: "0.1.2"
   uniseerr_foundation:
     dependency: transitive
     description:
       path: "packages/uniseerr_foundation"
-      ref: "1a97d75d3dc25a481efe66451b3c3a6f8418d902"
-      resolved-ref: "1a97d75d3dc25a481efe66451b3c3a6f8418d902"
+      ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
+      resolved-ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
       url: "https://github.com/AokazeNozomi/uniseerr_core.git"
     source: git
-    version: "0.1.1"
+    version: "0.1.2"
   unisource_api:
     dependency: transitive
     description:

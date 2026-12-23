@@ -679,6 +679,8 @@ final class _ConfiguredProxyHttpClient extends http.BaseClient {
       ioRequest.followRedirects = false;
       ioRequest.persistentConnection = false;
       ioRequest.headers.clear();
+      ioRequest.headers.host = request.url.host;
+      ioRequest.headers.port = request.url.port;
       for (final entry in request.headers.entries) {
         if (_managedRequestHeaders.contains(entry.key.toLowerCase())) {
           continue;
