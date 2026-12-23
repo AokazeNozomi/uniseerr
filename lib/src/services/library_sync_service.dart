@@ -516,23 +516,34 @@ class LibrarySyncService {
           redactor: redactor,
         );
         try {
-          final seriesList = await client.listSeries();
-          for (final series in seriesList) {
-            final hasAdultTag = series.tags.any(AdultPolicy.isAdultRating);
-            _upsertSyncedItem(
-              id: CanonicalMediaId(
-                mediaType: MediaType.manga,
-                providerId: 'komga',
-                externalId: series.id,
-              ),
-              canonicalIds: series.links,
-              title: series.name,
-              isAdult: instance.isAdult || hasAdultTag,
-              instanceId: instance.id,
-              playbackUrl: series.playbackUrl,
+          const pageSize = 200;
+          var count = 0;
+          for (var page = 0; page < 200; page += 1) {
+            final seriesList = await client.listSeries(
+              page: page,
+              size: pageSize,
             );
+            for (final series in seriesList) {
+              final hasAdultTag = series.tags.any(AdultPolicy.isAdultRating);
+              _upsertSyncedItem(
+                id: CanonicalMediaId(
+                  mediaType: MediaType.manga,
+                  providerId: 'komga',
+                  externalId: series.id,
+                ),
+                canonicalIds: series.links,
+                title: series.name,
+                isAdult: instance.isAdult || hasAdultTag,
+                instanceId: instance.id,
+                playbackUrl: series.playbackUrl,
+              );
+              count += 1;
+            }
+            if (seriesList.length < pageSize) {
+              break;
+            }
           }
-          return seriesList.length;
+          return count;
         } finally {
           client.close();
         }
@@ -545,30 +556,41 @@ class LibrarySyncService {
           redactor: redactor,
         );
         try {
-          final seriesList = await client.listSeries();
-          for (final series in seriesList) {
-            final providerId = series.anidbId != null ? 'anidb' : 'shoko';
-            final externalId = series.anidbId != null
-                ? '${series.anidbId}'
-                : '${series.id}';
-            _upsertSyncedItem(
-              id: CanonicalMediaId(
-                mediaType: MediaType.anime,
-                providerId: providerId,
-                externalId: externalId,
-              ),
-              canonicalIds: <String, String>{
-                if (series.anidbId != null) 'anidb': '${series.anidbId}',
-                if (series.tvdbIds.isNotEmpty)
-                  'tvdb': '${series.tvdbIds.first}',
-              },
-              title: series.name,
-              isAdult: instance.isAdult,
-              instanceId: instance.id,
-              playbackUrl: series.playbackUrl,
+          const pageSize = 100;
+          var count = 0;
+          for (var page = 1; page <= 200; page += 1) {
+            final seriesList = await client.listSeries(
+              page: page,
+              pageSize: pageSize,
             );
+            for (final series in seriesList) {
+              final providerId = series.anidbId != null ? 'anidb' : 'shoko';
+              final externalId = series.anidbId != null
+                  ? '${series.anidbId}'
+                  : '${series.id}';
+              _upsertSyncedItem(
+                id: CanonicalMediaId(
+                  mediaType: MediaType.anime,
+                  providerId: providerId,
+                  externalId: externalId,
+                ),
+                canonicalIds: <String, String>{
+                  if (series.anidbId != null) 'anidb': '${series.anidbId}',
+                  if (series.tvdbIds.isNotEmpty)
+                    'tvdb': '${series.tvdbIds.first}',
+                },
+                title: series.name,
+                isAdult: instance.isAdult,
+                instanceId: instance.id,
+                playbackUrl: series.playbackUrl,
+              );
+              count += 1;
+            }
+            if (seriesList.length < pageSize) {
+              break;
+            }
           }
-          return seriesList.length;
+          return count;
         } finally {
           client.close();
         }
@@ -579,23 +601,31 @@ class LibrarySyncService {
           final mediaType = instance.kind == ServiceInstanceKind.phonarr
               ? MediaType.audio
               : MediaType.manga;
-          final items = await client.listLibrary();
-          for (final item in items) {
-            _upsertSyncedItem(
-              id: CanonicalMediaId(
-                mediaType: mediaType,
-                providerId: item.providerId.toLowerCase(),
-                externalId: item.externalId,
-              ),
-              canonicalIds: item.canonicalIds,
-              title: item.title,
-              subtitle: item.subtitle,
-              isAdult: instance.isAdult || item.isAdult,
-              instanceId: instance.id,
-              capabilitiesState: item.capabilitiesState,
-            );
+          const pageSize = 200;
+          var count = 0;
+          for (var page = 1; page <= 200; page += 1) {
+            final items = await client.listLibrary(page: page, limit: pageSize);
+            for (final item in items) {
+              _upsertSyncedItem(
+                id: CanonicalMediaId(
+                  mediaType: mediaType,
+                  providerId: item.providerId.toLowerCase(),
+                  externalId: item.externalId,
+                ),
+                canonicalIds: item.canonicalIds,
+                title: item.title,
+                subtitle: item.subtitle,
+                isAdult: instance.isAdult || item.isAdult,
+                instanceId: instance.id,
+                capabilitiesState: item.capabilitiesState,
+              );
+              count += 1;
+            }
+            if (items.length < pageSize) {
+              break;
+            }
           }
-          return items.length;
+          return count;
         } finally {
           client.close();
         }

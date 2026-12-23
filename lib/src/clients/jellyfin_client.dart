@@ -50,7 +50,9 @@ class JellyfinClient {
   final InternalHttpClient _client;
   final Uri _publicBaseUri;
 
-  Map<String, String> get _headers => <String, String>{'X-Emby-Token': _apiKey};
+  Map<String, String> get _headers => <String, String>{
+    'Authorization': 'MediaBrowser Token="$_apiKey"',
+  };
 
   /// Verifies API connectivity and authentication via `/System/Info`.
   Future<Map<String, Object?>> getSystemInfo() async {

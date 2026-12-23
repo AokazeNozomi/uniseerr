@@ -513,7 +513,10 @@ void main() {
         publicUrl: 'https://watch.example.com',
         apiKey: 'jf-key',
         httpClient: MockClient((request) async {
-          expect(request.headers['x-emby-token'], 'jf-key');
+          expect(
+            request.headers['authorization'],
+            'MediaBrowser Token="jf-key"',
+          );
           return http.Response(
             jsonEncode(<String, Object?>{
               'Items': <Map<String, Object?>>[
@@ -571,7 +574,14 @@ void main() {
         apiKey: 'shoko-key',
         httpClient: MockClient((request) async {
           expect(request.headers['apikey'], 'shoko-key');
+          if (request.url.path == '/api/v3/User/Current') {
+            return http.Response(
+              jsonEncode(<String, Object?>{'ID': 1, 'Username': 'admin'}),
+              200,
+            );
+          }
           expect(request.url.path, '/api/v3/Series');
+          expect(request.url.queryParameters['pageSize'], '100');
           return http.Response(
             jsonEncode(<String, Object?>{
               'List': <Map<String, Object?>>[
@@ -593,6 +603,8 @@ void main() {
           );
         }),
       );
+      final shokoUser = await shoko.getCurrentUser();
+      expect(shokoUser['Username'], 'admin');
       final shokoSeries = await shoko.listSeries();
       expect(
         shokoSeries.single.playbackUrl,

@@ -58,11 +58,11 @@ class ShokoClient {
 
   Map<String, String> get _headers => <String, String>{'apikey': _apiKey};
 
-  /// Verifies API connectivity and authentication via `/api/v3/CurrentUser`.
+  /// Verifies API connectivity and authentication via `/api/v3/User/Current`.
   Future<Map<String, Object?>> getCurrentUser() async {
     final decoded = await _client.sendJson(
       'GET',
-      '/api/v3/CurrentUser',
+      '/api/v3/User/Current',
       headers: _headers,
     );
     if (decoded is Map<String, Object?>) {
@@ -74,18 +74,19 @@ class ShokoClient {
     throw const UpstreamError('Expected JSON object from Shoko.');
   }
 
-  /// Lists series from Shoko v3 `/api/v3/Series`.
+  /// Lists series from Shoko v3 `/api/v3/Series` (capped at `pageSize <= 100`).
   Future<List<ShokoSeries>> listSeries({
     int page = 1,
-    int pageSize = 200,
+    int pageSize = 100,
   }) async {
+    final clampedPageSize = pageSize.clamp(1, 100);
     final decoded = await _client.sendJson(
       'GET',
       '/api/v3/Series',
       headers: _headers,
       queryParameters: <String, Object?>{
         'page': page,
-        'pageSize': pageSize,
+        'pageSize': clampedPageSize,
         'includeMissing': 'false',
       },
     );
