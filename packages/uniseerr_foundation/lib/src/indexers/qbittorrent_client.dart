@@ -1,9 +1,8 @@
-import 'dart:convert';
-
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
 import '../errors/domain_errors.dart';
+import '../extensions/provider.dart';
 import '../security/secret_redactor.dart';
 import '../security/service_http_client.dart';
 
@@ -56,17 +55,27 @@ class QbittorrentClient {
   /// Authenticates against `/api/v2/auth/login` and stores the session cookie
   /// in memory.
   Future<void> login() async {
-    final request = http.Request('POST', _buildUri('/api/v2/auth/login'))
-      ..headers['content-type'] = 'application/x-www-form-urlencoded'
-      ..bodyFields = <String, String>{
-        'username': _username,
-        'password': _password,
-      };
-    final response = await _sendRaw(request);
-    if (response.statusCode != 200 || response.body.trim() != 'Ok.') {
-      throw const UnauthorizedError('qBittorrent authentication failed.');
+    final extension = await ProviderExtension.load('qbittorrent');
+    String? header;
+    final result = await extension.invoke(
+      'login',
+      {},
+      request: (plan) async {
+        final request = http.Request('POST', _buildUri(plan['path']! as String))
+          ..headers['content-type'] = 'application/x-www-form-urlencoded'
+          ..bodyFields = {'username': _username, 'password': _password};
+        final response = await _sendRaw(request);
+        if (response.statusCode != 200) {
+          throw const UnauthorizedError('Authentication failed.');
+        }
+        header = response.headers['set-cookie'];
+        return {'body': response.body};
+      },
+    );
+    if (result['ok'] != true) {
+      throw const UnauthorizedError('Authentication failed.');
     }
-    final setCookie = response.headers['set-cookie'];
+    final setCookie = header;
     final cookiePair = _extractSidCookie(setCookie);
     if (cookiePair != null) {
       _sessionCookie = cookiePair;
@@ -80,90 +89,60 @@ class QbittorrentClient {
     }
   }
 
-  /// Logs in and verifies connectivity against `/api/v2/app/version`.
-  Future<bool> testConnection() async {
-    await login();
-    final response = await _sendAuthenticated('GET', '/api/v2/app/version');
-    if (response.statusCode == 200 && response.body.trim().isNotEmpty) {
-      return true;
-    }
-    throw _mapError(response.statusCode, response.body);
+  Future<Map<String, Object?>> _invoke(
+    String op,
+    Map<String, Object?> input,
+  ) async {
+    final extension = await ProviderExtension.load('qbittorrent');
+    return extension.invoke(
+      op,
+      input,
+      request: (plan) async {
+        final form = (plan['form'] as Map<String, Object?>?)
+            ?.cast<String, String>();
+        final query = (plan['query'] as Map<String, Object?>?)
+            ?.cast<String, String>();
+        final response = await _sendAuthenticated(
+          form == null ? 'GET' : 'POST',
+          plan['path']! as String,
+          queryParameters: query,
+          formFields: form,
+        );
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw _mapError(response.statusCode, response.body);
+        }
+        return {'body': response.body};
+      },
+    );
   }
 
-  /// Adds a torrent URL or magnet link into qBittorrent.
+  Future<bool> testConnection() async {
+    await login();
+    return (await _invoke('test', {}))['ok'] == true;
+  }
+
   Future<void> addTorrentUrl({
     required String url,
     required String category,
   }) async {
-    final response = await _sendAuthenticated(
-      'POST',
-      '/api/v2/torrents/add',
-      formFields: <String, String>{'urls': url, 'category': category},
-    );
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw _mapError(response.statusCode, response.body);
-    }
-    if (response.body.trim() == 'Fails.') {
-      throw const UpstreamError('qBittorrent rejected the torrent URL.');
-    }
+    await _invoke('add', {'url': url, 'category': category});
   }
 
-  /// Lists torrents known to qBittorrent, optionally filtered by [category].
   Future<List<QbittorrentItem>> listTorrents({String? category}) async {
-    final queryParameters = <String, String>{
-      if (category != null && category.isNotEmpty) 'category': category,
-    };
-    final response = await _sendAuthenticated(
-      'GET',
-      '/api/v2/torrents/info',
-      queryParameters: queryParameters.isEmpty ? null : queryParameters,
-    );
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw _mapError(response.statusCode, response.body);
-    }
-
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(response.body);
-    } on FormatException {
-      throw const UpstreamError('qBittorrent returned invalid JSON.');
-    }
-    if (decoded is! List) {
-      throw const UpstreamError('Expected JSON array from qBittorrent.');
-    }
-
-    final items = <QbittorrentItem>[];
-    for (final rawItem in decoded) {
-      if (rawItem is! Map) {
-        continue;
-      }
-      final hash = rawItem['hash'];
-      if (hash is! String) {
-        continue;
-      }
-      final rawProgress = rawItem['progress'];
-      final progressFraction = rawProgress is num ? rawProgress.toDouble() : 0;
-      items.add(
+    final data = await _invoke('list', {'category': category});
+    return [
+      for (final row
+          in (data['items']! as List<Object?>).cast<Map<String, Object?>>())
         QbittorrentItem(
-          hash: hash,
-          name: rawItem['name'] is String ? rawItem['name'] as String : '',
-          state: rawItem['state'] is String
-              ? rawItem['state'] as String
-              : 'unknown',
-          category: rawItem['category'] is String
-              ? rawItem['category'] as String
-              : '',
-          progressPercent: (progressFraction * 100).clamp(0, 100).toDouble(),
-          contentPath: rawItem['content_path'] is String
-              ? rawItem['content_path'] as String
-              : '',
-          savePath: rawItem['save_path'] is String
-              ? rawItem['save_path'] as String
-              : '',
+          hash: row['hash']! as String,
+          name: row['name']! as String,
+          state: row['state']! as String,
+          category: row['category']! as String,
+          progressPercent: (row['progress']! as num).toDouble(),
+          contentPath: row['contentPath']! as String,
+          savePath: row['savePath']! as String,
         ),
-      );
-    }
-    return items;
+    ];
   }
 
   /// Releases underlying HTTP client resources if owned by this instance.

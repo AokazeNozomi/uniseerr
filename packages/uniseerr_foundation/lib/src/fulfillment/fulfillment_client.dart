@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import '../errors/domain_errors.dart';
+import '../extensions/provider.dart';
 import '../security/secret_redactor.dart';
 import '../security/service_http_client.dart';
 import '_json_helpers.dart';
@@ -33,14 +34,18 @@ class FulfillmentClient {
   final String _apiKey;
   final ServiceHttpClient _serviceClient;
 
+  Future<List<String>> _route(
+    String operation, [
+    List<String> args = const [],
+  ]) async {
+    final extension = await ProviderExtension.load('fulfillment');
+    final result = await extension.invoke(operation, {'args': args});
+    return (result['segments']! as List).cast<String>();
+  }
+
   /// Fetches service status, capabilities, and enabled providers.
   Future<FulfillmentSystemStatus> getSystemStatus() async {
-    final json = await _sendJson('GET', const <String>[
-      'api',
-      'v1',
-      'system',
-      'status',
-    ]);
+    final json = await _sendJson('GET', await _route('status'));
     return FulfillmentSystemStatus.fromJson(json);
   }
 
@@ -61,12 +66,11 @@ class FulfillmentClient {
       if (sort != null && sort.isNotEmpty) 'sort': sort,
       ...filters,
     };
-    final decoded = await _sendRawJson('GET', const <String>[
-      'api',
-      'v1',
-      'catalog',
-      'browse',
-    ], queryParameters: parameters);
+    final decoded = await _sendRawJson(
+      'GET',
+      await _route('browse'),
+      queryParameters: parameters,
+    );
     return _extractItemList(decoded)
         .map(FulfillmentCatalogItem.fromJson)
         .toList(growable: false);
@@ -85,12 +89,11 @@ class FulfillmentClient {
       'limit': '$limit',
       if (providerId != null && providerId.isNotEmpty) 'providerId': providerId,
     };
-    final decoded = await _sendRawJson('GET', const <String>[
-      'api',
-      'v1',
-      'catalog',
-      'search',
-    ], queryParameters: parameters);
+    final decoded = await _sendRawJson(
+      'GET',
+      await _route('search'),
+      queryParameters: parameters,
+    );
     return _extractItemList(decoded)
         .map(FulfillmentCatalogItem.fromJson)
         .toList(growable: false);
@@ -101,20 +104,17 @@ class FulfillmentClient {
     String providerId,
     String externalId,
   ) async {
-    final json = await _sendJson('GET', <String>[
-      'api',
-      'v1',
-      'catalog',
-      providerId,
-      externalId,
-    ]);
+    final json = await _sendJson(
+      'GET',
+      await _route('detail', [providerId, externalId]),
+    );
     return FulfillmentCatalogDetail.fromJson(json);
   }
 
   /// Downloads cover image bytes for a catalog [coverRef].
   Future<Uint8List> fetchCoverBytes(String coverRef) async {
     final uri = _buildUri(
-      const <String>['api', 'v1', 'catalog', 'cover'],
+      await _route('cover'),
       queryParameters: <String, Object?>{'ref': coverRef},
     );
     final response = await _send(
@@ -137,12 +137,11 @@ class FulfillmentClient {
       if (providerId != null && providerId.isNotEmpty) 'providerId': providerId,
       if (externalId != null && externalId.isNotEmpty) 'externalId': externalId,
     };
-    final decoded = await _sendRawJson('GET', const <String>[
-      'api',
-      'v1',
-      'releases',
-      'search',
-    ], queryParameters: parameters);
+    final decoded = await _sendRawJson(
+      'GET',
+      await _route('releases'),
+      queryParameters: parameters,
+    );
     return _extractItemList(decoded)
         .map(FulfillmentReleaseCandidate.fromJson)
         .toList(growable: false);
@@ -152,11 +151,11 @@ class FulfillmentClient {
   Future<FulfillmentJobStatus> createRequest(
     FulfillmentRequestPayload payload,
   ) async {
-    final json = await _sendJson('POST', const <String>[
-      'api',
-      'v1',
-      'requests',
-    ], body: payload.toJson());
+    final json = await _sendJson(
+      'POST',
+      await _route('request'),
+      body: payload.toJson(),
+    );
     return FulfillmentJobStatus.fromJson(json);
   }
 
@@ -169,7 +168,7 @@ class FulfillmentClient {
     }
     final decoded = await _sendRawJson(
       'GET',
-      const <String>['api', 'v1', 'requests', 'status'],
+      await _route('progress'),
       queryParameters: <String, Object?>{'ids': remoteRequestIds},
     );
     return _extractItemList(decoded)
@@ -179,13 +178,10 @@ class FulfillmentClient {
 
   /// Cancels an active fulfillment request.
   Future<FulfillmentJobStatus> cancelRequest(String remoteRequestId) async {
-    final json = await _sendJson('POST', <String>[
-      'api',
-      'v1',
-      'requests',
-      remoteRequestId,
-      'cancel',
-    ]);
+    final json = await _sendJson(
+      'POST',
+      await _route('cancel', [remoteRequestId]),
+    );
     return FulfillmentJobStatus.fromJson(json);
   }
 
@@ -196,7 +192,7 @@ class FulfillmentClient {
   }) async {
     final decoded = await _sendRawJson(
       'GET',
-      const <String>['api', 'v1', 'library'],
+      await _route('library'),
       queryParameters: <String, Object?>{'page': '$page', 'limit': '$limit'},
     );
     return _extractItemList(decoded)
@@ -206,12 +202,7 @@ class FulfillmentClient {
 
   /// Fetches a single promoted library item.
   Future<FulfillmentLibraryItem> getLibraryItem(String externalId) async {
-    final json = await _sendJson('GET', <String>[
-      'api',
-      'v1',
-      'library',
-      externalId,
-    ]);
+    final json = await _sendJson('GET', await _route('item', [externalId]));
     return FulfillmentLibraryItem.fromJson(json);
   }
 
@@ -225,45 +216,66 @@ class FulfillmentClient {
       action: action,
       parameters: parameters,
     );
-    final json = await _sendJson('POST', <String>[
-      'api',
-      'v1',
-      'library',
-      externalId,
-      'actions',
-    ], body: requestPayload.toJson());
+    final json = await _sendJson(
+      'POST',
+      await _route('action', [externalId]),
+      body: requestPayload.toJson(),
+    );
     return FulfillmentActionResult.fromJson(json);
   }
 
-  /// Synchronizes a per-user DLsite session payload to the fulfillment service.
-  Future<void> syncUserDlsiteSession({
+  List<String> _providerPath(int userId, String providerId, String action) {
+    if (userId < 1 ||
+        !RegExp(r'^[a-z0-9][a-z0-9_.-]{0,95}$').hasMatch(providerId)) {
+      throw const ValidationError('Invalid user or provider.');
+    }
+    return ['api', 'v1', 'users', '$userId', 'providers', providerId, action];
+  }
+
+  Future<Map<String, Object?>> providerSession(int userId, String providerId) =>
+      _sendJson('GET', _providerPath(userId, providerId, 'session'));
+
+  Future<List<Map<String, Object?>>> providerPurchases(
+    int userId,
+    String providerId, {
+    String? query,
+  }) async => _extractItemList(
+    await _sendRawJson(
+      'GET',
+      _providerPath(userId, providerId, 'purchases'),
+      queryParameters: {'query': ?query},
+    ),
+  );
+
+  Future<void> syncProviderSession({
     required int userId,
+    required String providerId,
     required Map<String, Object?> sessionPayload,
   }) async {
     final response = await _send(
-      _buildJsonRequest('PUT', <String>[
-        'api',
-        'v1',
-        'users',
-        '$userId',
-        'dlsite-session',
-      ], body: sessionPayload),
+      _buildJsonRequest(
+        'PUT',
+        _providerPath(userId, providerId, 'session'),
+        body: sessionPayload,
+      ),
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw _mapHttpError(response.statusCode, response.body);
+      throw const UpstreamError('Provider session rejected.');
     }
   }
 
-  /// Clears a per-user DLsite session from the fulfillment service.
-  Future<void> clearUserDlsiteSession({required int userId}) async {
+  Future<void> clearProviderSession({
+    required int userId,
+    required String providerId,
+  }) async {
     final response = await _send(
       http.Request(
         'DELETE',
-        _buildUri(<String>['api', 'v1', 'users', '$userId', 'dlsite-session']),
+        _buildUri(_providerPath(userId, providerId, 'session')),
       )..headers.addAll(_baseHeaders()),
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw _mapHttpError(response.statusCode, response.body);
+      throw const UpstreamError('Provider session revocation failed.');
     }
   }
 

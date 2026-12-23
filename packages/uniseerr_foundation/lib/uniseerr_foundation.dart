@@ -4,6 +4,10 @@
 library;
 
 export 'src/errors/domain_errors.dart';
+export 'src/extensions/catalog.dart';
+export 'src/extensions/cookies.dart';
+export 'src/extensions/provider.dart';
+export 'src/extensions/provider_session.dart';
 export 'src/files/archive_extractor.dart';
 export 'src/files/path_safety.dart';
 export 'src/fulfillment/fulfillment_client.dart';

@@ -41,9 +41,10 @@ jobs:
         run: dart format --output=none --set-exit-if-changed packages
 
       - name: Analyze workspace
-        run: dart analyze --fatal-infos packages/uniseerr_foundation packages/uniseerr_dlsite
+        run: dart analyze --fatal-infos packages/uniseerr_foundation
 
       - name: Run tests
         run: |
           (cd packages/uniseerr_foundation && dart test -r expanded)
-          (cd packages/uniseerr_dlsite && dart test -r expanded)
+      - name: Check JavaScript providers
+        run: npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_foundation/tsconfig.json

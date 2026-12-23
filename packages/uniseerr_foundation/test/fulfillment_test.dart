@@ -19,8 +19,8 @@ void main() {
         capabilities: <String>['browse', 'releases'],
         providers: <FulfillmentProviderInfo>[
           FulfillmentProviderInfo(
-            id: 'dlsite',
-            name: 'DLsite',
+            id: 'retail',
+            name: 'Retail',
             enabled: true,
             ecosystem: 'jp',
           ),
@@ -31,7 +31,7 @@ void main() {
       expect(parsedStatus.providers.single.ecosystem, 'jp');
 
       const detail = FulfillmentCatalogDetail(
-        providerId: 'dlsite',
+        providerId: 'retail',
         externalId: 'RJ010000',
         canonicalUrl: 'https://example.invalid/work/RJ010000',
         title: 'Sample Work',
@@ -50,7 +50,7 @@ void main() {
 
       const payload = FulfillmentRequestPayload(
         externalId: 'RJ010000',
-        providerId: 'dlsite',
+        providerId: 'retail',
         title: 'Sample Work',
         requestedBy: 'alice',
         requestedByUserId: 7,
@@ -66,8 +66,8 @@ void main() {
 
       const libraryItem = FulfillmentLibraryItem(
         externalId: 'lib-1',
-        providerId: 'dlsite',
-        canonicalIds: <String, String>{'dlsite': 'RJ010000'},
+        providerId: 'retail',
+        canonicalIds: <String, String>{'retail': 'RJ010000'},
         title: 'Sample Work',
         isAdult: true,
         capabilitiesState: <String, Object?>{'subtitles': 'ready'},
@@ -75,7 +75,7 @@ void main() {
       );
       expect(
         FulfillmentLibraryItem.fromJson(libraryItem.toJson()).canonicalIds,
-        <String, String>{'dlsite': 'RJ010000'},
+        <String, String>{'retail': 'RJ010000'},
       );
 
       const webhook = FulfillmentWebhookEvent(
@@ -98,7 +98,7 @@ void main() {
   group('RunnerRpcModels round-trip', () {
     test('serializes stage artifact, fetch media, and sealed DownloadPlan', () {
       const stageReq = StageArtifactRequest(
-        ecosystem: 'dlsite',
+        ecosystem: 'retail',
         artifactId: 'art-1',
         expectedSha256: 'deadbeef',
         base64Bytes: 'AQID',
@@ -213,7 +213,7 @@ void main() {
             200,
           );
         }
-        if (path == '/api/v1/users/7/dlsite-session') {
+        if (path == '/api/v1/users/7/providers/retail/session') {
           return http.Response('', 204);
         }
         return http.Response('secret-api-key leaked', 401);
@@ -254,11 +254,12 @@ void main() {
       );
       expect(actionResult.ok, isTrue);
 
-      await client.syncUserDlsiteSession(
+      await client.syncProviderSession(
+        providerId: 'retail',
         userId: 7,
         sessionPayload: const <String, Object?>{'cookie': 'abc'},
       );
-      await client.clearUserDlsiteSession(userId: 7);
+      await client.clearProviderSession(providerId: 'retail', userId: 7);
 
       // Verify secret redaction in HTTP error mapping.
       try {
@@ -279,8 +280,8 @@ void main() {
           if (request.url.pathSegments.contains('catalog')) {
             return http.Response(
               jsonEncode(<String, Object?>{
-                'providerId': 'dlsite',
-                'externalId': 'dlsite:RJ010000',
+                'providerId': 'retail',
+                'externalId': 'retail:RJ010000',
                 'canonicalUrl': 'https://example.invalid/work/RJ010000',
                 'title': 'Sample Work',
                 'creators': <String>[],
@@ -311,9 +312,9 @@ void main() {
           }
           return http.Response(
             jsonEncode(<String, Object?>{
-              'externalId': 'dlsite:RJ010000',
-              'providerId': 'dlsite',
-              'canonicalIds': <String, String>{'dlsite': 'RJ010000'},
+              'externalId': 'retail:RJ010000',
+              'providerId': 'retail',
+              'canonicalIds': <String, String>{'retail': 'RJ010000'},
               'title': 'Sample Work',
               'isAdult': true,
               'capabilitiesState': <String, Object?>{},
@@ -330,22 +331,22 @@ void main() {
         );
         addTearDown(client.close);
 
-        await client.getCatalogItem('dlsite', 'dlsite:RJ010000');
+        await client.getCatalogItem('retail', 'retail:RJ010000');
         await client.getCatalogItem('source/1', 'item%20with spaces');
         await client.cancelRequest('req:42');
-        await client.getLibraryItem('dlsite:RJ010000');
+        await client.getLibraryItem('retail:RJ010000');
         await client.runLibraryAction(
-          'dlsite:RJ010000',
+          'retail:RJ010000',
           'rescan',
           const <String, Object?>{},
         );
 
         expect(seenPaths, <String>[
-          '/sub/api/v1/catalog/dlsite/dlsite%3ARJ010000',
+          '/sub/api/v1/catalog/retail/retail%3ARJ010000',
           '/sub/api/v1/catalog/source%2F1/item%2520with%20spaces',
           '/sub/api/v1/requests/req%3A42/cancel',
-          '/sub/api/v1/library/dlsite%3ARJ010000',
-          '/sub/api/v1/library/dlsite%3ARJ010000/actions',
+          '/sub/api/v1/library/retail%3ARJ010000',
+          '/sub/api/v1/library/retail%3ARJ010000/actions',
         ]);
 
         for (final invalidSegment in <String>['', '.', '..', 'bad\nid']) {

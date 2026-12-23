@@ -1,5 +1,5 @@
 name: uniseerr_core_workspace
-description: Shared pure-Dart foundation and clean retail DLsite client workspace for UniSeerr, Inkarr, and Phonarr.
+description: Shared Dart foundation and JavaScript provider workspace for UniSeerr, Inkarr, and Phonarr.
 publish_to: none
 
 environment:
@@ -7,5 +7,3 @@ environment:
 
 workspace:
   - packages/uniseerr_foundation
-  - packages/uniseerr_dlsite
-  - packages/uniseerr_purchases

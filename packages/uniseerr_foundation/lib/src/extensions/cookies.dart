@@ -2,10 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path_package;
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
-
-import 'dlsite_models.dart';
 
 const int _maximumRawCookiePayloadBytes = 256 * 1024;
 const int _maximumCookieCount = 100;
@@ -18,9 +17,7 @@ final RegExp _domainLabelPattern = RegExp(
   r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$',
 );
 
-/// Returns the normalized domain if [rawDomain] is `dlsite.com` or a subdomain
-/// of `dlsite.com`, or `null` otherwise.
-String? normalizeDLsiteCookieDomain(String rawDomain) {
+String? normalizeProviderCookieDomain(String rawDomain) {
   var candidate = rawDomain.trim().toLowerCase();
   if (candidate.startsWith('.')) {
     candidate = candidate.substring(1);
@@ -30,20 +27,16 @@ String? normalizeDLsiteCookieDomain(String rawDomain) {
       !_domainLabelPattern.hasMatch(candidate)) {
     return null;
   }
-  if (candidate == 'dlsite.com' || candidate.endsWith('.dlsite.com')) {
-    return candidate;
-  }
-  return null;
+  return candidate;
 }
 
-/// Filters [cookies] strictly to valid, non-empty, non-expired entries whose
-/// domain is `dlsite.com` or ends with `.dlsite.com`.
-List<DLsiteCookie> filterValidDLsiteCookies(
-  Iterable<DLsiteCookie> cookies, {
+/// Filters [cookies] strictly to valid, non-empty, non-expired entries.
+List<ProviderCookie> filterValidProviderCookies(
+  Iterable<ProviderCookie> cookies, {
   DateTime? now,
 }) {
   final referenceTime = (now ?? DateTime.now()).toUtc();
-  final filtered = <DLsiteCookie>[];
+  final filtered = <ProviderCookie>[];
   for (final cookie in cookies) {
     final normalized = _normalizeValidCookie(cookie, referenceTime);
     if (normalized != null) {
@@ -53,37 +46,44 @@ List<DLsiteCookie> filterValidDLsiteCookies(
       }
     }
   }
-  return List<DLsiteCookie>.unmodifiable(filtered);
+  return List<ProviderCookie>.unmodifiable(filtered);
 }
 
 /// Parses browser cookie exports (JSON array, Netscape `cookies.txt`, or raw
-/// `Cookie:` header) and strictly filters to non-empty, non-expired
-/// `dlsite.com` / `*.dlsite.com` cookies.
+/// `Cookie:` header) and strictly filters to non-empty, non-expired cookies for the declared domain.
 ///
 /// Cookie values are never included in thrown error messages.
-List<DLsiteCookie> parseCookieHeaderOrNetscapeOrJson(
+List<ProviderCookie> parseCookieHeaderOrNetscapeOrJson(
   String rawInput, {
+  required String domain,
   DateTime Function()? clock,
 }) {
   final encodedLength = utf8.encode(rawInput).length;
   if (encodedLength > _maximumRawCookiePayloadBytes) {
-    throw const ValidationError('DLsite cookie payload exceeds maximum size.');
+    throw const ValidationError(
+      'Provider cookie payload exceeds maximum size.',
+    );
   }
   final trimmed = rawInput.trim();
   if (trimmed.isEmpty) {
-    return const <DLsiteCookie>[];
+    return const <ProviderCookie>[];
   }
 
   final referenceTime = (clock ?? DateTime.now)().toUtc();
-  final List<DLsiteCookie> parsed;
+  final List<ProviderCookie> parsed;
   if (trimmed.startsWith('[')) {
     parsed = _parseJsonCookieArray(trimmed);
   } else if (_looksLikeNetscapeCookies(trimmed)) {
     parsed = _parseNetscapeCookies(trimmed);
   } else {
-    parsed = _parseCookieHeader(trimmed);
+    parsed = _parseCookieHeader(trimmed, domain);
   }
-  return filterValidDLsiteCookies(parsed, now: referenceTime);
+  return filterValidProviderCookies(parsed, now: referenceTime)
+      .where(
+        (cookie) =>
+            cookie.domain == domain || cookie.domain.endsWith('.$domain'),
+      )
+      .toList();
 }
 
 bool _looksLikeNetscapeCookies(String input) {
@@ -103,18 +103,20 @@ bool _looksLikeNetscapeCookies(String input) {
   return false;
 }
 
-List<DLsiteCookie> _parseJsonCookieArray(String input) {
+List<ProviderCookie> _parseJsonCookieArray(String input) {
   final Object? decoded;
   try {
     decoded = jsonDecode(input);
   } on FormatException {
-    throw const ValidationError('Invalid JSON in DLsite cookie export.');
+    throw const ValidationError('Invalid JSON in Provider cookie export.');
   }
   if (decoded is! List) {
-    throw const ValidationError('DLsite cookie JSON export must be an array.');
+    throw const ValidationError(
+      'Provider cookie JSON export must be an array.',
+    );
   }
 
-  final cookies = <DLsiteCookie>[];
+  final cookies = <ProviderCookie>[];
   for (final entry in decoded) {
     if (entry is! Map) {
       continue;
@@ -145,7 +147,7 @@ List<DLsiteCookie> _parseJsonCookieArray(String input) {
       }
     }
     cookies.add(
-      DLsiteCookie(
+      ProviderCookie(
         name: name,
         value: value,
         domain: domain,
@@ -161,8 +163,8 @@ List<DLsiteCookie> _parseJsonCookieArray(String input) {
   return cookies;
 }
 
-List<DLsiteCookie> _parseNetscapeCookies(String input) {
-  final cookies = <DLsiteCookie>[];
+List<ProviderCookie> _parseNetscapeCookies(String input) {
+  final cookies = <ProviderCookie>[];
   for (final rawLine in const LineSplitter().convert(input)) {
     final trimmed = rawLine.trim();
     if (trimmed.isEmpty) {
@@ -194,7 +196,7 @@ List<DLsiteCookie> _parseNetscapeCookies(String input) {
       continue;
     }
     cookies.add(
-      DLsiteCookie(
+      ProviderCookie(
         name: name,
         value: value,
         domain: domain,
@@ -208,10 +210,10 @@ List<DLsiteCookie> _parseNetscapeCookies(String input) {
   return cookies;
 }
 
-List<DLsiteCookie> _parseCookieHeader(String input) {
+List<ProviderCookie> _parseCookieHeader(String input, String domain) {
   if (input.contains('\r') || input.contains('\n') || input.contains('\x00')) {
     throw const ValidationError(
-      'DLsite Cookie header contains invalid control characters.',
+      'Provider Cookie header contains invalid control characters.',
     );
   }
   var headerBody = input;
@@ -219,7 +221,7 @@ List<DLsiteCookie> _parseCookieHeader(String input) {
       headerBody.substring(0, 7).toLowerCase() == 'cookie:') {
     headerBody = headerBody.substring(7).trim();
   }
-  final cookies = <DLsiteCookie>[];
+  final cookies = <ProviderCookie>[];
   for (final segment in headerBody.split(';')) {
     final separatorIndex = segment.indexOf('=');
     if (separatorIndex <= 0) {
@@ -231,10 +233,10 @@ List<DLsiteCookie> _parseCookieHeader(String input) {
       continue;
     }
     cookies.add(
-      DLsiteCookie(
+      ProviderCookie(
         name: name,
         value: value,
-        domain: 'dlsite.com',
+        domain: domain,
         path: '/',
         secure: true,
         httpOnly: false,
@@ -300,8 +302,8 @@ DateTime? _parseNetscapeExpiration(String rawExpiration) {
   return parsed;
 }
 
-DLsiteCookie? _normalizeValidCookie(DLsiteCookie cookie, DateTime now) {
-  final normalizedDomain = normalizeDLsiteCookieDomain(cookie.domain);
+ProviderCookie? _normalizeValidCookie(ProviderCookie cookie, DateTime now) {
+  final normalizedDomain = normalizeProviderCookieDomain(cookie.domain);
   if (normalizedDomain == null) {
     return null;
   }
@@ -323,7 +325,7 @@ DLsiteCookie? _normalizeValidCookie(DLsiteCookie cookie, DateTime now) {
   final path = cookie.path.trim();
   final normalizedPath =
       path.startsWith('/') && !_containsControlCharacters(path) ? path : '/';
-  return DLsiteCookie(
+  return ProviderCookie(
     name: name,
     value: value,
     domain: normalizedDomain,
@@ -349,8 +351,8 @@ bool _containsControlCharacters(String value) {
 /// On POSIX systems, the temporary file is created empty and locked down to
 /// `0600` before any cookie payload is written, then atomically renamed onto
 /// the target path so secrets never exist on disk with world-readable bits.
-class DLsiteCookieStore {
-  DLsiteCookieStore(this.file, {DateTime Function()? clock})
+class ProviderCookieStore {
+  ProviderCookieStore(this.file, {DateTime Function()? clock})
     : _clock = clock ?? DateTime.now;
 
   final File file;
@@ -363,7 +365,7 @@ class DLsiteCookieStore {
 
   /// Atomically filters and writes [cookies] to [file] with `0600` mode on
   /// POSIX platforms without blocking the event loop.
-  Future<void> save(List<DLsiteCookie> cookies) async {
+  Future<void> save(List<ProviderCookie> cookies) async {
     await _rejectSymlinksAsync();
     final payload = _encodeCookiePayload(cookies);
     final parentDirectory = file.parent;
@@ -384,7 +386,7 @@ class DLsiteCookieStore {
         ]);
         if (chmodResult.exitCode != 0) {
           throw const FileSystemException(
-            'Failed to set 0600 permissions on DLsite cookie temporary file.',
+            'Failed to set 0600 permissions on Provider cookie temporary file.',
           );
         }
       }
@@ -409,7 +411,7 @@ class DLsiteCookieStore {
   }
 
   /// Synchronous variant of [save].
-  void saveSync(List<DLsiteCookie> cookies) {
+  void saveSync(List<ProviderCookie> cookies) {
     _rejectSymlinks();
     final payload = _encodeCookiePayload(cookies);
 
@@ -431,7 +433,7 @@ class DLsiteCookieStore {
         ]);
         if (chmodResult.exitCode != 0) {
           throw const FileSystemException(
-            'Failed to set 0600 permissions on DLsite cookie temporary file.',
+            'Failed to set 0600 permissions on Provider cookie temporary file.',
           );
         }
       }
@@ -459,46 +461,46 @@ class DLsiteCookieStore {
   ///
   /// Returns an empty list if [file] does not exist, is a symlink, or cannot
   /// be parsed cleanly.
-  Future<List<DLsiteCookie>> load() async {
+  Future<List<ProviderCookie>> load() async {
     if (await _isSymlinkAsync(file.parent.path) ||
         await _isSymlinkAsync(file.path)) {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     if (!await file.exists()) {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     final stat = await file.stat();
     if (stat.type != FileSystemEntityType.file ||
         stat.size > _maximumRawCookiePayloadBytes * 2) {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     final String rawContent;
     try {
       rawContent = await file.readAsString();
     } on Object {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     return _decodeStoredCookies(rawContent);
   }
 
   /// Synchronous variant of [load].
-  List<DLsiteCookie> loadSync() {
+  List<ProviderCookie> loadSync() {
     if (_isSymlink(file.parent.path) || _isSymlink(file.path)) {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     if (!file.existsSync()) {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     final stat = file.statSync();
     if (stat.type != FileSystemEntityType.file ||
         stat.size > _maximumRawCookiePayloadBytes * 2) {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     final String rawContent;
     try {
       rawContent = file.readAsStringSync();
     } on Object {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     return _decodeStoredCookies(rawContent);
   }
@@ -520,27 +522,27 @@ class DLsiteCookieStore {
   /// Registers every cookie value in [cookies] with [redactor].
   void registerWithRedactor(
     SecretRedactor redactor,
-    Iterable<DLsiteCookie> cookies,
+    Iterable<ProviderCookie> cookies,
   ) {
     for (final cookie in cookies) {
       redactor.register(cookie.value);
     }
   }
 
-  String _encodeCookiePayload(List<DLsiteCookie> cookies) {
-    final filtered = filterValidDLsiteCookies(cookies, now: _clock());
+  String _encodeCookiePayload(List<ProviderCookie> cookies) {
+    final filtered = filterValidProviderCookies(cookies, now: _clock());
     return jsonEncode(<String, Object?>{
       'version': 1,
       'cookies': filtered.map((cookie) => cookie.toJson()).toList(),
     });
   }
 
-  List<DLsiteCookie> _decodeStoredCookies(String rawContent) {
+  List<ProviderCookie> _decodeStoredCookies(String rawContent) {
     final Object? decoded;
     try {
       decoded = jsonDecode(rawContent);
     } on Object {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
     final List<Object?>? rawCookies;
     if (decoded is Map && decoded['cookies'] is List) {
@@ -548,10 +550,10 @@ class DLsiteCookieStore {
     } else if (decoded is List) {
       rawCookies = decoded;
     } else {
-      return const <DLsiteCookie>[];
+      return const <ProviderCookie>[];
     }
 
-    final cookies = <DLsiteCookie>[];
+    final cookies = <ProviderCookie>[];
     for (final entry in rawCookies) {
       if (entry is Map) {
         try {
@@ -559,7 +561,7 @@ class DLsiteCookieStore {
             for (final item in entry.entries)
               if (item.key is String) item.key as String: item.value,
           };
-          cookies.add(DLsiteCookie.fromJson(typed));
+          cookies.add(ProviderCookie.fromJson(typed));
         } on FormatException {
           continue;
         } on ArgumentError {
@@ -567,7 +569,7 @@ class DLsiteCookieStore {
         }
       }
     }
-    return filterValidDLsiteCookies(cookies, now: _clock());
+    return filterValidProviderCookies(cookies, now: _clock());
   }
 
   File _createTemporaryFile(Directory parentDirectory) {
@@ -586,7 +588,7 @@ class DLsiteCookieStore {
     if (await _isSymlinkAsync(file.parent.path) ||
         await _isSymlinkAsync(file.path)) {
       throw const ValidationError(
-        'Refusing to write DLsite session cookies through a symlink.',
+        'Refusing to write Provider session cookies through a symlink.',
       );
     }
   }
@@ -594,7 +596,7 @@ class DLsiteCookieStore {
   void _rejectSymlinks() {
     if (_isSymlink(file.parent.path) || _isSymlink(file.path)) {
       throw const ValidationError(
-        'Refusing to write DLsite session cookies through a symlink.',
+        'Refusing to write Provider session cookies through a symlink.',
       );
     }
   }
@@ -608,5 +610,127 @@ class DLsiteCookieStore {
       FileSystemEntityType.link;
 
   @override
-  String toString() => 'DLsiteCookieStore(${file.path})';
+  String toString() => 'ProviderCookieStore(${file.path})';
+}
+
+/// Minimum milliseconds since Unix epoch accepted by Dart's [DateTime].
+const int minDateTimeMilliseconds = -8640000000000000;
+
+/// Maximum milliseconds since Unix epoch accepted by Dart's [DateTime].
+const int maxDateTimeMilliseconds = 8640000000000000;
+
+const double _minDateTimeSeconds = minDateTimeMilliseconds / 1000;
+const double _maxDateTimeSeconds = maxDateTimeMilliseconds / 1000;
+
+/// Converts Unix epoch [milliseconds] to a UTC [DateTime], returning `null`
+/// when non-finite or outside Dart's supported [DateTime] range.
+DateTime? tryDateTimeFromEpochMilliseconds(num milliseconds) {
+  if (!milliseconds.isFinite ||
+      milliseconds < minDateTimeMilliseconds ||
+      milliseconds > maxDateTimeMilliseconds) {
+    return null;
+  }
+  return DateTime.fromMillisecondsSinceEpoch(milliseconds.round(), isUtc: true);
+}
+
+/// Converts Unix epoch [seconds] to a UTC [DateTime], returning `null` when
+/// non-finite or outside Dart's supported [DateTime] range.
+DateTime? tryDateTimeFromEpochSeconds(num seconds) {
+  if (!seconds.isFinite ||
+      seconds < _minDateTimeSeconds ||
+      seconds > _maxDateTimeSeconds) {
+    return null;
+  }
+  return tryDateTimeFromEpochMilliseconds(seconds * 1000);
+}
+
+/// Immutable Provider cookie entry whose [toString] never exposes [value].
+@immutable
+final class ProviderCookie {
+  const ProviderCookie({
+    required this.name,
+    required this.value,
+    required this.domain,
+    this.path = '/',
+    this.expiresAt,
+    this.secure = true,
+    this.httpOnly = false,
+  });
+
+  factory ProviderCookie.fromJson(Map<String, Object?> json) {
+    final name = json['name'];
+    final value = json['value'];
+    final domain = json['domain'];
+    if (name is! String || value is! String || domain is! String) {
+      throw const FormatException(
+        'Provider cookie JSON requires string name, value, and domain fields.',
+      );
+    }
+    final rawPath = json['path'];
+    final rawExpiresAt = json['expiresAt'];
+    DateTime? expiresAt;
+    if (rawExpiresAt is String && rawExpiresAt.trim().isNotEmpty) {
+      expiresAt = DateTime.parse(rawExpiresAt.trim()).toUtc();
+    } else if (rawExpiresAt is num) {
+      if (rawExpiresAt == 0) {
+        expiresAt = null;
+      } else {
+        if (rawExpiresAt < 0) {
+          throw const FormatException(
+            'Provider cookie expiresAt must be non-negative.',
+          );
+        }
+        expiresAt = tryDateTimeFromEpochSeconds(rawExpiresAt);
+        if (expiresAt == null) {
+          throw const FormatException(
+            'Provider cookie expiresAt is outside the supported DateTime range.',
+          );
+        }
+      }
+    }
+    final rawSecure = json['secure'];
+    final rawHttpOnly = json['httpOnly'];
+    return ProviderCookie(
+      name: name,
+      value: value,
+      domain: domain,
+      path: rawPath is String && rawPath.isNotEmpty ? rawPath : '/',
+      expiresAt: expiresAt,
+      secure: rawSecure is bool ? rawSecure : true,
+      httpOnly: rawHttpOnly is bool ? rawHttpOnly : false,
+    );
+  }
+
+  final String name;
+  final String value;
+  final String domain;
+  final String path;
+  final DateTime? expiresAt;
+  final bool secure;
+  final bool httpOnly;
+
+  /// Returns `true` if [expiresAt] is set and at or before [now].
+  bool isExpired([DateTime? now]) {
+    final expiration = expiresAt;
+    if (expiration == null) {
+      return false;
+    }
+    final reference = (now ?? DateTime.now()).toUtc();
+    return !expiration.toUtc().isAfter(reference);
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'name': name,
+    'value': value,
+    'domain': domain,
+    'path': path,
+    'expiresAt': expiresAt?.toUtc().toIso8601String(),
+    'secure': secure,
+    'httpOnly': httpOnly,
+  };
+
+  @override
+  String toString() =>
+      'ProviderCookie(name: $name, domain: $domain, path: $path, '
+      'secure: $secure, httpOnly: $httpOnly, value: [REDACTED])';
 }

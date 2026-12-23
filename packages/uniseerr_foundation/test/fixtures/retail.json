@@ -1,0 +1,9 @@
+{
+  "provider": "dlsite",
+  "id": "RJ123456",
+  "catalogPath": "product.json",
+  "salesPath": "/sales",
+  "catalog": "[{\"work_name\":\"Example\"}]",
+  "sales": "{\"works\":[\"RJ123456\"]}",
+  "works": "{\"works\":[{\"workno\":\"RJ123456\",\"name\":\"Title\",\"work_type\":\"SOU\"}]}"
+}

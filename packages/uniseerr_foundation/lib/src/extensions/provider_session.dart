@@ -1,0 +1,421 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as path;
+
+import '../errors/domain_errors.dart';
+import '../files/archive_extractor.dart';
+import '../files/path_safety.dart';
+import '../security/public_http_client.dart';
+import '../security/secret_redactor.dart';
+import '../security/url_policy.dart';
+import 'cookies.dart';
+import 'provider.dart';
+
+/// Only distribution extensions declaring a cookie domain can use this host.
+/// The JS realm never sees submitted credentials, response headers or file paths.
+final class ProviderSession {
+  const ProviderSession({
+    required this.cookiesDirectory,
+    required this.secretRedactor,
+    this.httpClient,
+    this.clock,
+  });
+  final Directory cookiesDirectory;
+  final SecretRedactor secretRedactor;
+  final http.Client? httpClient;
+  final DateTime Function()? clock;
+
+  ProviderCookieStore store(int userId, String providerId) {
+    if (userId <= 0 ||
+        !RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$').hasMatch(providerId)) {
+      throw const ValidationError('Invalid session identity.');
+    }
+    return ProviderCookieStore(
+      File(resolvePathWithinRoot(cookiesDirectory, '$providerId-$userId.json')),
+      clock: clock,
+    );
+  }
+
+  Future<Map<String, Object?>> manifest(String id) async {
+    final extension = await ProviderExtension.load(id);
+    final data = await extension.describe();
+    if (data['cookieDomain'] is! String) {
+      throw const ForbiddenError('Provider has no session capability.');
+    }
+    return data;
+  }
+
+  Future<int> save(int userId, String id, String input) async {
+    final domain = (await manifest(id))['cookieDomain']! as String;
+    final cookies = parseCookieHeaderOrNetscapeOrJson(
+      input,
+      domain: domain,
+      clock: clock,
+    );
+    if (cookies.isEmpty) {
+      throw const ValidationError(
+        'No valid session cookies for this provider.',
+      );
+    }
+    final target = store(userId, id);
+    target.registerWithRedactor(secretRedactor, cookies);
+    await target.save(cookies);
+    return cookies.length;
+  }
+
+  Future<List<Map<String, Object?>>> items(
+    int userId,
+    String id,
+    String operation, {
+    String? query,
+    String? externalId,
+    int page = 1,
+  }) async {
+    final result = await invoke(userId, id, operation, {
+      'query': query,
+      'externalId': externalId,
+      'page': page,
+    });
+    return (result['items']! as List<Object?>).cast<Map<String, Object?>>();
+  }
+
+  Future<List<File>> download(
+    int userId,
+    String id,
+    String externalId,
+    Directory destination, {
+    Iterable<String> Function(Iterable<String>)? selectPaths,
+  }) async {
+    final result = await invoke(
+      userId,
+      id,
+      'download',
+      {'externalId': externalId},
+      destination: destination,
+      selectPaths: selectPaths,
+    );
+    return (result['paths']! as List<String>).map(File.new).toList();
+  }
+
+  Future<Map<String, Object?>> invoke(
+    int userId,
+    String id,
+    String operation,
+    Map<String, Object?> input, {
+    Directory? destination,
+    Iterable<String> Function(Iterable<String>)? selectPaths,
+  }) async {
+    final extension = await ProviderExtension.load(id);
+    final descriptor = await extension.describe();
+    final domain = descriptor['cookieDomain'];
+    if (domain is! String) {
+      throw const ForbiddenError('Provider has no session capability.');
+    }
+    if (!(descriptor['capabilities']! as List<Object?>).contains(operation)) {
+      throw const ForbiddenError(
+        'Extension does not implement this operation.',
+      );
+    }
+    final hosts = (descriptor['hosts']! as List<Object?>)
+        .cast<String>()
+        .toSet();
+    final public = const {'search', 'browse', 'detail'}.contains(operation);
+    final target = public ? null : store(userId, id);
+    final cookies = (await target?.load() ?? <ProviderCookie>[])
+        .where((c) => c.domain == domain || c.domain.endsWith('.$domain'))
+        .toList();
+    if (!public && cookies.isEmpty) {
+      throw const UnauthorizedError('No provider session configured.');
+    }
+    target?.registerWithRedactor(secretRedactor, cookies);
+    final transport = _Transport(
+      httpClient ??
+          PublicHttpClient(
+            httpsOnly: true,
+            allowedHosts: hosts,
+            maxResponseBytes: 8 * 1024 * 1024 * 1024,
+          ),
+      hosts,
+      domain,
+      cookies,
+    );
+    try {
+      final implementation = operation == 'download'
+          ? await ProviderExtension.load(id, download: true)
+          : extension;
+      final result = await implementation.invoke(
+        operation,
+        input,
+        request: transport.request,
+      );
+      if (destination != null) {
+        final files = result['files'];
+        if (files is! List || files.isEmpty || files.length > 5000) {
+          throw const UpstreamError('Invalid provider file plan.');
+        }
+        final selected = selectPaths
+            ?.call(
+              files
+                  .whereType<Map<String, Object?>>()
+                  .map((entry) => entry['path'])
+                  .whereType<String>(),
+            )
+            .toSet();
+        final paths = <String>[];
+        for (final item in files) {
+          if (item is! Map<String, Object?>) {
+            throw const UpstreamError('Invalid file entry.');
+          }
+          if (selected != null && !selected.contains(item['path'])) {
+            continue;
+          }
+          final relative = ArchiveExtractor.validateEntryPath(
+            item['path']! as String,
+          );
+          final file = File(resolvePathWithinRoot(destination, relative));
+          if (paths.contains(file.path)) {
+            throw const ValidationError('Duplicate destination.');
+          }
+          await destination.create(recursive: true);
+          var parent = file.parent;
+          while (!path.equals(
+            parent.absolute.path,
+            destination.absolute.path,
+          )) {
+            if (parent.parent.path == parent.path ||
+                await FileSystemEntity.isLink(parent.path)) {
+              throw const ForbiddenError('Unsafe download path.');
+            }
+            parent = parent.parent;
+          }
+          if (await FileSystemEntity.isLink(destination.path)) {
+            throw const ForbiddenError('Unsafe download root.');
+          }
+          await transport.download(item['url']! as String, file);
+          paths.add(file.path);
+        }
+        return {'paths': paths};
+      }
+      return result;
+    } finally {
+      if (httpClient == null) transport.client.close();
+    }
+  }
+}
+
+class _Transport {
+  _Transport(this.client, this.hosts, this.domain, this.cookies);
+  final http.Client client;
+  final Set<String> hosts;
+  final String domain;
+  final List<ProviderCookie> cookies;
+  final Map<String, String> signed = {};
+  int remaining = 8 * 1024 * 1024 * 1024;
+
+  Uri validate(String raw) {
+    final uri = validatePublicHttpUrl(
+      raw,
+      httpsOnly: true,
+      allowedHosts: hosts,
+    );
+    if (uri == null || uri.port != 443 || uri.userInfo.isNotEmpty) {
+      throw const ForbiddenError('Provider URL denied.');
+    }
+    return uri;
+  }
+
+  Future<http.StreamedResponse> send(
+    String raw, {
+    String? body,
+    String? referer,
+  }) async {
+    var url = validate(raw);
+    for (var i = 0; i < 6; i++) {
+      final request = http.Request(body == null ? 'GET' : 'POST', url)
+        ..followRedirects = false;
+      if (body != null) {
+        request.headers['content-type'] = 'application/json';
+        request.body = body;
+      }
+      if (referer != null) {
+        request.headers['referer'] = validate(referer).toString();
+      }
+      final header =
+          signed[url.origin] ??
+          (url.host == domain || url.host.endsWith('.$domain')
+              ? cookies
+                    .where(
+                      (c) =>
+                          !c.isExpired() &&
+                          (url.host == c.domain ||
+                              url.host.endsWith('.${c.domain}')) &&
+                          (url.path == c.path ||
+                              url.path.startsWith(
+                                c.path.endsWith('/') ? c.path : '${c.path}/',
+                              )),
+                    )
+                    .map((c) => '${c.name}=${c.value}')
+                    .join('; ')
+              : '');
+      if (header.isNotEmpty) request.headers['cookie'] = header;
+      final response = await client.send(request);
+      final rotated = response.headers['set-cookie'];
+      if (rotated != null &&
+          (url.host == domain || url.host.endsWith('.$domain'))) {
+        for (final field in rotated.split(RegExp(r',(?=\s*[^;,=\s]+=)'))) {
+          try {
+            if (field.isEmpty) continue;
+            final updated = Cookie.fromSetCookieValue(field.trim());
+            final scope = normalizeProviderCookieDomain(
+              updated.domain ?? url.host,
+            );
+            if (scope == null ||
+                !(scope == domain || scope.endsWith('.$domain')) ||
+                !(url.host == scope || url.host.endsWith('.$scope'))) {
+              continue;
+            }
+            final path = updated.path ?? '/';
+            cookies.removeWhere(
+              (c) =>
+                  c.name == updated.name && c.domain == scope && c.path == path,
+            );
+            if ((updated.maxAge ?? 1) <= 0 || cookies.length >= 100) continue;
+            cookies.addAll(
+              filterValidProviderCookies([
+                ProviderCookie(
+                  name: updated.name,
+                  value: updated.value,
+                  domain: scope,
+                  path: path,
+                  expiresAt: updated.expires,
+                ),
+              ]),
+            );
+          } on FormatException {
+            continue;
+          } on HttpException {
+            continue;
+          }
+        }
+      }
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        await response.stream.listen(null).cancel();
+        throw const UnauthorizedError('Provider session rejected.');
+      }
+      final location = response.headers['location'];
+      if (!response.isRedirect || location == null) return response;
+      await response.stream.listen(null).cancel();
+      final next = validate(url.resolve(location).toString());
+      if (body != null && next.origin != url.origin) {
+        throw const ForbiddenError('Cross-origin POST denied.');
+      }
+      url = next;
+    }
+    throw const UpstreamError('Too many provider redirects.');
+  }
+
+  Future<Map<String, Object?>> request(Map<String, Object?> plan) async {
+    final response = await send(
+      plan['url']! as String,
+      body: plan['body'] as String?,
+      referer: plan['referer'] as String?,
+    );
+    if (plan['probe'] == true &&
+        (response.headers.containsKey('content-disposition') ||
+            response.headers['content-type']?.contains('application/') ==
+                true)) {
+      await response.stream.listen(null).cancel();
+      return {'archive': true, 'status': response.statusCode};
+    }
+    final bytes = <int>[];
+    await for (final chunk in response.stream) {
+      if (bytes.length + chunk.length > 16 * 1024 * 1024) {
+        throw const UpstreamError('Provider response too large.');
+      }
+      bytes.addAll(chunk);
+    }
+    var text = utf8.decode(bytes, allowMalformed: true);
+    if (plan['captureCookies'] case final String key) {
+      final Map<String, Object?> data;
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is! Map<String, Object?> ||
+            decoded[plan['scopeField']] is! String) {
+          throw const FormatException();
+        }
+        data = decoded;
+      } on FormatException {
+        throw const UpstreamError('Invalid provider authorization response.');
+      }
+      final credentials = data.remove(key);
+      final scope = validate(data[plan['scopeField']]! as String);
+      final pairs = <String>[];
+      for (final field in (response.headers['set-cookie'] ?? '').split(
+        RegExp(r',(?=\s*[^;,=\s]+=)'),
+      )) {
+        try {
+          if (field.isEmpty) continue;
+          final updated = Cookie.fromSetCookieValue(field.trim());
+          final host = normalizeProviderCookieDomain(updated.domain ?? '');
+          if (host != null &&
+              (scope.host == host || scope.host.endsWith('.$host')) &&
+              updated.value.isNotEmpty) {
+            pairs.add('${updated.name}=${updated.value}');
+          }
+        } on FormatException {
+          continue;
+        } on HttpException {
+          continue;
+        }
+      }
+      if (credentials is Map<String, Object?>) {
+        for (final entry in credentials.entries) {
+          if (!RegExp(r'^[\w-]+$').hasMatch(entry.key) ||
+              entry.value is! String ||
+              !RegExp(r'^[\x21-\x3a\x3c-\x7e]+$')
+                  .hasMatch(entry.value! as String)) {
+            throw const ForbiddenError('Invalid scoped cookie.');
+          }
+          pairs.add('${entry.key}=${entry.value}');
+        }
+      }
+      signed[scope.origin] = pairs.join('; ');
+      text = jsonEncode({plan['scopeField']! as String: scope.toString()});
+    }
+    for (final cookie in cookies) {
+      if (cookie.value.length >= 4 && text.contains(cookie.value)) {
+        throw const UpstreamError('Provider echoed session data.');
+      }
+    }
+    return {'status': response.statusCode, 'body': text};
+  }
+
+  Future<void> download(String raw, File file) async {
+    final response = await send(raw);
+    if (response.statusCode != 200) {
+      await response.stream.listen(null).cancel();
+      throw const UpstreamError('Provider download failed.');
+    }
+    await file.parent.create(recursive: true);
+    await file.create(exclusive: true);
+    final sink = file.openWrite();
+    try {
+      await sink.addStream(
+        response.stream.map((chunk) {
+          remaining -= chunk.length;
+          if (remaining < 0) {
+            throw const UpstreamError('Download limit exceeded.');
+          }
+          return chunk;
+        }),
+      );
+      await sink.close();
+    } catch (_) {
+      await sink.close();
+      if (await file.exists()) await file.delete();
+      rethrow;
+    }
+  }
+}
