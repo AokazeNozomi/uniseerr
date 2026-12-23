@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, CheckCircle2, Loader2, Pencil, PlugZap, Plus, Trash2, XCircle } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { apiFetch, ApiError } from '../../core/api/client';
 import {
   SERVICE_INSTANCE_KINDS,
@@ -21,6 +21,13 @@ function extractOrigin(rawUrl: string): string | null {
   }
 }
 
+function testMessage(instance: ServiceInstance, ok: boolean, message: string) {
+  if (!ok || instance.kind !== 'scryer') return message;
+  return instance.apiKeySet
+    ? 'Scryer health check passed. API key not verified.'
+    : 'Scryer health check passed. API key missing.';
+}
+
 export function InstancesSection() {
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
@@ -31,6 +38,7 @@ export function InstancesSection() {
   const [baseUrl, setBaseUrl] = useState('');
   const [publicUrl, setPublicUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const apiKeyInput = useRef<HTMLInputElement>(null);
   const [webhookSecret, setWebhookSecret] = useState('');
   const [clearApiKey, setClearApiKey] = useState(false);
   const [clearWebhookSecret, setClearWebhookSecret] = useState(false);
@@ -145,12 +153,13 @@ export function InstancesSection() {
   });
 
   const testMutation = useMutation({
-    mutationFn: (id: string) =>
+    mutationFn: ({ id }: ServiceInstance) =>
       apiFetch<InstanceTestResult>(`/api/v1/instances/${encodeURIComponent(id)}/test`, {
         method: 'POST',
       }),
-    onSuccess: async (result) => {
-      pushToast(result.message, result.ok ? 'success' : 'error');
+    onSuccess: async (result, instance) => {
+      const tone = instance.kind === 'scryer' ? 'info' : 'success';
+      pushToast(testMessage(instance, result.ok, result.message), result.ok ? tone : 'error');
       await queryClient.invalidateQueries({ queryKey: ['admin-instances'] });
     },
     onError: (error) => {
@@ -316,6 +325,8 @@ export function InstancesSection() {
             </label>
             <input
               id="inst-apikey"
+              ref={apiKeyInput}
+              aria-describedby={kind === 'scryer' ? 'scryer-key-help' : undefined}
               type="password"
               autoComplete="off"
               disabled={originChanged && clearApiKey}
@@ -324,12 +335,17 @@ export function InstancesSection() {
               placeholder={
                 originChanged && clearApiKey
                   ? 'Will be cleared on save'
-                  : editing?.apiKeySet
+                  : editing?.apiKeySet && !originChanged
                     ? 'Stored — leave blank to keep'
                     : 'Enter API key'
               }
               className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
             />
+            {kind === 'scryer' && (
+              <p id="scryer-key-help" className="mt-1 text-xs text-slate-300">
+                Scryer requires an API key for library sync and requests. Test Connection only checks server health.
+              </p>
+            )}
           </div>
 
           <div>
@@ -413,6 +429,25 @@ export function InstancesSection() {
                 {instance.apiKeySet ? <Badge tone="neutral">API Key Set</Badge> : null}
               </div>
               <p className="text-xs text-slate-400">{instance.baseUrl}</p>
+              {instance.kind === 'scryer' && !instance.apiKeySet && (
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-950/30 p-3 text-sm text-amber-100">
+                  <AlertTriangle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                  <div>
+                    <strong>API key missing</strong>
+                    <p>Library sync and requests require a Scryer API key.</p>
+                    <button
+                      type="button"
+                      className="mt-1 font-semibold text-amber-300 underline hover:text-amber-100"
+                      onClick={() => {
+                        loadForEdit(instance);
+                        requestAnimationFrame(() => apiKeyInput.current?.focus());
+                      }}
+                    >
+                      Add API key
+                    </button>
+                  </div>
+                </div>
+              )}
               {instance.lastTestStatus ? (
                 <p
                   className={`inline-flex items-center gap-1 text-xs ${
@@ -424,7 +459,7 @@ export function InstancesSection() {
                   ) : (
                     <XCircle className="h-3.5 w-3.5" />
                   )}
-                  {instance.lastTestMessage ?? instance.lastTestStatus}
+                  {testMessage(instance, instance.lastTestStatus === 'ok', instance.lastTestMessage ?? instance.lastTestStatus)}
                 </p>
               ) : null}
             </div>
@@ -433,7 +468,7 @@ export function InstancesSection() {
               <button
                 type="button"
                 disabled={testMutation.isPending}
-                onClick={() => testMutation.mutate(instance.id)}
+                onClick={() => testMutation.mutate(instance)}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
               >
                 <PlugZap className="h-3.5 w-3.5 text-indigo-300" />

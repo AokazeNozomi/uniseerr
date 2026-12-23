@@ -261,7 +261,7 @@ class IntegrationService {
           try {
             await client.getHealth();
             ok = true;
-            message = 'Connected to Scryer.';
+            message = 'Scryer health check passed. API key not verified.';
           } finally {
             client.close();
           }

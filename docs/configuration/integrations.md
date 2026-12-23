@@ -16,6 +16,12 @@ All external services are configured under **Settings → Service Instances**. S
 | `komga` | Media Server | Deep links and library sync |
 | `shoko` | Media Server | Deep links and library sync |
 
+## Scryer API key
+
+Scryer needs an API key for library sync and requests. If the instance shows **API key missing**, select **Add API key**, enter the key in the write-only field, and select **Save Changes**.
+
+**Test Connection** checks only `GET /health`. It can pass without a key. **API Key Set** confirms that a key is stored. Neither check verifies access to the GraphQL API.
+
 ## Origin-Change Secret Protection
 
 When editing an existing instance, changing the URL **origin** (scheme, host, or port) triggers a warning and requires re-entering the API key and webhook secret so stored credentials cannot accidentally be sent to a different host.

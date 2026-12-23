@@ -298,6 +298,9 @@ void main() {
           );
         }
       }
+      if (host == 'scryer' && path == '/health') {
+        return http.Response('OK', 200);
+      }
       if (host == 'scryer' && path == '/graphql') {
         return http.Response(
           jsonEncode(<String, Object?>{
@@ -414,6 +417,21 @@ void main() {
         baseUrl: 'http://phonarr:8082',
         apiKey: 'p-key',
       );
+
+    final healthResponse = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8080/api/v1/instances/scryer-1/test'),
+        headers: <String, String>{
+          'x-api-key': adminKey,
+          'content-type': 'application/json',
+        },
+        body: '{}',
+      ),
+    );
+    expect(healthResponse.statusCode, 200);
+    expect(await healthResponse.readAsString(), contains('Scryer health check passed. API key not verified.'));
+    expect(capturedCalls, isNot(contains('POST scryer/graphql')));
 
     // 1. DLsite session sync hits BOTH Inkarr and Phonarr and never echoes cookies.
     final syncResponse = await app.handler(
