@@ -8,3 +8,4 @@ environment:
 workspace:
   - packages/uniseerr_foundation
   - packages/uniseerr_dlsite
+  - packages/uniseerr_purchases
