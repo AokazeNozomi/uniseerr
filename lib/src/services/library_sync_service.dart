@@ -1,0 +1,694 @@
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+import 'package:meta/meta.dart';
+import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+
+import '../clients/internal_http_client.dart';
+import '../clients/jellyfin_client.dart';
+import '../clients/komga_client.dart';
+import '../clients/radarr_client.dart';
+import '../clients/scryer_client.dart';
+import '../clients/shoko_client.dart';
+import '../clients/sonarr_client.dart';
+import '../domain/media_identity.dart';
+import '../storage/uniseerr_database.dart';
+import '../storage/uniseerr_models.dart';
+import 'cover_store.dart';
+import 'integration_service.dart';
+import 'portal_serializers.dart';
+
+/// Proxied bonus extra asset file returned with safe headers.
+@immutable
+final class ProxiedExtraAsset {
+  const ProxiedExtraAsset({
+    required this.bytes,
+    required this.contentType,
+    required this.inline,
+    required this.filename,
+  });
+
+  final Uint8List bytes;
+  final String contentType;
+  final bool inline;
+  final String filename;
+}
+
+/// Pure-API ownership sync across connected media servers and fulfillment
+/// instances, strictly filtered by [AdultPolicy] on reads and proxying
+/// capability-gated Fulfillment actions and sandboxed extras safely.
+class LibrarySyncService {
+  LibrarySyncService({
+    required this.database,
+    required this.integrationService,
+    required this.coverStore,
+    this.httpClient,
+    SecretRedactor? redactor,
+    DateTime Function()? clock,
+    this.maxExtraFileBytes = 50 * 1024 * 1024,
+  }) : redactor = redactor ?? SecretRedactor(),
+       _clock = clock ?? DateTime.now;
+
+  final UniseerrDatabase database;
+  final IntegrationService integrationService;
+  final CoverStore coverStore;
+  final http.Client? httpClient;
+  final SecretRedactor redactor;
+  final DateTime Function() _clock;
+  final int maxExtraFileBytes;
+  Future<Map<String, Object?>>? _inFlightSync;
+
+  /// Lists synced library items filtered strictly by [AdultPolicy].
+  List<Map<String, Object?>> listLibrary({
+    required bool serverAllowAdult,
+    required bool userAllowAdult,
+    MediaType? mediaType,
+    String? instanceId,
+    int limit = 200,
+    int offset = 0,
+  }) {
+    final allowAdult = AdultPolicy.effectiveAllowAdult(
+      serverAllowAdult: serverAllowAdult,
+      userAllowAdult: userAllowAdult,
+    );
+    final items = database.listLibraryItems(
+      allowAdult: allowAdult,
+      mediaType: mediaType,
+      instanceId: instanceId,
+      limit: limit,
+      offset: offset,
+    );
+    final visible = <Map<String, Object?>>[];
+    for (final item in items) {
+      final effectiveIsAdult =
+          item.isAdult || coverStore.isCanonicalMediaAdult(item.id);
+      if (effectiveIsAdult && !item.isAdult) {
+        database.ratchetLibraryItemAdult(item.id, now: _clock());
+        coverStore.ratchetCanonicalMediaAdult(item.id);
+      }
+      if (!AdultPolicy.canView(
+        isAdult: effectiveIsAdult,
+        serverAllowAdult: serverAllowAdult,
+        userAllowAdult: userAllowAdult,
+      )) {
+        continue;
+      }
+      final instance = item.instanceId != null
+          ? database.getInstanceById(item.instanceId!)
+          : null;
+      final serialized = PortalSerializers.libraryItem(
+        item,
+        sourceInstanceName: instance?.name,
+      );
+      serialized['isAdult'] = effectiveIsAdult;
+      visible.add(serialized);
+    }
+    return visible;
+  }
+
+  /// Synchronizes ownership records over APIs from all enabled `jellyfin`,
+  /// `komga`, `shoko`, `radarr`, `sonarr`, `whisparr`, `scryer`, `inkarr`, and
+  /// `phonarr` instances. Concurrent calls share the active in-flight sync.
+  Future<Map<String, Object?>> syncAll() {
+    final existing = _inFlightSync;
+    if (existing != null) {
+      return existing;
+    }
+    final future = _runSyncAll();
+    _inFlightSync = future;
+    return future.whenComplete(() {
+      if (identical(_inFlightSync, future)) {
+        _inFlightSync = null;
+      }
+    });
+  }
+
+  Future<Map<String, Object?>> _runSyncAll() async {
+    var totalSynced = 0;
+    final instanceResults = <Map<String, Object?>>[];
+    for (final instance in database.listInstances(enabled: true)) {
+      try {
+        final count = await _syncInstance(instance);
+        totalSynced += count;
+        instanceResults.add(<String, Object?>{
+          'instanceId': instance.id,
+          'instanceName': instance.name,
+          'kind': instance.kind.wireValue,
+          'ok': true,
+          'synced': count,
+        });
+      } on Object catch (error) {
+        instanceResults.add(<String, Object?>{
+          'instanceId': instance.id,
+          'instanceName': instance.name,
+          'kind': instance.kind.wireValue,
+          'ok': false,
+          'synced': 0,
+          'message': redactor.redactString(error.toString()),
+        });
+      }
+    }
+    return <String, Object?>{
+      'synced': totalSynced,
+      'instances': instanceResults,
+    };
+  }
+
+  /// Executes a capability-gated Fulfillment action on a library item after
+  /// enforcing [AdultPolicy].
+  Future<Map<String, Object?>> runAction({
+    required CanonicalMediaId mediaId,
+    required String action,
+    required Map<String, Object?> parameters,
+    required bool serverAllowAdult,
+    required bool userAllowAdult,
+  }) async {
+    final item = _requireVisibleLibraryItem(
+      mediaId,
+      serverAllowAdult: serverAllowAdult,
+      userAllowAdult: userAllowAdult,
+    );
+    final instance = _requireFulfillmentInstance(item);
+    final client = integrationService.createFulfillmentClient(instance);
+    try {
+      final result = await client.runLibraryAction(
+        mediaId.externalId,
+        action,
+        parameters,
+      );
+      if (action == 'lrc' && parameters['mode'] is String) {
+        final nextState = Map<String, Object?>.from(item.capabilitiesState)
+          ..['lrcMode'] = parameters['mode'];
+        _upsertSyncedItem(
+          id: item.id,
+          canonicalIds: item.canonicalIds,
+          title: item.title,
+          subtitle: item.subtitle,
+          isAdult: item.isAdult,
+          instanceId: item.instanceId,
+          playbackUrl: item.playbackUrl,
+          coverRef: item.coverRef,
+          capabilitiesState: nextState,
+        );
+      }
+      return result.toJson();
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Lists extras metadata for a visible library item via its owning
+  /// Fulfillment instance.
+  Future<List<Map<String, Object?>>> listExtras({
+    required CanonicalMediaId mediaId,
+    required bool serverAllowAdult,
+    required bool userAllowAdult,
+  }) async {
+    final item = _requireVisibleLibraryItem(
+      mediaId,
+      serverAllowAdult: serverAllowAdult,
+      userAllowAdult: userAllowAdult,
+    );
+    final instance = _requireFulfillmentInstance(item);
+    final client = InternalHttpClient(
+      baseUrl: instance.baseUrl,
+      serviceName: instance.name,
+      httpClient: httpClient,
+      redactor: redactor,
+      maxResponseBytes: maxExtraFileBytes,
+    );
+    try {
+      final decoded = await client.sendJson(
+        'GET',
+        '/api/v1/library/${Uri.encodeComponent(mediaId.externalId)}/extras',
+        headers: <String, String>{'x-api-key': instance.apiKey ?? ''},
+      );
+      final rawList = decoded is List
+          ? decoded
+          : (decoded is Map && decoded['items'] is List
+                ? decoded['items'] as List
+                : const <Object?>[]);
+      final assets = <Map<String, Object?>>[];
+      for (final entry in rawList) {
+        if (entry is! Map) {
+          continue;
+        }
+        final map = Map<String, Object?>.from(entry);
+        final assetId = map['id'] is String ? map['id'] as String : '';
+        if (assetId.isEmpty) {
+          continue;
+        }
+        final proxyUrl =
+            '/api/v1/library/${Uri.encodeComponent(mediaId.mediaType.wireValue)}'
+            '/${Uri.encodeComponent(mediaId.providerId)}'
+            '/${Uri.encodeComponent(mediaId.externalId)}'
+            '/extras/file?id=${Uri.encodeQueryComponent(assetId)}';
+        assets.add(<String, Object?>{
+          'id': assetId,
+          'title': (map['title'] as String?) ?? assetId,
+          'kind': (map['kind'] as String?) ?? 'file',
+          'url': proxyUrl,
+          if (map['mimeType'] is String) 'mimeType': map['mimeType'],
+        });
+      }
+      return assets;
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Proxies a bonus extra asset file strictly enforcing [AdultPolicy],
+  /// raster-only inline rendering (all other types forced as attachment), and
+  /// safe filename sanitization.
+  Future<ProxiedExtraAsset> fetchExtraFile({
+    required CanonicalMediaId mediaId,
+    required String assetId,
+    required bool serverAllowAdult,
+    required bool userAllowAdult,
+  }) async {
+    final trimmedAssetId = assetId.trim();
+    if (trimmedAssetId.isEmpty ||
+        trimmedAssetId.contains('..') ||
+        trimmedAssetId.contains('/') ||
+        trimmedAssetId.contains(r'\')) {
+      throw const ValidationError('Invalid extra asset identifier.');
+    }
+    final item = _requireVisibleLibraryItem(
+      mediaId,
+      serverAllowAdult: serverAllowAdult,
+      userAllowAdult: userAllowAdult,
+    );
+    final instance = _requireFulfillmentInstance(item);
+    final client = InternalHttpClient(
+      baseUrl: instance.baseUrl,
+      serviceName: instance.name,
+      httpClient: httpClient,
+      redactor: redactor,
+      maxResponseBytes: maxExtraFileBytes,
+    );
+    try {
+      final uri = client.buildUri(
+        '/api/v1/library/${Uri.encodeComponent(mediaId.externalId)}/extras/file',
+        queryParameters: <String, Object?>{'id': trimmedAssetId},
+      );
+      final request = http.Request('GET', uri)
+        ..headers['x-api-key'] = instance.apiKey ?? '';
+      final response = await client.send(request);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw client.mapHttpError(response.statusCode, response.body);
+      }
+      if (response.bodyBytes.length > maxExtraFileBytes) {
+        throw const UpstreamError('Extra asset exceeds maximum allowed size.');
+      }
+      final bytes = response.bodyBytes;
+      final detectedRaster = detectRasterImage(bytes);
+      final safeFilename = _sanitizeFilename(trimmedAssetId);
+      if (detectedRaster != null) {
+        return ProxiedExtraAsset(
+          bytes: bytes,
+          contentType: detectedRaster,
+          inline: true,
+          filename: safeFilename,
+        );
+      }
+      return ProxiedExtraAsset(
+        bytes: bytes,
+        contentType: 'application/octet-stream',
+        inline: false,
+        filename: safeFilename,
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Parses an encoded composite key (`mediaType:providerId:externalId`).
+  static CanonicalMediaId parseCompositeKey(String rawKey) {
+    final String decoded;
+    try {
+      decoded = Uri.decodeComponent(rawKey).trim();
+    } on ArgumentError {
+      throw const ValidationError(
+        'Library item ID contains invalid URL encoding.',
+      );
+    } on FormatException {
+      throw const ValidationError(
+        'Library item ID contains invalid URL encoding.',
+      );
+    }
+    final parts = decoded.split(':');
+    if (parts.length < 3) {
+      throw const ValidationError(
+        'Library item ID must use format mediaType:providerId:externalId.',
+      );
+    }
+    return CanonicalMediaId(
+      mediaType: PortalSerializers.parseMediaType(parts[0]),
+      providerId: parts[1].trim().toLowerCase(),
+      externalId: parts.sublist(2).join(':').trim(),
+    );
+  }
+
+  Future<int> _syncInstance(ServiceInstanceRecord instance) async {
+    final apiKey = instance.apiKey ?? '';
+    switch (instance.kind) {
+      case ServiceInstanceKind.radarr:
+        final client = RadarrClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final movies = await client.getMovies();
+          var count = 0;
+          for (final movie in movies) {
+            if (!movie.hasFile) {
+              continue;
+            }
+            _upsertSyncedItem(
+              id: CanonicalMediaId(
+                mediaType: MediaType.movie,
+                providerId: 'tmdb',
+                externalId: '${movie.tmdbId}',
+              ),
+              canonicalIds: <String, String>{
+                'tmdb': '${movie.tmdbId}',
+                if (movie.imdbId != null && movie.imdbId!.isNotEmpty)
+                  'imdb': movie.imdbId!,
+              },
+              title: movie.title,
+              isAdult: instance.isAdult,
+              instanceId: instance.id,
+            );
+            count += 1;
+          }
+          return count;
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.sonarr:
+      case ServiceInstanceKind.whisparr:
+        final client = SonarrClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          serviceName: instance.kind == ServiceInstanceKind.whisparr
+              ? 'Whisparr'
+              : 'Sonarr',
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final seriesList = await client.getSeries();
+          var count = 0;
+          for (final series in seriesList) {
+            if (!series.hasFiles) {
+              continue;
+            }
+            final isAnime = series.seriesType?.toLowerCase() == 'anime';
+            _upsertSyncedItem(
+              id: CanonicalMediaId(
+                mediaType: isAnime ? MediaType.anime : MediaType.tv,
+                providerId: 'tvdb',
+                externalId: '${series.tvdbId}',
+              ),
+              canonicalIds: <String, String>{
+                'tvdb': '${series.tvdbId}',
+                if (series.tmdbId != null) 'tmdb': '${series.tmdbId}',
+                if (series.imdbId != null && series.imdbId!.isNotEmpty)
+                  'imdb': series.imdbId!,
+              },
+              title: series.title,
+              isAdult:
+                  instance.isAdult ||
+                  instance.kind == ServiceInstanceKind.whisparr,
+              instanceId: instance.id,
+            );
+            count += 1;
+          }
+          return count;
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.scryer:
+        final client = ScryerClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final titles = await client.getTitles();
+          for (final title in titles) {
+            final mediaType = switch (title.facet.toLowerCase()) {
+              'movie' => MediaType.movie,
+              'anime' => MediaType.anime,
+              _ => MediaType.tv,
+            };
+            final providerId = title.anilistId != null
+                ? 'anilist'
+                : (title.tmdbId != null ? 'tmdb' : 'scryer');
+            final externalId = title.anilistId ?? title.tmdbId ?? title.id;
+            _upsertSyncedItem(
+              id: CanonicalMediaId(
+                mediaType: mediaType,
+                providerId: providerId,
+                externalId: externalId,
+              ),
+              canonicalIds: <String, String>{
+                if (title.tmdbId != null) 'tmdb': title.tmdbId!,
+                if (title.tvdbId != null) 'tvdb': title.tvdbId!,
+                if (title.anilistId != null) 'anilist': title.anilistId!,
+                if (title.malId != null) 'mal': title.malId!,
+              },
+              title: title.name,
+              isAdult: instance.isAdult,
+              instanceId: instance.id,
+            );
+          }
+          return titles.length;
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.jellyfin:
+        final client = JellyfinClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          publicUrl: instance.publicUrl,
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final items = await client.listItems();
+          for (final item in items) {
+            final mediaType = item.type.toLowerCase() == 'movie'
+                ? MediaType.movie
+                : MediaType.tv;
+            final tmdbId = item.providerIds['tmdb'];
+            final tvdbId = item.providerIds['tvdb'];
+            final providerId = tmdbId != null
+                ? 'tmdb'
+                : (tvdbId != null ? 'tvdb' : 'jellyfin');
+            final externalId = tmdbId ?? tvdbId ?? item.id;
+            _upsertSyncedItem(
+              id: CanonicalMediaId(
+                mediaType: mediaType,
+                providerId: providerId,
+                externalId: externalId,
+              ),
+              canonicalIds: item.providerIds,
+              title: item.name,
+              isAdult: instance.isAdult,
+              instanceId: instance.id,
+              playbackUrl: item.playbackUrl,
+            );
+          }
+          return items.length;
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.komga:
+        final client = KomgaClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          publicUrl: instance.publicUrl,
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final seriesList = await client.listSeries();
+          for (final series in seriesList) {
+            final hasAdultTag = series.tags.any(AdultPolicy.isAdultRating);
+            _upsertSyncedItem(
+              id: CanonicalMediaId(
+                mediaType: MediaType.manga,
+                providerId: 'komga',
+                externalId: series.id,
+              ),
+              canonicalIds: series.links,
+              title: series.name,
+              isAdult: instance.isAdult || hasAdultTag,
+              instanceId: instance.id,
+              playbackUrl: series.playbackUrl,
+            );
+          }
+          return seriesList.length;
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.shoko:
+        final client = ShokoClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          publicUrl: instance.publicUrl,
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final seriesList = await client.listSeries();
+          for (final series in seriesList) {
+            final providerId = series.anidbId != null ? 'anidb' : 'shoko';
+            final externalId = series.anidbId != null
+                ? '${series.anidbId}'
+                : '${series.id}';
+            _upsertSyncedItem(
+              id: CanonicalMediaId(
+                mediaType: MediaType.anime,
+                providerId: providerId,
+                externalId: externalId,
+              ),
+              canonicalIds: <String, String>{
+                if (series.anidbId != null) 'anidb': '${series.anidbId}',
+                if (series.tvdbIds.isNotEmpty)
+                  'tvdb': '${series.tvdbIds.first}',
+              },
+              title: series.name,
+              isAdult: instance.isAdult,
+              instanceId: instance.id,
+              playbackUrl: series.playbackUrl,
+            );
+          }
+          return seriesList.length;
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.inkarr:
+      case ServiceInstanceKind.phonarr:
+        final client = integrationService.createFulfillmentClient(instance);
+        try {
+          final mediaType = instance.kind == ServiceInstanceKind.phonarr
+              ? MediaType.audio
+              : MediaType.manga;
+          final items = await client.listLibrary();
+          for (final item in items) {
+            _upsertSyncedItem(
+              id: CanonicalMediaId(
+                mediaType: mediaType,
+                providerId: item.providerId.toLowerCase(),
+                externalId: item.externalId,
+              ),
+              canonicalIds: item.canonicalIds,
+              title: item.title,
+              subtitle: item.subtitle,
+              isAdult: instance.isAdult || item.isAdult,
+              instanceId: instance.id,
+              capabilitiesState: item.capabilitiesState,
+            );
+          }
+          return items.length;
+        } finally {
+          client.close();
+        }
+    }
+  }
+
+  void _upsertSyncedItem({
+    required CanonicalMediaId id,
+    Map<String, String> canonicalIds = const <String, String>{},
+    required String title,
+    String? subtitle,
+    required bool isAdult,
+    String? instanceId,
+    String? playbackUrl,
+    String? coverRef,
+    Map<String, Object?> capabilitiesState = const <String, Object?>{},
+  }) {
+    final effectiveIsAdult = isAdult || coverStore.isCanonicalMediaAdult(id);
+    database.upsertLibraryItem(
+      id: id,
+      canonicalIds: canonicalIds,
+      title: title,
+      subtitle: subtitle,
+      isAdult: effectiveIsAdult,
+      instanceId: instanceId,
+      playbackUrl: playbackUrl,
+      coverRef: coverRef,
+      capabilitiesState: capabilitiesState,
+      updatedAt: _clock(),
+    );
+    if (effectiveIsAdult) {
+      coverStore.ratchetCanonicalMediaAdult(id);
+    }
+  }
+
+  LibraryItemRecord _requireVisibleLibraryItem(
+    CanonicalMediaId mediaId, {
+    required bool serverAllowAdult,
+    required bool userAllowAdult,
+  }) {
+    final item = database.getLibraryItem(mediaId);
+    if (item == null) {
+      throw NotFoundError('Library item "${mediaId.key}" was not found.');
+    }
+    final effectiveIsAdult =
+        item.isAdult || coverStore.isCanonicalMediaAdult(item.id);
+    var ratcheted = false;
+    if (effectiveIsAdult && !item.isAdult) {
+      database.ratchetLibraryItemAdult(item.id, now: _clock());
+      coverStore.ratchetCanonicalMediaAdult(item.id);
+      ratcheted = true;
+    }
+    if (!AdultPolicy.canView(
+      isAdult: effectiveIsAdult,
+      serverAllowAdult: serverAllowAdult,
+      userAllowAdult: userAllowAdult,
+    )) {
+      throw const ForbiddenError(
+        'Adult content is disabled for this account.',
+        code: 'adult_policy_denied',
+      );
+    }
+    return ratcheted ? (database.getLibraryItem(mediaId) ?? item) : item;
+  }
+
+  ServiceInstanceRecord _requireFulfillmentInstance(LibraryItemRecord item) {
+    final instanceId = item.instanceId;
+    if (instanceId != null && instanceId.isNotEmpty) {
+      final candidate = database.getInstanceById(instanceId);
+      if (candidate != null &&
+          candidate.enabled &&
+          (candidate.kind == ServiceInstanceKind.inkarr ||
+              candidate.kind == ServiceInstanceKind.phonarr)) {
+        return candidate;
+      }
+    }
+    final fallbackKind = item.mediaType == MediaType.audio
+        ? ServiceInstanceKind.phonarr
+        : ServiceInstanceKind.inkarr;
+    final fallback = integrationService.selectPreferredInstance(
+      fallbackKind,
+      isAdult: item.isAdult,
+    );
+    if (fallback == null) {
+      throw ServiceUnavailableError(
+        'No enabled ${fallbackKind.wireValue} instance is configured for "${item.id.key}".',
+      );
+    }
+    return fallback;
+  }
+
+  static String _sanitizeFilename(String raw) {
+    final cleaned = raw.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    return cleaned.isEmpty ? 'extra.bin' : cleaned;
+  }
+}

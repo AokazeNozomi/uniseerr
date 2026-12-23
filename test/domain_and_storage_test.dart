@@ -1,0 +1,916 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:path/path.dart' as path;
+import 'package:test/test.dart';
+import 'package:uniseerr/src/config/uniseerr_config.dart';
+import 'package:uniseerr/src/domain/media_identity.dart';
+import 'package:uniseerr/src/storage/uniseerr_database.dart';
+import 'package:uniseerr/src/storage/uniseerr_models.dart';
+import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+
+void main() {
+  group('Domain models and policies', () {
+    test('CanonicalMediaId produces collision-free keys across providers and types', () {
+      const movieTmdb = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '100',
+      );
+      const tvTmdb = CanonicalMediaId(
+        mediaType: MediaType.tv,
+        providerId: 'tmdb',
+        externalId: '100',
+      );
+      const animeAnilist = CanonicalMediaId(
+        mediaType: MediaType.anime,
+        providerId: 'anilist',
+        externalId: '100',
+      );
+      const mangaAnilist = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: 'anilist',
+        externalId: '100',
+      );
+      const audioDlsite = CanonicalMediaId(
+        mediaType: MediaType.audio,
+        providerId: 'dlsite',
+        externalId: 'RJ01000001',
+      );
+
+      final keys = <String>{
+        movieTmdb.key,
+        tvTmdb.key,
+        animeAnilist.key,
+        mangaAnilist.key,
+        audioDlsite.key,
+      };
+      expect(keys, hasLength(5));
+      expect(movieTmdb.key, 'movie:tmdb:100');
+      expect(audioDlsite.key, 'audio:dlsite:RJ01000001');
+      expect(CanonicalMediaId.fromJson(movieTmdb.toJson()), equals(movieTmdb));
+      expect(CanonicalMediaId.tryParse(movieTmdb.key), equals(movieTmdb));
+      expect(
+        CanonicalMediaId.tryParse('manga:custom:ns:item:42'),
+        equals(
+          const CanonicalMediaId(
+            mediaType: MediaType.manga,
+            providerId: 'custom',
+            externalId: 'ns:item:42',
+          ),
+        ),
+      );
+      expect(CanonicalMediaId.tryParse('invalid:tmdb:100'), isNull);
+      expect(CanonicalMediaId.tryParse('movie::100'), isNull);
+      expect(CanonicalMediaId.tryParse('movie:tmdb:'), isNull);
+      expect(CanonicalMediaId.tryParse(':tmdb:100'), isNull);
+    });
+
+    test('CatalogItem and CatalogDetail round-trip through JSON', () {
+      final detail = CatalogDetail(
+        id: const CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: '21',
+        ),
+        title: 'Example Series',
+        subtitle: 'Original Title',
+        overview: 'An overview.',
+        creators: const <String>['Studio One'],
+        tags: const <String>['Adventure'],
+        language: 'ja',
+        contentRating: ContentRating.safe,
+        isAdult: false,
+        coverRef: 'https://s4.anilist.co/cover.jpg',
+        canonicalUrl: 'https://anilist.co/anime/21',
+        releaseDate: '2024-01-10',
+        metrics: const <String, Object?>{'averageScore': 88},
+        previewRefs: const <String>['https://example.com/preview1.jpg'],
+        unitCount: 12,
+        status: 'RELEASING',
+        runtimeMinutes: 24,
+        externalIds: const <String, Object?>{'anilistId': 21, 'malId': 42},
+      );
+
+      final decodedDetail = CatalogDetail.fromJson(detail.toJson());
+      expect(decodedDetail.id, equals(detail.id));
+      expect(decodedDetail.unitCount, 12);
+      expect(decodedDetail.externalIds['malId'], 42);
+
+      final summary = decodedDetail.toSummary().copyWith(
+        libraryStatus: 'available',
+      );
+      final decodedSummary = CatalogItem.fromJson(summary.toJson());
+      expect(decodedSummary.libraryStatus, 'available');
+      expect(decodedSummary.creators, const <String>['Studio One']);
+    });
+
+    test('AdultPolicy enforces AND semantics, cache scopes, and rating classification', () {
+      expect(
+        AdultPolicy.effectiveAllowAdult(
+          serverAllowAdult: false,
+          userAllowAdult: false,
+        ),
+        isFalse,
+      );
+      expect(
+        AdultPolicy.effectiveAllowAdult(
+          serverAllowAdult: true,
+          userAllowAdult: false,
+        ),
+        isFalse,
+      );
+      expect(
+        AdultPolicy.effectiveAllowAdult(
+          serverAllowAdult: false,
+          userAllowAdult: true,
+        ),
+        isFalse,
+      );
+      expect(
+        AdultPolicy.effectiveAllowAdult(
+          serverAllowAdult: true,
+          userAllowAdult: true,
+        ),
+        isTrue,
+      );
+
+      expect(
+        AdultPolicy.canView(
+          isAdult: false,
+          serverAllowAdult: false,
+          userAllowAdult: false,
+        ),
+        isTrue,
+      );
+      expect(
+        AdultPolicy.canView(
+          isAdult: true,
+          serverAllowAdult: true,
+          userAllowAdult: false,
+        ),
+        isFalse,
+      );
+      expect(
+        AdultPolicy.canView(
+          isAdult: true,
+          serverAllowAdult: true,
+          userAllowAdult: true,
+        ),
+        isTrue,
+      );
+
+      expect(
+        AdultPolicy.cacheScope(serverAllowAdult: true, userAllowAdult: false),
+        'sfw',
+      );
+      expect(
+        AdultPolicy.cacheScope(serverAllowAdult: true, userAllowAdult: true),
+        'adult',
+      );
+
+      for (final rating in const <String>[
+        'adult',
+        'NSFW',
+        'r18',
+        'R-18',
+        '18+',
+        'Rx',
+        'erotica',
+        'Explicit',
+      ]) {
+        expect(AdultPolicy.isAdultRating(rating), isTrue, reason: rating);
+      }
+      for (final rating in const <String?>[
+        null,
+        '',
+        'safe',
+        'PG-13',
+        'general',
+      ]) {
+        expect(AdultPolicy.isAdultRating(rating), isFalse, reason: '$rating');
+      }
+    });
+
+    test('validateStrictPublicHttpUrl blocks internal, single-label, and non-public URLs', () {
+      expect(
+        validateStrictPublicHttpUrl('https://api.themoviedb.org/3/movie'),
+        isNotNull,
+      );
+      expect(validateStrictPublicHttpUrl('http://example.com/hook'), isNotNull);
+      expect(
+        validateStrictPublicHttpUrl('http://example.com/hook', httpsOnly: true),
+        isNull,
+      );
+      expect(
+        validateStrictPublicHttpUrl('https://93.184.216.34/image.png'),
+        isNotNull,
+      );
+
+      for (final blocked in const <String>[
+        'http://radarr/api/v3/movie',
+        'https://localhost/callback',
+        'https://sub.localhost/callback',
+        'https://service.local/hook',
+        'https://app.internal/hook',
+        'https://nas.home.arpa/hook',
+        'http://127.0.0.1:8080/test',
+        'http://10.0.0.5/test',
+        'http://192.168.1.10/test',
+        'http://100.64.0.1/test',
+        'http://169.254.169.254/latest/meta-data',
+        'https://user:pass@example.com/hook',
+        'ftp://example.com/file',
+      ]) {
+        expect(
+          validateStrictPublicHttpUrl(blocked),
+          isNull,
+          reason: 'Should reject $blocked',
+        );
+      }
+    });
+
+    test('detectRasterImage matches canonical magic bytes and rejects non-raster content', () {
+      expect(
+        detectRasterImage(Uint8List.fromList(<int>[0xff, 0xd8, 0xff, 0xe0])),
+        'image/jpeg',
+      );
+      expect(
+        detectRasterImage(
+          Uint8List.fromList(<int>[
+            0x89,
+            0x50,
+            0x4e,
+            0x47,
+            0x0d,
+            0x0a,
+            0x1a,
+            0x0a,
+          ]),
+        ),
+        'image/png',
+      );
+      expect(
+        detectRasterImage(
+          Uint8List.fromList(<int>[
+            0x52,
+            0x49,
+            0x46,
+            0x46,
+            0x10,
+            0x00,
+            0x00,
+            0x00,
+            0x57,
+            0x45,
+            0x42,
+            0x50,
+          ]),
+        ),
+        'image/webp',
+      );
+      expect(
+        detectRasterImage(Uint8List.fromList('GIF89a\x01\x00'.codeUnits)),
+        'image/gif',
+      );
+      expect(
+        detectRasterImage(
+          Uint8List.fromList(<int>[0x42, 0x4d, 0x36, 0x00, 0x00, 0x00]),
+        ),
+        'image/bmp',
+      );
+      expect(
+        detectRasterImage(Uint8List.fromList('<svg></svg>'.codeUnits)),
+        isNull,
+      );
+      expect(detectRasterImage(Uint8List(0)), isNull);
+    });
+  });
+
+  group('UniseerrConfig', () {
+    test('uses safe SFW /config-only defaults and redacts secrets', () {
+      final config = UniseerrConfig.fromEnvironment(<String, String>{});
+      expect(config.port, 8080);
+      expect(config.bindHost, '0.0.0.0');
+      expect(config.configDir, '/config');
+      expect(config.authMode, AuthMode.local);
+      expect(config.allowAdultContent, isFalse);
+      expect(config.anilistEnabled, isTrue);
+      expect(config.oidcProviderName, 'OIDC');
+      expect(config.oidcScopes, 'openid profile email');
+      expect(config.oidcAutoLogin, isFalse);
+      expect(config.externalAdminUsers, isEmpty);
+      expect(config.externalAdminGroups, isEmpty);
+      expect(config.databasePath, path.join('/config', 'UniSeerr.db'));
+      final summary = config.toRedactedSummary();
+      expect(summary['externalAdminUsersConfigured'], isFalse);
+      expect(summary['externalAdminUserCount'], 0);
+      expect(summary['externalAdminGroupsConfigured'], isFalse);
+      expect(summary['externalAdminGroupCount'], 0);
+    });
+
+    test(
+      'parses overrides, registers secrets, and never exposes secret values',
+      () {
+        final config = UniseerrConfig.fromEnvironment(<String, String>{
+          'PORT': '9090',
+          'AUTH_MODE': 'oidc',
+          'PUBLIC_BASE_URL': 'https://requests.example.com/',
+          'TRUSTED_PROXIES': '10.0.0.0/8, 172.16.0.1',
+          'ALLOW_ADULT_CONTENT': 'true',
+          'TMDB_API_KEY': 'tmdb-secret-value-1234',
+          'ANILIST_ENABLED': 'false',
+          'OIDC_ISSUER_URL': 'https://auth.example.com',
+          'OIDC_CLIENT_ID': 'uniseerr-client',
+          'OIDC_CLIENT_SECRET': 'oidc-secret-value-5678',
+          'OIDC_ALLOWED_GROUPS': 'media, admins',
+          'OIDC_ADMIN_GROUPS': 'admins',
+          'OIDC_ADULT_GROUPS': 'adult-users',
+          'OIDC_AUTO_LOGIN': '1',
+          'EXTERNAL_ADMIN_USERS': ' Alice, BOB , ',
+          'EXTERNAL_ADMIN_GROUPS': ' Admins, Media-Admins ',
+        });
+
+        expect(config.port, 9090);
+        expect(config.authMode, AuthMode.oidc);
+        expect(config.publicBaseUrl, 'https://requests.example.com');
+        expect(config.allowAdultContent, isTrue);
+        expect(config.anilistEnabled, isFalse);
+        expect(config.oidcConfigured, isTrue);
+        expect(config.oidcAutoLogin, isTrue);
+        expect(config.oidcAllowedGroups, <String>{'media', 'admins'});
+        expect(config.externalAdminUsers, <String>{'alice', 'bob'});
+        expect(config.externalAdminGroups, <String>{'admins', 'media-admins'});
+
+        final directConfig = UniseerrConfig(
+          externalAdminUsers: const <String>{' CharLie '},
+          externalAdminGroups: const <String>{' Ops '},
+        );
+        expect(directConfig.externalAdminUsers, <String>{'charlie'});
+        expect(directConfig.externalAdminGroups, <String>{'ops'});
+
+        final redactor = SecretRedactor();
+        config.registerSecrets(redactor);
+        expect(
+          redactor.redactString(
+            'leak tmdb-secret-value-1234 oidc-secret-value-5678',
+          ),
+          'leak [REDACTED] [REDACTED]',
+        );
+
+        final summary = config.toRedactedSummary();
+        expect(summary['tmdbApiKeyConfigured'], isTrue);
+        expect(summary['oidcClientSecretConfigured'], isTrue);
+        expect(summary['externalAdminUsersConfigured'], isTrue);
+        expect(summary['externalAdminUserCount'], 2);
+        expect(summary['externalAdminGroupsConfigured'], isTrue);
+        expect(summary['externalAdminGroupCount'], 2);
+        expect(summary.toString(), isNot(contains('tmdb-secret-value-1234')));
+        expect(summary.toString(), isNot(contains('oidc-secret-value-5678')));
+      },
+    );
+
+    test('fails closed on invalid environment values', () {
+      expect(
+        () => UniseerrConfig.fromEnvironment(<String, String>{'PORT': '0'}),
+        throwsFormatException,
+      );
+      expect(
+        () => UniseerrConfig.fromEnvironment(<String, String>{
+          'AUTH_MODE': 'magic',
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => UniseerrConfig.fromEnvironment(<String, String>{
+          'ALLOW_ADULT_CONTENT': 'maybe',
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => UniseerrConfig.fromEnvironment(<String, String>{
+          'PUBLIC_BASE_URL': 'javascript:alert(1)',
+        }),
+        throwsFormatException,
+      );
+    });
+  });
+
+  group('UniseerrDatabase', () {
+    late UniseerrDatabase database;
+
+    setUp(() {
+      database = UniseerrDatabase.inMemory();
+    });
+
+    tearDown(() {
+      database.close();
+    });
+
+    test('opens WAL database file cleanly inside config directory', () {
+      final tempDir = Directory.systemTemp.createTempSync('uniseerr-db-test-');
+      try {
+        final dbPath = path.join(tempDir.path, 'UniSeerr.db');
+        final fileDatabase = UniseerrDatabase.open(dbPath);
+        try {
+          final modeRow = fileDatabase.manager.database.select(
+            'PRAGMA journal_mode;',
+          );
+          expect(modeRow.first.values.first.toString().toLowerCase(), 'wal');
+          expect(fileDatabase.manager.schemaVersion, 1);
+        } finally {
+          fileDatabase.close();
+        }
+      } finally {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('enforces atomic initial admin guard and user uniqueness', () {
+      final admin = database.createInitialAdmin(
+        username: 'Admin',
+        displayName: 'Administrator',
+        passwordHash: 'argon2id-hash',
+      );
+      expect(admin.role, UserRole.admin);
+      expect(admin.toJson().containsKey('passwordHash'), isFalse);
+
+      expect(
+        () => database.createInitialAdmin(
+          username: 'second',
+          displayName: 'Second Admin',
+        ),
+        throwsA(isA<ConflictError>()),
+      );
+
+      expect(
+        () => database.createUser(
+          username: 'admin',
+          displayName: 'Duplicate Case',
+        ),
+        throwsA(isA<ConflictError>()),
+      );
+
+      // Multiple local users with NULL OIDC issuer/subject are permitted.
+      database.createUser(username: 'alice', displayName: 'Alice');
+      database.createUser(
+        username: 'bob',
+        displayName: 'Bob',
+        oidcIssuer: 'https://auth.example.com',
+        oidcSubject: 'sub-1',
+      );
+      expect(
+        () => database.createUser(
+          username: 'charlie',
+          displayName: 'Charlie',
+          oidcIssuer: 'https://auth.example.com',
+          oidcSubject: 'sub-1',
+        ),
+        throwsA(isA<ConflictError>()),
+      );
+    });
+
+    test('enforces origin-change secret guard and redacts secrets in ServiceInstanceRecord.toJson()', () {
+      final instance = database.createInstance(
+        id: 'inkarr-1',
+        kind: ServiceInstanceKind.inkarr,
+        name: 'Inkarr',
+        baseUrl: 'http://inkarr.internal:8081',
+        apiKey: 'secret-api-key',
+        webhookSecret: 'secret-webhook-key',
+        mediaTypes: const <MediaType>[MediaType.manga],
+      );
+
+      final json = instance.toJson();
+      expect(json['apiKeyConfigured'], isTrue);
+      expect(json['webhookSecretConfigured'], isTrue);
+      expect(json.containsKey('apiKey'), isFalse);
+      expect(json.containsKey('webhookSecret'), isFalse);
+      expect(json.toString(), isNot(contains('secret-api-key')));
+      expect(json.toString(), isNot(contains('secret-webhook-key')));
+
+      // Same origin (trailing slash normalized) allows renaming without re-supplying secrets.
+      final renamed = database.updateInstance(
+        'inkarr-1',
+        name: 'Inkarr Main',
+        baseUrl: 'http://inkarr.internal:8081/',
+      );
+      expect(renamed.name, 'Inkarr Main');
+      expect(renamed.apiKey, 'secret-api-key');
+
+      // Different origin without secrets rejected.
+      expect(
+        () => database.updateInstance(
+          'inkarr-1',
+          baseUrl: 'http://other.internal:8081',
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+      // Supplying only apiKey while webhookSecret exists rejected.
+      expect(
+        () => database.updateInstance(
+          'inkarr-1',
+          baseUrl: 'http://other.internal:8081',
+          apiKey: 'new-key',
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+      // Supplying only webhookSecret while apiKey exists rejected.
+      expect(
+        () => database.updateInstance(
+          'inkarr-1',
+          baseUrl: 'http://other.internal:8081',
+          webhookSecret: 'new-webhook',
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+      // Explicit replacement succeeds.
+      final moved = database.updateInstance(
+        'inkarr-1',
+        baseUrl: 'http://other.internal:8081',
+        apiKey: 'new-key',
+        webhookSecret: 'new-webhook',
+      );
+      expect(moved.apiKey, 'new-key');
+      expect(moved.webhookSecret, 'new-webhook');
+
+      // Explicit clearing also satisfies the guard.
+      final cleared = database.updateInstance(
+        'inkarr-1',
+        baseUrl: 'http://third.internal:8081',
+        clearApiKey: true,
+        clearWebhookSecret: true,
+      );
+      expect(cleared.apiKey, isNull);
+      expect(cleared.webhookSecret, isNull);
+      expect(cleared.toJson()['apiKeyConfigured'], isFalse);
+      expect(cleared.toJson()['webhookSecretConfigured'], isFalse);
+    });
+
+    test('caps oidc_auth_states at 1000 rows and consumes atomically', () {
+      final baseTime = DateTime.utc(2026, 1, 1, 12);
+
+      // Insert 1 expired row first; it must be pruned immediately on next insert.
+      database.insertOidcAuthState(
+        stateHash: 'expired-state',
+        nonce: 'n-exp',
+        codeVerifier: 'v-exp',
+        browserBindingHash: 'b-exp',
+        redirectPath: '/',
+        expiresAt: baseTime.subtract(const Duration(seconds: 5)),
+        now: baseTime.subtract(const Duration(minutes: 10)),
+      );
+
+      for (var index = 0; index < 1005; index++) {
+        final timestamp = baseTime.add(Duration(milliseconds: index));
+        database.insertOidcAuthState(
+          stateHash: 'state-$index',
+          nonce: 'nonce-$index',
+          codeVerifier: 'verifier-$index',
+          browserBindingHash: 'binding-$index',
+          redirectPath: '/discover',
+          expiresAt: timestamp.add(const Duration(minutes: 10)),
+          now: timestamp,
+        );
+      }
+
+      expect(database.countOidcAuthStates(), 1000);
+      expect(
+        database.consumeOidcAuthState('expired-state', now: baseTime),
+        isNull,
+      );
+      expect(database.consumeOidcAuthState('state-0', now: baseTime), isNull);
+      expect(database.consumeOidcAuthState('state-4', now: baseTime), isNull);
+
+      final consumed = database.consumeOidcAuthState(
+        'state-1004',
+        now: baseTime.add(const Duration(minutes: 1)),
+      );
+      expect(consumed, isNotNull);
+      expect(consumed!.nonce, 'nonce-1004');
+
+      // Replay must return null.
+      expect(
+        database.consumeOidcAuthState(
+          'state-1004',
+          now: baseTime.add(const Duration(minutes: 1)),
+        ),
+        isNull,
+      );
+    });
+
+    test('stores collision-free library items and pauses adult watch rules on revocation', () {
+      const movieId = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '50',
+      );
+      const animeId = CanonicalMediaId(
+        mediaType: MediaType.anime,
+        providerId: 'anilist',
+        externalId: '50',
+      );
+      database
+        ..upsertLibraryItem(id: movieId, title: 'SFW Movie', isAdult: false)
+        ..upsertLibraryItem(id: animeId, title: 'Adult Anime', isAdult: true);
+      expect(database.listLibraryItems(allowAdult: false), hasLength(1));
+      expect(database.listLibraryItems(allowAdult: true), hasLength(2));
+
+      final userA = database.createUser(
+        username: 'usera',
+        displayName: 'User A',
+        allowAdult: true,
+      );
+      final userB = database.createUser(
+        username: 'userb',
+        displayName: 'User B',
+        allowAdult: true,
+      );
+
+      final sfwRule = database.createWatchRule(
+        userId: userA.id,
+        name: 'SFW Watch',
+        mediaType: MediaType.manga,
+        providerId: 'anilist',
+        query: 'fantasy',
+        isAdult: false,
+      );
+      final adultRuleA = database.createWatchRule(
+        userId: userA.id,
+        name: 'Adult Watch A',
+        mediaType: MediaType.manga,
+        providerId: 'dlsite',
+        query: 'tag',
+        isAdult: true,
+      );
+      final adultRuleB = database.createWatchRule(
+        userId: userB.id,
+        name: 'Adult Watch B',
+        mediaType: MediaType.audio,
+        providerId: 'dlsite',
+        query: 'voice',
+        isAdult: true,
+      );
+
+      // Revoking userA's allowAdult automatically pauses userA's adult rules only.
+      database.updateUser(userA.id, allowAdult: false);
+      expect(database.getWatchRuleById(sfwRule.id)!.enabled, isTrue);
+      expect(database.getWatchRuleById(adultRuleA.id)!.enabled, isFalse);
+      expect(database.getWatchRuleById(adultRuleA.id)!.autoPaused, isTrue);
+      expect(database.getWatchRuleById(adultRuleB.id)!.enabled, isTrue);
+
+      // Global adult revocation pauses remaining adult rules.
+      final pausedCount = database.pauseAllAdultRules();
+      expect(pausedCount, 1);
+      expect(database.getWatchRuleById(adultRuleB.id)!.enabled, isFalse);
+      expect(database.getWatchRuleById(adultRuleB.id)!.autoPaused, isTrue);
+
+      // Quota tracking window works accurately.
+      final now = DateTime.utc(2026, 2, 1);
+      final req = database.createMediaRequest(
+        mediaId: movieId,
+        title: 'SFW Movie',
+        isAdult: false,
+        requestedByUserId: userA.id,
+        now: now,
+      );
+      database.recordQuotaEvent(
+        userId: userA.id,
+        mediaType: MediaType.movie,
+        requestId: req.id,
+        now: now,
+      );
+      expect(
+        database.countQuotaEventsSince(
+          userA.id,
+          now.subtract(const Duration(days: 7)),
+        ),
+        1,
+      );
+      expect(
+        database.countQuotaEventsSince(
+          userA.id,
+          now.add(const Duration(seconds: 1)),
+        ),
+        0,
+      );
+    });
+
+    test('supports active/adult media request queries, adult ratcheting, and watch rule updates', () {
+      const movieId = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '777',
+      );
+      final createdAt = DateTime.utc(2026, 3, 1, 10);
+      final sfwRequest = database.createMediaRequest(
+        mediaId: movieId,
+        title: 'Initial Request',
+        isAdult: false,
+        status: RequestStatus.pending,
+        now: createdAt,
+      );
+      database.createMediaRequest(
+        mediaId: movieId,
+        title: 'Cancelled Request',
+        isAdult: false,
+        status: RequestStatus.cancelled,
+        now: createdAt.add(const Duration(minutes: 1)),
+      );
+      database.createMediaRequest(
+        mediaId: movieId,
+        title: 'Denied Request',
+        isAdult: false,
+        status: RequestStatus.denied,
+        now: createdAt.add(const Duration(minutes: 2)),
+      );
+
+      expect(
+        database.findActiveRequestForMedia(movieId, allowAdult: false)?.id,
+        sfwRequest.id,
+      );
+      expect(database.hasAdultRequestForMedia(movieId), isFalse);
+
+      final ratchetTime = createdAt.add(const Duration(minutes: 5));
+      database.ratchetRequestAdult(sfwRequest.id, now: ratchetTime);
+      final ratcheted = database.getMediaRequestById(sfwRequest.id)!;
+      expect(ratcheted.isAdult, isTrue);
+      expect(ratcheted.updatedAt, ratchetTime);
+
+      expect(
+        database.findActiveRequestForMedia(movieId, allowAdult: false),
+        isNull,
+      );
+      expect(
+        database.findActiveRequestForMedia(movieId, allowAdult: true)?.id,
+        sfwRequest.id,
+      );
+      expect(database.hasAdultRequestForMedia(movieId), isTrue);
+
+      // A cancelled adult request still causes hasAdultRequestForMedia to return true.
+      const cancelledAdultId = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: 'dlsite',
+        externalId: 'RJ999',
+      );
+      database.createMediaRequest(
+        mediaId: cancelledAdultId,
+        title: 'Cancelled Adult',
+        isAdult: true,
+        status: RequestStatus.cancelled,
+        now: createdAt,
+      );
+      expect(database.hasAdultRequestForMedia(cancelledAdultId), isTrue);
+      expect(
+        database.findActiveRequestForMedia(cancelledAdultId, allowAdult: true),
+        isNull,
+      );
+
+      final user = database.createUser(
+        username: 'watcher',
+        displayName: 'Watcher',
+        allowAdult: true,
+      );
+      final rule = database.createWatchRule(
+        userId: user.id,
+        name: 'Initial Rule',
+        mediaType: MediaType.manga,
+        providerId: 'anilist',
+        query: 'mystery',
+        maxPages: 2,
+        isAdult: false,
+        enabled: true,
+        now: createdAt,
+      );
+
+      expect(database.updateWatchRule(99999, name: 'Missing'), isNull);
+      expect(
+        () => database.updateWatchRule(rule.id, maxPages: 0),
+        throwsA(isA<ValidationError>()),
+      );
+
+      final updateTime = createdAt.add(const Duration(minutes: 10));
+      final updated = database.updateWatchRule(
+        rule.id,
+        name: 'Updated Rule',
+        query: 'thriller',
+        maxPages: 5,
+        isAdult: true,
+        enabled: false,
+        autoPaused: true,
+        now: updateTime,
+      )!;
+      expect(updated.name, 'Updated Rule');
+      expect(updated.query, 'thriller');
+      expect(updated.maxPages, 5);
+      expect(updated.isAdult, isTrue);
+      expect(updated.enabled, isFalse);
+      expect(updated.autoPaused, isTrue);
+      expect(updated.updatedAt, updateTime);
+
+      final checkedAt = createdAt.add(const Duration(hours: 1));
+      database.touchWatchRuleChecked(rule.id, checkedAt);
+      final touched = database.getWatchRuleById(rule.id)!;
+      expect(touched.lastCheckedAt, checkedAt);
+      expect(touched.updatedAt, checkedAt);
+    });
+
+    test('ratchetInstanceAdultData marks associated library items and requests adult', () {
+      final createdAt = DateTime.utc(2026, 12, 23, 12, 0);
+      final ratchetAt = createdAt.add(const Duration(minutes: 30));
+      database
+        ..createInstance(
+          id: 'inkarr-target',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Target Inkarr',
+          baseUrl: 'http://inkarr-target:8080',
+          isAdult: false,
+          now: createdAt,
+        )
+        ..createInstance(
+          id: 'inkarr-other',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Other Inkarr',
+          baseUrl: 'http://inkarr-other:8080',
+          isAdult: false,
+          now: createdAt,
+        );
+
+      const targetLibraryId = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: 'dlsite',
+        externalId: 'RJ100001',
+      );
+      const otherLibraryId = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: 'dlsite',
+        externalId: 'RJ100002',
+      );
+      database
+        ..upsertLibraryItem(
+          id: targetLibraryId,
+          title: 'Target Item',
+          isAdult: false,
+          instanceId: 'inkarr-target',
+          updatedAt: createdAt,
+        )
+        ..upsertLibraryItem(
+          id: otherLibraryId,
+          title: 'Other Item',
+          isAdult: false,
+          instanceId: 'inkarr-other',
+          updatedAt: createdAt,
+        );
+
+      final targetRequest = database.createMediaRequest(
+        mediaId: targetLibraryId,
+        title: 'Target Request',
+        isAdult: false,
+        fulfillmentInstanceId: 'inkarr-target',
+        now: createdAt,
+      );
+      final otherRequest = database.createMediaRequest(
+        mediaId: otherLibraryId,
+        title: 'Other Request',
+        isAdult: false,
+        fulfillmentInstanceId: 'inkarr-other',
+        now: createdAt,
+      );
+
+      database.ratchetInstanceAdultData('inkarr-target', now: ratchetAt);
+
+      final ratchetedItem = database.getLibraryItem(targetLibraryId)!;
+      expect(ratchetedItem.isAdult, isTrue);
+      expect(ratchetedItem.updatedAt, ratchetAt);
+      expect(database.getLibraryItem(otherLibraryId)!.isAdult, isFalse);
+
+      final ratchetedReq = database.getMediaRequestById(targetRequest.id)!;
+      expect(ratchetedReq.isAdult, isTrue);
+      expect(ratchetedReq.updatedAt, ratchetAt);
+      expect(database.getMediaRequestById(otherRequest.id)!.isAdult, isFalse);
+    });
+
+    test('upsertLibraryItem ratchets isAdult monotonically on conflict', () {
+      const mediaId = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '888',
+      );
+      database.upsertLibraryItem(
+        id: mediaId,
+        title: 'Adult Movie',
+        isAdult: true,
+      );
+      expect(database.getLibraryItem(mediaId)!.isAdult, isTrue);
+
+      database.upsertLibraryItem(
+        id: mediaId,
+        title: 'Updated Title From SFW Sync',
+        isAdult: false,
+      );
+      final afterUpsert = database.getLibraryItem(mediaId)!;
+      expect(afterUpsert.title, 'Updated Title From SFW Sync');
+      expect(afterUpsert.isAdult, isTrue);
+    });
+  });
+}

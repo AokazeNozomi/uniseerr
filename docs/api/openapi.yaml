@@ -1,0 +1,839 @@
+openapi: 3.1.0
+info:
+  title: UniSeerr API
+  version: 1.0.0
+  description: >
+    Pure-API unified multi-media discovery, request, library ownership, watch
+    rule, and instance-bound fulfillment portal for Movies, TV, Anime,
+    Manga/Comics, and Audio/Voiceworks.
+servers:
+  - url: /
+security:
+  - sessionCookie: []
+  - apiKeyHeader: []
+  - bearerAuth: []
+tags:
+  - name: System
+    description: Health checks and authenticated self-hosted API documentation.
+  - name: Auth
+    description: Multi-user local Argon2id, OIDC PKCE, external proxy auth, and personal API keys.
+  - name: Account
+    description: Per-user DLsite session sync/revocation and purchased works browsing.
+  - name: Discover
+    description: Multi-domain discovery, omnisearch, provider browse, release search, and opaque cover proxy.
+  - name: Requests
+    description: Media request lifecycle with adult gating, quotas, approvals, cancellation, and dispatch.
+  - name: Library
+    description: Pure-API ownership sync, capability-gated fulfillment actions, and sandboxed extras proxy.
+  - name: Watch Rules
+    description: Automated watch rules with page caps and automatic adult revocation pausing.
+  - name: Admin
+    description: Global settings, service instance management, connection testing, and user permissions.
+  - name: Webhooks
+    description: Instance-bound HMAC-SHA256 fulfillment webhook receiver.
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: uniseerr_session
+    apiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+    bearerAuth:
+      type: http
+      scheme: bearer
+    webhookHmac:
+      type: apiKey
+      in: header
+      name: X-UniSeerr-Signature
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    UserProfile:
+      type: object
+      required: [id, username, role, allowAdult, autoApprove, quotaLimit, enabled]
+      properties:
+        id: { type: string }
+        username: { type: string }
+        displayName: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [admin, user] }
+        allowAdult: { type: boolean }
+        autoApprove: { type: boolean }
+        quotaLimit: { type: integer }
+        quotaUsed: { type: integer }
+        enabled: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    AuthStatus:
+      type: object
+      required: [initialized, authMode, authenticated, oidcEnabled, effectiveAllowAdult]
+      properties:
+        initialized: { type: boolean }
+        authMode: { type: string, enum: [local, oidc, external] }
+        authenticated: { type: boolean }
+        oidcEnabled: { type: boolean }
+        oidcProviderName:
+          type: [string, 'null']
+        oidcAutoLogin: { type: boolean }
+        allowLocalFallback: { type: boolean }
+        user:
+          oneOf:
+            - $ref: '#/components/schemas/UserProfile'
+            - type: 'null'
+        effectiveAllowAdult: { type: boolean }
+    MediaItem:
+      type: object
+      required: [mediaType, providerId, externalId, title]
+      properties:
+        mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
+        providerId: { type: string }
+        externalId: { type: string }
+        title: { type: string }
+        subtitle: { type: string }
+        year: { type: integer }
+        coverUrl: { type: string }
+        overview: { type: string }
+        rating: { type: number }
+        isAdult: { type: boolean }
+        availabilityStatus: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+        supportsReleasePicker: { type: boolean }
+    MediaRequest:
+      type: object
+      required: [id, mediaType, providerId, externalId, title, status, isAdult, createdAt]
+      properties:
+        id: { type: string }
+        mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
+        providerId: { type: string }
+        externalId: { type: string }
+        title: { type: string }
+        status: { type: string }
+        progress: { type: number }
+        stage: { type: string }
+        isAdult: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ServiceInstance:
+      type: object
+      required: [id, name, kind, baseUrl, enabled, apiKeySet, webhookSecretSet]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        kind:
+          type: string
+          enum: [radarr, sonarr, whisparr, scryer, inkarr, phonarr, jellyfin, komga, shoko]
+        baseUrl: { type: string }
+        publicUrl: { type: string }
+        enabled: { type: boolean }
+        isDefault: { type: boolean }
+        isAdult: { type: boolean }
+        mediaTypes:
+          type: array
+          items: { type: string, enum: [movie, tv, anime, manga, audio] }
+        defaultRootFolder: { type: string }
+        defaultQualityProfileId: { type: integer }
+        apiKeySet: { type: boolean }
+        webhookSecretSet: { type: boolean }
+        lastTestStatus: { type: string, enum: [ok, error] }
+        lastTestMessage: { type: string }
+        lastTestedAt: { type: string, format: date-time }
+    WatchRule:
+      type: object
+      required: [id, name, mediaType, providerId, query, maxPages, isAdult, enabled, autoPaused]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
+        providerId: { type: string }
+        query: { type: string }
+        maxPages: { type: integer }
+        isAdult: { type: boolean }
+        enabled: { type: boolean }
+        autoPaused: { type: boolean }
+        autoPauseReason: { type: string }
+        lastRunAt: { type: string, format: date-time }
+    AppSettings:
+      type: object
+      required: [allowAdultContent, enabledDomains, defaultQuota, sfwWebhookUrlSet, adultWebhookUrlSet, webhookSecretSet]
+      properties:
+        allowAdultContent: { type: boolean }
+        enabledDomains:
+          type: array
+          items: { type: string, enum: [movie, tv, anime, manga, audio] }
+        defaultQuota: { type: integer }
+        sfwWebhookUrlSet: { type: boolean }
+        adultWebhookUrlSet: { type: boolean }
+        webhookSecretSet: { type: boolean }
+paths:
+  /healthz:
+    get:
+      tags: [System]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200': { description: Service is healthy }
+  /api-docs:
+    get:
+      tags: [System]
+      summary: Authenticated self-hosted Swagger UI
+      responses:
+        '200': { description: HTML Swagger UI shell }
+        '401': { description: Authentication required }
+  /api-docs/swagger-init.js:
+    get:
+      tags: [System]
+      summary: Self-hosted Swagger UI initializer script
+      responses:
+        '200': { description: JavaScript initialization payload }
+        '401': { description: Authentication required }
+  /api-docs/openapi.yaml:
+    get:
+      tags: [System]
+      summary: Authenticated OpenAPI 3.1 schema document
+      responses:
+        '200': { description: OpenAPI YAML document }
+        '401': { description: Authentication required }
+  /swagger-ui/{file}:
+    get:
+      tags: [System]
+      summary: Authenticated allowlisted Swagger UI static assets
+      parameters:
+        - name: file
+          in: path
+          required: true
+          schema: { type: string, enum: [swagger-ui.css, swagger-ui-bundle.js] }
+      responses:
+        '200': { description: Asset bytes }
+        '401': { description: Authentication required }
+        '404': { description: Asset not allowlisted or missing }
+
+  /api/v1/auth/status:
+    get:
+      tags: [Auth]
+      summary: Get initialization and authentication status
+      security: []
+      responses:
+        '200':
+          description: Auth status snapshot
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthStatus' }
+  /api/v1/auth/setup:
+    post:
+      tags: [Auth]
+      summary: Create initial administrator account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 10 }
+                displayName: { type: string }
+                email: { type: string }
+      responses:
+        '201': { description: Initial administrator created }
+        '403': { description: Local setup is disabled when OIDC mode disables local fallback }
+        '409': { description: Setup already completed }
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate with local credentials
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+      responses:
+        '200': { description: Authenticated session issued }
+        '401': { description: Invalid credentials }
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke active browser session
+      responses:
+        '204': { description: Logged out }
+  /api/v1/auth/oidc/login:
+    get:
+      tags: [Auth]
+      summary: Start OIDC Authorization Code + PKCE S256 login flow
+      security: []
+      parameters:
+        - name: redirect
+          in: query
+          schema: { type: string }
+          description: Optional same-origin relative redirect path after login
+      responses:
+        '302': { description: Redirect to identity provider with browser-binding cookie }
+  /api/v1/auth/oidc/callback:
+    get:
+      tags: [Auth]
+      summary: Complete OIDC callback after verifying state and browser-binding cookie
+      security: []
+      parameters:
+        - name: code
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          schema: { type: string }
+        - name: error
+          in: query
+          schema: { type: string }
+      responses:
+        '302': { description: Authenticated redirect }
+        '401': { description: Invalid state, missing/mismatched binding cookie, or invalid token }
+  /api/v1/users/me/api-keys:
+    get:
+      tags: [Auth]
+      summary: List personal API keys for current user
+      security:
+        - sessionCookie: []
+      responses:
+        '200': { description: API key metadata list }
+        '403': { description: Interactive browser session required; API keys cannot manage API keys }
+    post:
+      tags: [Auth]
+      summary: Create a personal API key (plaintext returned once)
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+      responses:
+        '201': { description: API key created }
+        '403': { description: Interactive browser session required; API keys cannot manage API keys }
+  /api/v1/users/me/api-keys/{id}:
+    delete:
+      tags: [Auth]
+      summary: Revoke a personal API key
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '204': { description: API key revoked }
+        '403': { description: Interactive browser session required; API keys cannot manage API keys }
+
+  /api/v1/users/me/dlsite/session:
+    get:
+      tags: [Account]
+      summary: Get current user DLsite session sync status
+      responses:
+        '200': { description: Non-secret DLsite session status }
+    put:
+      tags: [Account]
+      summary: Save per-user DLsite cookies (0600) and sync to Inkarr and Phonarr
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cookie]
+              properties:
+                cookie: { type: string }
+      responses:
+        '200': { description: Sync results per fulfillment instance }
+    delete:
+      tags: [Account]
+      summary: Delete per-user DLsite session and revoke from Inkarr and Phonarr
+      responses:
+        '204': { description: Session cleared and revoked }
+  /api/v1/dlsite/purchases:
+    get:
+      tags: [Account]
+      summary: List purchased DLsite works filtered by adult policy
+      responses:
+        '200': { description: Purchased works list }
+
+  /api/v1/discover:
+    get:
+      tags: [Discover]
+      summary: Fetch unified discovery rails partitioned by adult policy
+      parameters:
+        - name: mediaType
+          in: query
+          schema: { type: string, enum: [all, movie, tv, anime, manga, audio] }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200': { description: Discovery rails and items }
+  /api/v1/discover/{mediaType}/{providerId}/{externalId}:
+    get:
+      tags: [Discover]
+      summary: Fetch unified catalog item detail
+      parameters:
+        - { name: mediaType, in: path, required: true, schema: { type: string } }
+        - { name: providerId, in: path, required: true, schema: { type: string } }
+        - { name: externalId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Item detail }
+        '403': { description: Restricted by adult policy }
+  /api/v1/discover/{mediaType}/{providerId}/{externalId}/releases:
+    get:
+      tags: [Discover]
+      summary: Interactive release search for a catalog item
+      parameters:
+        - { name: mediaType, in: path, required: true, schema: { type: string } }
+        - { name: providerId, in: path, required: true, schema: { type: string } }
+        - { name: externalId, in: path, required: true, schema: { type: string } }
+        - { name: query, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Candidate releases }
+  /api/v1/search:
+    get:
+      tags: [Discover]
+      summary: Omnisearch across connected providers
+      parameters:
+        - { name: query, in: query, required: true, schema: { type: string } }
+        - { name: mediaType, in: query, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { description: Search results }
+  /api/v1/catalog/browse:
+    get:
+      tags: [Discover]
+      summary: Browse items from a provider or media domain
+      parameters:
+        - { name: mediaType, in: query, schema: { type: string } }
+        - { name: providerId, in: query, schema: { type: string } }
+        - { name: query, in: query, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+      responses:
+        '200': { description: Catalog items }
+  /api/v1/catalog/{mediaType}/{providerId}/{externalId}:
+    get:
+      tags: [Discover]
+      summary: Fetch canonical catalog item detail
+      parameters:
+        - { name: mediaType, in: path, required: true, schema: { type: string } }
+        - { name: providerId, in: path, required: true, schema: { type: string } }
+        - { name: externalId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Item detail }
+        '403': { description: Restricted by adult policy }
+  /api/v1/releases/search:
+    get:
+      tags: [Discover]
+      summary: Search candidate releases across Inkarr and Phonarr
+      parameters:
+        - { name: query, in: query, required: true, schema: { type: string } }
+        - { name: mediaType, in: query, schema: { type: string } }
+        - { name: providerId, in: query, schema: { type: string } }
+        - { name: externalId, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Candidate releases }
+  /api/v1/covers/token/{token}:
+    get:
+      tags: [Discover]
+      summary: Fetch cached raster cover by opaque 64-hex token
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Raster image bytes with sandbox CSP }
+        '403': { description: Adult cover restricted }
+        '404': { description: Cover token not found }
+  /api/v1/covers/{mediaType}/{providerId}/{externalId}:
+    get:
+      tags: [Discover]
+      summary: Fetch cached raster cover by canonical media identity
+      parameters:
+        - { name: mediaType, in: path, required: true, schema: { type: string } }
+        - { name: providerId, in: path, required: true, schema: { type: string } }
+        - { name: externalId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Raster image bytes with sandbox CSP }
+        '403': { description: Adult cover restricted }
+        '404': { description: Cover not found }
+
+  /api/v1/requests:
+    get:
+      tags: [Requests]
+      summary: List media requests visible to current user
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum:
+              - pending
+              - approved
+              - queued
+              - submitted
+              - downloading
+              - processing
+              - available
+              - failed
+              - cancelled
+              - denied
+              - declined
+      responses:
+        '200': { description: Request list }
+    post:
+      tags: [Requests]
+      summary: Create a media request with adult gating and quota checks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mediaType, providerId, externalId, title, isAdult]
+              properties:
+                mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
+                providerId: { type: string }
+                externalId: { type: string }
+                title: { type: string }
+                isAdult: { type: boolean }
+                targetInstanceId: { type: string }
+                releaseId: { type: string }
+                coverUrl: { type: string, description: Relative /api/v1/covers/... path }
+                releaseOverride:
+                  type: object
+                  properties:
+                    indexerId: { type: integer }
+                    guid: { type: string }
+                note: { type: string }
+      responses:
+        '201': { description: Request created }
+        '403': { description: Restricted by adult policy or disabled domain }
+        '429': { description: Rolling request quota exceeded }
+  /api/v1/requests/{id}/approve:
+    post:
+      tags: [Requests]
+      summary: Approve and dispatch a pending request (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Request approved and dispatched }
+  /api/v1/requests/{id}/decline:
+    post:
+      tags: [Requests]
+      summary: Decline a pending request (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Request declined }
+  /api/v1/requests/{id}/cancel:
+    post:
+      tags: [Requests]
+      summary: Cancel a media request (idempotent on cancelled, 409 on terminal)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Request cancelled }
+        '409': { description: Request already in terminal state }
+
+  /api/v1/library:
+    get:
+      tags: [Library]
+      summary: List synced library items filtered by adult policy
+      parameters:
+        - { name: mediaType, in: query, schema: { type: string } }
+        - { name: instanceId, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Library items }
+  /api/v1/library/sync:
+    post:
+      tags: [Library]
+      summary: Sync ownership across all enabled media servers and fulfillment instances (admin only)
+      description: Triggers an ownership sync across configured media servers and fulfillment instances. Requires administrator privileges.
+      responses:
+        '200': { description: Sync summary }
+        '403': { description: Administrator privileges required }
+  /api/v1/library/{mediaType}/{providerId}/{externalId}/actions/{action}:
+    post:
+      tags: [Library]
+      summary: Execute a capability-gated fulfillment action on a library item
+      parameters:
+        - { name: mediaType, in: path, required: true, schema: { type: string } }
+        - { name: providerId, in: path, required: true, schema: { type: string } }
+        - { name: externalId, in: path, required: true, schema: { type: string } }
+        - { name: action, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Action result }
+        '403': { description: Restricted by adult policy }
+  /api/v1/library/{mediaType}/{providerId}/{externalId}/extras:
+    get:
+      tags: [Library]
+      summary: List bonus extra assets for a library item
+      parameters:
+        - { name: mediaType, in: path, required: true, schema: { type: string } }
+        - { name: providerId, in: path, required: true, schema: { type: string } }
+        - { name: externalId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Extra asset descriptors }
+  /api/v1/library/{mediaType}/{providerId}/{externalId}/extras/file:
+    get:
+      tags: [Library]
+      summary: Proxy a bonus extra file with sandbox CSP and safe disposition
+      parameters:
+        - { name: mediaType, in: path, required: true, schema: { type: string } }
+        - { name: providerId, in: path, required: true, schema: { type: string } }
+        - { name: externalId, in: path, required: true, schema: { type: string } }
+        - { name: id, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Proxied asset bytes }
+  /api/v1/library/{itemKey}/hydrate:
+    post:
+      tags: [Library]
+      summary: Trigger metadata hydration for a composite library item key
+      parameters:
+        - { name: itemKey, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Action result }
+  /api/v1/library/{itemKey}/subtitles:
+    post:
+      tags: [Library]
+      summary: Trigger subtitle generation for a composite library item key
+      parameters:
+        - { name: itemKey, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Action result }
+  /api/v1/library/{itemKey}/lrc:
+    post:
+      tags: [Library]
+      summary: Switch lyric mode for a composite library item key
+      parameters:
+        - { name: itemKey, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Action result }
+  /api/v1/library/{itemKey}/extras:
+    get:
+      tags: [Library]
+      summary: List bonus extra assets by composite library item key
+      parameters:
+        - { name: itemKey, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Extra asset descriptors }
+  /api/v1/library/{itemKey}/extras/file:
+    get:
+      tags: [Library]
+      summary: Proxy bonus extra file by composite library item key
+      parameters:
+        - { name: itemKey, in: path, required: true, schema: { type: string } }
+        - { name: id, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Proxied asset bytes }
+
+  /api/v1/watch-rules:
+    get:
+      tags: [Watch Rules]
+      summary: List watch rules filtered by adult policy
+      responses:
+        '200': { description: Watch rules list }
+    post:
+      tags: [Watch Rules]
+      summary: Create a watch rule with adult gating
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, mediaType, providerId, query]
+              properties:
+                name: { type: string }
+                mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
+                providerId: { type: string }
+                query: { type: string }
+                maxPages: { type: integer, default: 3, minimum: 1, maximum: 20 }
+                isAdult: { type: boolean }
+                enabled: { type: boolean }
+      responses:
+        '201': { description: Watch rule created }
+        '403': { description: Adult watch rule denied }
+  /api/v1/watch-rules/{id}:
+    patch:
+      tags: [Watch Rules]
+      summary: Update a watch rule
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Watch rule updated }
+    delete:
+      tags: [Watch Rules]
+      summary: Delete a watch rule
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '204': { description: Watch rule deleted }
+  /api/v1/watch-rules/{id}/run:
+    post:
+      tags: [Watch Rules]
+      summary: Execute a watch rule across up to maxPages pages
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Watch rule scan results }
+        '403': { description: Adult watch rule paused and denied }
+
+  /api/v1/settings:
+    get:
+      tags: [Admin]
+      summary: Read redacted global settings (admin only)
+      responses:
+        '200':
+          description: Settings object
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AppSettings' }
+    patch:
+      tags: [Admin]
+      summary: Update global settings and pause adult rules on revocation (admin only)
+      responses:
+        '200': { description: Updated settings object }
+  /api/v1/instances:
+    get:
+      tags: [Admin]
+      summary: List configured service instances without secrets (admin only)
+      responses:
+        '200': { description: Service instances list }
+    post:
+      tags: [Admin]
+      summary: Add a service instance (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, kind, baseUrl]
+              properties:
+                id: { type: string }
+                name: { type: string }
+                kind:
+                  type: string
+                  enum: [radarr, sonarr, whisparr, scryer, inkarr, phonarr, jellyfin, komga, shoko]
+                baseUrl: { type: string }
+                publicUrl: { type: string }
+                apiKey: { type: string }
+                webhookSecret: { type: string }
+                mediaTypes:
+                  type: array
+                  items: { type: string, enum: [movie, tv, anime, manga, audio] }
+                defaultRootFolder: { type: string }
+                defaultQualityProfileId: { type: integer }
+                isAdult: { type: boolean }
+                isDefault: { type: boolean }
+                enabled: { type: boolean }
+      responses:
+        '201': { description: Service instance created }
+  /api/v1/instances/capabilities:
+    get:
+      tags: [Admin]
+      summary: Summarize configured service capabilities (admin only)
+      responses:
+        '200': { description: Capability summary }
+  /api/v1/instances/{id}:
+    patch:
+      tags: [Admin]
+      summary: Update a service instance with origin-change secret guard (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                baseUrl: { type: string }
+                publicUrl: { type: string }
+                clearPublicUrl: { type: boolean }
+                apiKey: { type: string }
+                clearApiKey: { type: boolean }
+                webhookSecret: { type: string }
+                clearWebhookSecret: { type: boolean }
+                mediaTypes:
+                  type: array
+                  items: { type: string, enum: [movie, tv, anime, manga, audio] }
+                defaultRootFolder: { type: string }
+                clearDefaultRootFolder: { type: boolean }
+                defaultQualityProfileId: { type: integer }
+                clearDefaultQualityProfileId: { type: boolean }
+                isAdult: { type: boolean }
+                isDefault: { type: boolean }
+                enabled: { type: boolean }
+      responses:
+        '200': { description: Service instance updated }
+        '400': { description: Origin change requires secret re-supply or explicit clear }
+    delete:
+      tags: [Admin]
+      summary: Delete a service instance (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Service instance deleted }
+  /api/v1/instances/{id}/test:
+    post:
+      tags: [Admin]
+      summary: Test connectivity against the target instance status endpoint (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Test result }
+  /api/v1/users:
+    get:
+      tags: [Admin]
+      summary: List user accounts and quotas (admin only)
+      responses:
+        '200': { description: User list }
+  /api/v1/users/{id}:
+    patch:
+      tags: [Admin]
+      summary: Update user role, adult access, auto-approve, quota, or active flag (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Updated user profile }
+
+  /api/v1/webhooks/fulfillment/{instanceId}:
+    post:
+      tags: [Webhooks]
+      summary: Receive an instance-bound HMAC-SHA256 fulfillment webhook event
+      security:
+        - webhookHmac: []
+      parameters:
+        - { name: instanceId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Webhook processed }
+        '401': { description: Invalid signature or expired timestamp }
+        '403': { description: Cross-instance spoofing denied }

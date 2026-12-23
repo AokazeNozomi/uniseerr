@@ -1,0 +1,46 @@
+services:
+  uniseerr:
+    image: ghcr.io/aokazenozomi/uniseerr:${UNISEERR_TAG:-latest}
+    container_name: uniseerr
+    user: "${PUID:-1000}:${PGID:-10000}"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      BIND_HOST: "0.0.0.0"
+      CONFIG_DIR: "/config"
+      AUTH_MODE: "${AUTH_MODE:-local}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      # Optional: Public URL for OIDC callbacks and deep links
+      # PUBLIC_BASE_URL: "https://uniseerr.example.com"
+      # Optional: Comma-separated trusted proxy CIDRs (required when AUTH_MODE=external)
+      # TRUSTED_PROXIES: "172.18.0.0/16"
+      # Optional: Default global adult content flag (false by default; SFW)
+      # ALLOW_ADULT_CONTENT: "false"
+      # Optional: Built-in catalog provider settings
+      # TMDB_API_KEY: ""
+      # ANILIST_ENABLED: "true"
+      # Optional: OIDC 1.0 settings (when AUTH_MODE=oidc)
+      # OIDC_ISSUER_URL: "https://auth.example.com"
+      # OIDC_CLIENT_ID: ""
+      # OIDC_CLIENT_SECRET: ""
+      # OIDC_PROVIDER_NAME: "OIDC"
+      # OIDC_SCOPES: "openid profile email"
+      # OIDC_ALLOWED_GROUPS: ""
+      # OIDC_ADMIN_GROUPS: ""
+      # OIDC_ADULT_GROUPS: ""
+      # OIDC_AUTO_LOGIN: "false"
+      # OIDC_ALLOW_LOCAL_FALLBACK: "false"
+      # Optional: External reverse-proxy SSO role mapping (when AUTH_MODE=external)
+      # EXTERNAL_ADMIN_USERS: ""
+      # EXTERNAL_ADMIN_GROUPS: ""
+    volumes:
+      - "${CONFIG_PATH:-./config}:/config"
