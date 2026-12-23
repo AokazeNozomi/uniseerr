@@ -1,0 +1,11 @@
+.dart_tool/
+build/
+coverage/
+*.db
+*.db-shm
+*.db-wal
+.env
+frontend/node_modules/
+frontend/dist/
+packages/phonarr_core/static_dist/
+site/

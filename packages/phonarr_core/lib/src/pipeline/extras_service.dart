@@ -1,0 +1,296 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart';
+import 'package:meta/meta.dart';
+import 'package:path/path.dart' as path;
+import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+
+import '../storage/phonarr_database.dart';
+import 'image_magic.dart';
+
+/// Metadata entry describing a single file inside a work's `_extras/` directory.
+@immutable
+final class ExtraFileEntry {
+  const ExtraFileEntry({
+    required this.relativePath,
+    required this.name,
+    required this.sizeBytes,
+    required this.isRasterImage,
+    required this.contentType,
+  });
+
+  final String relativePath;
+  final String name;
+  final int sizeBytes;
+  final bool isRasterImage;
+  final String contentType;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'relativePath': relativePath,
+    'name': name,
+    'sizeBytes': sizeBytes,
+    'isRasterImage': isRasterImage,
+    'contentType': contentType,
+  };
+}
+
+/// Safe HTTP response payload for serving an `_extras/` file.
+@immutable
+final class ServedExtraFile {
+  const ServedExtraFile({
+    required this.bytes,
+    required this.contentType,
+    required this.contentDisposition,
+    required this.isRasterImage,
+  });
+
+  final Uint8List bytes;
+  final String contentType;
+  final String contentDisposition;
+  final bool isRasterImage;
+
+  Map<String, String> toHeaders() => <String, String>{
+    'content-type': contentType,
+    'content-disposition': contentDisposition,
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; sandbox",
+    'cache-control': 'no-store',
+  };
+}
+
+/// Lists, safely serves, and exports `_extras/` artwork and booklets as `.cbz`.
+final class ExtrasService {
+  const ExtrasService({
+    required this.asmrDirectory,
+    required this.doujinshiDirectory,
+    required this.database,
+    this.maxSingleExtraBytes = defaultMaxSingleExtraBytes,
+    this.maxCbzTotalBytes = defaultMaxCbzTotalBytes,
+  });
+
+  static const int defaultMaxSingleExtraBytes = 64 * 1024 * 1024;
+  static const int defaultMaxCbzTotalBytes = 256 * 1024 * 1024;
+
+  final Directory asmrDirectory;
+  final Directory doujinshiDirectory;
+  final PhonarrDatabase database;
+  final int maxSingleExtraBytes;
+  final int maxCbzTotalBytes;
+
+  /// Lists all non-symlink files inside `<workDir>/_extras/`.
+  Future<List<ExtraFileEntry>> listExtras(String externalId) async {
+    final extrasDir = _resolveExtrasDirectory(externalId);
+    if (!await extrasDir.exists()) {
+      return const <ExtraFileEntry>[];
+    }
+    final canonicalRoot = path.normalize(extrasDir.resolveSymbolicLinksSync());
+    final canonicalRootDir = Directory(canonicalRoot);
+    final entries = <ExtraFileEntry>[];
+    await for (final entity in canonicalRootDir.list(
+      recursive: true,
+      followLinks: false,
+    )) {
+      final entityType = FileSystemEntity.typeSync(
+        entity.path,
+        followLinks: false,
+      );
+      if (entityType == FileSystemEntityType.link) {
+        continue;
+      }
+      if (entityType != FileSystemEntityType.file) {
+        continue;
+      }
+      final relative = path
+          .relative(path.normalize(entity.path), from: canonicalRoot)
+          .replaceAll(r'\', '/');
+      final file = File(entity.path);
+      final stat = await file.stat();
+      final header = await _readMagicHeader(file);
+      final detected = detectRasterImage(header);
+      entries.add(
+        ExtraFileEntry(
+          relativePath: relative,
+          name: path.basename(entity.path),
+          sizeBytes: stat.size,
+          isRasterImage: detected != null,
+          contentType: detected?.mimeType ?? 'application/octet-stream',
+        ),
+      );
+    }
+    entries.sort(
+      (left, right) => left.relativePath.compareTo(right.relativePath),
+    );
+    return entries;
+  }
+
+  /// Reads an `_extras/` file safely, allowing inline display **only** for
+  /// magic-byte-verified raster images (JPEG, PNG, WebP, GIF, BMP).
+  ///
+  /// All other payloads (including SVG, PDF, HTML, or disguised files) are
+  /// returned as `application/octet-stream` with `Content-Disposition: attachment`
+  /// and strict sandbox headers.
+  Future<ServedExtraFile> readExtraFile(
+    String externalId,
+    String relativeExtraPath,
+  ) async {
+    final extrasDir = _resolveExtrasDirectory(externalId);
+    if (!await extrasDir.exists()) {
+      throw const NotFoundError('No extras directory exists for this work.');
+    }
+    final resolvedPath = resolvePathWithinRoot(extrasDir, relativeExtraPath);
+    final entityType = FileSystemEntity.typeSync(
+      resolvedPath,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.link) {
+      throw const ForbiddenError('Access to symlink is forbidden.');
+    }
+    if (entityType != FileSystemEntityType.file) {
+      throw const NotFoundError('Requested extra file was not found.');
+    }
+    final file = File(resolvedPath);
+    final stat = await file.stat();
+    if (stat.size > maxSingleExtraBytes) {
+      throw ValidationError(
+        'Extra file exceeds maximum allowed size of $maxSingleExtraBytes bytes.',
+      );
+    }
+    final bytes = await file.readAsBytes();
+    final detected = detectRasterImage(bytes);
+    if (detected != null) {
+      return ServedExtraFile(
+        bytes: bytes,
+        contentType: detected.mimeType,
+        contentDisposition: 'inline',
+        isRasterImage: true,
+      );
+    }
+    final safeDownloadName = sanitizeFilename(
+      path.basename(resolvedPath),
+      fallback: 'extra.bin',
+    ).replaceAll('"', '');
+    return ServedExtraFile(
+      bytes: bytes,
+      contentType: 'application/octet-stream',
+      contentDisposition: 'attachment; filename="$safeDownloadName"',
+      isRasterImage: false,
+    );
+  }
+
+  /// Builds a `.cbz` archive containing only magic-byte-verified raster images
+  /// from `<workDir>/_extras/`.
+  Future<Uint8List> buildExtrasCbzBytes(String externalId) async {
+    final extrasDir = _resolveExtrasDirectory(externalId);
+    if (!await extrasDir.exists()) {
+      throw const NotFoundError('No extras directory exists for this work.');
+    }
+    final entries = await listExtras(externalId);
+    final imageEntries = entries
+        .where((entry) => entry.isRasterImage)
+        .toList(growable: false);
+    if (imageEntries.isEmpty) {
+      throw const NotFoundError(
+        'No raster image extras are available to export as CBZ.',
+      );
+    }
+
+    final archive = Archive();
+    var totalBytes = 0;
+    for (final entry in imageEntries) {
+      final resolved = resolvePathWithinRoot(extrasDir, entry.relativePath);
+      if (FileSystemEntity.typeSync(resolved, followLinks: false) !=
+          FileSystemEntityType.file) {
+        continue;
+      }
+      final file = File(resolved);
+      final stat = await file.stat();
+      if (stat.size > maxSingleExtraBytes) {
+        throw ValidationError(
+          'Extra file exceeds maximum allowed size of $maxSingleExtraBytes bytes.',
+        );
+      }
+      if (stat.size > maxCbzTotalBytes - totalBytes) {
+        throw ValidationError(
+          'Extras CBZ export exceeds maximum total size of $maxCbzTotalBytes bytes.',
+        );
+      }
+      final bytes = await file.readAsBytes();
+      if (bytes.length > maxSingleExtraBytes ||
+          bytes.length > maxCbzTotalBytes - totalBytes) {
+        throw ValidationError(
+          'Extras CBZ export exceeds maximum total size of $maxCbzTotalBytes bytes.',
+        );
+      }
+      if (detectRasterImage(bytes) == null) {
+        continue;
+      }
+      totalBytes += bytes.length;
+      archive.addFile(ArchiveFile.bytes(entry.relativePath, bytes));
+    }
+    if (archive.isEmpty) {
+      throw const NotFoundError(
+        'No raster image extras are available to export as CBZ.',
+      );
+    }
+    return ZipEncoder().encodeBytes(archive);
+  }
+
+  /// Atomically writes the exported `.cbz` archive with `0664` permissions into
+  /// [doujinshiDirectory].
+  Future<File> exportExtrasCbzToDoujinshiDir(String externalId) async {
+    final work = database.works.findByExternalId(externalId);
+    if (work == null) {
+      throw NotFoundError('Library work "$externalId" was not found.');
+    }
+    final cbzBytes = await buildExtrasCbzBytes(externalId);
+    await doujinshiDirectory.create(recursive: true);
+    applyContainerPermissions(doujinshiDirectory.path, isDirectory: true);
+
+    final prefix = work.rjCode != null && work.rjCode!.isNotEmpty
+        ? '[${work.rjCode!}] '
+        : '';
+    final fileName = sanitizeFilename(
+      '$prefix${work.title} - Extras.cbz',
+      fallback: '${sanitizePathSegment(externalId)} - Extras.cbz',
+    );
+    final destination = File(
+      resolvePathWithinRoot(doujinshiDirectory, fileName),
+    );
+    return atomicWriteFile(destination, cbzBytes, posixMode: containerFileMode);
+  }
+
+  Directory _resolveExtrasDirectory(String externalId) {
+    final work = database.works.findByExternalId(externalId);
+    if (work == null) {
+      throw NotFoundError('Library work "$externalId" was not found.');
+    }
+    final workPath = resolvePathWithinRoot(asmrDirectory, work.relativePath);
+    if (FileSystemEntity.typeSync(workPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      throw const ForbiddenError(
+        'Access to symlink work directory is forbidden.',
+      );
+    }
+    final extrasPath = resolvePathWithinRoot(Directory(workPath), '_extras');
+    if (FileSystemEntity.typeSync(extrasPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      throw const ForbiddenError(
+        'Access to symlink extras directory is forbidden.',
+      );
+    }
+    return Directory(extrasPath);
+  }
+
+  static Future<List<int>> _readMagicHeader(File file) async {
+    final stream = file.openRead(0, 16);
+    final bytes = <int>[];
+    await for (final chunk in stream) {
+      bytes.addAll(chunk);
+      if (bytes.length >= 16) {
+        break;
+      }
+    }
+    return bytes;
+  }
+}
