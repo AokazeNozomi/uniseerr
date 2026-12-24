@@ -7,3 +7,4 @@ environment:
 
 workspace:
   - packages/uniseerr_foundation
+  - packages/uniseerr_provider_runner

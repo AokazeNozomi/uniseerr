@@ -106,26 +106,36 @@ final class ProviderExtension {
     }
   }
 
+  static Future<String> _runner() async {
+    final config = await Isolate.packageConfig;
+    final base =
+        config?.resolve('provider_runner/bundle/') ??
+        File(Platform.resolvedExecutable).uri.resolve('../provider_runner/');
+    final executable = File.fromUri(
+      base.resolve(Platform.isWindows ? 'bin/runner.exe' : 'bin/runner'),
+    );
+    if (!await executable.exists()) {
+      throw const UpstreamError(
+        'Provider runner is missing. Run dart run uniseerr_provider_runner:build_provider_runner before starting the app.',
+      );
+    }
+    return executable.path;
+  }
+
   /// A fresh realm yields requests to a caller-supplied capability.
   Future<Map<String, Object?>> invoke(
     String operation,
     Map<String, Object?> input, {
     Future<Map<String, Object?>> Function(Map<String, Object?>)? request,
   }) async {
-    final root = await directory();
+    final executable = await _runner();
     final worker = await Process.start(
-      'node',
-      [
-        '--permission',
-        '--no-addons',
-        '--max-old-space-size=128',
-        root.uri.resolve('worker.cjs').toFilePath(),
-      ],
+      executable,
+      const [],
       includeParentEnvironment: false,
       environment: {
-        for (final key in ['PATH', 'SystemRoot'])
-          if (Platform.environment[key] != null)
-            key: Platform.environment[key]!,
+        if (Platform.environment['SystemRoot'] case final String root)
+          'SystemRoot': root,
       },
     );
     unawaited(worker.stderr.drain<void>());

@@ -37,14 +37,18 @@ jobs:
       - name: Resolve workspace dependencies
         run: dart pub get
 
+      - name: Build QuickJS provider runner
+        run: dart run uniseerr_provider_runner:build_provider_runner
+
       - name: Format check
         run: dart format --output=none --set-exit-if-changed packages
 
       - name: Analyze workspace
-        run: dart analyze --fatal-infos packages/uniseerr_foundation
+        run: dart analyze --fatal-infos packages
 
       - name: Run tests
         run: |
           (cd packages/uniseerr_foundation && dart test -r expanded)
+          (cd packages/uniseerr_provider_runner && dart test -r expanded)
       - name: Check JavaScript providers
         run: npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_foundation/tsconfig.json

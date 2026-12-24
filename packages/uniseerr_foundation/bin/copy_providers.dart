@@ -15,8 +15,6 @@ Future<void> main(List<String> args) async {
   }
   final root = await ProviderExtension.directory();
   final app = args[1];
-  await File.fromUri(root.uri.resolve('worker.cjs'))
-      .copy(output.uri.resolve('worker.cjs').toFilePath());
   for (final extension in await ProviderExtension.installed()) {
     final manifest = await extension.invoke('manifest', {});
     if (!(manifest['apps']! as List<Object?>).contains(app)) continue;
