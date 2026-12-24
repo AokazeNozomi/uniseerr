@@ -21,6 +21,12 @@ Future<void> main(List<String> args) async {
     final name = '${extension.id}.js';
     await File.fromUri(root.uri.resolve(name))
         .copy(output.uri.resolve(name).toFilePath());
+    if (manifest['python'] == true) {
+      for (final file in ['worker.py', '${extension.id}.py']) {
+        await File.fromUri(root.uri.resolve(file))
+            .copy(output.uri.resolve(file).toFilePath());
+      }
+    }
     final download = File.fromUri(root.uri.resolve('downloads/$name'));
     if (app != 'uniseerr' && await download.exists()) {
       final directory = await Directory.fromUri(

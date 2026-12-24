@@ -1,10 +1,11 @@
 // @ts-check
 /** @typedef {Record<string, any>} Row */
-/** @typedef {{url:string,form?:Record<string,string>,secrets?:Record<string,string>,body?:string,referer?:string,probe?:boolean,captureCookies?:string,scopeField?:string}} RequestPlan */
+/** @typedef {{url?:string,python?:string,storefront?:string,code?:string,form?:Record<string,string>,secrets?:Record<string,string>,body?:string,referer?:string,probe?:boolean,captureCookies?:string,scopeField?:string}} RequestPlan */
 /** @typedef {Generator<RequestPlan, Row, {body:string,url?:string,status:number,archive?:boolean}>} Operation */
 const manifest = {
   apps: ["uniseerr", "inkarr", "phonarr"],
   name: "DLsite",
+  python: true,
   cookieDomain: "dlsite.com",
   loginOrigin: "https://login.dlsite.com",
   hosts: ["dlsite.com", "cloudfront.net"],
@@ -81,7 +82,7 @@ function* provider(operation, input) {
     .toUpperCase();
   if (operation === "login") return yield* signIn(input);
   if (operation === "purchases") {
-    const sales = yield {
+    const sales = input.python ? yield {python:"purchases"} : yield {
       url: play + "api/v3/content/sales?last=0",
       referer: play,
     };
@@ -106,13 +107,13 @@ function* provider(operation, input) {
     const items = [];
     for (let i = 0; i < ids.length; i += 100) {
       const batch = ids.slice(i, i + 100);
-      const result = yield {
+      const result = input.python ? sales : yield {
         url: play + "api/v3/content/works",
         referer: play,
         body: JSON.stringify(batch),
       };
       if (result.status !== 200) throw Error("Works failed");
-      const data = JSON.parse(result.body);
+      const data = input.python ? raw.slice(i, i + 100) : JSON.parse(result.body);
       /** @type {Map<string,Row>} */
       const works = new Map();
       for (const work of data.works ?? data) {
@@ -151,7 +152,7 @@ function* provider(operation, input) {
   if (input.page > 1) return { items: [] };
   for (const storefront of [site(code), "home"]) {
     const base = www + storefront;
-    const response = yield { url: base + "/api/=/product.json?workno=" + code };
+    const response = input.python ? yield {python:"product",storefront,code} : yield { url: base + "/api/=/product.json?workno=" + code };
     if (response.status === 404) continue;
     if (response.status !== 200) throw Error("Catalog unavailable");
     const data = JSON.parse(response.body.trim() || "[]");

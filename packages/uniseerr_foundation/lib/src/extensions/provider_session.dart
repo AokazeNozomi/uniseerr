@@ -13,6 +13,7 @@ import '../security/secret_redactor.dart';
 import '../security/url_policy.dart';
 import 'cookies.dart';
 import 'provider.dart';
+import 'python_host.dart';
 
 /// Only distribution extensions declaring a cookie domain can use this host.
 /// The JS realm never sees submitted credentials, response headers or file paths.
@@ -146,10 +147,24 @@ final class ProviderSession {
       final implementation = operation == 'download'
           ? await ProviderExtension.load(id, download: true)
           : extension;
+      final python =
+          PythonHost.executable != null &&
+          descriptor['python'] == true &&
+          operation != 'download';
       final result = await implementation.invoke(
         operation,
-        input,
-        request: transport.request,
+        {...input, 'python': python},
+        request: (plan) async {
+          if (python && plan.containsKey('python')) {
+            return PythonHost.invoke(
+              await ProviderExtension.directory(),
+              id,
+              plan,
+              transport.request,
+            );
+          }
+          return transport.request(plan);
+        },
       );
       if (destination != null) {
         final files = result['files'];
