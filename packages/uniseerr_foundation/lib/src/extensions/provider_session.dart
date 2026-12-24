@@ -206,6 +206,68 @@ final class ProviderSession {
   }
 }
 
+/// One interactive login. The host fills secret fields after the JS call.
+/// A challenge retains only transient cookies and the provider's form state.
+final class ProviderLogin {
+  ProviderLogin(this.providerId, this.client);
+  final String providerId;
+  final http.Client client;
+  final _cookies = <ProviderCookie>[];
+  Map<String, Object?>? _challenge;
+
+  /// Returns a verified cookie export, or null if a second factor is required.
+  Future<String?> submit(Map<String, String> credentials) async {
+    final extension = await ProviderExtension.load(providerId);
+    final manifest = await extension.describe();
+    final domain = manifest['cookieDomain']! as String;
+    final transport = _Transport(client, {domain}, domain, _cookies);
+    final origin = transport
+        .validate(manifest['loginOrigin']! as String)
+        .origin;
+    final challenge = _challenge;
+    _challenge = null;
+    var submitted = false;
+    final result = await extension.invoke(
+      'login',
+      {'challenge': ?challenge},
+      request: (plan) async {
+        if (plan['form'] case final Map<String, Object?> fields) {
+          if (submitted ||
+              transport.validate(plan['url']! as String).origin != origin) {
+            throw const ForbiddenError('Invalid login destination.');
+          }
+          submitted = true;
+          final names = plan['secrets']! as Map<String, Object?>;
+          final form = <String, String>{...fields.cast<String, String>()};
+          for (final entry in credentials.entries) {
+            form[names[entry.key]! as String] = entry.value;
+          }
+          return transport.request({
+            'url': plan['url'],
+            'referer': plan['referer'],
+          }, form: form);
+        }
+        return transport.request(plan);
+      },
+    );
+    if (submitted &&
+        challenge == null &&
+        result['challenge'] is Map<String, Object?>) {
+      _challenge = result['challenge']! as Map<String, Object?>;
+      return null;
+    }
+    if (!submitted || result['verified'] != true || _cookies.isEmpty) {
+      throw const ValidationError('Provider sign-in failed.');
+    }
+    _cookies.removeWhere(
+      (cookie) =>
+          cookie.domain == Uri.parse(origin).host && cookie.domain != domain,
+    );
+    if (_cookies.isEmpty) throw const ValidationError('No provider session.');
+    return jsonEncode(_cookies.map((c) => c.toJson()).toList());
+  }
+}
+
 class _Transport {
   _Transport(this.client, this.hosts, this.domain, this.cookies);
   final http.Client client;
@@ -231,12 +293,18 @@ class _Transport {
     String raw, {
     String? body,
     String? referer,
+    Map<String, String>? form,
   }) async {
     var url = validate(raw);
     for (var i = 0; i < 6; i++) {
-      final request = http.Request(body == null ? 'GET' : 'POST', url)
-        ..followRedirects = false;
-      if (body != null) {
+      final request = http.Request(
+        body == null && form == null ? 'GET' : 'POST',
+        url,
+      )..followRedirects = false;
+      if (form != null) {
+        request.bodyFields = form;
+        request.headers['origin'] = url.origin;
+      } else if (body != null) {
         request.headers['content-type'] = 'application/json';
         request.body = body;
       }
@@ -302,6 +370,14 @@ class _Transport {
           }
         }
       }
+      if (response.statusCode == 403 &&
+          response.headers['cf-mitigated'] == 'challenge') {
+        await response.stream.listen(null).cancel();
+        throw const ForbiddenError(
+          'Provider requires browser verification.',
+          code: 'provider_browser_required',
+        );
+      }
       if (response.statusCode == 401 || response.statusCode == 403) {
         await response.stream.listen(null).cancel();
         throw const UnauthorizedError('Provider session rejected.');
@@ -310,6 +386,13 @@ class _Transport {
       if (!response.isRedirect || location == null) return response;
       await response.stream.listen(null).cancel();
       final next = validate(url.resolve(location).toString());
+      if (form != null) {
+        if (![301, 302, 303].contains(response.statusCode)) {
+          throw const ForbiddenError('Login redirect denied.');
+        }
+        form = null;
+        referer = null;
+      }
       if (body != null && next.origin != url.origin) {
         throw const ForbiddenError('Cross-origin POST denied.');
       }
@@ -318,9 +401,13 @@ class _Transport {
     throw const UpstreamError('Too many provider redirects.');
   }
 
-  Future<Map<String, Object?>> request(Map<String, Object?> plan) async {
+  Future<Map<String, Object?>> request(
+    Map<String, Object?> plan, {
+    Map<String, String>? form,
+  }) async {
     final response = await send(
       plan['url']! as String,
+      form: form,
       body: plan['body'] as String?,
       referer: plan['referer'] as String?,
     );
@@ -391,7 +478,11 @@ class _Transport {
         throw const UpstreamError('Provider echoed session data.');
       }
     }
-    return {'status': response.statusCode, 'body': text};
+    return {
+      'status': response.statusCode,
+      'body': text,
+      if (form != null) 'url': response.request?.url.toString(),
+    };
   }
 
   Future<void> download(String raw, File file) async {

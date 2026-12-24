@@ -12,6 +12,75 @@ void main() {
   ) as Map).cast<String, String>();
   final work = fixture['id']!;
 
+  test('login isolates credentials, checks the code and verifies the session', () async {
+    for (final scenario in ['direct', 'code', 'reject', 'unsafe']) {
+      var submitted = 0;
+      final login = ProviderLogin(
+        fixture['provider']!,
+        MockClient((request) async {
+          if (request.method == 'POST') {
+            submitted++;
+            if (submitted == 1) {
+              expect(request.bodyFields['password'], ' p&ss ');
+              expect(request.bodyFields['_token'], 'start');
+              if (scenario != 'direct') {
+                final action = scenario == 'unsafe'
+                    ? 'https://other.invalid/code'
+                    : '/code';
+                return http.Response(
+                  '<form action="$action"><input type="hidden" name="_token" value="next"><input name="code" autocomplete="one-time-code"></form>',
+                  200,
+                  headers: {'set-cookie': 'pending=stage1; Path=/'},
+                );
+              }
+            } else {
+              expect(request.headers['cookie'], 'pending=stage1');
+              expect(request.bodyFields, {'_token': 'next', 'code': '012345'});
+              if (scenario == 'reject') return http.Response('', 403);
+            }
+            return http.Response(
+              '',
+              302,
+              isRedirect: true,
+              headers: {'location': '/done'},
+            );
+          }
+          if (request.url.query == 'user=self') {
+            return http.Response(
+              '<form><input name="_token" type="hidden" value="start"><input name="password"></form>',
+              200,
+            );
+          }
+          if (request.url.path.endsWith(fixture['salesPath']!)) {
+            expect(request.headers['cookie'], 'session=accepted');
+            return http.Response(fixture['sales']!, 200);
+          }
+          return http.Response(
+            '',
+            200,
+            headers: {'set-cookie': 'session=accepted; Path=/'},
+          );
+        }),
+      );
+      var result = await login.submit({
+        'username': 'example',
+        'password': ' p&ss ',
+      });
+      if (scenario != 'direct') {
+        expect(result, isNull);
+        final finish = login.submit({'code': '012345'});
+        if (scenario == 'unsafe' || scenario == 'reject') {
+          await expectLater(finish, throwsA(anything));
+          expect(submitted, scenario == 'unsafe' ? 1 : 2);
+          continue;
+        }
+        result = await finish;
+      }
+      expect(result, contains('accepted'));
+      expect(result, isNot(contains('stage1')));
+    }
+  });
+
   test(
     'provider scripts isolate public requests, per-user sessions and purchases',
     () async {

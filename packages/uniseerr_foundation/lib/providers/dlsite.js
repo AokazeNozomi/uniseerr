@@ -1,11 +1,12 @@
 // @ts-check
 /** @typedef {Record<string, any>} Row */
-/** @typedef {{url:string,body?:string,referer?:string,probe?:boolean,captureCookies?:string,scopeField?:string}} RequestPlan */
-/** @typedef {Generator<RequestPlan, Row, {body:string,status:number,archive?:boolean}>} Operation */
+/** @typedef {{url:string,form?:Record<string,string>,secrets?:Record<string,string>,body?:string,referer?:string,probe?:boolean,captureCookies?:string,scopeField?:string}} RequestPlan */
+/** @typedef {Generator<RequestPlan, Row, {body:string,url?:string,status:number,archive?:boolean}>} Operation */
 const manifest = {
   apps: ["uniseerr", "inkarr", "phonarr"],
   name: "DLsite",
   cookieDomain: "dlsite.com",
+  loginOrigin: "https://login.dlsite.com",
   hosts: ["dlsite.com", "cloudfront.net"],
   covers: ["img.dlsite.jp", "media.dlsite.com"],
   media: ["manga", "audio", "anime"],
@@ -15,6 +16,7 @@ const manifest = {
     "search",
     "detail",
     "purchases",
+    "login",
     "download",
   ],
 };
@@ -77,6 +79,7 @@ function* provider(operation, input) {
   const code = String(input.externalId ?? input.query ?? "")
     .trim()
     .toUpperCase();
+  if (operation === "login") return yield* signIn(input);
   if (operation === "purchases") {
     const sales = yield {
       url: play + "api/v3/content/sales?last=0",
@@ -186,4 +189,56 @@ function* provider(operation, input) {
     };
   }
   return { items: [] };
+}
+
+/** @param {string} tag @param {string} key */
+function attr(tag, key) {
+  const match = tag.match(new RegExp("\\s" + key + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", "i"));
+  return (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").replace(/&amp;/g, "&");
+}
+
+/** @param {string} html @param {boolean} verification */
+function loginForm(html, verification) {
+  for (const match of html.matchAll(/<form\b[^>]*>[\s\S]*?<\/form>/gi)) {
+    const tag = match[0].split(">")[0];
+    const inputs = match[0].match(/<input\b[^>]*>/gi) ?? [];
+    const field = inputs.find(i => verification
+      ? attr(i, "autocomplete") === "one-time-code" ||
+        (/^(?:code|otp|token|(?:verification|authentication|auth|two_factor|security|one_time|otp)_code|one_time_password)$/i.test(attr(i, "name")) && attr(i, "type") !== "hidden")
+      : attr(i, "name") === "password");
+    if (!field || !attr(field, "name")) continue;
+    const form = Object.fromEntries(inputs.filter(i => attr(i, "type") === "hidden" && attr(i,"name"))
+      .map(i => [attr(i,"name"), attr(i,"value")]));
+    if (!form._token) throw Error("Missing form token");
+    return {action:attr(tag, "action"), form, field:attr(field,"name")};
+  }
+  return null;
+}
+
+/** @param {Row} input @returns {Operation} */
+function* signIn(input) {
+  const origin = manifest.loginOrigin;
+  const login = origin + "/login";
+  let page;
+  if (input.challenge) {
+    const {url, form, field} = input.challenge;
+    page = yield {url, form, secrets:{code:field}, referer:url};
+  } else {
+    const first = yield {url:login + "?user=self"};
+    const start = loginForm(first.body, false);
+    if (!start || first.status !== 200) throw Error("Login unavailable");
+    page = yield {url:login, form:start.form, secrets:{username:"login_id", password:"password"}, referer:login};
+  }
+  if (page.status !== 200 || loginForm(page.body, false)) throw Error("Login rejected");
+  const next = loginForm(page.body, true);
+  if (next) {
+    if (input.challenge) throw Error("Code rejected");
+    const url = next.action.startsWith("/") ? origin + next.action : next.action || page.url;
+    return {challenge:{url, form:next.form, field:next.field}};
+  }
+  yield {url:play + "login/"};
+  yield {url:play + "api/authorize", referer:play};
+  const sales = yield {url:play + "api/v3/content/sales?last=0", referer:play};
+  const raw = JSON.parse(sales.body);
+  return {verified:sales.status === 200 && Array.isArray(raw?.works ?? raw?.sales ?? raw)};
 }
