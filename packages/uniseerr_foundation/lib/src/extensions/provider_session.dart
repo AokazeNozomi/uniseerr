@@ -7,6 +7,7 @@ import 'package:path/path.dart' as path;
 import '../errors/domain_errors.dart';
 import '../files/archive_extractor.dart';
 import '../files/path_safety.dart';
+import '../security/host_pacer.dart';
 import '../security/public_http_client.dart';
 import '../security/secret_redactor.dart';
 import '../security/url_policy.dart';
@@ -260,6 +261,7 @@ class _Transport {
                     .join('; ')
               : '');
       if (header.isNotEmpty) request.headers['cookie'] = header;
+      await HostPacer.shared.wait(request.url);
       final response = await client.send(request);
       final rotated = response.headers['set-cookie'];
       if (rotated != null &&

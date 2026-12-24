@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../errors/domain_errors.dart';
+import '../security/host_pacer.dart';
 import '../security/public_http_client.dart';
 import '../security/secret_redactor.dart';
 import 'provider.dart';
@@ -67,6 +68,7 @@ final class CatalogExtension {
         }
         final http.Response response;
         try {
+          await HostPacer.shared.wait(request.url);
           response = await http.Response.fromStream(
             await _client.send(request),
           );

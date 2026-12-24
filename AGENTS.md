@@ -10,9 +10,7 @@ Shared Dart foundation and JavaScript provider workspace consumed by **UniSeerr*
 
 ## Verification Before Committing
 ```bash
-dart run uniseerr_provider_runner:build_provider_runner
 dart analyze --fatal-infos
 dart format --output=none --set-exit-if-changed .
 (cd packages/uniseerr_foundation && dart test)
-(cd packages/uniseerr_provider_runner && dart test)
 ```

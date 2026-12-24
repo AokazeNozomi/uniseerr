@@ -1,9 +1,9 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
 import '../errors/domain_errors.dart';
+import 'provider_pool.dart';
 
 /// Read-only distribution scripts. Community artifacts stay in runners.
 final class ProviderExtension {
@@ -53,11 +53,14 @@ final class ProviderExtension {
   }
 
   static Future<Map<String, Map<String, Object?>>> manifests() async {
-    final entries = <String, Map<String, Object?>>{};
-    for (final extension in await installed()) {
-      entries[extension.id] = await extension.describe();
-    }
-    return entries;
+    final extensions = await installed()
+      ..sort((a, b) => a.id.compareTo(b.id));
+    final entries = await Future.wait(
+      extensions.map(
+        (extension) async => MapEntry(extension.id, await extension.describe()),
+      ),
+    );
+    return Map.fromEntries(entries);
   }
 
   static Future<Map<String, Map<String, Object?>>> stores() async {
@@ -106,75 +109,12 @@ final class ProviderExtension {
     }
   }
 
-  static Future<String> _runner() async {
-    final config = await Isolate.packageConfig;
-    final base =
-        config?.resolve('provider_runner/bundle/') ??
-        File(Platform.resolvedExecutable).uri.resolve('../provider_runner/');
-    final executable = File.fromUri(
-      base.resolve(Platform.isWindows ? 'bin/runner.exe' : 'bin/runner'),
-    );
-    if (!await executable.exists()) {
-      throw const UpstreamError(
-        'Provider runner is missing. Run dart run uniseerr_provider_runner:build_provider_runner before starting the app.',
-      );
-    }
-    return executable.path;
-  }
+  static final _pool = ProviderPool();
 
-  /// A fresh realm yields requests to a caller-supplied capability.
+  /// A new realm isolates each call, including overlapping requests to the same store.
   Future<Map<String, Object?>> invoke(
     String operation,
     Map<String, Object?> input, {
     Future<Map<String, Object?>> Function(Map<String, Object?>)? request,
-  }) async {
-    final executable = await _runner();
-    final worker = await Process.start(
-      executable,
-      const [],
-      includeParentEnvironment: false,
-      environment: {
-        if (Platform.environment['SystemRoot'] case final String root)
-          'SystemRoot': root,
-      },
-    );
-    unawaited(worker.stderr.drain<void>());
-    final lines = StreamIterator(
-      worker.stdout.transform(utf8.decoder).transform(const LineSplitter()),
-    );
-    final failure = UpstreamError('Provider "$id" failed during $operation.');
-    try {
-      Object? message = {
-        'source': _script,
-        'operation': operation,
-        'input': input,
-      };
-      for (var i = 0; i <= 512; i++) {
-        worker.stdin.writeln(jsonEncode(message));
-        if (!await lines.moveNext().timeout(const Duration(seconds: 10))) {
-          throw failure;
-        }
-        final step = jsonDecode(lines.current) as Map<String, Object?>;
-        final value = step['value'];
-        if (value is! Map<String, Object?>) throw failure;
-        if (step['done'] == true) return value;
-        if (request == null) {
-          throw const ForbiddenError('Provider capability unavailable.');
-        }
-        message = await request(value);
-      }
-      throw const UpstreamError('Provider request limit reached.');
-    } on TimeoutException {
-      throw failure;
-    } finally {
-      worker.kill();
-      await lines.cancel();
-      try {
-        await worker.stdin.close();
-      } on IOException {
-        /* worker already exited */
-      }
-      await worker.exitCode;
-    }
-  }
+  }) => _pool.invoke(id, _script, operation, input, request: request);
 }

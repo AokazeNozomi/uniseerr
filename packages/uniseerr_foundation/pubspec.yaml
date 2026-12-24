@@ -16,6 +16,11 @@ dependencies:
   logging: ^1.3.0
   meta: ^1.12.0
   path: ^1.9.0
+  quickjs:
+    git:
+      url: https://github.com/AokazeNozomi/unisource.git
+      path: packages/engines/quickjs
+      ref: bc735f4cd264fe50aaef79eba79fe8069c8122dd
   shelf: ^1.4.2
   sqlite3: ^2.7.5
   yaml: ^3.1.3

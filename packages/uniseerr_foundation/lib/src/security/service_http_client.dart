@@ -1,6 +1,7 @@
 import 'package:http/http.dart' as http;
 
 import '../errors/domain_errors.dart';
+import 'host_pacer.dart';
 import 'public_http_client.dart';
 import 'secret_redactor.dart';
 
@@ -139,6 +140,7 @@ class ServiceHttpClient {
   /// exceptions while rethrowing typed [DomainError] instances unchanged.
   Future<http.Response> send(http.BaseRequest request) async {
     try {
+      await HostPacer.shared.wait(request.url);
       final streamed = await httpClient.send(request);
       return await http.Response.fromStream(streamed);
     } on DomainError {
