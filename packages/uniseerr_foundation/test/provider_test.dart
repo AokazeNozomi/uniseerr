@@ -51,6 +51,9 @@ void main() {
               200,
             );
           }
+          if (request.url.path.endsWith('/count')) {
+            return http.Response('{"user":1}', 200);
+          }
           if (request.url.path.endsWith(fixture['salesPath']!)) {
             expect(request.headers['cookie'], 'session=accepted');
             return http.Response(fixture['sales']!, 200);
@@ -98,6 +101,9 @@ void main() {
             return http.Response(fixture['catalog']!, 200);
           }
           expect(request.headers['cookie'], 'sid=private');
+          if (request.url.path.endsWith('/count')) {
+            return http.Response('{"user":1}', 200);
+          }
           if (request.url.path.endsWith(fixture['salesPath']!)) {
             return http.Response(fixture['sales']!, 200);
           }

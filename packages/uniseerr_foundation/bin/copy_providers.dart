@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
@@ -18,11 +19,20 @@ Future<void> main(List<String> args) async {
   for (final extension in await ProviderExtension.installed()) {
     final manifest = await extension.invoke('manifest', {});
     if (!(manifest['apps']! as List<Object?>).contains(app)) continue;
-    final name = '${extension.id}.js';
+    final name = '${extension.id}.${extension.isPython ? "py" : "js"}';
     await File.fromUri(root.uri.resolve(name))
         .copy(output.uri.resolve(name).toFilePath());
-    if (manifest['python'] == true) {
-      for (final file in ['worker.py', '${extension.id}.py']) {
+    if (extension.isPython) {
+      final descriptor = {
+        ...manifest,
+        'capabilities': [
+          for (final operation in manifest['capabilities']! as List)
+            if (app != 'uniseerr' || operation != 'download') operation,
+        ],
+      };
+      await File.fromUri(output.uri.resolve('${extension.id}.provider.json'))
+          .writeAsString(jsonEncode(descriptor));
+      for (final file in ['worker.py', 'native_http.py']) {
         await File.fromUri(root.uri.resolve(file))
             .copy(output.uri.resolve(file).toFilePath());
       }
@@ -33,6 +43,10 @@ Future<void> main(List<String> args) async {
         output.uri.resolve('downloads/'),
       ).create();
       await download.copy(directory.uri.resolve(name).toFilePath());
+      if (extension.isPython) {
+        await File.fromUri(root.uri.resolve('downloads/transfer.py'))
+            .copy(directory.uri.resolve('transfer.py').toFilePath());
+      }
     }
   }
 }

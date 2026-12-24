@@ -7,11 +7,34 @@ import 'package:test/test.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 void main() {
+  test('live retail catalog uses pinned native connections', () async {
+    final root = await Directory.systemTemp.createTemp();
+    addTearDown(() => root.delete(recursive: true));
+    final session = ProviderSession(
+      cookiesDirectory: root,
+      secretRedactor: SecretRedactor(),
+    );
+    final id = (await ProviderExtension.stores()).keys.single;
+    final provider = await ProviderExtension.load(id);
+    expect(provider.isPython, isTrue);
+    final fixture = jsonDecode(
+      await File('test/fixtures/live_products.json').readAsString(),
+    ) as Map;
+    await Future.wait(
+      fixture.entries.map((entry) async {
+        final rows = await session.items(
+          1,
+          id,
+          'search',
+          query: entry.key as String,
+        );
+        expect(rows.single['externalId'], entry.key);
+        expect(rows.single['contentRating'], entry.value);
+      }),
+    );
+  }, skip: Platform.environment['LIVE_PROVIDER_TESTS'] != '1');
+
   test('bundled adapter keeps overlapping purchases isolated and propagates auth errors', () async {
-    if (Platform.environment['PROVIDER_PYTHON'] == null) {
-      markTestSkipped('Requires the optional Python provider runtime');
-      return;
-    }
     final id = (await ProviderExtension.stores()).keys.single;
     final responses = jsonDecode(
       await File('test/fixtures/python_library.json').readAsString(),

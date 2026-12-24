@@ -214,11 +214,8 @@ class PublicHttpClient extends http.BaseClient {
   late final HttpClient _httpClient;
   bool _closed = false;
 
-  Future<ConnectionTask<Socket>> _createPinnedConnection(
-    Uri url,
-    String? proxyHost,
-    int? proxyPort,
-  ) async {
+  /// Shared address validation for Dart and native provider connections.
+  Future<InternetAddress> resolvePublicAddress(Uri url) async {
     final host = url.host;
     if (host.isEmpty) {
       throw const ForbiddenError('Request URL is missing a host.');
@@ -244,7 +241,15 @@ class PublicHttpClient extends http.BaseClient {
       }
     }
 
-    final pinnedAddress = unwrapIpv4MappedAddress(resolved.first);
+    return unwrapIpv4MappedAddress(resolved.first);
+  }
+
+  Future<ConnectionTask<Socket>> _createPinnedConnection(
+    Uri url,
+    String? proxyHost,
+    int? proxyPort,
+  ) async {
+    final pinnedAddress = await resolvePublicAddress(url);
     final port = url.hasPort ? url.port : (url.scheme == 'https' ? 443 : 80);
 
     var cancelled = false;
@@ -266,7 +271,7 @@ class PublicHttpClient extends http.BaseClient {
         try {
           secureSocket = await SecureSocket.secure(
             rawSocket,
-            host: host,
+            host: url.host,
           ).timeout(timeout);
         } catch (_) {
           rawSocket.destroy();

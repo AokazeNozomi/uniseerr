@@ -3,7 +3,7 @@
   "id": "RJ123456",
   "catalogPath": "product.json",
   "salesPath": "/sales",
-  "catalog": "[{\"work_name\":\"Example\"}]",
-  "sales": "{\"works\":[\"RJ123456\"]}",
-  "works": "{\"works\":[{\"workno\":\"RJ123456\",\"name\":\"Title\",\"work_type\":\"SOU\"}]}"
+  "catalog": "[{\"product_id\": \"RJ123456\", \"site_id\": \"home\", \"maker_id\": \"RG12345\", \"work_name\": \"Example\", \"age_category\": 1, \"work_type\": \"SOU\"}]",
+  "sales": "[{\"workno\": \"RJ123456\", \"sales_date\": \"2025-01-01T00:00:00\"}]",
+  "works": "{\"works\": [{\"workno\": \"RJ123456\", \"age_category\": \"all\", \"work_type\": \"SOU\", \"site_id\": \"home\", \"maker\": {\"id\": \"RG12345\", \"name\": {\"ja_JP\": \"test\"}}, \"name\": {\"ja_JP\": \"USER_TITLE\"}}]}"
 }

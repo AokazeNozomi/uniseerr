@@ -147,24 +147,12 @@ final class ProviderSession {
       final implementation = operation == 'download'
           ? await ProviderExtension.load(id, download: true)
           : extension;
-      final python =
-          PythonHost.executable != null &&
-          descriptor['python'] == true &&
-          operation != 'download';
       final result = await implementation.invoke(
         operation,
-        {...input, 'python': python},
-        request: (plan) async {
-          if (python && plan.containsKey('python')) {
-            return PythonHost.invoke(
-              await ProviderExtension.directory(),
-              id,
-              plan,
-              transport.request,
-            );
-          }
-          return transport.request(plan);
-        },
+        input,
+        request: implementation.isPython
+            ? transport.pythonRequest
+            : transport.request,
       );
       if (destination != null) {
         final files = result['files'];
@@ -209,7 +197,26 @@ final class ProviderSession {
           if (await FileSystemEntity.isLink(destination.path)) {
             throw const ForbiddenError('Unsafe download root.');
           }
-          await transport.download(item['url']! as String, file);
+          final url = item['url']! as String;
+          if (implementation.isPython && transport.client is PublicHttpClient) {
+            await file.parent.create(recursive: true);
+            final transfer = await PythonHost.invoke(
+              await ProviderExtension.directory(),
+              id,
+              {
+                'operation': 'transfer',
+                'input': {
+                  'url': url,
+                  'destination': file.absolute.path,
+                  'limit': transport.remaining,
+                },
+              },
+              transport.pythonRequest,
+            );
+            transport.remaining -= transfer['bytes']! as int;
+          } else {
+            await transport.download(url, file);
+          }
           paths.add(file.path);
         }
         return {'paths': paths};
@@ -257,12 +264,17 @@ final class ProviderLogin {
           for (final entry in credentials.entries) {
             form[names[entry.key]! as String] = entry.value;
           }
+          if (extension.isPython) {
+            return transport.pythonRequest(plan, form: form);
+          }
           return transport.request({
             'url': plan['url'],
             'referer': plan['referer'],
           }, form: form);
         }
-        return transport.request(plan);
+        return extension.isPython
+            ? transport.pythonRequest(plan)
+            : transport.request(plan);
       },
     );
     if (submitted &&
@@ -304,6 +316,147 @@ class _Transport {
     return uri;
   }
 
+  String _cookieHeader(Uri url) {
+    return signed[url.origin] ??
+        (url.host == domain || url.host.endsWith('.$domain')
+            ? cookies
+                  .where(
+                    (c) =>
+                        !c.isExpired() &&
+                        (url.host == c.domain ||
+                            url.host.endsWith('.${c.domain}')) &&
+                        (url.path == c.path ||
+                            url.path.startsWith(
+                              c.path.endsWith('/') ? c.path : '${c.path}/',
+                            )),
+                  )
+                  .map((c) => '${c.name}=${c.value}')
+                  .join('; ')
+            : '');
+  }
+
+  void _rotate(Uri url, String? rotated) {
+    if (rotated != null &&
+        (url.host == domain || url.host.endsWith('.$domain'))) {
+      for (final field in rotated.split(RegExp(r',(?=\s*[^;,=\s]+=)'))) {
+        try {
+          if (field.isEmpty) continue;
+          final updated = Cookie.fromSetCookieValue(field.trim());
+          final scope = normalizeProviderCookieDomain(
+            updated.domain ?? url.host,
+          );
+          if (scope == null ||
+              !(scope == domain || scope.endsWith('.$domain')) ||
+              !(url.host == scope || url.host.endsWith('.$scope'))) {
+            continue;
+          }
+          final path = updated.path ?? '/';
+          cookies.removeWhere(
+            (c) =>
+                c.name == updated.name && c.domain == scope && c.path == path,
+          );
+          if ((updated.maxAge ?? 1) <= 0 || cookies.length >= 100) continue;
+          cookies.addAll(
+            filterValidProviderCookies([
+              ProviderCookie(
+                name: updated.name,
+                value: updated.value,
+                domain: scope,
+                path: path,
+                expiresAt: updated.expires,
+              ),
+            ]),
+          );
+        } on FormatException {
+          continue;
+        } on HttpException {
+          continue;
+        }
+      }
+    }
+  }
+
+  String _scope(Map<String, Object?> plan, String text, String? setCookie) {
+    if (plan['captureCookies'] case final String key) {
+      final Map<String, Object?> data;
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is! Map<String, Object?> ||
+            decoded[plan['scopeField']] is! String) {
+          throw const FormatException();
+        }
+        data = decoded;
+      } on FormatException {
+        throw const UpstreamError('Invalid provider authorization response.');
+      }
+      final credentials = data.remove(key);
+      final scope = validate(data[plan['scopeField']]! as String);
+      final pairs = <String>[];
+      for (final field in (setCookie ?? '').split(
+        RegExp(r',(?=\s*[^;,=\s]+=)'),
+      )) {
+        try {
+          if (field.isEmpty) continue;
+          final updated = Cookie.fromSetCookieValue(field.trim());
+          final host = normalizeProviderCookieDomain(updated.domain ?? '');
+          if (host != null &&
+              (scope.host == host || scope.host.endsWith('.$host')) &&
+              updated.value.isNotEmpty) {
+            pairs.add('${updated.name}=${updated.value}');
+          }
+        } on FormatException {
+          continue;
+        } on HttpException {
+          continue;
+        }
+      }
+      if (credentials is Map<String, Object?>) {
+        for (final entry in credentials.entries) {
+          if (!RegExp(r'^[\w-]+$').hasMatch(entry.key) ||
+              entry.value is! String ||
+              !RegExp(r'^[\x21-\x3a\x3c-\x7e]+$')
+                  .hasMatch(entry.value! as String)) {
+            throw const ForbiddenError('Invalid scoped cookie.');
+          }
+          pairs.add('${entry.key}=${entry.value}');
+        }
+      }
+      signed[scope.origin] = pairs.join('; ');
+      text = jsonEncode({plan['scopeField']! as String: scope.toString()});
+    }
+    return text;
+  }
+
+  /// Native providers ask for a per-hop permit. Injected test clients replay
+  /// fixtures through the same form and cookie policy without external traffic.
+  Future<AdapterMessage> pythonRequest(
+    AdapterMessage plan, {
+    Map<String, String>? form,
+  }) async {
+    final network = client;
+    if (network is! PublicHttpClient) return request(plan, form: form);
+    final url = validate(plan['url']! as String);
+    if (plan['received'] == true) {
+      final rotated = plan['setCookie'] as String?;
+      _rotate(url, rotated);
+      if (plan['captureCookies'] != null) {
+        return {'body': _scope(plan, plan['body']! as String, rotated)};
+      }
+      return {};
+    }
+    final address = await network.resolvePublicAddress(url);
+    await HostPacer.shared.wait(url);
+    return {
+      'address': address.address,
+      'url': url.toString(),
+      'host': url.host,
+      'cookie': _cookieHeader(url),
+      'form': ?form,
+      if (plan['referer'] case final String referer)
+        'referer': validate(referer).toString(),
+    };
+  }
+
   Future<http.StreamedResponse> send(
     String raw, {
     String? body,
@@ -326,65 +479,11 @@ class _Transport {
       if (referer != null) {
         request.headers['referer'] = validate(referer).toString();
       }
-      final header =
-          signed[url.origin] ??
-          (url.host == domain || url.host.endsWith('.$domain')
-              ? cookies
-                    .where(
-                      (c) =>
-                          !c.isExpired() &&
-                          (url.host == c.domain ||
-                              url.host.endsWith('.${c.domain}')) &&
-                          (url.path == c.path ||
-                              url.path.startsWith(
-                                c.path.endsWith('/') ? c.path : '${c.path}/',
-                              )),
-                    )
-                    .map((c) => '${c.name}=${c.value}')
-                    .join('; ')
-              : '');
+      final header = _cookieHeader(url);
       if (header.isNotEmpty) request.headers['cookie'] = header;
       await HostPacer.shared.wait(request.url);
       final response = await client.send(request);
-      final rotated = response.headers['set-cookie'];
-      if (rotated != null &&
-          (url.host == domain || url.host.endsWith('.$domain'))) {
-        for (final field in rotated.split(RegExp(r',(?=\s*[^;,=\s]+=)'))) {
-          try {
-            if (field.isEmpty) continue;
-            final updated = Cookie.fromSetCookieValue(field.trim());
-            final scope = normalizeProviderCookieDomain(
-              updated.domain ?? url.host,
-            );
-            if (scope == null ||
-                !(scope == domain || scope.endsWith('.$domain')) ||
-                !(url.host == scope || url.host.endsWith('.$scope'))) {
-              continue;
-            }
-            final path = updated.path ?? '/';
-            cookies.removeWhere(
-              (c) =>
-                  c.name == updated.name && c.domain == scope && c.path == path,
-            );
-            if ((updated.maxAge ?? 1) <= 0 || cookies.length >= 100) continue;
-            cookies.addAll(
-              filterValidProviderCookies([
-                ProviderCookie(
-                  name: updated.name,
-                  value: updated.value,
-                  domain: scope,
-                  path: path,
-                  expiresAt: updated.expires,
-                ),
-              ]),
-            );
-          } on FormatException {
-            continue;
-          } on HttpException {
-            continue;
-          }
-        }
-      }
+      _rotate(url, response.headers['set-cookie']);
       if (response.statusCode == 403 &&
           response.headers['cf-mitigated'] == 'challenge') {
         await response.stream.listen(null).cancel();
@@ -441,53 +540,7 @@ class _Transport {
       bytes.addAll(chunk);
     }
     var text = utf8.decode(bytes, allowMalformed: true);
-    if (plan['captureCookies'] case final String key) {
-      final Map<String, Object?> data;
-      try {
-        final decoded = jsonDecode(text);
-        if (decoded is! Map<String, Object?> ||
-            decoded[plan['scopeField']] is! String) {
-          throw const FormatException();
-        }
-        data = decoded;
-      } on FormatException {
-        throw const UpstreamError('Invalid provider authorization response.');
-      }
-      final credentials = data.remove(key);
-      final scope = validate(data[plan['scopeField']]! as String);
-      final pairs = <String>[];
-      for (final field in (response.headers['set-cookie'] ?? '').split(
-        RegExp(r',(?=\s*[^;,=\s]+=)'),
-      )) {
-        try {
-          if (field.isEmpty) continue;
-          final updated = Cookie.fromSetCookieValue(field.trim());
-          final host = normalizeProviderCookieDomain(updated.domain ?? '');
-          if (host != null &&
-              (scope.host == host || scope.host.endsWith('.$host')) &&
-              updated.value.isNotEmpty) {
-            pairs.add('${updated.name}=${updated.value}');
-          }
-        } on FormatException {
-          continue;
-        } on HttpException {
-          continue;
-        }
-      }
-      if (credentials is Map<String, Object?>) {
-        for (final entry in credentials.entries) {
-          if (!RegExp(r'^[\w-]+$').hasMatch(entry.key) ||
-              entry.value is! String ||
-              !RegExp(r'^[\x21-\x3a\x3c-\x7e]+$')
-                  .hasMatch(entry.value! as String)) {
-            throw const ForbiddenError('Invalid scoped cookie.');
-          }
-          pairs.add('${entry.key}=${entry.value}');
-        }
-      }
-      signed[scope.origin] = pairs.join('; ');
-      text = jsonEncode({plan['scopeField']! as String: scope.toString()});
-    }
+    text = _scope(plan, text, response.headers['set-cookie']);
     for (final cookie in cookies) {
       if (cookie.value.length >= 4 && text.contains(cookie.value)) {
         throw const UpstreamError('Provider echoed session data.');

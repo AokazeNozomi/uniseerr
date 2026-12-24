@@ -1,0 +1,33 @@
+{
+  "apps": [
+    "uniseerr",
+    "inkarr",
+    "phonarr"
+  ],
+  "name": "DLsite",
+  "runtime": "python",
+  "cookieDomain": "dlsite.com",
+  "loginOrigin": "https://login.dlsite.com",
+  "hosts": [
+    "dlsite.com",
+    "cloudfront.net"
+  ],
+  "covers": [
+    "img.dlsite.jp",
+    "media.dlsite.com"
+  ],
+  "media": [
+    "manga",
+    "audio",
+    "anime"
+  ],
+  "capabilities": [
+    "identify",
+    "browse",
+    "search",
+    "detail",
+    "purchases",
+    "login",
+    "download"
+  ]
+}

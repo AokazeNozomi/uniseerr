@@ -10,11 +10,15 @@ typedef _Call = ({
   Future<AdapterMessage> Function(AdapterMessage) request,
 });
 
-/// One shared process for trusted distribution adapters. HTTP stays in Dart.
+/// One shared process for trusted distribution adapters. Each call owns its credentials and network policy.
 final class PythonHost {
-  static final executable = Platform.environment['PROVIDER_PYTHON'];
+  static final executable =
+      Platform.environment['PROVIDER_PYTHON'] ??
+      (Platform.isWindows ? 'python.exe' : 'python3');
   static Future<PythonHost>? _instance;
-  static const _failure = UpstreamError('Provider adapter failed.');
+  static const _failure = UpstreamError(
+    'Python provider failed. Check the provider runtime and installed dependencies.',
+  );
 
   static Future<AdapterMessage> invoke(
     Directory directory,
@@ -35,7 +39,7 @@ final class PythonHost {
 
   static Future<PythonHost> _start(Directory directory) async {
     final process = await Process.start(
-      executable!,
+      executable,
       ['-I', '-B', '-u', directory.uri.resolve('worker.py').toFilePath()],
       includeParentEnvironment: false,
       environment: {
@@ -64,7 +68,16 @@ final class PythonHost {
               } else if (data['result'] case final AdapterMessage result) {
                 call.result.complete(result);
               } else {
-                call.result.completeError(_failure);
+                call.result.completeError(switch (data['error']) {
+                  'browser' => const ForbiddenError(
+                    'Provider requires browser verification.',
+                    code: 'provider_browser_required',
+                  ),
+                  'unauthorized' => const UnauthorizedError(
+                    'Provider session rejected.',
+                  ),
+                  _ => _failure,
+                });
               }
             } catch (_) {
               _stop();
@@ -96,7 +109,9 @@ final class PythonHost {
         jsonEncode({'id': id, 'provider': provider, 'plan': plan}),
       );
       return await result.future.timeout(
-        const Duration(minutes: 2),
+        plan['operation'] == 'transfer'
+            ? const Duration(hours: 2)
+            : const Duration(minutes: 2),
         onTimeout: () {
           _process.stdin.writeln(jsonEncode({'id': id, 'cancel': true}));
           throw _failure;
