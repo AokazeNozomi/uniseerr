@@ -3,7 +3,7 @@
 ## 1. Scope & Legal Boundary
 - **Zero built-in gray-area scrapers or DRM circumvention** in `inkarr_core` or `inkarr_runner`.
 - All third-party manga/comics/doujinshi adapters are user-added community repositories loaded through `AokazeNozomi/unisource` inside the isolated `inkarr-runner` sidecar and gated by SHA-256 / signing-key `UnisourceTrustGate`.
-- DLsite integration uses `uniseerr_dlsite` strictly for legitimate retail catalog metadata and standard purchased archives (zero viewer tile descrambling in core).
+- DLsite integration uses DLsite Python extension strictly for legitimate retail catalog metadata and standard purchased archives (zero viewer tile descrambling in core).
 
 ## 2. Architecture & Security Invariants
 - Strict one-way layering: `config/` → `storage/` → `clients/` → `pipeline/` → `services/` → `routes/` → `app.dart`.

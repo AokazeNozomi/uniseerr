@@ -6,7 +6,6 @@ import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
 import 'package:shelf_static/shelf_static.dart';
-import 'package:uniseerr_dlsite/uniseerr_dlsite.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import 'clients/anilist_client.dart';
@@ -23,7 +22,6 @@ import 'routes/route_registry.dart';
 import 'routes/system_docs_routes.dart';
 import 'services/auth_service.dart';
 import 'services/cover_cache_service.dart';
-import 'services/dlsite_user_service.dart';
 import 'services/extension_service.dart';
 import 'services/fulfillment_service.dart';
 import 'services/job_worker.dart';
@@ -40,7 +38,7 @@ final class InkarrApp {
     required this.extensionService,
     required this.runnerClient,
     required this.aniListClient,
-    required this.dlsiteUserService,
+    required this.providerSession,
     required this.coverCacheService,
     required this.cbzPackager,
     required this.metadataHydrator,
@@ -65,7 +63,7 @@ final class InkarrApp {
     SecretRedactor? redactor,
     PasswordHasher? passwordHasher,
     BoundedRateLimiter? rateLimiter,
-    http.Client? dlsiteHttpClient,
+    http.Client? providerHttpClient,
     http.Client? aniListHttpClient,
     http.Client? extensionHttpClient,
     http.Client? coverHttpClient,
@@ -93,19 +91,7 @@ final class InkarrApp {
     final dataDirectory = Directory(config.dataDir);
     final extensionsDirectory = Directory(config.extensionsDirectory);
     final coversDirectory = Directory(config.coversDirectory);
-    final dlsiteCookiesDirectory = Directory(config.dlsiteCookiesDirectory);
-
-    final effectiveDlsiteHttp =
-        dlsiteHttpClient ?? PublicHttpClient(httpsOnly: true);
-    if (dlsiteHttpClient == null) {
-      ownedHttpClients.add(effectiveDlsiteHttp);
-    }
-
-    final dlsiteClient = DLsiteClient(
-      httpClient: effectiveDlsiteHttp,
-      secretRedactor: effectiveRedactor,
-      clock: clock,
-    );
+    final providerCookiesDirectory = Directory(config.providerCookiesDirectory);
 
     final aniListClient = AniListClient(httpClient: aniListHttpClient);
 
@@ -200,9 +186,10 @@ final class InkarrApp {
       publicHttpClient: coverHttpClient,
     );
 
-    final dlsiteUserService = DlsiteUserService(
-      cookiesDirectory: dlsiteCookiesDirectory,
-      dlsiteClient: dlsiteClient,
+    final providerSession = ProviderSession(
+      cookiesDirectory: providerCookiesDirectory,
+      httpClient: providerHttpClient,
+      clock: clock,
       secretRedactor: effectiveRedactor,
     );
 
@@ -224,10 +211,10 @@ final class InkarrApp {
     );
 
     final fulfillmentService = FulfillmentService(
+      providerSession: providerSession,
       database: effectiveDatabase,
       extensionService: extensionService,
       runnerClient: runnerClient,
-      dlsiteClient: dlsiteClient,
       aniListClient: aniListClient,
       coverCacheService: coverCacheService,
       prowlarrClient: prowlarrClient,
@@ -243,7 +230,7 @@ final class InkarrApp {
       dataDirectory: dataDirectory,
       extensionService: extensionService,
       runnerClient: runnerClient,
-      dlsiteUserService: dlsiteUserService,
+      providerSession: providerSession,
       cbzPackager: cbzPackager,
       komgaNotifier: komgaNotifier,
       webhookDispatcher: webhookDispatcher,
@@ -275,7 +262,7 @@ final class InkarrApp {
       database: effectiveDatabase,
       fulfillmentService: fulfillmentService,
       coverCacheService: coverCacheService,
-      dlsiteUserService: dlsiteUserService,
+      providerSession: providerSession,
       cbzPackager: cbzPackager,
     );
     registerExtensionAndSettingsRoutes(
@@ -310,7 +297,7 @@ final class InkarrApp {
       extensionService: extensionService,
       runnerClient: runnerClient,
       aniListClient: aniListClient,
-      dlsiteUserService: dlsiteUserService,
+      providerSession: providerSession,
       coverCacheService: coverCacheService,
       cbzPackager: cbzPackager,
       metadataHydrator: metadataHydrator,
@@ -334,7 +321,7 @@ final class InkarrApp {
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
   final AniListClient aniListClient;
-  final DlsiteUserService dlsiteUserService;
+  final ProviderSession providerSession;
   final CoverCacheService coverCacheService;
   final CbzPackager cbzPackager;
   final MetadataHydrator metadataHydrator;

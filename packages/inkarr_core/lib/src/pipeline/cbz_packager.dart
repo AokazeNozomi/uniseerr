@@ -35,6 +35,7 @@ final class CbzPackageRequest {
     this.year,
     required this.isAdult,
     required this.isOneshot,
+    this.beforePublish,
     required this.sourceDirectory,
   });
 
@@ -56,6 +57,7 @@ final class CbzPackageRequest {
   final int? year;
   final bool isAdult;
   final bool isOneshot;
+  final void Function()? beforePublish;
   final Directory sourceDirectory;
 }
 
@@ -98,14 +100,6 @@ final class CbzPackager {
   };
   static final RegExp _idFilenamePattern = RegExp(
     r'\s-ID\s+([A-Za-z0-9._-]+)$',
-    caseSensitive: false,
-  );
-  static final RegExp _rjBracketPattern = RegExp(
-    r'\[((?:RJ|BJ|VJ)\d{6,8})\]',
-    caseSensitive: false,
-  );
-  static final RegExp _rjAnyPattern = RegExp(
-    r'(?<![A-Za-z0-9])((?:RJ|BJ|VJ)\d{6,8})(?![A-Za-z0-9])',
     caseSensitive: false,
   );
   static final RegExp _numberChunkPattern = RegExp(r'(\d+|\D+)');
@@ -266,6 +260,7 @@ final class CbzPackager {
       outputStream = null;
 
       applyContainerPermissions(tempFile.path, mode: containerFileMode);
+      request.beforePublish?.call();
       final promoted = await tempFile.rename(targetFile.path);
       applyContainerPermissions(promoted.path, mode: containerFileMode);
 
@@ -521,18 +516,19 @@ final class CbzPackager {
     }
 
     final stem = path.basenameWithoutExtension(cbzFile.path);
-    final extracted = _parseFilenameIdentity(stem);
+    final extracted = await _parseFilenameIdentity(stem);
     final comicInfo = summary.comicInfo;
     final canonicalIds = <String, String>{
       ...?comicInfo?.canonicalIds,
-      if (extracted.rjCode != null) 'dlsite': extracted.rjCode!,
+      if (extracted.identity case final identity?)
+        identity.providerId: identity.externalId,
     };
-    final providerId = extracted.rjCode != null
-        ? 'dlsite'
-        : (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local');
+    final providerId =
+        extracted.identity?.providerId ??
+        (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local');
     final externalId =
         extracted.explicitId ??
-        extracted.rjCode ??
+        extracted.identity?.externalId ??
         canonicalIds[providerId] ??
         sanitizePathSegment(stem, fallback: 'cbz');
     final title = comicInfo?.title ?? extracted.cleanTitle;
@@ -593,17 +589,18 @@ final class CbzPackager {
       return false;
     }
 
-    final extracted = _parseFilenameIdentity(seriesFolder);
+    final extracted = await _parseFilenameIdentity(seriesFolder);
     final canonicalIds = <String, String>{
       ...?primaryInfo?.canonicalIds,
-      if (extracted.rjCode != null) 'dlsite': extracted.rjCode!,
+      if (extracted.identity case final identity?)
+        identity.providerId: identity.externalId,
     };
-    final providerId = extracted.rjCode != null
-        ? 'dlsite'
-        : (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local');
+    final providerId =
+        extracted.identity?.providerId ??
+        (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local');
     final externalId =
         extracted.explicitId ??
-        extracted.rjCode ??
+        extracted.identity?.externalId ??
         canonicalIds[providerId] ??
         sanitizePathSegment(seriesFolder, fallback: 'series');
     final title =
@@ -674,7 +671,9 @@ final class CbzPackager {
     return File(resolvedPath);
   }
 
-  static _ParsedFilenameIdentity _parseFilenameIdentity(String stem) {
+  static Future<_ParsedFilenameIdentity> _parseFilenameIdentity(
+    String stem,
+  ) async {
     var working = stem.trim();
     String? explicitId;
     final idMatch = _idFilenamePattern.firstMatch(working);
@@ -682,20 +681,11 @@ final class CbzPackager {
       explicitId = idMatch.group(1);
       working = working.substring(0, idMatch.start).trim();
     }
-    String? rjCode;
-    final bracketMatch = _rjBracketPattern.firstMatch(working);
-    if (bracketMatch != null) {
-      rjCode = bracketMatch.group(1)!.toUpperCase();
-    } else {
-      final anyMatch = _rjAnyPattern.firstMatch(working);
-      if (anyMatch != null) {
-        rjCode = anyMatch.group(1)!.toUpperCase();
-      }
-    }
+    final identity = await ProviderExtension.identify(working);
     return _ParsedFilenameIdentity(
       cleanTitle: working.isEmpty ? stem.trim() : working,
       explicitId: explicitId,
-      rjCode: rjCode,
+      identity: identity,
     );
   }
 
@@ -759,10 +749,10 @@ final class _ParsedFilenameIdentity {
   const _ParsedFilenameIdentity({
     required this.cleanTitle,
     this.explicitId,
-    this.rjCode,
+    this.identity,
   });
 
   final String cleanTitle;
   final String? explicitId;
-  final String? rjCode;
+  final ({String providerId, String externalId})? identity;
 }

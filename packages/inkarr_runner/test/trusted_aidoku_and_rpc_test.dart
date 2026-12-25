@@ -80,6 +80,10 @@ final class _FakePublicHttpClient extends http.BaseClient
     implements PublicHttpClient {
   _FakePublicHttpClient(this._handler);
 
+  @override
+  Future<InternetAddress> resolvePublicAddress(Uri url) =>
+      throw StateError('Fake client cannot authorize native connections.');
+
   final Future<http.Response> Function(http.BaseRequest request) _handler;
 
   @override

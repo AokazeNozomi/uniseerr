@@ -16,7 +16,6 @@ import '../pipeline/image_magic.dart';
 import '../pipeline/metadata_hydrator.dart';
 import '../storage/inkarr_database.dart';
 import '../storage/inkarr_models.dart';
-import 'dlsite_user_service.dart';
 import 'extension_service.dart';
 
 final class _TerminalJobError implements Exception {
@@ -37,7 +36,7 @@ final class JobWorker {
     required this.dataDirectory,
     required this.extensionService,
     required this.runnerClient,
-    required this.dlsiteUserService,
+    required this.providerSession,
     required this.cbzPackager,
     required this.komgaNotifier,
     required this.webhookDispatcher,
@@ -95,16 +94,12 @@ final class JobWorker {
     '.tar.bz2',
     '.tar.xz',
   ];
-  static final RegExp _workCodeExtractPattern = RegExp(
-    r'(?<![A-Za-z0-9])((?:RJ|BJ|VJ)\d{6,8})(?![A-Za-z0-9])',
-    caseSensitive: false,
-  );
 
   final InkarrDatabase database;
   final Directory dataDirectory;
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
-  final DlsiteUserService dlsiteUserService;
+  final ProviderSession providerSession;
   final CbzPackager cbzPackager;
   final KomgaNotifier komgaNotifier;
   final WebhookDispatcher webhookDispatcher;
@@ -147,9 +142,48 @@ final class JobWorker {
     if (recovered > 0) {
       _logger.info('Recovered $recovered interrupted job(s) from prior run.');
     }
+    unawaited(cleanupAbandonedStaging());
     _timer = Timer.periodic(pollInterval, (_) {
       unawaited(processNextAvailable());
     });
+  }
+
+  /// Removes orphaned staging directories left under `.downloads/` by crashes
+  /// or restarts while preserving active requests and skipping symlinks.
+  Future<int> cleanupAbandonedStaging() async {
+    final downloadsRoot = Directory(
+      path.join(dataDirectory.path, '.downloads'),
+    );
+    if (await FileSystemEntity.type(downloadsRoot.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return 0;
+    }
+    var removed = 0;
+    await for (final entity in downloadsRoot.list(followLinks: false)) {
+      final type = await FileSystemEntity.type(entity.path, followLinks: false);
+      if (type != FileSystemEntityType.directory) continue;
+      final baseName = path.basename(entity.path);
+      final remoteRequestId = baseName.endsWith('-extract')
+          ? baseName.substring(0, baseName.length - '-extract'.length)
+          : baseName;
+      final current = database.requests.findById(remoteRequestId);
+      final isActive =
+          current != null &&
+          const {
+            'queued',
+            'downloading',
+            'importing',
+            'processing',
+          }.contains(current.status);
+      if (isActive) continue;
+      try {
+        await entity.delete(recursive: true);
+        removed++;
+      } on FileSystemException {
+        // Best-effort cleanup of abandoned staging directory.
+      }
+    }
+    return removed;
   }
 
   /// Stops polling and waits for currently executing jobs to finish.
@@ -210,35 +244,26 @@ final class JobWorker {
           database.jobs.markCompleted(job.id);
         }
       }
-    } on _TerminalJobError catch (error) {
-      final errorMessage = _redactor.redactString(error.message);
-      _logger.warning(
-        'Job #${job.id} (${job.jobType}) terminated: $errorMessage',
-      );
-      database.jobs.markFailed(job.id, errorMessage);
-      final remoteRequestId = job.payload['remoteRequestId'];
-      if (remoteRequestId is String && !_isRequestInactive(remoteRequestId)) {
-        final current = database.requests.findById(remoteRequestId);
-        await _updateAndNotify(
-          remoteRequestId: remoteRequestId,
-          status: 'failed',
-          progressPercent: current?.progressPercent ?? 0,
-          stage: 'failed',
-          error: errorMessage,
-        );
-      }
     } on Object catch (error) {
-      final errorMessage = _redactor.redactString(error.toString());
+      final isTerminal =
+          error is _TerminalJobError ||
+          error is UnauthorizedError ||
+          error is ForbiddenError ||
+          error is ConflictError;
+      final errorMessage = _redactor.redactString(
+        error is _TerminalJobError ? error.message : error.toString(),
+      );
       _logger.warning(
-        'Job #${job.id} (${job.jobType}) failed attempt '
-        '${job.attempts}/${job.maxAttempts}: $errorMessage',
+        'Job #${job.id} (${job.jobType}) '
+        '${isTerminal ? "terminated" : "failed attempt ${job.attempts}/${job.maxAttempts}"}: '
+        '$errorMessage',
       );
       final remoteRequestId = job.payload['remoteRequestId'];
       if (remoteRequestId is String && _isRequestInactive(remoteRequestId)) {
         database.jobs.markFailed(job.id, errorMessage);
         return;
       }
-      if (job.attempts < job.maxAttempts) {
+      if (!isTerminal && job.attempts < job.maxAttempts) {
         final delay = _computeBackoff(job.attempts);
         database.jobs.reschedule(
           id: job.id,
@@ -248,10 +273,11 @@ final class JobWorker {
       } else {
         database.jobs.markFailed(job.id, errorMessage);
         if (remoteRequestId is String && !_isRequestInactive(remoteRequestId)) {
+          final current = database.requests.findById(remoteRequestId);
           await _updateAndNotify(
             remoteRequestId: remoteRequestId,
             status: 'failed',
-            progressPercent: 0,
+            progressPercent: isTerminal ? (current?.progressPercent ?? 0) : 0,
             stage: 'failed',
             error: errorMessage,
           );
@@ -274,7 +300,7 @@ final class JobWorker {
     );
     final providerId = (request.providerId?.trim().isNotEmpty ?? false)
         ? request.providerId!.trim()
-        : 'dlsite';
+        : await ProviderExtension.defaultStore() ?? 'local';
 
     if (request.releaseOverride != null && prowlarrClient != null) {
       final grabbed = await _downloadGate.run(() async {
@@ -318,8 +344,26 @@ final class JobWorker {
     final workTempDir = Directory(
       path.join(dataDirectory.path, '.downloads', remoteRequestId),
     );
+    final checkSession = request.requestedByUserId == null
+        ? null
+        : providerSession.publicationGuard(
+            request.requestedByUserId!,
+            providerId,
+          );
+    void beforePublish() {
+      checkSession?.call();
+      if (_isRequestInactive(remoteRequestId)) {
+        throw const ConflictError('Request no longer active.');
+      }
+    }
+
     try {
-      if (providerId == 'dlsite' && request.requestedByUserId != null) {
+      if ((await ProviderExtension.stores()).containsKey(providerId)) {
+        if (request.requestedByUserId == null) {
+          throw const ForbiddenError(
+            'Purchased downloads require a user session.',
+          );
+        }
         final downloaded = await _downloadGate.run(() async {
           if (_isRequestInactive(remoteRequestId)) {
             return false;
@@ -330,12 +374,13 @@ final class JobWorker {
             status: 'downloading',
             progressPercent: 15,
             stage: 'downloading',
-            message: 'Downloading purchased DLsite archive.',
+            message: 'Downloading purchased archive.',
           );
-          final files = await dlsiteUserService.downloadPurchasedWork(
-            userId: request.requestedByUserId!,
-            workCode: request.externalId,
-            destinationDirectory: workTempDir,
+          final files = await providerSession.download(
+            request.requestedByUserId!,
+            providerId,
+            request.externalId,
+            workTempDir,
           );
           await _extractIfArchives(files, workTempDir);
           return true;
@@ -344,6 +389,7 @@ final class JobWorker {
           return;
         }
         await _packageAndComplete(
+          beforePublish: beforePublish,
           remoteRequestId: remoteRequestId,
           request: request,
           sourceDirectory: workTempDir,
@@ -617,6 +663,16 @@ final class JobWorker {
     );
     final downloadId = job.payload['downloadId'] as String?;
     final releaseTitle = job.payload['releaseTitle'] as String?;
+    final candidateCodes = <String>{};
+    if (downloadId == null || downloadId.trim().isEmpty) {
+      for (final source in [request.externalId, releaseTitle]) {
+        if (source == null || source.isEmpty) continue;
+        final identity = await ProviderExtension.identify(source);
+        if (identity != null && identity.externalId.isNotEmpty) {
+          candidateCodes.add(identity.externalId);
+        }
+      }
+    }
     final rawPollCount = job.payload['pollCount'];
     final pollCount = rawPollCount is int && rawPollCount >= 0
         ? rawPollCount
@@ -632,6 +688,7 @@ final class JobWorker {
           downloadId: downloadId,
           externalId: request.externalId,
           releaseTitle: releaseTitle,
+          candidateCodes: candidateCodes,
         );
         if (!matches) {
           continue;
@@ -665,6 +722,7 @@ final class JobWorker {
           downloadId: downloadId,
           externalId: request.externalId,
           releaseTitle: releaseTitle,
+          candidateCodes: candidateCodes,
         );
         if (!matches) {
           continue;
@@ -833,6 +891,7 @@ final class JobWorker {
   }
 
   Future<void> _packageAndComplete({
+    void Function()? beforePublish,
     required String remoteRequestId,
     required FulfillmentRequestPayload request,
     required Directory sourceDirectory,
@@ -851,7 +910,7 @@ final class JobWorker {
     );
     final providerId = (request.providerId?.trim().isNotEmpty ?? false)
         ? request.providerId!.trim()
-        : 'dlsite';
+        : await ProviderExtension.defaultStore() ?? 'local';
     final result = await _packageGate.run<CbzPackageResult?>(() async {
       if (_isRequestInactive(remoteRequestId)) {
         return null;
@@ -868,6 +927,7 @@ final class JobWorker {
             tags: request.tags,
             isAdult: request.options['isAdult'] == true,
             isOneshot: isOneshot,
+            beforePublish: beforePublish,
             sourceDirectory: sourceDirectory,
           ),
         );
@@ -1261,6 +1321,7 @@ final class JobWorker {
   }
 
   static bool _matchesDownload({
+    required Set<String> candidateCodes,
     required String itemId,
     required String itemName,
     required String? downloadId,
@@ -1276,15 +1337,6 @@ final class JobWorker {
         normalizedReleaseTitle.isNotEmpty &&
         normalizedItemName == normalizedReleaseTitle) {
       return true;
-    }
-    final candidateCodes = <String>{};
-    for (final source in <String?>[externalId, releaseTitle]) {
-      if (source == null || source.isEmpty) {
-        continue;
-      }
-      for (final match in _workCodeExtractPattern.allMatches(source)) {
-        candidateCodes.add(match.group(1)!.toUpperCase());
-      }
     }
     for (final code in candidateCodes) {
       final codePattern = RegExp(

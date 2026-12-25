@@ -59,8 +59,11 @@ void registerSystemDocsRoutes({
 
   registry.addProtected('GET', '/api/v1/system/status', (
     shelf.Request request,
-  ) {
-    return jsonResponse(200, fulfillmentService.getSystemStatus().toJson());
+  ) async {
+    return jsonResponse(
+      200,
+      (await fulfillmentService.getSystemStatus()).toJson(),
+    );
   });
 
   registry.addProtected('GET', '/api/v1/system/summary', (

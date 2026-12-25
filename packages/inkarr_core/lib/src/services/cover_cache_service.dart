@@ -46,16 +46,10 @@ final class CoverCacheService {
            publicHttpClient ??
            PublicHttpClient(
              httpsOnly: true,
-             allowedHosts: defaultAllowedDirectHosts,
+             maxRedirects: 0,
              maxResponseBytes: 10 * 1024 * 1024,
            ),
        _ownsHttpClient = publicHttpClient == null;
-
-  static const Set<String> defaultAllowedDirectHosts = <String>{
-    'dlsite.com',
-    'dlsite.jp',
-    'anilist.co',
-  };
 
   static final RegExp _tokenPattern = RegExp(r'^[0-9a-f]{64}$');
   static const List<String> _cachedExtensions = <String>[
@@ -131,7 +125,7 @@ final class CoverCacheService {
       final validatedUri = validatePublicHttpUrl(
         descriptor.url,
         httpsOnly: true,
-        allowedHosts: defaultAllowedDirectHosts,
+        allowedHosts: await ProviderExtension.coverHosts(),
       );
       if (validatedUri == null) {
         throw const ForbiddenError(

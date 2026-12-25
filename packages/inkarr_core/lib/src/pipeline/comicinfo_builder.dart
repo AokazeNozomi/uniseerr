@@ -185,7 +185,7 @@ final class ComicInfoBuilder {
   }
 
   /// Extracts canonical identifier pairs such as `AniList:12345` or
-  /// `DLsite:RJ01234567` from a `ComicInfo.xml` `Notes` field.
+  /// `provider:123456` from a `ComicInfo.xml` `Notes` field.
   static Map<String, String> parseCanonicalIdsFromNotes(String? notes) {
     if (notes == null || notes.trim().isEmpty) {
       return const <String, String>{};
@@ -230,7 +230,6 @@ final class ComicInfoBuilder {
   static String _displayProviderLabel(String providerKey) =>
       switch (providerKey.trim().toLowerCase()) {
         'anilist' => 'AniList',
-        'dlsite' => 'DLsite',
         'mal' || 'myanimelist' => 'MAL',
         'mangadex' => 'MangaDex',
         'mu' || 'mangaupdates' => 'MangaUpdates',

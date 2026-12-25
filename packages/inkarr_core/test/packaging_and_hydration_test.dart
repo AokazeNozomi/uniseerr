@@ -9,7 +9,6 @@ import 'package:http/testing.dart';
 import 'package:inkarr_core/inkarr_core.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
-import 'package:uniseerr_dlsite/uniseerr_dlsite.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 import 'package:xml/xml.dart';
 
@@ -106,7 +105,7 @@ void main() {
           isAdult: true,
           canonicalIds: <String, String>{
             'anilist': '12345',
-            'dlsite': 'RJ01234567',
+            'retail': 'RJ01234567',
           },
         ),
       );
@@ -123,7 +122,7 @@ void main() {
       expect(root.getElement('Notes')!.innerText, contains('AniList:12345'));
       expect(
         root.getElement('Notes')!.innerText,
-        contains('DLsite:RJ01234567'),
+        contains('retail:RJ01234567'),
       );
       expect(root.getElement('PageCount')!.innerText, '24');
     });
@@ -285,7 +284,7 @@ void main() {
 
       final packed = await packager.packageDirectory(
         CbzPackageRequest(
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ01234567',
           title: 'My Doujin [RJ01234567]',
           authors: const <String>['Circle A'],
@@ -312,7 +311,7 @@ void main() {
       await expectLater(
         packager.packageDirectory(
           CbzPackageRequest(
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: 'RJ99999999',
             title: 'Bad',
             isAdult: false,
@@ -330,7 +329,7 @@ void main() {
       await expectLater(
         packager.packageDirectory(
           CbzPackageRequest(
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: 'RJ88888888',
             title: 'Svg',
             isAdult: false,
@@ -633,11 +632,9 @@ void main() {
             runnerClient: runnerClient,
           ),
           runnerClient: runnerClient,
-          dlsiteUserService: DlsiteUserService(
+          providerSession: ProviderSession(
             cookiesDirectory: Directory(path.join(tempDir.path, 'cookies')),
-            dlsiteClient: DLsiteClient(
-              httpClient: MockClient((_) async => http.Response('{}', 200)),
-            ),
+            httpClient: MockClient((_) async => http.Response('{}', 200)),
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: packager,
@@ -695,11 +692,9 @@ void main() {
               runnerClient: runnerClient,
             ),
             runnerClient: runnerClient,
-            dlsiteUserService: DlsiteUserService(
+            providerSession: ProviderSession(
               cookiesDirectory: Directory(path.join(tempDir.path, 'cookies')),
-              dlsiteClient: DLsiteClient(
-                httpClient: MockClient((_) async => http.Response('{}', 200)),
-              ),
+              httpClient: MockClient((_) async => http.Response('{}', 200)),
               secretRedactor: SecretRedactor(),
             ),
             cbzPackager: CbzPackager(
@@ -898,11 +893,9 @@ void main() {
             runnerClient: runnerClient,
           ),
           runnerClient: runnerClient,
-          dlsiteUserService: DlsiteUserService(
+          providerSession: ProviderSession(
             cookiesDirectory: Directory(path.join(tempDir.path, 'cookies_ext')),
-            dlsiteClient: DLsiteClient(
-              httpClient: MockClient((_) async => http.Response('{}', 200)),
-            ),
+            httpClient: MockClient((_) async => http.Response('{}', 200)),
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: packager,
@@ -1038,11 +1031,9 @@ void main() {
             runnerClient: runnerClient,
           ),
           runnerClient: runnerClient,
-          dlsiteUserService: DlsiteUserService(
+          providerSession: ProviderSession(
             cookiesDirectory: Directory(path.join(tempDir.path, 'cookies_cbz')),
-            dlsiteClient: DLsiteClient(
-              httpClient: MockClient((_) async => http.Response('{}', 200)),
-            ),
+            httpClient: MockClient((_) async => http.Response('{}', 200)),
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: CbzPackager(
@@ -1268,13 +1259,11 @@ void main() {
             runnerClient: runnerClient,
           ),
           runnerClient: runnerClient,
-          dlsiteUserService: DlsiteUserService(
+          providerSession: ProviderSession(
             cookiesDirectory: Directory(
               path.join(tempDir.path, 'cookies_cancel'),
             ),
-            dlsiteClient: DLsiteClient(
-              httpClient: MockClient((_) async => http.Response('{}', 200)),
-            ),
+            httpClient: MockClient((_) async => http.Response('{}', 200)),
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: CbzPackager(
@@ -1409,11 +1398,9 @@ void main() {
           dataDirectory: dataDir,
           extensionService: extensionService,
           runnerClient: runnerClient,
-          dlsiteUserService: DlsiteUserService(
+          providerSession: ProviderSession(
             cookiesDirectory: Directory(path.join(tempDir.path, 'cookies_ah')),
-            dlsiteClient: DLsiteClient(
-              httpClient: MockClient((_) async => http.Response('{}', 200)),
-            ),
+            httpClient: MockClient((_) async => http.Response('{}', 200)),
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: packager,
@@ -1603,11 +1590,9 @@ void main() {
             runnerClient: runnerClient,
           ),
           runnerClient: runnerClient,
-          dlsiteUserService: DlsiteUserService(
+          providerSession: ProviderSession(
             cookiesDirectory: Directory(path.join(tempDir.path, 'cookies_mv')),
-            dlsiteClient: DLsiteClient(
-              httpClient: MockClient((_) async => http.Response('{}', 200)),
-            ),
+            httpClient: MockClient((_) async => http.Response('{}', 200)),
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: CbzPackager(
@@ -1661,4 +1646,142 @@ void main() {
       });
     },
   );
+
+  test('terminal auth/conflict errors fail immediately and cleanupAbandonedStaging preserves active requests', () async {
+    final dataDir = Directory(path.join(tempDir.path, 'term_data'));
+    final downloadsDir = Directory(path.join(dataDir.path, '.downloads'));
+    final activeDir = Directory(path.join(downloadsDir.path, 'req_active'));
+    final staleDir = Directory(path.join(downloadsDir.path, 'req_done'));
+    final staleExtractDir = Directory(
+      path.join(downloadsDir.path, 'req_missing-extract'),
+    );
+    await activeDir.create(recursive: true);
+    await staleDir.create(recursive: true);
+    await staleExtractDir.create(recursive: true);
+
+    final db = InkarrDatabase.inMemory();
+    addTearDown(db.close);
+    final now = DateTime.now().toUtc().toIso8601String();
+    db.requests
+      ..insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_active',
+          providerId: 'local',
+          externalId: 'ACTIVE-1',
+          title: 'Active',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 25,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      )
+      ..insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_done',
+          providerId: 'local',
+          externalId: 'DONE-1',
+          title: 'Done',
+          requestedBy: 'tester',
+          status: 'completed',
+          progressPercent: 100,
+          stage: 'completed',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      )
+      ..insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_unauth',
+          providerId: 'local',
+          externalId: 'UNAUTH-1',
+          title: 'Unauth',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+
+    final komga = KomgaNotifier(baseUrl: null, apiKey: null);
+    final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+    final worker = JobWorker(
+      database: db,
+      dataDirectory: dataDir,
+      extensionService: ExtensionService(
+        database: db,
+        extensionsDirectory: Directory(path.join(tempDir.path, 'ext_term')),
+        runnerClient: runnerClient,
+      ),
+      runnerClient: runnerClient,
+      providerSession: ProviderSession(
+        cookiesDirectory: Directory(path.join(tempDir.path, 'ck_term')),
+        httpClient: MockClient((_) async => http.Response('{}', 200)),
+        secretRedactor: SecretRedactor(),
+      ),
+      cbzPackager: CbzPackager(
+        mangaDirectory: Directory(path.join(tempDir.path, 'm_term')),
+        doujinshiDirectory: Directory(path.join(tempDir.path, 'd_term')),
+        database: db,
+        komgaNotifier: komga,
+      ),
+      komgaNotifier: komga,
+      webhookDispatcher: WebhookDispatcher(
+        webhookUrl: null,
+        webhookSecret: null,
+        instanceId: 'inkarr',
+      ),
+    );
+
+    final removed = await worker.cleanupAbandonedStaging();
+    expect(removed, 2);
+    expect(await activeDir.exists(), isTrue);
+    expect(await staleDir.exists(), isFalse);
+    expect(await staleExtractDir.exists(), isFalse);
+
+    // Missing requestedByUserId for a store provider throws ForbiddenError
+    // and must fail terminally on attempt 1 without retries.
+    final providersDir = await Directory.systemTemp.createTemp(
+      'inkarr_term_prov_',
+    );
+    addTearDown(() async {
+      ProviderExtension.setDirectoryOverride(null);
+      await providersDir.delete(recursive: true);
+    });
+    await File.fromUri(
+      providersDir.uri.resolve('retail.provider.json'),
+    ).writeAsString(
+      '{"apps":["inkarr"],"name":"Retail","runtime":"python",'
+      '"transport":"library","cookieDomain":"example.org",'
+      '"receiveSession":true,"sessionProtocol":"verified-v1",'
+      '"hosts":["example.org"],"capabilities":["verifySession","purchases"]}',
+    );
+    await File.fromUri(providersDir.uri.resolve('retail.py')).writeAsString('');
+    ProviderExtension.setDirectoryOverride(providersDir);
+
+    final job = db.jobs.enqueue(
+      jobType: 'fulfill_request',
+      maxAttempts: 3,
+      payload: const <String, Object?>{
+        'remoteRequestId': 'req_unauth',
+        'request': <String, Object?>{
+          'providerId': 'retail',
+          'externalId': 'UNAUTH-1',
+          'title': 'Unauth',
+          'requestedBy': 'tester',
+        },
+      },
+    );
+    expect(await worker.processNextAvailable(), isTrue);
+    final updatedJob = db.jobs.listRecent().firstWhere((j) => j.id == job.id);
+    expect(updatedJob.status, 'failed');
+    expect(updatedJob.attempts, 1);
+    expect(db.requests.findById('req_unauth')!.status, 'failed');
+  });
 }

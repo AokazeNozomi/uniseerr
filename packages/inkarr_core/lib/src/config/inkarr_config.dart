@@ -171,7 +171,8 @@ final class InkarrConfig {
   String get databasePath => path.join(configDir, 'Inkarr.db');
   String get extensionsDirectory => path.join(configDir, 'extensions');
   String get coversDirectory => path.join(configDir, 'covers');
-  String get dlsiteCookiesDirectory => path.join(configDir, 'dlsite_cookies');
+  String get providerCookiesDirectory =>
+      path.join(configDir, 'provider_sessions');
   String get stagingDirectory => path.join(mangaDir, '.staging');
 
   bool get hasValidTrustedProxyPolicy =>

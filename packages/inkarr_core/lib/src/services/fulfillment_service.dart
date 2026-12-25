@@ -1,6 +1,5 @@
 import 'dart:math';
 
-import 'package:uniseerr_dlsite/uniseerr_dlsite.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import '../clients/anilist_client.dart';
@@ -20,9 +19,9 @@ import 'extension_service.dart';
 final class FulfillmentService {
   const FulfillmentService({
     required this.database,
+    required this.providerSession,
     required this.extensionService,
     required this.runnerClient,
-    required this.dlsiteClient,
     required this.aniListClient,
     required this.coverCacheService,
     required this.prowlarrClient,
@@ -36,15 +35,11 @@ final class FulfillmentService {
   /// Standard Newznab Books/Comics categories for manga and doujinshi.
   static const List<int> mangaIndexerCategories = <int>[7000, 7030];
   static final Random _random = Random.secure();
-  static final RegExp _workCodePattern = RegExp(
-    r'^(?:RJ|BJ|VJ)\d{6,8}$',
-    caseSensitive: false,
-  );
+  final ProviderSession providerSession;
 
   final InkarrDatabase database;
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
-  final DLsiteClient dlsiteClient;
   final AniListClient aniListClient;
   final CoverCacheService coverCacheService;
   final ProwlarrClient? prowlarrClient;
@@ -56,7 +51,10 @@ final class FulfillmentService {
 
   /// Returns Inkarr's Fulfillment Protocol v1 system status, capabilities, and
   /// active providers.
-  FulfillmentSystemStatus getSystemStatus() {
+  Future<FulfillmentSystemStatus> getSystemStatus() async {
+    final installed = await ProviderExtension.manifests();
+    final stores = Map.of(installed)
+      ..removeWhere((_, m) => m['cookieDomain'] is! String);
     final approvedExtensions = extensionService.listExtensions(
       status: ExtensionStatus.approved,
     );
@@ -64,26 +62,31 @@ final class FulfillmentService {
       'catalog',
       'requests',
       'library',
-      'dlsite_session',
-      'hydrate',
-      if (prowlarrClient != null) 'releases',
+      if (stores.values.any((store) => store['accountUnavailable'] == null))
+        'provider_session',
+      if (anilistEnabled && installed.containsKey('anilist')) 'hydrate',
+      if (prowlarrClient != null && installed.containsKey('prowlarr'))
+        'releases',
       if (approvedExtensions.isNotEmpty) 'extensions',
     ];
     final providers = <FulfillmentProviderInfo>[
-      const FulfillmentProviderInfo(
-        id: 'dlsite',
-        name: 'DLsite (Official Retail)',
-        enabled: true,
-        ecosystem: 'retail',
-      ),
-      if (anilistEnabled)
+      for (final entry in stores.entries)
+        FulfillmentProviderInfo(
+          id: entry.key,
+          name: entry.value['name']! as String,
+          enabled: true,
+          ecosystem: 'retail',
+        ),
+      if (anilistEnabled && installed.containsKey('anilist'))
         const FulfillmentProviderInfo(
           id: 'anilist',
           name: 'AniList (Metadata)',
           enabled: true,
           ecosystem: 'metadata',
         ),
-      for (final extension in approvedExtensions)
+      for (final extension in approvedExtensions.where(
+        (e) => !stores.containsKey(e.id),
+      ))
         FulfillmentProviderInfo(
           id: extension.id,
           name: extension.name,
@@ -100,7 +103,7 @@ final class FulfillmentService {
     );
   }
 
-  /// Browses catalog items via the selected provider (`dlsite`, `anilist`, or
+  /// Browses catalog items via the selected provider (retail, `anilist`, or
   /// an approved user extension).
   Future<List<FulfillmentCatalogItem>> browseCatalog({
     String? providerId,
@@ -110,18 +113,25 @@ final class FulfillmentService {
     int page = 1,
     int limit = 24,
   }) async {
-    final effectiveProvider = providerId?.trim();
-    if (effectiveProvider == null ||
-        effectiveProvider.isEmpty ||
-        effectiveProvider == 'dlsite') {
-      if (query != null && _workCodePattern.hasMatch(query.trim())) {
-        final metadata = await dlsiteClient.fetchPublicMetadata(query.trim());
-        if (metadata == null) {
-          return const <FulfillmentCatalogItem>[];
-        }
-        return <FulfillmentCatalogItem>[_mapDlsiteSummary(metadata)];
-      }
-      return const <FulfillmentCatalogItem>[];
+    final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
+        ? providerId!.trim()
+        : await ProviderExtension.defaultStore();
+    if (effectiveProvider == null) return [];
+    if ((await ProviderExtension.stores()).containsKey(effectiveProvider)) {
+      final entries = await providerSession.items(
+        0,
+        effectiveProvider,
+        'browse',
+        query: query,
+        page: page,
+      );
+      return entries
+          .map(
+            (item) => FulfillmentCatalogItem.fromJson(
+              _catalogItem(effectiveProvider, item),
+            ),
+          )
+          .toList();
     }
 
     if (effectiveProvider == 'anilist') {
@@ -168,18 +178,25 @@ final class FulfillmentService {
     if (trimmedQuery.isEmpty) {
       throw const ValidationError('Search query must not be empty.');
     }
-    final effectiveProvider = providerId?.trim();
-    if (effectiveProvider == null ||
-        effectiveProvider.isEmpty ||
-        effectiveProvider == 'dlsite') {
-      if (_workCodePattern.hasMatch(trimmedQuery)) {
-        final metadata = await dlsiteClient.fetchPublicMetadata(trimmedQuery);
-        if (metadata == null) {
-          return const <FulfillmentCatalogItem>[];
-        }
-        return <FulfillmentCatalogItem>[_mapDlsiteSummary(metadata)];
-      }
-      return const <FulfillmentCatalogItem>[];
+    final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
+        ? providerId!.trim()
+        : await ProviderExtension.defaultStore();
+    if (effectiveProvider == null) return [];
+    if ((await ProviderExtension.stores()).containsKey(effectiveProvider)) {
+      final entries = await providerSession.items(
+        0,
+        effectiveProvider,
+        'search',
+        query: query,
+        page: page,
+      );
+      return entries
+          .map(
+            (item) => FulfillmentCatalogItem.fromJson(
+              _catalogItem(effectiveProvider, item),
+            ),
+          )
+          .toList();
     }
 
     if (effectiveProvider == 'anilist') {
@@ -214,12 +231,17 @@ final class FulfillmentService {
     required String providerId,
     required String externalId,
   }) async {
-    if (providerId == 'dlsite') {
-      final metadata = await dlsiteClient.fetchPublicMetadata(externalId);
-      if (metadata == null) {
-        throw NotFoundError('DLsite work "$externalId" was not found.');
-      }
-      return _mapDlsiteDetail(metadata);
+    if ((await ProviderExtension.stores()).containsKey(providerId)) {
+      final entries = await providerSession.items(
+        0,
+        providerId,
+        'detail',
+        externalId: externalId,
+      );
+      if (entries.isEmpty) throw const NotFoundError('Work not found.');
+      return FulfillmentCatalogDetail.fromJson(
+        _catalogItem(providerId, entries.single),
+      );
     }
 
     if (providerId == 'anilist') {
@@ -276,8 +298,29 @@ final class FulfillmentService {
     }
     final providerId = (payload.providerId?.trim().isNotEmpty ?? false)
         ? payload.providerId!.trim()
-        : 'dlsite';
+        : await ProviderExtension.defaultStore() ?? 'local';
     final now = DateTime.now().toUtc().toIso8601String();
+    if (payload.releaseOverride == null) {
+      final store = (await ProviderExtension.stores())[providerId];
+      if (store?['downloadProtocol'] == 'originals-v1') {
+        final userId = payload.requestedByUserId;
+        if (userId == null ||
+            (await providerSession.invoke(
+                  userId,
+                  providerId,
+                  'sessionStatus',
+                  {},
+                ))['downloads'] !=
+                true) {
+          throw const ForbiddenError(
+            'Authorize original downloads for this instance in Account.',
+          );
+        }
+      }
+      if (store?['fulfillmentUnavailable'] case final String reason) {
+        throw ServiceUnavailableError(reason);
+      }
+    }
     final remoteRequestId = _generateRequestId();
     final isAdult = payload.options['isAdult'] == true;
 
@@ -468,6 +511,16 @@ final class FulfillmentService {
     }
   }
 
+  Map<String, Object?> _catalogItem(String id, Map<String, Object?> item) {
+    final cover = item['coverRef'];
+    return {
+      ...item,
+      'providerId': id,
+      if (cover is String)
+        'coverRef': coverCacheService.registerCover(providerId: id, url: cover),
+    };
+  }
+
   InstalledExtension _requireApprovedExtension(String providerId) {
     final extension = database.extensions.getExtension(providerId);
     if (extension == null) {
@@ -479,52 +532,6 @@ final class FulfillmentService {
       );
     }
     return extension;
-  }
-
-  FulfillmentCatalogItem _mapDlsiteSummary(DLsiteWorkMetadata metadata) {
-    final coverRef = metadata.coverUrl != null
-        ? coverCacheService.registerCover(
-            providerId: 'dlsite',
-            url: metadata.coverUrl!,
-            useRunner: false,
-          )
-        : null;
-    return FulfillmentCatalogItem(
-      providerId: 'dlsite',
-      externalId: metadata.workCode,
-      canonicalUrl: metadata.productUrl,
-      title: metadata.title,
-      subtitle: metadata.circle,
-      creators: metadata.illustrators,
-      tags: metadata.tags,
-      language: 'ja',
-      contentRating: metadata.isAdult ? 'nsfw' : 'safe',
-      coverRef: coverRef,
-    );
-  }
-
-  FulfillmentCatalogDetail _mapDlsiteDetail(DLsiteWorkMetadata metadata) {
-    final coverRef = metadata.coverUrl != null
-        ? coverCacheService.registerCover(
-            providerId: 'dlsite',
-            url: metadata.coverUrl!,
-            useRunner: false,
-          )
-        : null;
-    return FulfillmentCatalogDetail(
-      providerId: 'dlsite',
-      externalId: metadata.workCode,
-      canonicalUrl: metadata.productUrl,
-      title: metadata.title,
-      subtitle: metadata.circle,
-      creators: metadata.illustrators,
-      tags: metadata.tags,
-      language: 'ja',
-      contentRating: metadata.isAdult ? 'nsfw' : 'safe',
-      coverRef: coverRef,
-      description: metadata.description,
-      releaseDate: metadata.releaseDate,
-    );
   }
 
   FulfillmentCatalogItem _mapAniListSummary(AniListMangaMetadata metadata) {

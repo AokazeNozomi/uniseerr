@@ -1,5 +1,5 @@
 /// Core Inkarr server, CBZ and streaming `ComicInfo.xml` packaging, Prowlarr
-/// and download client ingestion, clean retail DLsite integration, scoped
+/// and download client ingestion, clean retail provider integration, scoped
 /// AniList metadata hydration, Komga refresh, and Fulfillment Protocol v1 API.
 library;
 
@@ -23,7 +23,6 @@ export 'src/routes/route_registry.dart';
 export 'src/routes/system_docs_routes.dart';
 export 'src/services/auth_service.dart';
 export 'src/services/cover_cache_service.dart';
-export 'src/services/dlsite_user_service.dart';
 export 'src/services/extension_service.dart';
 export 'src/services/fulfillment_service.dart';
 export 'src/services/job_worker.dart';

@@ -658,21 +658,12 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.4.0"
-  uniseerr_dlsite:
-    dependency: transitive
-    description:
-      path: "packages/uniseerr_dlsite"
-      ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
-      resolved-ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
-      url: "https://github.com/AokazeNozomi/uniseerr_core.git"
-    source: git
-    version: "0.1.2"
   uniseerr_foundation:
     dependency: transitive
     description:
       path: "packages/uniseerr_foundation"
-      ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
-      resolved-ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
+      ref: "601473d561e1c84f1b3441a8f7a88bd59749572e"
+      resolved-ref: "601473d561e1c84f1b3441a8f7a88bd59749572e"
       url: "https://github.com/AokazeNozomi/uniseerr_core.git"
     source: git
     version: "0.1.2"
