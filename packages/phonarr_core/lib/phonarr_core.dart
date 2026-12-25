@@ -23,7 +23,6 @@ export 'src/routes/route_registry.dart';
 export 'src/routes/system_docs_routes.dart';
 export 'src/services/auth_service.dart';
 export 'src/services/cover_cache_service.dart';
-export 'src/services/dlsite_user_service.dart';
 export 'src/services/extension_service.dart';
 export 'src/services/fulfillment_service.dart';
 export 'src/services/job_worker.dart';

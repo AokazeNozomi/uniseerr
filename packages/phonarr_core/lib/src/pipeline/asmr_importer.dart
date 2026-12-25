@@ -19,12 +19,13 @@ final class AsmrImportRequest {
   const AsmrImportRequest({
     required this.providerId,
     required this.externalId,
-    this.rjCode,
+    this.workCode,
     required this.title,
     this.circle,
     this.voiceActors = const <String>[],
     this.tags = const <String>[],
     this.isAdult = false,
+    this.beforePublish,
     required this.sourceDirectory,
     this.sourceLanguage,
     this.targetLanguage,
@@ -33,12 +34,13 @@ final class AsmrImportRequest {
 
   final String providerId;
   final String externalId;
-  final String? rjCode;
+  final String? workCode;
   final String title;
   final String? circle;
   final List<String> voiceActors;
   final List<String> tags;
   final bool isAdult;
+  final void Function()? beforePublish;
   final Directory sourceDirectory;
   final String? sourceLanguage;
   final String? targetLanguage;
@@ -74,10 +76,6 @@ final class AsmrImporter {
   }) : _logger = logger ?? Logger('phonarr.importer');
 
   static final Random _random = Random.secure();
-  static final RegExp _rjCodePattern = RegExp(
-    r'\b(RJ\d{6,8})\b',
-    caseSensitive: false,
-  );
 
   final Directory asmrDirectory;
   final PhonarrDatabase database;
@@ -262,12 +260,13 @@ final class AsmrImporter {
       final targetDirectory = Directory(
         resolvePathWithinRoot(asmrDirectory, folderName),
       );
+      request.beforePublish?.call();
       await atomicPromoteDirectory(stagingDir, targetDirectory);
 
       final workRecord = AsmrWorkRecord(
         externalId: request.externalId,
         providerId: request.providerId,
-        rjCode: request.rjCode?.toUpperCase(),
+        workCode: request.workCode,
         title: request.title,
         circle: request.circle,
         voiceActors: request.voiceActors,
@@ -290,7 +289,7 @@ final class AsmrImporter {
               .map((name) => path.join(targetDirectory.path, '_scripts', name))
               .toList(growable: false);
           await keigoSubClient.submitJob(
-            externalId: request.rjCode?.toUpperCase() ?? request.externalId,
+            externalId: request.workCode ?? request.externalId,
             targetPath: targetDirectory.path,
             title: request.title,
             groupName: request.circle,
@@ -384,16 +383,15 @@ final class AsmrImporter {
         }
       }
 
-      final rjMatch = _rjCodePattern.firstMatch(name);
-      final rjCode = rjMatch?.group(1)?.toUpperCase();
-      final externalId = rjCode ?? sanitizePathSegment(name, fallback: name);
+      final identity = await ProviderExtension.identify(name);
+      final workCode = identity?.externalId;
+      final externalId = workCode ?? sanitizePathSegment(name, fallback: name);
       final existing = database.works.findByExternalId(externalId);
       database.works.upsert(
         AsmrWorkRecord(
           externalId: existing?.externalId ?? externalId,
-          providerId:
-              existing?.providerId ?? (rjCode != null ? 'dlsite' : 'local'),
-          rjCode: existing?.rjCode ?? rjCode,
+          providerId: existing?.providerId ?? identity?.providerId ?? 'local',
+          workCode: existing?.workCode ?? workCode,
           title: existing?.title ?? name,
           circle: existing?.circle,
           voiceActors: existing?.voiceActors ?? const <String>[],
@@ -451,8 +449,8 @@ final class AsmrImporter {
   }
 
   static String _buildWorkFolderName(AsmrImportRequest request) {
-    final prefix = request.rjCode != null && request.rjCode!.isNotEmpty
-        ? '[${request.rjCode!.toUpperCase()}] '
+    final prefix = request.workCode != null && request.workCode!.isNotEmpty
+        ? '[${request.workCode!}] '
         : (request.circle != null && request.circle!.isNotEmpty
               ? '[${request.circle!}] '
               : '');

@@ -247,8 +247,8 @@ final class ExtrasService {
     await doujinshiDirectory.create(recursive: true);
     applyContainerPermissions(doujinshiDirectory.path, isDirectory: true);
 
-    final prefix = work.rjCode != null && work.rjCode!.isNotEmpty
-        ? '[${work.rjCode!}] '
+    final prefix = work.workCode != null && work.workCode!.isNotEmpty
+        ? '[${work.workCode!}] '
         : '';
     final fileName = sanitizeFilename(
       '$prefix${work.title} - Extras.cbz',

@@ -335,7 +335,7 @@ final class AsmrWorkRecord {
   const AsmrWorkRecord({
     required this.externalId,
     required this.providerId,
-    this.rjCode,
+    this.workCode,
     required this.title,
     this.circle,
     required this.voiceActors,
@@ -352,7 +352,7 @@ final class AsmrWorkRecord {
 
   final String externalId;
   final String providerId;
-  final String? rjCode;
+  final String? workCode;
   final String title;
   final String? circle;
   final List<String> voiceActors;
@@ -372,7 +372,7 @@ final class AsmrWorkRecord {
   }) {
     final canonicalIds = <String, String>{
       providerId: externalId,
-      if (rjCode != null && rjCode!.isNotEmpty) 'rj': rjCode!,
+      if (workCode != null && workCode!.isNotEmpty) 'workCode': workCode!,
     };
     return FulfillmentLibraryItem(
       externalId: externalId,
@@ -402,7 +402,7 @@ final class AsmrWorkRecord {
   Map<String, Object?> toJson() => <String, Object?>{
     'externalId': externalId,
     'providerId': providerId,
-    if (rjCode != null) 'rjCode': rjCode,
+    if (workCode != null) 'workCode': workCode,
     'title': title,
     if (circle != null) 'circle': circle,
     'voiceActors': voiceActors,

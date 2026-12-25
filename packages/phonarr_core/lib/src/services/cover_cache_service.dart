@@ -48,7 +48,7 @@ final class CoverCacheService {
            publicHttpClient ??
            PublicHttpClient(
              httpsOnly: true,
-             allowedHosts: const <String>{'dlsite.com', 'dlsite.jp'},
+             maxRedirects: 0,
              maxResponseBytes: 10 * 1024 * 1024,
            ),
        _ownsHttpClient = publicHttpClient == null;
@@ -130,7 +130,7 @@ final class CoverCacheService {
       final validatedUri = validatePublicHttpUrl(
         descriptor.url,
         httpsOnly: true,
-        allowedHosts: const <String>{'dlsite.com', 'dlsite.jp'},
+        allowedHosts: await ProviderExtension.coverHosts(),
       );
       if (validatedUri == null) {
         throw const ForbiddenError(

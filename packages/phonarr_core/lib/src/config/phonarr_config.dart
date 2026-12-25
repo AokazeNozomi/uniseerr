@@ -168,7 +168,8 @@ final class PhonarrConfig {
   String get databasePath => path.join(configDir, 'Phonarr.db');
   String get extensionsDirectory => path.join(configDir, 'extensions');
   String get coversDirectory => path.join(configDir, 'covers');
-  String get dlsiteCookiesDirectory => path.join(configDir, 'dlsite_cookies');
+  String get providerCookiesDirectory =>
+      path.join(configDir, 'provider_sessions');
   String get stagingDirectory => path.join(asmrDir, '.staging');
 
   bool get hasValidTrustedProxyPolicy =>

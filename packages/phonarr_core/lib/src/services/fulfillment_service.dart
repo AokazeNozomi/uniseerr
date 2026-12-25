@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:path/path.dart' as path;
-import 'package:uniseerr_dlsite/uniseerr_dlsite.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import '../clients/jellyfin_notifier.dart';
@@ -21,10 +20,10 @@ import 'extension_service.dart';
 final class FulfillmentService {
   const FulfillmentService({
     required this.database,
+    required this.providerSession,
     required this.asmrDirectory,
     required this.extensionService,
     required this.runnerClient,
-    required this.dlsiteClient,
     required this.coverCacheService,
     required this.prowlarrClient,
     required this.asmrImporter,
@@ -38,16 +37,12 @@ final class FulfillmentService {
   static const List<int> audioIndexerCategories = <int>[3000, 3030, 3040];
   static const Set<String> _validLrcModes = <String>{'en-only', 'bilingual'};
   static final Random _random = Random.secure();
-  static final RegExp _workCodePattern = RegExp(
-    r'^(?:RJ|BJ|VJ)\d{6,8}$',
-    caseSensitive: false,
-  );
+  final ProviderSession providerSession;
 
   final PhonarrDatabase database;
   final Directory asmrDirectory;
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
-  final DLsiteClient dlsiteClient;
   final CoverCacheService coverCacheService;
   final ProwlarrClient? prowlarrClient;
   final AsmrImporter asmrImporter;
@@ -57,7 +52,10 @@ final class FulfillmentService {
   final WebhookDispatcher webhookDispatcher;
 
   /// Returns Phonarr's system status, advertised capabilities, and providers.
-  FulfillmentSystemStatus getSystemStatus() {
+  Future<FulfillmentSystemStatus> getSystemStatus() async {
+    final installed = await ProviderExtension.manifests();
+    final stores = Map.of(installed)
+      ..removeWhere((_, m) => m['cookieDomain'] is! String);
     final approvedExtensions = extensionService.listExtensions(
       status: ExtensionStatus.approved,
     );
@@ -65,21 +63,26 @@ final class FulfillmentService {
       'catalog',
       'requests',
       'library',
-      'dlsite_session',
+      if (stores.values.any((store) => store['accountUnavailable'] == null))
+        'provider_session',
       'extras_cbz',
-      if (prowlarrClient != null) 'releases',
+      if (prowlarrClient != null && installed.containsKey('prowlarr'))
+        'releases',
       if (keigoSubClient.isConfigured) 'subtitles',
       if (keigoSubClient.isConfigured) 'lrc_modes',
       if (approvedExtensions.isNotEmpty) 'extensions',
     ];
     final providers = <FulfillmentProviderInfo>[
-      const FulfillmentProviderInfo(
-        id: 'dlsite',
-        name: 'DLsite (Official Retail)',
-        enabled: true,
-        ecosystem: 'retail',
-      ),
-      for (final extension in approvedExtensions)
+      for (final entry in stores.entries)
+        FulfillmentProviderInfo(
+          id: entry.key,
+          name: entry.value['name']! as String,
+          enabled: true,
+          ecosystem: 'retail',
+        ),
+      for (final extension in approvedExtensions.where(
+        (e) => !stores.containsKey(e.id),
+      ))
         FulfillmentProviderInfo(
           id: extension.id,
           name: extension.name,
@@ -96,8 +99,7 @@ final class FulfillmentService {
     );
   }
 
-  /// Browses catalog items via the selected provider (or DLsite when query is a
-  /// work code).
+  /// Browses the selected store or approved community provider.
   Future<List<FulfillmentCatalogItem>> browseCatalog({
     String? providerId,
     String? query,
@@ -105,18 +107,25 @@ final class FulfillmentService {
     int page = 1,
     int limit = 24,
   }) async {
-    final effectiveProvider = providerId?.trim();
-    if (effectiveProvider == null ||
-        effectiveProvider.isEmpty ||
-        effectiveProvider == 'dlsite') {
-      if (query != null && _workCodePattern.hasMatch(query.trim())) {
-        final metadata = await dlsiteClient.fetchPublicMetadata(query.trim());
-        if (metadata == null) {
-          return const <FulfillmentCatalogItem>[];
-        }
-        return <FulfillmentCatalogItem>[_mapDlsiteSummary(metadata)];
-      }
-      return const <FulfillmentCatalogItem>[];
+    final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
+        ? providerId!.trim()
+        : await ProviderExtension.defaultStore();
+    if (effectiveProvider == null) return [];
+    if ((await ProviderExtension.stores()).containsKey(effectiveProvider)) {
+      final entries = await providerSession.items(
+        0,
+        effectiveProvider,
+        'browse',
+        query: query,
+        page: page,
+      );
+      return entries
+          .map(
+            (item) => FulfillmentCatalogItem.fromJson(
+              _catalogItem(effectiveProvider, item),
+            ),
+          )
+          .toList();
     }
 
     final extension = _requireApprovedExtension(effectiveProvider);
@@ -147,18 +156,25 @@ final class FulfillmentService {
     if (trimmedQuery.isEmpty) {
       throw const ValidationError('Search query must not be empty.');
     }
-    final effectiveProvider = providerId?.trim();
-    if (effectiveProvider == null ||
-        effectiveProvider.isEmpty ||
-        effectiveProvider == 'dlsite') {
-      if (_workCodePattern.hasMatch(trimmedQuery)) {
-        final metadata = await dlsiteClient.fetchPublicMetadata(trimmedQuery);
-        if (metadata == null) {
-          return const <FulfillmentCatalogItem>[];
-        }
-        return <FulfillmentCatalogItem>[_mapDlsiteSummary(metadata)];
-      }
-      return const <FulfillmentCatalogItem>[];
+    final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
+        ? providerId!.trim()
+        : await ProviderExtension.defaultStore();
+    if (effectiveProvider == null) return [];
+    if ((await ProviderExtension.stores()).containsKey(effectiveProvider)) {
+      final entries = await providerSession.items(
+        0,
+        effectiveProvider,
+        'search',
+        query: query,
+        page: page,
+      );
+      return entries
+          .map(
+            (item) => FulfillmentCatalogItem.fromJson(
+              _catalogItem(effectiveProvider, item),
+            ),
+          )
+          .toList();
     }
 
     final extension = _requireApprovedExtension(effectiveProvider);
@@ -182,12 +198,17 @@ final class FulfillmentService {
     required String providerId,
     required String externalId,
   }) async {
-    if (providerId == 'dlsite') {
-      final metadata = await dlsiteClient.fetchPublicMetadata(externalId);
-      if (metadata == null) {
-        throw NotFoundError('DLsite work "$externalId" was not found.');
-      }
-      return _mapDlsiteDetail(metadata);
+    if ((await ProviderExtension.stores()).containsKey(providerId)) {
+      final entries = await providerSession.items(
+        0,
+        providerId,
+        'detail',
+        externalId: externalId,
+      );
+      if (entries.isEmpty) throw const NotFoundError('Work not found.');
+      return FulfillmentCatalogDetail.fromJson(
+        _catalogItem(providerId, entries.single),
+      );
     }
 
     final extension = _requireApprovedExtension(providerId);
@@ -231,8 +252,29 @@ final class FulfillmentService {
     }
     final providerId = (payload.providerId?.trim().isNotEmpty ?? false)
         ? payload.providerId!.trim()
-        : 'dlsite';
+        : await ProviderExtension.defaultStore() ?? 'local';
     final now = DateTime.now().toUtc().toIso8601String();
+    if (payload.releaseOverride == null) {
+      final store = (await ProviderExtension.stores())[providerId];
+      if (store?['downloadProtocol'] == 'originals-v1') {
+        final userId = payload.requestedByUserId;
+        if (userId == null ||
+            (await providerSession.invoke(
+                  userId,
+                  providerId,
+                  'sessionStatus',
+                  {},
+                ))['downloads'] !=
+                true) {
+          throw const ForbiddenError(
+            'Authorize original downloads for this instance in Account.',
+          );
+        }
+      }
+      if (store?['fulfillmentUnavailable'] case final String reason) {
+        throw ServiceUnavailableError(reason);
+      }
+    }
     final remoteRequestId = _generateRequestId();
     final isAdult = payload.options['isAdult'] == true;
 
@@ -382,7 +424,7 @@ final class FulfillmentService {
             ? parameters['lrcMode'] as String
             : database.settings.getDefaultLrcMode();
         final result = await keigoSubClient.submitJob(
-          externalId: work.rjCode ?? work.externalId,
+          externalId: work.workCode ?? work.externalId,
           targetPath: targetPath,
           title: work.title,
           groupName: work.circle,
@@ -439,6 +481,16 @@ final class FulfillmentService {
     }
   }
 
+  Map<String, Object?> _catalogItem(String id, Map<String, Object?> item) {
+    final cover = item['coverRef'];
+    return {
+      ...item,
+      'providerId': id,
+      if (cover is String)
+        'coverRef': coverCacheService.registerCover(providerId: id, url: cover),
+    };
+  }
+
   InstalledExtension _requireApprovedExtension(String providerId) {
     final extension = database.extensions.getExtension(providerId);
     if (extension == null) {
@@ -450,52 +502,6 @@ final class FulfillmentService {
       );
     }
     return extension;
-  }
-
-  FulfillmentCatalogItem _mapDlsiteSummary(DLsiteWorkMetadata metadata) {
-    final coverRef = metadata.coverUrl != null
-        ? coverCacheService.registerCover(
-            providerId: 'dlsite',
-            url: metadata.coverUrl!,
-            useRunner: false,
-          )
-        : null;
-    return FulfillmentCatalogItem(
-      providerId: 'dlsite',
-      externalId: metadata.workCode,
-      canonicalUrl: metadata.productUrl,
-      title: metadata.title,
-      subtitle: metadata.circle,
-      creators: metadata.voiceActors,
-      tags: metadata.tags,
-      language: 'ja',
-      contentRating: metadata.isAdult ? 'nsfw' : 'safe',
-      coverRef: coverRef,
-    );
-  }
-
-  FulfillmentCatalogDetail _mapDlsiteDetail(DLsiteWorkMetadata metadata) {
-    final coverRef = metadata.coverUrl != null
-        ? coverCacheService.registerCover(
-            providerId: 'dlsite',
-            url: metadata.coverUrl!,
-            useRunner: false,
-          )
-        : null;
-    return FulfillmentCatalogDetail(
-      providerId: 'dlsite',
-      externalId: metadata.workCode,
-      canonicalUrl: metadata.productUrl,
-      title: metadata.title,
-      subtitle: metadata.circle,
-      creators: metadata.voiceActors,
-      tags: metadata.tags,
-      language: 'ja',
-      contentRating: metadata.isAdult ? 'nsfw' : 'safe',
-      coverRef: coverRef,
-      description: metadata.description,
-      releaseDate: metadata.releaseDate,
-    );
   }
 
   FulfillmentCatalogItem _rewriteItemCover(

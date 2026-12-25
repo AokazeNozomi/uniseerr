@@ -21,7 +21,31 @@ final List<int> _jpegBytes = <int>[
   0x46,
 ];
 
-void main() {
+Future<void> main() async {
+  final providersDir = await Directory.systemTemp.createTemp(
+    'phonarr_test_providers_',
+  );
+  final packResult = await Process.run(Platform.resolvedExecutable, [
+    'run',
+    'uniseerr_foundation:copy_providers',
+    providersDir.path,
+    'phonarr',
+  ]);
+  if (packResult.exitCode != 0) {
+    throw StateError(
+      'copy_providers failed: ${packResult.stdout}\n${packResult.stderr}',
+    );
+  }
+  ProviderExtension.setDirectoryOverride(providersDir);
+  tearDownAll(() async {
+    ProviderExtension.setDirectoryOverride(null);
+    if (await providersDir.exists()) {
+      await providersDir.delete(recursive: true);
+    }
+  });
+  final store = (await ProviderExtension.stores()).entries.single;
+  final coverHost = (store.value['covers']! as List).first as String;
+
   late Directory tempDir;
 
   setUp(() async {
@@ -34,7 +58,57 @@ void main() {
     }
   });
 
-  test('Fulfillment v1 routes, KeigoSub contract, DLsite session, and OpenAPI parity', () async {
+  if (store.value['accountUnavailable'] != null) {
+    test(
+      'catalog-only bundle refuses account writes and purchased jobs',
+      () async {
+        final app = PhonarrApp.create(
+          config: PhonarrConfig(
+            configDir: tempDir.path,
+            dataDir: tempDir.path,
+            apiKey: 'fixture-api-key',
+          ),
+          database: PhonarrDatabase.inMemory(),
+        );
+        addTearDown(app.close);
+        Future<int> send(String method, String path, [Object? input]) async {
+          final response = await app.handler(
+            shelf.Request(
+              method,
+              Uri.parse('http://localhost/api/v1/$path'),
+              headers: {
+                'x-api-key': 'fixture-api-key',
+                'content-type': 'application/json',
+              },
+              body: input == null ? null : jsonEncode(input),
+            ),
+          );
+          expect(await response.readAsString(), isNot(contains('test-cookie')));
+          return response.statusCode;
+        }
+
+        final base = 'users/1/providers/${store.key}';
+        expect(
+          await send('PUT', '$base/session', {'cookies': 'sid=test-cookie'}),
+          503,
+        );
+        expect(await send('GET', '$base/purchases'), 503);
+        expect(
+          await send('POST', 'requests', {
+            'providerId': store.key,
+            'externalId': 'fixture',
+            'title': 'Example',
+            'requestedBy': 'fixture',
+            'requestedByUserId': 1,
+          }),
+          503,
+        );
+        expect(await send('DELETE', '$base/session'), 200);
+      },
+    );
+  }
+
+  test('Fulfillment v1 routes, KeigoSub contract, Retail session, and OpenAPI parity', () async {
     final keigoCalls = <String>[];
     final prowlarrQueries = <Uri>[];
     final asmrDir = Directory(path.join(tempDir.path, 'data', 'media', 'asmr'));
@@ -54,8 +128,8 @@ void main() {
     db.works.upsert(
       AsmrWorkRecord(
         externalId: 'RJ01234567',
-        providerId: 'dlsite',
-        rjCode: 'RJ01234567',
+        providerId: 'retail',
+        workCode: 'RJ01234567',
         title: 'Test Work',
         circle: 'Test Circle',
         voiceActors: const <String>['Alice'],
@@ -234,8 +308,8 @@ void main() {
     expect(badCover.statusCode, 400);
 
     final coverToken = app.coverCacheService.registerCover(
-      providerId: 'dlsite',
-      url: 'https://img.dlsite.jp/sample.jpg',
+      providerId: 'retail',
+      url: 'https://$coverHost/sample.jpg',
       useRunner: false,
     );
     final okCover = await app.handler(
@@ -296,6 +370,7 @@ void main() {
           'content-type': 'application/json',
         },
         body: jsonEncode(const <String, Object?>{
+          'providerId': 'local',
           'externalId': 'RJ01234567',
           'title': 'Test Work',
           'requestedBy': 'uniseerr',
@@ -357,7 +432,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: terminalId,
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ01234567',
           title: 'Terminal $status',
           requestedBy: 'uniseerr',
@@ -437,40 +512,86 @@ void main() {
       ]),
     );
 
-    // Per-user DLsite session PUT/GET/DELETE.
-    final putSession = await app.handler(
+    // Per-user Retail receiver session endpoints (verified-v1 / originals-v1).
+    final getInitialSession = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/users/7/providers/${store.key}/session',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(getInitialSession.statusCode, 200);
+    final initialStatus = jsonDecode(
+      await getInitialSession.readAsString(),
+    ) as Map<String, Object?>;
+    expect(initialStatus['sessionProtocol'], 'verified-v1');
+    expect(initialStatus['downloadProtocol'], 'originals-v1');
+    expect(initialStatus['downloads'], isFalse);
+    expect(initialStatus['revision'], matches(RegExp(r'^[A-Za-z0-9_-]{32}$')));
+
+    final rawPutSession = await app.handler(
       shelf.Request(
         'PUT',
-        Uri.parse('http://localhost:8090/api/v1/users/7/dlsite/session'),
+        Uri.parse(
+          'http://localhost:8090/api/v1/users/7/providers/${store.key}/session',
+        ),
         headers: <String, String>{
           ...authHeaders,
           'content-type': 'application/json',
         },
         body: jsonEncode(const <String, Object?>{
-          'cookies': '__DLsite_SID=abc123; adultchecked=1',
+          'cookies': '__Retail_SID=abc123; adultchecked=1',
         }),
       ),
     );
-    expect(putSession.statusCode, 200);
-    final putSessionJson =
-        jsonDecode(await putSession.readAsString()) as Map<String, Object?>;
-    expect(putSessionJson['configured'], isTrue);
-    expect(putSessionJson['cookieCount'], 2);
+    expect(rawPutSession.statusCode, 400);
 
-    final getSession = await app.handler(
+    final stalePutSession = await app.handler(
       shelf.Request(
-        'GET',
-        Uri.parse('http://localhost:8090/api/v1/users/7/dlsite/session'),
-        headers: authHeaders,
+        'PUT',
+        Uri.parse(
+          'http://localhost:8090/api/v1/users/7/providers/${store.key}/session',
+        ),
+        headers: <String, String>{
+          ...authHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'sessionProtocol': 'verified-v1',
+          'revision': 'stale-revision',
+          'cookies': <Object?>[],
+        }),
       ),
     );
-    expect(getSession.statusCode, 200);
-    expect(await getSession.readAsString(), isNot(contains('abc123')));
+    expect(stalePutSession.statusCode, 409);
+
+    final unauthorizedRequest = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8090/api/v1/requests'),
+        headers: <String, String>{
+          ...authHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(<String, Object?>{
+          'providerId': store.key,
+          'externalId': 'RJ01234567',
+          'title': 'Unauthorized Original',
+          'requestedBy': 'tester',
+          'requestedByUserId': 7,
+        }),
+      ),
+    );
+    expect(unauthorizedRequest.statusCode, 403);
 
     final deleteSession = await app.handler(
       shelf.Request(
         'DELETE',
-        Uri.parse('http://localhost:8090/api/v1/users/7/dlsite/session'),
+        Uri.parse(
+          'http://localhost:8090/api/v1/users/7/providers/${store.key}/session',
+        ),
         headers: authHeaders,
       ),
     );
@@ -527,8 +648,8 @@ void main() {
       db.works.upsert(
         AsmrWorkRecord(
           externalId: 'RJ09999999',
-          providerId: 'dlsite',
-          rjCode: 'RJ09999999',
+          providerId: 'retail',
+          workCode: 'RJ09999999',
           title: 'LRC Work',
           voiceActors: const <String>[],
           tags: const <String>[],

@@ -26,7 +26,7 @@ dependencies:
     git:
       url: https://github.com/AokazeNozomi/uniseerr_core.git
       path: packages/uniseerr_foundation
-      ref: a1fe47fa94638ee1776a644143cf2b7c23eb20a8
+      ref: 601473d561e1c84f1b3441a8f7a88bd59749572e
   unisource_api:
     git:
       url: https://github.com/AokazeNozomi/unisource.git

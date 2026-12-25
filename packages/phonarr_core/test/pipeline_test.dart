@@ -10,7 +10,6 @@ import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 import 'package:phonarr_core/phonarr_core.dart';
 import 'package:test/test.dart';
-import 'package:uniseerr_dlsite/uniseerr_dlsite.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 final List<int> _jpegBytes = <int>[
@@ -49,6 +48,25 @@ void main() {
   });
 
   group('ArchiveClassifier', () {
+    test('matches format mirrors within each distinct variant', () {
+      const paths = [
+        'bonus/intro.mp3',
+        'bonus/intro.wav',
+        'wav/01.wav',
+        'mp3(no_se)/01.mp3',
+        'wav(no_se)/01.wav',
+        'mp3(no_se)/02.mp3',
+        'mp3(binaural)/01.mp3',
+      ];
+      expect(ArchiveClassifier.pruneRedundantLossyPaths(paths), [
+        'bonus/intro.wav',
+        'wav/01.wav',
+        'wav(no_se)/01.wav',
+        'mp3(no_se)/02.mp3',
+        'mp3(binaural)/01.mp3',
+      ]);
+    });
+
     test(
       'prunes redundant lossy tracks while preserving distinct variants',
       () {
@@ -425,9 +443,9 @@ void main() {
 
         final result = await importer.importWork(
           AsmrImportRequest(
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: 'RJ01234567',
-            rjCode: 'RJ01234567',
+            workCode: 'RJ01234567',
             title: 'Starlight Whisper',
             circle: 'Quiet Circle',
             voiceActors: const <String>['Alice'],
@@ -580,9 +598,9 @@ void main() {
       );
       final result = await importer.importWork(
         AsmrImportRequest(
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ11111111',
-          rjCode: 'RJ11111111',
+          workCode: 'RJ11111111',
           title: 'Prefs Work',
           sourceDirectory: sourceDir,
         ),
@@ -682,11 +700,9 @@ void main() {
         dataDirectory: Directory(path.join(tempDir.path, 'data')),
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'cookies')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: redactor,
         ),
         asmrImporter: AsmrImporter(
@@ -716,7 +732,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_cancelled',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ123456',
           title: 'Cancelled',
           requestedBy: 'tester',
@@ -749,7 +765,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_poll_cap',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ123456',
           title: 'Poll Cap',
           requestedBy: 'tester',
@@ -785,7 +801,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_redact',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ123456',
           title: 'Redact',
           requestedBy: 'tester',
@@ -824,7 +840,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_short_id',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ123',
           title: 'Short Id',
           requestedBy: 'tester',
@@ -882,11 +898,9 @@ void main() {
         dataDirectory: Directory(path.join(tempDir.path, 'data')),
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'cookies')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: redactor,
         ),
         asmrImporter: AsmrImporter(
@@ -914,7 +928,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_boundary',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ123456',
           title: 'Boundary',
           requestedBy: 'tester',
@@ -1058,11 +1072,9 @@ void main() {
         dataDirectory: dataDir,
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'h1_cookies')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -1091,7 +1103,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_h1_sab',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'short',
           title: '  [BJ01234567] Sample Voicework  ',
           requestedBy: 'tester',
@@ -1140,7 +1152,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_h1_qb',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'id2',
           title: '  EXACT TITLE RELEASE ',
           requestedBy: 'tester',
@@ -1280,11 +1292,9 @@ void main() {
         dataDirectory: Directory(path.join(tempDir.path, 'm12_data')),
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'm12_cookies')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -1494,11 +1504,9 @@ void main() {
         dataDirectory: dataDir,
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'l2_cookies')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -1538,7 +1546,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_cancel_import',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ888888',
           title: 'Cancel Import',
           requestedBy: 'tester',
@@ -1571,7 +1579,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_cancel_fail',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ777777',
           title: 'Cancel Fail',
           requestedBy: 'tester',
@@ -1722,11 +1730,9 @@ void main() {
         dataDirectory: dataDir,
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'm1_zip_ck')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -1757,7 +1763,7 @@ void main() {
         db.requests.insert(
           FulfillmentRequestRecord(
             remoteRequestId: entry.$1,
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: entry.$2,
             title: entry.$3,
             requestedBy: 'tester',
@@ -1840,7 +1846,7 @@ void main() {
         db.requests.insert(
           FulfillmentRequestRecord(
             remoteRequestId: 'req_symlink',
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: 'RJ900004',
             title: 'Symlink Zip',
             requestedBy: 'tester',
@@ -1927,11 +1933,9 @@ void main() {
         dataDirectory: dataDir,
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'm2_cap_ck')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -1956,7 +1960,7 @@ void main() {
         db.requests.insert(
           FulfillmentRequestRecord(
             remoteRequestId: id,
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: 'RJ800001',
             title: id,
             requestedBy: 'tester',
@@ -2075,11 +2079,9 @@ void main() {
         dataDirectory: Directory(path.join(tempDir.path, 'l2_poll_data')),
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'l2_poll_ck')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -2102,7 +2104,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_inplace_poll',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ700001',
           title: 'In-place Poll',
           requestedBy: 'tester',
@@ -2287,11 +2289,9 @@ void main() {
         dataDirectory: dataDir,
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'r4_md_ck')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -2314,7 +2314,7 @@ void main() {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req_r4_md_qb',
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ910001',
           title: 'Multi Disc QB',
           requestedBy: 'tester',
@@ -2524,11 +2524,9 @@ void main() {
         dataDirectory: dataDir,
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'r4_q_ck')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -2553,7 +2551,7 @@ void main() {
         db.requests.insert(
           FulfillmentRequestRecord(
             remoteRequestId: requestId,
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: externalId,
             title: requestId,
             requestedBy: 'tester',
@@ -2749,11 +2747,9 @@ void main() {
         dataDirectory: dataDir,
         extensionService: extService,
         runnerClient: runnerClient,
-        dlsiteUserService: DlsiteUserService(
+        providerSession: ProviderSession(
           cookiesDirectory: Directory(path.join(tempDir.path, 'r4_sym_ck')),
-          dlsiteClient: DLsiteClient(
-            httpClient: MockClient((_) async => http.Response('{}', 200)),
-          ),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
           secretRedactor: SecretRedactor(),
         ),
         asmrImporter: AsmrImporter(
@@ -2780,7 +2776,7 @@ void main() {
         db.requests.insert(
           FulfillmentRequestRecord(
             remoteRequestId: entry.$1,
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: entry.$2,
             title: entry.$1,
             requestedBy: 'tester',
@@ -2828,6 +2824,193 @@ void main() {
         expect(jobRecord.status, 'failed');
         expect(jobRecord.attempts, 1);
       }
+    });
+
+    test('terminal auth/conflict errors fail immediately, cancelled requests are not completed, and cleanupAbandonedStaging preserves active requests', () async {
+      final dataDir = Directory(path.join(tempDir.path, 'term_data'));
+      final downloadsDir = Directory(path.join(dataDir.path, '.downloads'));
+      final activeDir = Directory(path.join(downloadsDir.path, 'req_active'));
+      final staleDir = Directory(path.join(downloadsDir.path, 'req_done'));
+      final staleExtractDir = Directory(
+        path.join(downloadsDir.path, 'req_missing-extract'),
+      );
+      await activeDir.create(recursive: true);
+      await staleDir.create(recursive: true);
+      await staleExtractDir.create(recursive: true);
+
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+      final now = DateTime.now().toUtc().toIso8601String();
+      db.requests
+        ..insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: 'req_active',
+            providerId: 'local',
+            externalId: 'ACTIVE-1',
+            title: 'Active',
+            requestedBy: 'tester',
+            status: 'downloading',
+            progressPercent: 25,
+            stage: 'downloading',
+            isAdult: false,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        )
+        ..insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: 'req_done',
+            providerId: 'local',
+            externalId: 'DONE-1',
+            title: 'Done',
+            requestedBy: 'tester',
+            status: 'completed',
+            progressPercent: 100,
+            stage: 'completed',
+            isAdult: false,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        )
+        ..insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: 'req_cancelled',
+            providerId: 'local',
+            externalId: 'CANCEL-1',
+            title: 'Cancelled',
+            requestedBy: 'tester',
+            status: 'cancelled',
+            progressPercent: 0,
+            stage: 'cancelled',
+            isAdult: false,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        )
+        ..insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: 'req_unauth',
+            providerId: 'local',
+            externalId: 'UNAUTH-1',
+            title: 'Unauth',
+            requestedBy: 'tester',
+            status: 'queued',
+            progressPercent: 0,
+            stage: 'queued',
+            isAdult: false,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final jellyfinNotifier = JellyfinNotifier(
+        baseUrl: null,
+        apiKey: null,
+        libraryId: null,
+      );
+      final keigoSubClient = KeigoSubClient(baseUrl: null, apiKey: null);
+      final webhookDispatcher = WebhookDispatcher(
+        webhookUrl: null,
+        webhookSecret: null,
+        instanceId: 'phonarr',
+      );
+      addTearDown(() {
+        jellyfinNotifier.dispose();
+        keigoSubClient.close();
+        webhookDispatcher.close();
+      });
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_term')),
+          runnerClient: runnerClient,
+        ),
+        runnerClient: runnerClient,
+        providerSession: ProviderSession(
+          cookiesDirectory: Directory(path.join(tempDir.path, 'ck_term')),
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
+          secretRedactor: SecretRedactor(),
+        ),
+        asmrImporter: AsmrImporter(
+          asmrDirectory: Directory(path.join(tempDir.path, 'asmr_term')),
+          database: db,
+          audioProcessor: AudioProcessor(
+            commandRunner: (executable, arguments) async =>
+                ProcessResult(0, 0, '', ''),
+          ),
+          jellyfinNotifier: jellyfinNotifier,
+          keigoSubClient: keigoSubClient,
+        ),
+        webhookDispatcher: webhookDispatcher,
+      );
+
+      final removed = await worker.cleanupAbandonedStaging();
+      expect(removed, 2);
+      expect(await activeDir.exists(), isTrue);
+      expect(await staleDir.exists(), isFalse);
+      expect(await staleExtractDir.exists(), isFalse);
+
+      final cancelledJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 3,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_cancelled',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'CANCEL-1',
+            'title': 'Cancelled',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final updatedCancelled = db.jobs.listRecent().firstWhere(
+        (j) => j.id == cancelledJob.id,
+      );
+      expect(updatedCancelled.status, isNot('completed'));
+
+      final providersDir = await Directory.systemTemp.createTemp(
+        'phonarr_term_prov_',
+      );
+      addTearDown(() async {
+        ProviderExtension.setDirectoryOverride(null);
+        await providersDir.delete(recursive: true);
+      });
+      await File.fromUri(
+        providersDir.uri.resolve('retail.provider.json'),
+      ).writeAsString(
+        '{"apps":["phonarr"],"name":"Retail","runtime":"python",'
+        '"transport":"library","cookieDomain":"example.org",'
+        '"receiveSession":true,"sessionProtocol":"verified-v1",'
+        '"hosts":["example.org"],"capabilities":["verifySession","purchases"]}',
+      );
+      await File.fromUri(providersDir.uri.resolve('retail.py'))
+          .writeAsString('');
+      ProviderExtension.setDirectoryOverride(providersDir);
+
+      final unauthJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 3,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_unauth',
+          'request': <String, Object?>{
+            'providerId': 'retail',
+            'externalId': 'UNAUTH-1',
+            'title': 'Unauth',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final updatedUnauth = db.jobs.listRecent().firstWhere(
+        (j) => j.id == unauthJob.id,
+      );
+      expect(updatedUnauth.status, 'failed');
+      expect(updatedUnauth.attempts, 1);
+      expect(db.requests.findById('req_unauth')!.status, 'failed');
     });
   });
 }

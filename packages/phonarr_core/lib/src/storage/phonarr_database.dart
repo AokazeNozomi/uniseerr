@@ -131,6 +131,15 @@ final List<DatabaseMigration> phonarrMigrations = <DatabaseMigration>[
         );
     },
   ),
+  DatabaseMigration(
+    version: 2,
+    description: 'Provider-neutral work code',
+    up: (database) {
+      database.execute(
+        'ALTER TABLE asmr_works RENAME COLUMN rj_code TO work_code',
+      );
+    },
+  ),
 ];
 
 /// Cohesive persistence facade over `Phonarr.db` exposing typed repositories.
@@ -620,12 +629,12 @@ final class AsmrWorkRepository {
   void upsert(AsmrWorkRecord work) {
     _manager.database.execute(
       'INSERT INTO asmr_works ('
-      '  external_id, provider_id, rj_code, title, circle, voice_actors_json, '
+      '  external_id, provider_id, work_code, title, circle, voice_actors_json, '
       '  tags_json, is_adult, relative_path, track_count, has_scripts, '
       '  has_extras, extras_count, jellyfin_item_id, updated_at'
       ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(provider_id, external_id) DO UPDATE SET '
-      '  rj_code = excluded.rj_code, title = excluded.title, '
+      '  work_code = excluded.work_code, title = excluded.title, '
       '  circle = excluded.circle, voice_actors_json = excluded.voice_actors_json, '
       '  tags_json = excluded.tags_json, is_adult = excluded.is_adult, '
       '  relative_path = excluded.relative_path, track_count = excluded.track_count, '
@@ -636,7 +645,7 @@ final class AsmrWorkRepository {
       <Object?>[
         work.externalId,
         work.providerId,
-        work.rjCode,
+        work.workCode,
         work.title,
         work.circle,
         jsonEncode(work.voiceActors),
@@ -686,7 +695,7 @@ final class AsmrWorkRepository {
   static AsmrWorkRecord _mapWork(Row row) => AsmrWorkRecord(
     externalId: row['external_id'] as String,
     providerId: row['provider_id'] as String,
-    rjCode: row['rj_code'] as String?,
+    workCode: row['work_code'] as String?,
     title: row['title'] as String,
     circle: row['circle'] as String?,
     voiceActors: _decodeStringList(row['voice_actors_json'] as String),

@@ -6,7 +6,6 @@ import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
 import 'package:shelf_static/shelf_static.dart';
-import 'package:uniseerr_dlsite/uniseerr_dlsite.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import 'clients/jellyfin_notifier.dart';
@@ -24,7 +23,6 @@ import 'routes/route_registry.dart';
 import 'routes/system_docs_routes.dart';
 import 'services/auth_service.dart';
 import 'services/cover_cache_service.dart';
-import 'services/dlsite_user_service.dart';
 import 'services/extension_service.dart';
 import 'services/fulfillment_service.dart';
 import 'services/job_worker.dart';
@@ -40,7 +38,7 @@ final class PhonarrApp {
     required this.authService,
     required this.extensionService,
     required this.runnerClient,
-    required this.dlsiteUserService,
+    required this.providerSession,
     required this.coverCacheService,
     required this.audioProcessor,
     required this.asmrImporter,
@@ -68,7 +66,7 @@ final class PhonarrApp {
     PasswordHasher? passwordHasher,
     BoundedRateLimiter? rateLimiter,
     CommandRunner? commandRunner,
-    http.Client? dlsiteHttpClient,
+    http.Client? providerHttpClient,
     http.Client? extensionHttpClient,
     http.Client? coverHttpClient,
     http.Client? runnerHttpClient,
@@ -96,19 +94,7 @@ final class PhonarrApp {
     final dataDirectory = Directory(config.dataDir);
     final extensionsDirectory = Directory(config.extensionsDirectory);
     final coversDirectory = Directory(config.coversDirectory);
-    final dlsiteCookiesDirectory = Directory(config.dlsiteCookiesDirectory);
-
-    final effectiveDlsiteHttp =
-        dlsiteHttpClient ?? PublicHttpClient(httpsOnly: true);
-    if (dlsiteHttpClient == null) {
-      ownedHttpClients.add(effectiveDlsiteHttp);
-    }
-
-    final dlsiteClient = DLsiteClient(
-      httpClient: effectiveDlsiteHttp,
-      secretRedactor: effectiveRedactor,
-      clock: clock,
-    );
+    final providerCookiesDirectory = Directory(config.providerCookiesDirectory);
 
     final runnerClient = RunnerRpcClient(
       baseUrl: config.runnerUrl,
@@ -205,9 +191,10 @@ final class PhonarrApp {
       publicHttpClient: coverHttpClient,
     );
 
-    final dlsiteUserService = DlsiteUserService(
-      cookiesDirectory: dlsiteCookiesDirectory,
-      dlsiteClient: dlsiteClient,
+    final providerSession = ProviderSession(
+      cookiesDirectory: providerCookiesDirectory,
+      httpClient: providerHttpClient,
+      clock: clock,
       secretRedactor: effectiveRedactor,
     );
 
@@ -229,11 +216,11 @@ final class PhonarrApp {
     );
 
     final fulfillmentService = FulfillmentService(
+      providerSession: providerSession,
       database: effectiveDatabase,
       asmrDirectory: asmrDirectory,
       extensionService: extensionService,
       runnerClient: runnerClient,
-      dlsiteClient: dlsiteClient,
       coverCacheService: coverCacheService,
       prowlarrClient: prowlarrClient,
       asmrImporter: asmrImporter,
@@ -248,7 +235,7 @@ final class PhonarrApp {
       dataDirectory: dataDirectory,
       extensionService: extensionService,
       runnerClient: runnerClient,
-      dlsiteUserService: dlsiteUserService,
+      providerSession: providerSession,
       asmrImporter: asmrImporter,
       webhookDispatcher: webhookDispatcher,
       prowlarrClient: prowlarrClient,
@@ -278,7 +265,7 @@ final class PhonarrApp {
       fulfillmentService: fulfillmentService,
       coverCacheService: coverCacheService,
       extrasService: extrasService,
-      dlsiteUserService: dlsiteUserService,
+      providerSession: providerSession,
       asmrImporter: asmrImporter,
     );
     registerExtensionAndSettingsRoutes(
@@ -312,7 +299,7 @@ final class PhonarrApp {
       authService: authService,
       extensionService: extensionService,
       runnerClient: runnerClient,
-      dlsiteUserService: dlsiteUserService,
+      providerSession: providerSession,
       coverCacheService: coverCacheService,
       audioProcessor: audioProcessor,
       asmrImporter: asmrImporter,
@@ -337,7 +324,7 @@ final class PhonarrApp {
   final AuthService authService;
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
-  final DlsiteUserService dlsiteUserService;
+  final ProviderSession providerSession;
   final CoverCacheService coverCacheService;
   final AudioProcessor audioProcessor;
   final AsmrImporter asmrImporter;

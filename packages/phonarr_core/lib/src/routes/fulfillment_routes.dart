@@ -6,21 +6,20 @@ import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 import '../pipeline/asmr_importer.dart';
 import '../pipeline/extras_service.dart';
 import '../services/cover_cache_service.dart';
-import '../services/dlsite_user_service.dart';
 import '../services/fulfillment_service.dart';
 import '../storage/phonarr_database.dart';
 import 'http_json.dart';
 import 'route_registry.dart';
 
 /// Registers Fulfillment Protocol v1 catalog, release, request, queue, library,
-/// extras, and per-user DLsite session routes.
+/// extras, and per-user provider session routes.
 void registerFulfillmentRoutes({
   required RouteRegistry registry,
   required PhonarrDatabase database,
   required FulfillmentService fulfillmentService,
   required CoverCacheService coverCacheService,
   required ExtrasService extrasService,
-  required DlsiteUserService dlsiteUserService,
+  required ProviderSession providerSession,
   required AsmrImporter asmrImporter,
 }) {
   // Catalog & Cover (static segments must precede <providerId>/<externalId>)
@@ -289,119 +288,78 @@ void registerFulfillmentRoutes({
     },
   );
 
-  // Per-user DLsite sessions & purchases
-  Future<shelf.Response> handlePutDlsiteSession(
-    shelf.Request request,
-    String rawUserId,
-  ) async {
-    final userId = parsePositiveInt(rawUserId, 'userId');
+  const sessionPath = '/api/v1/users/<userId>/providers/<providerId>/session';
+  registry.addProtected2('GET', sessionPath, (request, user, id) async {
+    if ((await providerSession.manifest(id))['receiveSession'] == true) {
+      final status = await providerSession.invoke(
+        parsePositiveInt(user, 'userId'),
+        id,
+        'sessionStatus',
+        {},
+      );
+      return jsonResponse(200, status);
+    }
+    final cookies = await providerSession
+        .store(parsePositiveInt(user, 'userId'), id)
+        .load();
+    return jsonResponse(200, {
+      'saved': cookies.isNotEmpty,
+      'configured':
+          cookies.isNotEmpty &&
+          (await providerSession.manifest(id))['accountUnavailable'] == null,
+      'cookieCount': cookies.length,
+    });
+  });
+  registry.addProtected2('PUT', sessionPath, (request, user, id) async {
     final body = await readJsonObject(request);
-    final rawCookies = _extractCookiePayloadString(body);
-    final count = await dlsiteUserService.saveSessionFromRaw(
-      userId: userId,
-      rawCookies: rawCookies,
-    );
-    return jsonResponse(200, <String, Object?>{
-      'userId': userId,
-      'configured': true,
-      'cookieCount': count,
-    });
-  }
-
-  Future<shelf.Response> handleDeleteDlsiteSession(
-    shelf.Request request,
-    String rawUserId,
-  ) async {
-    final userId = parsePositiveInt(rawUserId, 'userId');
-    await dlsiteUserService.clearSession(userId);
-    return jsonResponse(200, <String, Object?>{
-      'userId': userId,
-      'configured': false,
-      'cookieCount': 0,
-    });
-  }
-
-  registry.addProtected1('GET', '/api/v1/users/<userId>/dlsite/session', (
-    shelf.Request request,
-    String userId,
-  ) async {
-    final parsedId = parsePositiveInt(userId, 'userId');
-    return jsonResponse(
-      200,
-      await dlsiteUserService.getSessionStatus(parsedId),
-    );
-  });
-
-  registry.addProtected1(
-    'PUT',
-    '/api/v1/users/<userId>/dlsite/session',
-    handlePutDlsiteSession,
-  );
-  registry.addProtected1(
-    'DELETE',
-    '/api/v1/users/<userId>/dlsite/session',
-    handleDeleteDlsiteSession,
-  );
-  registry.addProtected1(
-    'PUT',
-    '/api/v1/users/<userId>/dlsite-session',
-    handlePutDlsiteSession,
-  );
-  registry.addProtected1(
-    'DELETE',
-    '/api/v1/users/<userId>/dlsite-session',
-    handleDeleteDlsiteSession,
-  );
-
-  registry.addProtected1('GET', '/api/v1/users/<userId>/dlsite/purchases', (
-    shelf.Request request,
-    String userId,
-  ) async {
-    final parsedId = parsePositiveInt(userId, 'userId');
-    final query = request.requestedUri.queryParameters['query'];
-    final purchases = await dlsiteUserService.listPurchasedAudio(
-      userId: parsedId,
-      query: query,
-    );
-    return jsonResponse(200, <String, Object?>{
-      'items': purchases.map((work) => work.toJson()).toList(growable: false),
-    });
-  });
-}
-
-String _extractCookiePayloadString(Map<String, Object?> body) {
-  final raw = body['cookies'] ?? body['cookieHeader'] ?? body['rawCookies'];
-  if (raw is String && raw.trim().isNotEmpty) {
-    return raw;
-  }
-  if (raw is List) {
-    return _jsonEncodeCookies(raw);
-  }
-  throw const ValidationError(
-    'Expected non-empty "cookies" string or array in DLsite session payload.',
-  );
-}
-
-String _jsonEncodeCookies(List<Object?> raw) {
-  final sanitized = <Map<String, Object?>>[];
-  for (final item in raw) {
-    if (item is! Map) {
-      continue;
+    final descriptor = await providerSession.manifest(id);
+    if (descriptor['accountUnavailable'] case final String reason) {
+      throw ServiceUnavailableError(reason);
     }
-    final name = item['name'];
-    final value = item['value'];
-    final domain = item['domain'] ?? 'dlsite.com';
-    if (name is! String || value is! String || domain is! String) {
-      continue;
+    final raw = body['cookies'];
+    if (raw is! String && raw is! List) {
+      throw const ValidationError('Expected cookies.');
     }
-    sanitized.add(<String, Object?>{
-      'name': name,
-      'value': value,
-      'domain': domain,
-      'path': item['path'] is String ? item['path'] as String : '/',
-      'secure': item['secure'] is bool ? item['secure'] as bool : true,
-      'httpOnly': item['httpOnly'] is bool ? item['httpOnly'] as bool : false,
-    });
-  }
-  return jsonEncode(sanitized);
+    final count = await providerSession.save(
+      parsePositiveInt(user, 'userId'),
+      id,
+      descriptor['receiveSession'] == true
+          ? jsonEncode(body)
+          : raw is String
+          ? raw
+          : jsonEncode(raw),
+    );
+    return jsonResponse(200, {'configured': true, 'cookieCount': count});
+  });
+  registry.addProtected2('DELETE', sessionPath, (request, user, id) async {
+    if ((await ProviderExtension.stores())[id]?['receiveSession'] == true) {
+      await providerSession.invoke(
+        parsePositiveInt(user, 'userId'),
+        id,
+        'revokeSession',
+        {},
+      );
+    }
+    await providerSession.store(parsePositiveInt(user, 'userId'), id).clear();
+    return jsonResponse(200, {'configured': false, 'cookieCount': 0});
+  });
+  registry.addProtected2(
+    'GET',
+    '/api/v1/users/<userId>/providers/<providerId>/purchases',
+    (request, user, id) async {
+      final descriptor = await providerSession.manifest(id);
+      if (descriptor['accountUnavailable'] case final String reason) {
+        throw ServiceUnavailableError(reason);
+      }
+      final items = await providerSession.items(
+        parsePositiveInt(user, 'userId'),
+        id,
+        'purchases',
+        query: request.url.queryParameters['query'],
+      );
+      return jsonResponse(200, {
+        'items': items.where((item) => item['mediaType'] == 'audio').toList(),
+      });
+    },
+  );
 }

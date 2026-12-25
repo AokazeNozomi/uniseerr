@@ -30,5 +30,20 @@ All API endpoints (except `/healthz` and `/api/v1/auth/{status,setup,login}`) re
 - **Library (`/api/v1/library`)**: list works, trigger KeigoSub generation (`generate_subtitles`), toggle EN/bilingual LRC mode (`set_lrc_mode`), browse extras, download `.cbz` archives (`/extras/export.cbz`), and save `.cbz` exports to `DOUJINSHI_DIR` (`export_extras_cbz`).
 - **Queue & Requests (`/api/v1/queue`, `/api/v1/requests`, `/api/v1/releases/search`)**: monitor jobs, cancel requests, and run interactive Prowlarr release searches.
 - **Extensions (`/api/v1/extensions`, `/api/v1/extensions/repos`)**: manage external repositories, install `.px` bundles, and approve or disable bundles through `UnisourceTrustGate`.
-- **Per-User DLsite Sessions (`/api/v1/users/{userId}/dlsite/session`)**: isolated `0600` retail cookie storage synchronized from UniSeerr.
 - **Settings (`/api/v1/settings`)**: read and update non-secret runtime preferences.
+
+## Provider sessions
+
+Use `/api/v1/users/{userId}/providers/{providerId}/session` for GET, PUT and DELETE.
+GET returns status without cookie values. Legacy providers accept a cookie string
+or an array. For verified receivers, echo the GET response's `sessionProtocol`
+and short-lived `revision` in PUT with the scoped `cookies` array. The app
+checks purchase access before saving. A stale revision returns HTTP 409.
+When GET advertises `downloadProtocol` as `originals-v1`, a separate
+interactive grant can send that value as `sessionProtocol` with both scoped
+cookie sets. `downloads` indicates whether both scopes are stored. A new
+`verified-v1` sync replaces this grant with read-only access. The receiver
+checks ownership again for each original archive and rejects playback files.
+DELETE revokes pending writes and clears saved access.
+GET `/api/v1/users/{userId}/providers/{providerId}/purchases` lists purchases
+for the requested user and provider.

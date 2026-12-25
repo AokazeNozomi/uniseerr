@@ -221,7 +221,7 @@ function mapLibraryItem(raw: RawLibraryItem): LibraryWork {
     id: raw.externalId,
     title: raw.title,
     circle: raw.subtitle ?? null,
-    workCode: raw.canonicalIds?.rj ?? null,
+    workCode: raw.canonicalIds?.workCode ?? raw.canonicalIds?.rj ?? null,
     trackCount: typeof cap.trackCount === 'number' ? cap.trackCount : 0,
     hasScripts: Boolean(cap.hasScripts),
     extrasCount: typeof cap.extrasCount === 'number' ? cap.extrasCount : 0,

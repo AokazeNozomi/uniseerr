@@ -112,6 +112,10 @@ final class ArchiveClassifier {
     r'^(?:mp3|aac|m4a|lossy)(?:[_\-\s]*(?:\d+kbps|128|192|256|320|ver|version))*$',
     caseSensitive: false,
   );
+  static final RegExp _variantFormatPrefix = RegExp(
+    r'^(?:mp3|aac|m4a|flac|wav)(?=[(（\[ _-])',
+    caseSensitive: false,
+  );
 
   /// Classifies a single relative file path within a release tree.
   static ClassifiedFileKind classifyPath(String relativePath) {
@@ -214,11 +218,13 @@ final class ArchiveClassifier {
         kept.add(rawPath);
         continue;
       }
-      if (isDistinctVariantPath(normalized)) {
-        kept.add(rawPath);
+      // A bonus or alternate mix can itself have a lossless mirror.
+      // Compare the full variant key before preserving unmatched extras.
+      if (losslessKeys.contains(_dedupKey(normalized))) {
         continue;
       }
-      if (losslessKeys.contains(_dedupKey(normalized))) {
+      if (isDistinctVariantPath(normalized)) {
+        kept.add(rawPath);
         continue;
       }
       if (_isInsideLossyOnlyDirectory(normalized)) {
@@ -282,7 +288,7 @@ final class ArchiveClassifier {
     final directoryParts = <String>[
       for (final segment in segments.sublist(0, segments.length - 1))
         if (!_formatOnlyDirectoryPattern.hasMatch(segment.trim()))
-          segment.toLowerCase().trim(),
+          segment.toLowerCase().trim().replaceFirst(_variantFormatPrefix, ''),
     ];
     return directoryParts.isEmpty ? stem : '${directoryParts.join('/')}/$stem';
   }
