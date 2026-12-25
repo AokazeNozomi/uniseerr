@@ -30,6 +30,38 @@ String? normalizeProviderCookieDomain(String rawDomain) {
   return candidate;
 }
 
+/// Parse only the exact secure scopes declared by a trusted provider.
+List<ProviderCookie> parseScopedSession(
+  List<Object?> entries,
+  String domain, {
+  String? downloadDomain,
+  DateTime Function()? clock,
+}) {
+  final parsed = <ProviderCookie>[];
+  for (final scope in {domain, ?downloadDomain}) {
+    final subset = entries
+        .whereType<Map<String, Object?>>()
+        .where((item) => item['domain'] == scope)
+        .toList();
+    if (subset.isEmpty) {
+      throw const ValidationError('Missing provider session scope.');
+    }
+    parsed.addAll(
+      parseCookieHeaderOrNetscapeOrJson(
+        jsonEncode(subset),
+        domain: scope,
+        clock: clock,
+      ),
+    );
+  }
+  if (parsed.length != entries.length ||
+      parsed.length > _maximumCookieCount ||
+      parsed.any((cookie) => !cookie.secure || !cookie.httpOnly)) {
+    throw const ValidationError('Invalid provider session scope.');
+  }
+  return parsed;
+}
+
 /// Filters [cookies] strictly to valid, non-empty, non-expired entries.
 List<ProviderCookie> filterValidProviderCookies(
   Iterable<ProviderCookie> cookies, {
@@ -365,7 +397,10 @@ class ProviderCookieStore {
 
   /// Atomically filters and writes [cookies] to [file] with `0600` mode on
   /// POSIX platforms without blocking the event loop.
-  Future<void> save(List<ProviderCookie> cookies) async {
+  Future<void> save(
+    List<ProviderCookie> cookies, {
+    void Function()? beforeCommit,
+  }) async {
     await _rejectSymlinksAsync();
     final payload = _encodeCookiePayload(cookies);
     final parentDirectory = file.parent;
@@ -397,7 +432,13 @@ class ProviderCookieStore {
       } finally {
         await handle.close();
       }
-      await temporaryFile.rename(file.path);
+      if (beforeCommit == null) {
+        await temporaryFile.rename(file.path);
+      } else {
+        // No event-loop turn between checking a receiver revision and publication.
+        beforeCommit();
+        temporaryFile.renameSync(file.path);
+      }
     } on Object {
       if (await temporaryFile.exists()) {
         try {

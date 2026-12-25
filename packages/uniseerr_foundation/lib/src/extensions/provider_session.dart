@@ -12,13 +12,17 @@ import '../security/public_http_client.dart';
 import '../security/secret_redactor.dart';
 import '../security/url_policy.dart';
 import 'cookies.dart';
+import 'original_download.dart';
 import 'provider.dart';
 import 'python_host.dart';
+import 'session_receiver.dart';
 
 /// Only distribution extensions declaring a cookie domain can use this host.
-/// The JS realm never sees submitted credentials, response headers or file paths.
+/// Supports host-mediated JavaScript providers and library-transport Python
+/// providers without exposing submitted credentials, response headers, or file
+/// paths to JavaScript extensions.
 final class ProviderSession {
-  const ProviderSession({
+  ProviderSession({
     required this.cookiesDirectory,
     required this.secretRedactor,
     this.httpClient,
@@ -28,6 +32,7 @@ final class ProviderSession {
   final SecretRedactor secretRedactor;
   final http.Client? httpClient;
   final DateTime Function()? clock;
+  final _receivers = <String, SessionReceiver>{};
 
   ProviderCookieStore store(int userId, String providerId) {
     if (userId <= 0 ||
@@ -50,7 +55,17 @@ final class ProviderSession {
   }
 
   Future<int> save(int userId, String id, String input) async {
-    final domain = (await manifest(id))['cookieDomain']! as String;
+    final descriptor = await manifest(id);
+    if (descriptor['receiveSession'] == true) {
+      return _receive(userId, id, descriptor, input);
+    }
+    if (descriptor['accountUnavailable'] case final String reason) {
+      throw ServiceUnavailableError(reason);
+    }
+    if (descriptor['localSession'] == true) {
+      throw const ServiceUnavailableError('Sign in to verify this account.');
+    }
+    final domain = descriptor['cookieDomain']! as String;
     final cookies = parseCookieHeaderOrNetscapeOrJson(
       input,
       domain: domain,
@@ -67,6 +82,89 @@ final class ProviderSession {
     return cookies.length;
   }
 
+  // Keep verified receiver sessions separate from raw cookie imports.
+  SessionReceiver _receiver(int userId, String id) {
+    final legacy = store(userId, id);
+    final file = File(
+      resolvePathWithinRoot(
+        cookiesDirectory,
+        'verified/${path.basename(legacy.file.path)}',
+      ),
+    );
+    final key = file.absolute.path;
+    final existing = _receivers[key];
+    if (existing != null) return existing;
+    if (_receivers.length >= 4096) {
+      _receivers.removeWhere((_, entry) => entry.hasExpiredTicket);
+      if (_receivers.length >= 4096) {
+        throw const ServiceUnavailableError('Too many session checks.');
+      }
+    }
+    return _receivers[key] = SessionReceiver(
+      ProviderCookieStore(file, clock: clock),
+    );
+  }
+
+  Future<int> _receive(
+    int userId,
+    String id,
+    AdapterMessage descriptor,
+    String input,
+  ) async {
+    final Object? message;
+    try {
+      message = jsonDecode(input);
+    } on FormatException {
+      throw const ValidationError('Expected a verified provider session.');
+    }
+    if (message is! AdapterMessage ||
+        (message['sessionProtocol'] != 'verified-v1' &&
+            !(message['sessionProtocol'] == 'originals-v1' &&
+                descriptor['downloadProtocol'] == 'originals-v1')) ||
+        descriptor['sessionProtocol'] != 'verified-v1' ||
+        descriptor['transport'] != 'library' ||
+        message['cookies'] is! List ||
+        !(descriptor['capabilities'] as List).contains('verifySession')) {
+      throw const ValidationError('Expected a verified provider session.');
+    }
+    final receiver = _receiver(userId, id);
+    final revision = message['revision'];
+    receiver.check(revision);
+    final domain = descriptor['cookieDomain']! as String;
+    final originals = message['sessionProtocol'] == 'originals-v1';
+    final cookies = parseScopedSession(
+      message['cookies']! as List,
+      domain,
+      downloadDomain: originals
+          ? descriptor['downloadDomain']! as String
+          : null,
+      clock: clock,
+    );
+    receiver.store.registerWithRedactor(secretRedactor, cookies);
+    final hosts = (descriptor['hosts']! as List).cast<String>().toSet();
+    final network =
+        httpClient ?? PublicHttpClient(httpsOnly: true, allowedHosts: hosts);
+    try {
+      final result = await PythonHost.invoke(
+        await ProviderExtension.directory(),
+        id,
+        {'operation': 'verifySession', 'input': <String, Object?>{}},
+        _Transport(network, hosts, domain, []).libraryPermit,
+        privateInput: {
+          'cookies': cookies.map((c) => c.toJson()).toList(),
+          'originals': originals,
+        },
+      );
+      if (result['verified'] != true) {
+        throw const ForbiddenError('Session rejected.');
+      }
+      await receiver.replace(revision, cookies);
+      return cookies.length;
+    } finally {
+      if (httpClient == null) network.close();
+    }
+  }
+
   Future<List<Map<String, Object?>>> items(
     int userId,
     String id,
@@ -81,6 +179,17 @@ final class ProviderSession {
       'page': page,
     });
     return (result['items']! as List<Object?>).cast<Map<String, Object?>>();
+  }
+
+  /// The caller must recheck this guard immediately before publishing the import.
+  void Function() publicationGuard(int userId, String id) {
+    final receiver = _receiver(userId, id);
+    final initial = receiver.generation;
+    return () {
+      if (receiver.generation != initial) {
+        throw const ConflictError('Session changed during fulfillment.');
+      }
+    };
   }
 
   Future<List<File>> download(
@@ -115,7 +224,29 @@ final class ProviderSession {
     if (domain is! String) {
       throw const ForbiddenError('Provider has no session capability.');
     }
+    final receiver = descriptor['receiveSession'] == true;
+    if (receiver && operation == 'sessionStatus') {
+      final current = _receiver(userId, id);
+      final status = await current.status();
+      if (descriptor['downloadProtocol'] == 'originals-v1') {
+        final saved = await current.store.load();
+        status['downloadProtocol'] = 'originals-v1';
+        status['downloads'] =
+            saved.any((c) => c.domain == domain) &&
+            saved.any((c) => c.domain == descriptor['downloadDomain']);
+      }
+      return status;
+    }
+    if (receiver && operation == 'revokeSession') {
+      await _receiver(userId, id).revoke();
+      return {'configured': false};
+    }
     if (!(descriptor['capabilities']! as List<Object?>).contains(operation)) {
+      final reason =
+          descriptor[operation == 'download'
+              ? 'fulfillmentUnavailable'
+              : 'accountUnavailable'];
+      if (reason is String) throw ServiceUnavailableError(reason);
       throw const ForbiddenError(
         'Extension does not implement this operation.',
       );
@@ -124,9 +255,23 @@ final class ProviderSession {
         .cast<String>()
         .toSet();
     final public = const {'search', 'browse', 'detail'}.contains(operation);
-    final target = public ? null : store(userId, id);
+    final target = public
+        ? null
+        : receiver
+        ? _receiver(userId, id).store
+        : store(userId, id);
+    final scopedDownload =
+        receiver &&
+        operation == 'download' &&
+        descriptor['downloadProtocol'] == 'originals-v1';
+    final guard = scopedDownload ? publicationGuard(userId, id) : null;
     final cookies = (await target?.load() ?? <ProviderCookie>[])
-        .where((c) => c.domain == domain || c.domain.endsWith('.$domain'))
+        .where(
+          (c) =>
+              c.domain == domain ||
+              c.domain.endsWith('.$domain') ||
+              (scopedDownload && c.domain == descriptor['downloadDomain']),
+        )
         .toList();
     if (!public && cookies.isEmpty) {
       throw const UnauthorizedError('No provider session configured.');
@@ -141,17 +286,67 @@ final class ProviderSession {
           ),
       hosts,
       domain,
-      cookies,
+      descriptor['transport'] == 'library' ? [] : cookies,
     );
     try {
+      if (extension.isPython && descriptor['transport'] != 'library') {
+        throw const ServiceUnavailableError(
+          'Only library-transport Python providers are supported.',
+        );
+      }
+      if (extension.isPython &&
+          (descriptor['localSession'] == true || receiver) &&
+          (operation == 'purchases' || operation == 'verifySession')) {
+        final result = await PythonHost.invoke(
+          await ProviderExtension.directory(),
+          id,
+          {'operation': operation, 'input': input},
+          transport.libraryPermit,
+          privateInput: {'cookies': cookies.map((c) => c.toJson()).toList()},
+        );
+        // A disconnect or a replacement may have finished while the worker
+        // was reading multiple pages. Never return the previous library.
+        final current = (await target!.load())
+            .where((c) => c.domain == domain)
+            .toList();
+        if (current.length != cookies.length ||
+            !Iterable<int>.generate(cookies.length).every((index) {
+              final previous = cookies[index];
+              final saved = current[index];
+              return previous.name == saved.name &&
+                  previous.domain == saved.domain &&
+                  previous.path == saved.path &&
+                  previous.value == saved.value;
+            })) {
+          throw const ConflictError(
+            'Provider session changed during the request.',
+          );
+        }
+        return result;
+      }
+      if (scopedDownload) {
+        if (destination == null ||
+            !cookies.any((c) => c.domain == descriptor['downloadDomain']) ||
+            !cookies.any((c) => c.domain == domain)) {
+          throw const ForbiddenError(
+            'Authorize original downloads in Account.',
+          );
+        }
+        guard!();
+        return await OriginalDownload(
+          destination,
+          guard,
+          selectPaths,
+        ).run(id, input, cookies, transport.libraryPermit, transport.remaining);
+      }
       final implementation = operation == 'download'
           ? await ProviderExtension.load(id, download: true)
           : extension;
       final result = await implementation.invoke(
         operation,
         input,
-        request: implementation.isPython
-            ? transport.pythonRequest
+        request: descriptor['transport'] == 'library'
+            ? transport.libraryPermit
             : transport.request,
       );
       if (destination != null) {
@@ -198,25 +393,7 @@ final class ProviderSession {
             throw const ForbiddenError('Unsafe download root.');
           }
           final url = item['url']! as String;
-          if (implementation.isPython && transport.client is PublicHttpClient) {
-            await file.parent.create(recursive: true);
-            final transfer = await PythonHost.invoke(
-              await ProviderExtension.directory(),
-              id,
-              {
-                'operation': 'transfer',
-                'input': {
-                  'url': url,
-                  'destination': file.absolute.path,
-                  'limit': transport.remaining,
-                },
-              },
-              transport.pythonRequest,
-            );
-            transport.remaining -= transfer['bytes']! as int;
-          } else {
-            await transport.download(url, file);
-          }
+          await transport.download(url, file);
           paths.add(file.path);
         }
         return {'paths': paths};
@@ -241,7 +418,44 @@ final class ProviderLogin {
   Future<String?> submit(Map<String, String> credentials) async {
     final extension = await ProviderExtension.load(providerId);
     final manifest = await extension.describe();
+    if (manifest['accountUnavailable'] case final String reason) {
+      throw ServiceUnavailableError(reason);
+    }
     final domain = manifest['cookieDomain']! as String;
+    if (extension.isPython && manifest['localSession'] == true) {
+      if (manifest['transport'] != 'library' ||
+          !(manifest['capabilities']! as List).contains('login') ||
+          credentials.length != 2 ||
+          (credentials['username'] ?? '').trim().isEmpty ||
+          (credentials['password'] ?? '').trim().isEmpty) {
+        throw const ValidationError('Invalid provider sign-in.');
+      }
+      final hosts = (manifest['hosts']! as List).cast<String>().toSet();
+      final policy = _Transport(client, hosts, domain, []);
+      List<Object?>? session;
+      final verified = await PythonHost.invoke(
+        await ProviderExtension.directory(),
+        providerId,
+        {'operation': 'login', 'input': <String, Object?>{}},
+        policy.libraryPermit,
+        privateInput: credentials,
+        receiveSession: (value) => session = value,
+      );
+      if (verified['verified'] != true || session == null || session!.isEmpty) {
+        throw const ValidationError('Provider session was not verified.');
+      }
+      final extra = manifest['downloadDomain'] as String?;
+      final hasGrant =
+          extra != null &&
+          session!.whereType<AdapterMessage>().any((c) => c['domain'] == extra);
+      return jsonEncode(
+        parseScopedSession(
+          session!,
+          domain,
+          downloadDomain: hasGrant ? extra : null,
+        ),
+      );
+    }
     final transport = _Transport(client, {domain}, domain, _cookies);
     final origin = transport
         .validate(manifest['loginOrigin']! as String)
@@ -264,17 +478,12 @@ final class ProviderLogin {
           for (final entry in credentials.entries) {
             form[names[entry.key]! as String] = entry.value;
           }
-          if (extension.isPython) {
-            return transport.pythonRequest(plan, form: form);
-          }
           return transport.request({
             'url': plan['url'],
             'referer': plan['referer'],
           }, form: form);
         }
-        return extension.isPython
-            ? transport.pythonRequest(plan)
-            : transport.request(plan);
+        return transport.request(plan);
       },
     );
     if (submitted &&
@@ -427,33 +636,23 @@ class _Transport {
     return text;
   }
 
-  /// Native providers ask for a per-hop permit. Injected test clients replay
-  /// fixtures through the same form and cookie policy without external traffic.
-  Future<AdapterMessage> pythonRequest(
-    AdapterMessage plan, {
-    Map<String, String>? form,
-  }) async {
+  /// Library clients perform their own I/O. Only authorize a single public
+  /// endpoint here, with no headers, credentials or response replay.
+  Future<AdapterMessage> libraryPermit(AdapterMessage plan) async {
     final network = client;
-    if (network is! PublicHttpClient) return request(plan, form: form);
     final url = validate(plan['url']! as String);
-    if (plan['received'] == true) {
-      final rotated = plan['setCookie'] as String?;
-      _rotate(url, rotated);
-      if (plan['captureCookies'] != null) {
-        return {'body': _scope(plan, plan['body']! as String, rotated)};
-      }
-      return {};
+    if (network is! PublicHttpClient ||
+        plan.length != 1 ||
+        !hosts.contains(url.host) ||
+        cookies.isNotEmpty) {
+      throw const ForbiddenError('Library connection denied.');
     }
     final address = await network.resolvePublicAddress(url);
     await HostPacer.shared.wait(url);
     return {
-      'address': address.address,
-      'url': url.toString(),
       'host': url.host,
-      'cookie': _cookieHeader(url),
-      'form': ?form,
-      if (plan['referer'] case final String referer)
-        'referer': validate(referer).toString(),
+      'url': url.toString(),
+      'address': address.address,
     };
   }
 

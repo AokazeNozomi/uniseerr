@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:meta/meta.dart';
+
 import '../errors/domain_errors.dart';
 import 'provider_pool.dart';
 import 'python_host.dart';
@@ -15,7 +17,17 @@ final class ProviderExtension {
   final String id;
   final String _script;
 
+  static Directory? _directoryOverride;
+
+  /// Overrides the extension directory for tests and clears cached manifests.
+  @visibleForTesting
+  static void setDirectoryOverride(Directory? directory) {
+    _directoryOverride = directory;
+    _descriptors.clear();
+  }
+
   static Future<Directory> directory() async {
+    if (_directoryOverride case final Directory override) return override;
     final configured = Platform.environment['PROVIDER_DIRECTORY'];
     if (configured != null) return Directory(configured);
     final uri = await Isolate.resolvePackageUri(
@@ -40,7 +52,7 @@ final class ProviderExtension {
         FileSystemEntityType.file) {
       final data =
           jsonDecode(await manifest.readAsString()) as Map<String, Object?>;
-      if (const {'worker', 'native_http', 'transfer'}.contains(id) ||
+      if (const {'worker', 'provider_errors'}.contains(id) ||
           data['runtime'] != 'python' ||
           data['capabilities'] is! List ||
           data['apps'] is! List ||

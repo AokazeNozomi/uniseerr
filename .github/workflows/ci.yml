@@ -58,7 +58,7 @@ jobs:
         working-directory: packages/uniseerr_foundation/lib/providers
         run: |
           python -m pip install mypy
-          python -m mypy --ignore-missing-imports --explicit-package-bases worker.py native_http.py dlsite.py downloads
+          python -m mypy --ignore-missing-imports --explicit-package-bases worker.py provider_errors.py dlsite.py downloads
           python -m unittest discover -s ../../test -p 'test_*.py'
       - name: Check JavaScript providers
         run: npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_foundation/tsconfig.json

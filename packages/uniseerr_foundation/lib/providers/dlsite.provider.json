@@ -7,10 +7,8 @@
   "name": "DLsite",
   "runtime": "python",
   "cookieDomain": "dlsite.com",
-  "loginOrigin": "https://login.dlsite.com",
   "hosts": [
-    "dlsite.com",
-    "cloudfront.net"
+    "www.dlsite.com"
   ],
   "covers": [
     "img.dlsite.jp",
@@ -25,9 +23,33 @@
     "identify",
     "browse",
     "search",
-    "detail",
-    "purchases",
-    "login",
-    "download"
-  ]
+    "detail"
+  ],
+  "transport": "library",
+  "accountUnavailable": "This build supports catalog lookups only. Sign-in, session import and purchases are unavailable. You can still remove a saved session.",
+  "portalAccount": {
+    "loginOrigin": "https://login.dlsite.com",
+    "cookieDomain": "play.dlsite.com",
+    "hosts": [
+      "www.dlsite.com",
+      "login.dlsite.com",
+      "play.dlsite.com"
+    ],
+    "localSession": true,
+    "sessionProtocol": "verified-v1",
+    "downloadDomain": "www.dlsite.com",
+    "downloadProtocol": "originals-v1"
+  },
+  "receiverAccount": {
+    "cookieDomain": "play.dlsite.com",
+    "hosts": [
+      "www.dlsite.com",
+      "download.dlsite.com",
+      "play.dlsite.com"
+    ],
+    "receiveSession": true,
+    "sessionProtocol": "verified-v1",
+    "downloadDomain": "www.dlsite.com",
+    "downloadProtocol": "originals-v1"
+  }
 }
