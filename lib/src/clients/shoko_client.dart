@@ -3,6 +3,7 @@ import 'package:meta/meta.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import 'internal_http_client.dart';
+import 'service_extension.dart';
 
 /// Series summary returned by Shoko Server v3 `/api/v3/Series`.
 @immutable
@@ -60,11 +61,7 @@ class ShokoClient {
 
   /// Verifies API connectivity and authentication via `/api/v3/User/Current`.
   Future<Map<String, Object?>> getCurrentUser() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/User/Current',
-      headers: _headers,
-    );
+    final decoded = await _client.invoke('shoko', 'status', _headers);
     if (decoded is Map<String, Object?>) {
       return decoded;
     }
@@ -80,46 +77,23 @@ class ShokoClient {
     int pageSize = 100,
   }) async {
     final clampedPageSize = pageSize.clamp(1, 100);
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/Series',
-      headers: _headers,
-      queryParameters: <String, Object?>{
-        'page': page,
-        'pageSize': clampedPageSize,
-        'includeMissing': 'false',
-      },
-    );
-    if (decoded is! Map || decoded['List'] is! List) {
-      throw const UpstreamError('Expected List array from Shoko.');
-    }
-    final results = <ShokoSeries>[];
-    for (final entry in decoded['List'] as List) {
-      if (entry is! Map) {
-        continue;
-      }
-      final map = Map<String, Object?>.from(entry);
-      final ids = map['IDs'] is Map
-          ? Map<String, Object?>.from(map['IDs'] as Map)
-          : const <String, Object?>{};
-      final id = ids['ID'];
-      if (id is! int) {
-        continue;
-      }
-      results.add(
+    final rows = await _client.invoke('shoko', 'library', _headers, {
+      'page': page,
+      'pageSize': clampedPageSize,
+    });
+    return [
+      for (final row in (rows! as List<Object?>).cast<Map<String, Object?>>())
         ShokoSeries(
-          id: id,
-          name: (map['Name'] as String?) ?? '',
-          anidbId: ids['AniDB'] as int?,
-          tvdbIds: _intList(ids['TvDB']),
-          tmdbMovieIds: _extractTmdbIds(ids['TMDB'], 'Movie'),
-          tmdbShowIds: _extractTmdbIds(ids['TMDB'], 'Show'),
-          size: (map['Size'] as int?) ?? 0,
-          playbackUrl: buildSeriesUrl(id),
+          id: row['id']! as int,
+          name: row['name']! as String,
+          anidbId: row['anidbId'] as int?,
+          tvdbIds: (row['tvdb']! as List<Object?>).cast<int>(),
+          tmdbMovieIds: (row['movies']! as List<Object?>).cast<int>(),
+          tmdbShowIds: (row['shows']! as List<Object?>).cast<int>(),
+          size: row['size']! as int,
+          playbackUrl: buildSeriesUrl(row['id']! as int),
         ),
-      );
-    }
-    return results;
+    ];
   }
 
   /// Builds a Shoko WebUI deep link (`/webui/collection/series/<seriesId>`).
@@ -129,21 +103,4 @@ class ShokoClient {
   );
 
   void close() => _client.close();
-
-  static List<int> _intList(Object? raw) {
-    if (raw is! List) {
-      return const <int>[];
-    }
-    return <int>[
-      for (final entry in raw)
-        if (entry is int) entry,
-    ];
-  }
-
-  static List<int> _extractTmdbIds(Object? rawTmdb, String key) {
-    if (rawTmdb is! Map) {
-      return const <int>[];
-    }
-    return _intList(rawTmdb[key]);
-  }
 }

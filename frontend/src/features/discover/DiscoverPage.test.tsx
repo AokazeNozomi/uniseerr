@@ -76,6 +76,7 @@ function renderDiscover(effectiveAllowAdult: boolean) {
           externalId: 'RJ000123',
           title: 'Marked Adult Work',
           overview: 'Catalog overview.',
+          fulfillmentUnavailable: 'Original files are unavailable.',
           isAdult: true,
           mediaServerLinks: [{ label: 'Open in Komga', service: 'komga', url: 'https://komga.example.com/series/1' }],
         }),
@@ -125,6 +126,12 @@ describe('DiscoverPage & AdultPolicy gating', () => {
       'href',
       'https://komga.example.com/series/1',
     );
-    expect(screen.getByRole('button', { name: 'Request' })).toBeInTheDocument();
+    const request = screen.getByRole('button', { name: 'Request' });
+    expect(await screen.findByText(/Original files are unavailable/)).toBeInTheDocument();
+    expect(request).toBeDisabled();
+    await user.click(screen.getByText('FLAC Lossless Edition'));
+    expect(request).toBeEnabled();
+    await user.click(screen.getByText('FLAC Lossless Edition'));
+    expect(request).toBeDisabled();
   });
 });

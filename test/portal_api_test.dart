@@ -8,7 +8,6 @@ import 'package:http/testing.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr/uniseerr.dart';
-import 'package:uniseerr_dlsite/uniseerr_dlsite.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 final Uint8List _samplePng = Uint8List.fromList(const <int>[
@@ -47,7 +46,118 @@ final Uint8List _samplePng = Uint8List.fromList(const <int>[
   0x89,
 ]);
 
-void main() {
+Future<MockClient> purchaseFixture(String name) async {
+  final responses =
+      jsonDecode(await File('test/fixtures/$name.json').readAsString()) as Map;
+  return MockClient((request) async {
+    final response = responses[request.url.path];
+    return response == null
+        ? http.Response('not found', 404)
+        : http.Response(jsonEncode(response), 200);
+  });
+}
+
+const String _syntheticRetailJs = r'''
+// @ts-check
+function* provider(operation, input) {
+  if (operation === 'manifest') {
+    return {
+      apps: ['uniseerr', 'inkarr', 'phonarr'],
+      name: 'Retail Fixture',
+      cookieDomain: 'dlsite.com',
+      loginOrigin: 'https://login.dlsite.com',
+      hosts: ['dlsite.com', 'play.dlsite.com', 'login.dlsite.com'],
+      covers: ['img.dlsite.jp', 'media.dlsite.com'],
+      media: ['manga', 'audio', 'anime'],
+      capabilities: ['identify', 'browse', 'search', 'detail', 'purchases', 'login'],
+    };
+  }
+  if (operation === 'identify') {
+    const match = /\b[RBV]J\d{6,8}\b/.exec(String(input.name || '').toUpperCase());
+    return { externalId: match ? match[0] : null };
+  }
+  if (operation === 'purchases') {
+    const salesRes = yield { url: 'https://play.dlsite.com/api/v3/content/sales?last=0' };
+    const sales = JSON.parse(salesRes.body);
+    const worksRes = yield {
+      url: 'https://play.dlsite.com/api/v3/content/works',
+      body: JSON.stringify((sales.works || []).map((w) => w.workno)),
+    };
+    const works = JSON.parse(worksRes.body).works || [];
+    return {
+      items: works.map((w) => ({
+        externalId: w.workno,
+        title: (w.name && (w.name.en_US || w.name.ja_JP)) || w.workno,
+        circle: (w.maker && w.maker.name && (w.maker.name.en_US || w.maker.name.ja_JP)) || null,
+        mediaType: w.work_type === 'SOU' ? 'audio' : 'manga',
+        isAdult: w.site_id !== 'home',
+        coverUrl: w.work_files && w.work_files.main ? w.work_files.main : null,
+      })),
+    };
+  }
+  if (operation === 'login') {
+    if (input.challenge) {
+      const challenge = input.challenge;
+      const res = yield {
+        url: challenge.url,
+        form: challenge.form,
+        referer: challenge.url,
+        secrets: { code: challenge.field },
+      };
+      return { verified: res.status === 200 || res.status === 302 };
+    }
+    const start = yield { url: 'https://login.dlsite.com/login?user=self' };
+    const tokenMatch = /name="_token"[^>]*value="([^"]+)"/.exec(start.body);
+    const page = yield {
+      url: 'https://login.dlsite.com/login',
+      form: { _token: tokenMatch ? tokenMatch[1] : '' },
+      referer: 'https://login.dlsite.com/login',
+      secrets: { username: 'login_id', password: 'password' },
+    };
+    if (/autocomplete="one-time-code"/.exec(page.body)) {
+      const actionMatch = /action="([^"]+)"/.exec(page.body);
+      const nextToken = /name="_token"[^>]*value="([^"]+)"/.exec(page.body);
+      const target = actionMatch ? actionMatch[1] : '/code';
+      return {
+        challenge: {
+          url: target.startsWith('http') ? target : 'https://login.dlsite.com' + target,
+          form: { _token: nextToken ? nextToken[1] : '' },
+          field: 'code',
+        },
+      };
+    }
+    const sales = yield { url: 'https://play.dlsite.com/api/v3/content/sales?last=0' };
+    return { verified: sales.status === 200 };
+  }
+  return { items: [] };
+}
+''';
+
+Future<void> main() async {
+  final realProvidersDir = await ProviderExtension.directory();
+  final fixtureProvidersDir = await Directory.systemTemp.createTemp(
+    'uniseerr_portal_providers_',
+  );
+  await for (final entity in realProvidersDir.list(followLinks: false)) {
+    if (entity is File && entity.uri.pathSegments.last.endsWith('.js')) {
+      final name = entity.uri.pathSegments.last;
+      await entity.copy(fixtureProvidersDir.uri.resolve(name).toFilePath());
+    }
+  }
+  await File.fromUri(fixtureProvidersDir.uri.resolve('dlsite.js'))
+      .writeAsString(_syntheticRetailJs);
+  ProviderExtension.setDirectoryOverride(fixtureProvidersDir);
+  tearDownAll(() async {
+    ProviderExtension.setDirectoryOverride(null);
+    if (await fixtureProvidersDir.exists()) {
+      await fixtureProvidersDir.delete(recursive: true);
+    }
+  });
+
+  final store = (await ProviderExtension.stores()).entries.single;
+  final coverHost = (store.value['covers']! as List).first as String;
+  final cookieDomain = store.value['cookieDomain']! as String;
+
   late Directory tempDir;
 
   setUp(() {
@@ -59,6 +169,155 @@ void main() {
       tempDir.deleteSync(recursive: true);
     }
   });
+
+  if (store.value['localSession'] == true) {
+    test(
+      'portal-only login rejects imports and keeps earlier sessions isolated',
+      () async {
+        final app = UniseerrApp.create(
+          config: UniseerrConfig(configDir: tempDir.path),
+          database: UniseerrDatabase.inMemory(),
+        );
+        addTearDown(app.close);
+        final service = app.providerService;
+        final saved = service.sessions.store(1, store.key);
+        await saved.save([
+          ProviderCookie(
+            name: 'sid',
+            value: 'test-cookie',
+            domain: cookieDomain,
+          ),
+        ]);
+        final status = await service.getSessionStatus(
+          1,
+          store.key,
+          allowAdult: false,
+        );
+        expect(status['saved'], isTrue);
+        expect(status['connected'], isFalse);
+        expect(jsonEncode(status), isNot(contains('test-cookie')));
+        await expectLater(
+          service.signIn(1, store.key, {
+            'username': 'fixture',
+            'password': '  ',
+          }, allowAdult: false),
+          throwsA(isA<ValidationError>()),
+        );
+        await expectLater(
+          service.saveAndSyncSession(
+            userId: 1,
+            providerId: store.key,
+            rawCookieInput: 'sid=changed',
+            allowAdult: false,
+          ),
+          throwsA(isA<ServiceUnavailableError>()),
+        );
+        expect((await saved.load()).single.value, 'test-cookie');
+        await service.clearAndRevokeSession(1, store.key);
+        expect(await saved.load(), isEmpty);
+      },
+    );
+  }
+
+  test('provider challenges are user-bound, single use and preserve the prior session on rejection', () async {
+    var blocked = false;
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path),
+      database: UniseerrDatabase.inMemory(),
+      providerHttpClient: MockClient((request) async {
+        if (blocked) {
+          return http.Response('', 403, headers: {'cf-mitigated': 'challenge'});
+        }
+        if (request.method == 'GET') {
+          return http.Response(
+            '<form><input name="_token" type="hidden" value="first"><input name="password"></form>',
+            200,
+          );
+        }
+        if (request.url.path == '/code') return http.Response('', 403);
+        return http.Response(
+          '<form action="/code"><input name="_token" type="hidden" value="second"><input name="code" autocomplete="one-time-code"></form>',
+          200,
+        );
+      }),
+    );
+    addTearDown(app.close);
+    final service = app.providerService;
+    await service.sessions.save(1, store.key, 'sid=original');
+    final credentials = {'username': 'sample', 'password': 'test-only'};
+    final start = await service.signIn(
+      1,
+      store.key,
+      credentials,
+      allowAdult: false,
+    );
+    expect(start.keys, ['challenge']);
+    final body = {...start, 'code': '012345'};
+    for (final user in [2, 1, 1]) {
+      await expectLater(
+        service.signIn(user, store.key, body, allowAdult: false),
+        throwsA(isA<ValidationError>()),
+      );
+    }
+    blocked = true;
+    await expectLater(
+      service.signIn(1, store.key, credentials, allowAdult: false),
+      throwsA(
+        isA<ForbiddenError>().having(
+          (e) => e.code,
+          'code',
+          'provider_browser_required',
+        ),
+      ),
+    );
+    expect(
+      (await service.sessions.store(1, store.key).load()).single.value,
+      'original',
+    );
+  });
+
+  test(
+    'disconnect invalidates a login that is still awaiting verification',
+    () async {
+      final started = Completer<void>();
+      final resume = Completer<void>();
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(configDir: tempDir.path),
+        database: UniseerrDatabase.inMemory(),
+        providerHttpClient: MockClient((request) async {
+          if (request.url.query == 'user=self') {
+            return http.Response(
+              '<form><input type="hidden" name="_token" value="csrf"><input name="password"></form>',
+              200,
+            );
+          }
+          if (request.method == 'POST') {
+            started.complete();
+            await resume.future;
+            return http.Response(
+              'ok',
+              200,
+              headers: {
+                'set-cookie': 'sid=access; Domain=$cookieDomain; Path=/',
+              },
+            );
+          }
+          return http.Response('[]', 200);
+        }),
+      );
+      addTearDown(app.close);
+      final service = app.providerService;
+      final pending = service.signIn(1, store.key, {
+        'username': 'sample',
+        'password': 'sample',
+      }, allowAdult: false);
+      await started.future;
+      await service.clearAndRevokeSession(1, store.key);
+      resume.complete();
+      await expectLater(pending, throwsA(isA<ConflictError>()));
+      expect(await service.sessions.store(1, store.key).load(), isEmpty);
+    },
+  );
 
   test(
     'OpenAPI 3.1 route coverage matches every registered route in UniseerrApp',
@@ -110,9 +369,9 @@ void main() {
       );
 
     final requestRow = database.createMediaRequest(
-      mediaId: const CanonicalMediaId(
+      mediaId: CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ111111',
       ),
       title: 'Test Manga',
@@ -208,6 +467,19 @@ void main() {
       timestamp: freshTimestamp,
       body: validBody,
     );
+    final mixed = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8080/api/v1/webhooks/fulfillment/inkarr-a'),
+        headers: <String, String>{
+          'content-type': 'application/json',
+          'x-webhook-signature': validSig,
+          'x-uniseerr-timestamp': freshTimestamp,
+        },
+        body: validBody,
+      ),
+    );
+    expect(mixed.statusCode, 401);
     final okResponse = await app.handler(
       shelf.Request(
         'POST',
@@ -224,9 +496,33 @@ void main() {
     final updated = database.getMediaRequestById(requestRow.id)!;
     expect(updated.status, RequestStatus.downloading);
     expect(updated.progressPercent, 50.0);
+    database.updateMediaRequest(
+      requestRow.id,
+      status: RequestStatus.available,
+      progressPercent: 100,
+    );
+    final replay = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8080/api/v1/webhooks/fulfillment/inkarr-a'),
+        headers: {
+          'content-type': 'application/json',
+          'x-webhook-signature': validSig,
+          'x-webhook-timestamp': freshTimestamp,
+        },
+        body: validBody,
+      ),
+    );
+    expect(replay.statusCode, 200);
+    expect((jsonDecode(await replay.readAsString()) as Map)['ignored'], isTrue);
+    expect(
+      database.getMediaRequestById(requestRow.id)!.status,
+      RequestStatus.available,
+    );
   });
 
-  test('Per-user DLsite session syncs to Inkarr/Phonarr and request dispatch routes to Radarr/Sonarr/Scryer/Inkarr/Phonarr with quotas', () async {
+  test('Per-user Retail session syncs to Inkarr/Phonarr and request dispatch routes to Radarr/Sonarr/Scryer/Inkarr/Phonarr with quotas', () async {
+    late final UniseerrApp app;
     final capturedCalls = <String>[];
     final mockInternal = MockClient((request) async {
       capturedCalls.add(
@@ -318,11 +614,46 @@ void main() {
         );
       }
       if ((host == 'inkarr' || host == 'phonarr') &&
-          path.endsWith('/dlsite-session')) {
+          path.endsWith('/providers/${store.key}/session')) {
         return http.Response('', 204);
       }
       if ((host == 'inkarr' || host == 'phonarr') &&
           path == '/api/v1/requests') {
+        // A worker can start before its queued response reaches the portal.
+        if (host == 'inkarr') {
+          final payload = jsonDecode(request.body) as Map<String, dynamic>;
+          final body = utf8.encode(
+            jsonEncode(<String, Object?>{
+              'instanceId': 'inkarr-1',
+              'remoteRequestId': 'inkarr-job-1',
+              'uniseerrRequestId': payload['uniseerrRequestId'],
+              'status': 'downloading',
+              'progressPercent': 15.0,
+              'stage': 'downloading',
+              'isAdult': false,
+            }),
+          );
+          final ts = '${DateTime.now().millisecondsSinceEpoch ~/ 1000}';
+          final callback = await app.handler(
+            shelf.Request(
+              'POST',
+              Uri.parse(
+                'http://localhost:8080/api/v1/webhooks/fulfillment/inkarr-1',
+              ),
+              headers: <String, String>{
+                'content-type': 'application/json',
+                'x-webhook-timestamp': ts,
+                'x-webhook-signature': HmacWebhookSigner.sign(
+                  secret: 'test-hook',
+                  timestamp: ts,
+                  body: body,
+                ),
+              },
+              body: body,
+            ),
+          );
+          expect(callback.statusCode, 200);
+        }
         return http.Response(
           jsonEncode(<String, Object?>{
             'remoteRequestId': '$host-job-1',
@@ -355,7 +686,7 @@ void main() {
     });
 
     final database = UniseerrDatabase.inMemory();
-    final app = UniseerrApp.create(
+    app = UniseerrApp.create(
       config: UniseerrConfig(configDir: tempDir.path),
       database: database,
       internalHttpClient: mockInternal,
@@ -409,6 +740,7 @@ void main() {
         name: 'Inkarr',
         baseUrl: 'http://inkarr:8081',
         apiKey: 'i-key',
+        webhookSecret: 'test-hook',
       )
       ..createInstance(
         id: 'phonarr-1',
@@ -430,20 +762,25 @@ void main() {
       ),
     );
     expect(healthResponse.statusCode, 200);
-    expect(await healthResponse.readAsString(), contains('Scryer health check passed. API key not verified.'));
+    expect(
+      await healthResponse.readAsString(),
+      contains('Scryer health check passed. API key not verified.'),
+    );
     expect(capturedCalls, isNot(contains('POST scryer/graphql')));
 
-    // 1. DLsite session sync hits BOTH Inkarr and Phonarr and never echoes cookies.
+    // 1. Retail session sync hits BOTH Inkarr and Phonarr and never echoes cookies.
     final syncResponse = await app.handler(
       shelf.Request(
         'PUT',
-        Uri.parse('http://localhost:8080/api/v1/users/me/dlsite/session'),
+        Uri.parse(
+          'http://localhost:8080/api/v1/users/me/providers/${store.key}/session',
+        ),
         headers: <String, String>{
           'x-api-key': userKey,
           'content-type': 'application/json',
         },
         body: jsonEncode(<String, Object?>{
-          'cookie': '__DLsite_SID=super-secret-cookie-value',
+          'cookie': '__Retail_SID=super-secret-cookie-value',
         }),
       ),
     );
@@ -452,11 +789,15 @@ void main() {
     expect(syncBody, isNot(contains('super-secret-cookie-value')));
     expect(
       capturedCalls,
-      contains('PUT inkarr/api/v1/users/${user.id}/dlsite-session'),
+      contains(
+        'PUT inkarr/api/v1/users/${user.id}/providers/${store.key}/session',
+      ),
     );
     expect(
       capturedCalls,
-      contains('PUT phonarr/api/v1/users/${user.id}/dlsite-session'),
+      contains(
+        'PUT phonarr/api/v1/users/${user.id}/providers/${store.key}/session',
+      ),
     );
 
     // 2. Member quota enforcement: 1st request allowed (pending), 2nd returns 429!
@@ -536,14 +877,14 @@ void main() {
       },
       <String, Object?>{
         'mediaType': 'manga',
-        'providerId': 'dlsite',
+        'providerId': store.key,
         'externalId': 'RJ123456',
         'title': 'Sample Manga',
         'isAdult': false,
       },
       <String, Object?>{
         'mediaType': 'audio',
-        'providerId': 'dlsite',
+        'providerId': store.key,
         'externalId': 'RJ123456',
         'title': 'Sample Audio',
         'isAdult': false,
@@ -561,6 +902,12 @@ void main() {
         ),
       );
       expect(response.statusCode, 201);
+      if (reqBody['mediaType'] == 'manga') {
+        final result =
+            jsonDecode(await response.readAsString()) as Map<String, dynamic>;
+        expect(result['status'], 'downloading');
+        expect(result['progressPercent'], 15.0);
+      }
     }
     expect(capturedCalls, contains('POST sonarr/api/v3/series'));
     expect(capturedCalls, contains('POST scryer/graphql'));
@@ -569,9 +916,9 @@ void main() {
 
     // 5. Extras file proxy preserves sandbox CSP & nosniff.
     database.upsertLibraryItem(
-      id: const CanonicalMediaId(
+      id: CanonicalMediaId(
         mediaType: MediaType.audio,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ123456',
       ),
       title: 'Sample Audio',
@@ -582,7 +929,7 @@ void main() {
       shelf.Request(
         'GET',
         Uri.parse(
-          'http://localhost:8080/api/v1/library/audio/dlsite/RJ123456/extras/file?id=art.png',
+          'http://localhost:8080/api/v1/library/audio/${store.key}/RJ123456/extras/file?id=art.png',
         ),
         headers: <String, String>{'x-api-key': userKey},
       ),
@@ -596,7 +943,7 @@ void main() {
     expect(extraFile.headers['content-type'], 'image/png');
   });
 
-  test('Round 1 portal regressions: H2 webhook ratchet, H4 sync RBAC/dedup, M2 disabled/terminal webhook, M3 400 parsing, M4 DLsite covers, L2 target validation, L3 quota reset, L5 extras limit', () async {
+  test('Round 1 portal regressions: H2 webhook ratchet, H4 sync RBAC/dedup, M2 disabled/terminal webhook, M3 400 parsing, M4 Retail covers, L2 target validation, L3 quota reset, L5 extras limit', () async {
     final now = DateTime.utc(2026, 12, 23, 21, 30);
     var radarrSyncCalls = 0;
     final syncCompleter = Completer<void>();
@@ -612,42 +959,7 @@ void main() {
       }
       return http.Response('not found', 404);
     });
-    final mockDlsite = MockClient((request) async {
-      if (request.url.path == '/api/v3/content/sales') {
-        return http.Response(
-          jsonEncode(<String, Object?>{
-            'works': <Map<String, Object?>>[
-              <String, Object?>{
-                'workno': 'RJ012345',
-                'sales_date': '2026-12-01',
-              },
-            ],
-          }),
-          200,
-        );
-      }
-      if (request.url.path == '/api/v3/content/works') {
-        return http.Response(
-          jsonEncode(<String, Object?>{
-            'works': <Map<String, Object?>>[
-              <String, Object?>{
-                'workno': 'RJ012345',
-                'name': <String, Object?>{'en_US': 'Sample Work'},
-                'maker': <String, Object?>{
-                  'name': <String, Object?>{'en_US': 'Circle'},
-                },
-                'work_type': 'SOU',
-                'work_files': <String, Object?>{
-                  'main': 'https://img.dlsite.jp/modpub/images2/work/doujin/RJ013000/RJ012345_img_main.jpg',
-                },
-              },
-            ],
-          }),
-          200,
-        );
-      }
-      return http.Response('not found', 404);
-    });
+    final mockRetail = await purchaseFixture('purchase_cover');
 
     final database = UniseerrDatabase.inMemory()
       ..setSetting('allowAdultContent', 'true');
@@ -655,7 +967,7 @@ void main() {
       config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
       database: database,
       internalHttpClient: mockInternal,
-      dlsiteHttpClient: mockDlsite,
+      providerHttpClient: mockRetail,
       clock: () => now,
     );
     addTearDown(app.close);
@@ -772,9 +1084,9 @@ void main() {
     expect(disabledResp.statusCode, 401);
 
     final ratchetReq = database.createMediaRequest(
-      mediaId: const CanonicalMediaId(
+      mediaId: CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ333333',
       ),
       title: 'Ratchet Target',
@@ -816,9 +1128,9 @@ void main() {
     expect(database.getMediaRequestById(ratchetReq.id)!.isAdult, isTrue);
 
     final cancelledReq = database.createMediaRequest(
-      mediaId: const CanonicalMediaId(
+      mediaId: CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ444444',
       ),
       title: 'Cancelled Target',
@@ -864,9 +1176,9 @@ void main() {
     );
     expect(
       database.getLibraryItem(
-        const CanonicalMediaId(
+        CanonicalMediaId(
           mediaType: MediaType.manga,
-          providerId: 'dlsite',
+          providerId: store.key,
           externalId: 'RJ444444',
         ),
       ),
@@ -976,24 +1288,28 @@ void main() {
       );
     }
 
-    // M4: /api/v1/dlsite/purchases returns opaque /api/v1/covers/token/<64-hex> URLs.
-    await app.dlsiteService.cookieStoreForUser(admin.id).save(<DLsiteCookie>[
-      DLsiteCookie(
-        name: '__DLsite_SID',
-        value: 'sid-test',
-        domain: '.dlsite.com',
-      ),
-    ]);
+    // M4: /api/v1/users/me/providers/${store.key}/purchases returns opaque /api/v1/covers/token/<64-hex> URLs.
+    await app.providerService.sessions.store(admin.id, store.key).save(
+      <ProviderCookie>[
+        ProviderCookie(
+          name: '__Retail_SID',
+          value: 'sid-test',
+          domain: '.$cookieDomain',
+        ),
+      ],
+    );
     final purchasesResp = await app.handler(
       shelf.Request(
         'GET',
-        Uri.parse('http://localhost:8080/api/v1/dlsite/purchases'),
+        Uri.parse(
+          'http://localhost:8080/api/v1/users/me/providers/${store.key}/purchases',
+        ),
         headers: <String, String>{'x-api-key': adminKey},
       ),
     );
     expect(purchasesResp.statusCode, 200);
     final purchasesBody = await purchasesResp.readAsString();
-    expect(purchasesBody, isNot(contains('img.dlsite.jp')));
+    expect(purchasesBody, isNot(contains(coverHost)));
     final purchasedItems =
         (jsonDecode(purchasesBody) as Map<String, Object?>)['items'] as List;
     final purchasedCover =
@@ -1048,9 +1364,9 @@ void main() {
 
     // L5: LibrarySyncService enforces maxExtraFileBytes (and passes it to InternalHttpClient).
     database.upsertLibraryItem(
-      id: const CanonicalMediaId(
+      id: CanonicalMediaId(
         mediaType: MediaType.audio,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ888888',
       ),
       title: 'Oversized Extra',
@@ -1066,9 +1382,9 @@ void main() {
     );
     await expectLater(
       () => limitedSyncService.fetchExtraFile(
-        mediaId: const CanonicalMediaId(
+        mediaId: CanonicalMediaId(
           mediaType: MediaType.audio,
-          providerId: 'dlsite',
+          providerId: store.key,
           externalId: 'RJ888888',
         ),
         assetId: 'big.bin',
@@ -1079,7 +1395,7 @@ void main() {
     );
   });
 
-  test('Round 2 regressions: options stripping, cover media ratchet, approval re-validation, instance adult ratchet, DLsite adult filtering, release ratchet, user disable session revocation, and browse provider forwarding', () async {
+  test('Round 2 regressions: options stripping, cover media ratchet, approval re-validation, instance adult ratchet, Retail adult filtering, release ratchet, user disable session revocation, and browse provider forwarding', () async {
     final syncedHosts = <String>[];
     final revokedHosts = <String>[];
     final notifiedUrls = <String>[];
@@ -1088,7 +1404,7 @@ void main() {
       final host = request.url.host;
       final path = request.url.path;
       if ((host == 'inkarr-sfw' || host == 'inkarr-adult') &&
-          path.endsWith('/dlsite-session')) {
+          path.endsWith('/providers/${store.key}/session')) {
         if (request.method == 'PUT') {
           syncedHosts.add(host);
         } else if (request.method == 'DELETE') {
@@ -1125,6 +1441,15 @@ void main() {
             201,
           );
         }
+      }
+      if (host == 'inkarr-sfw' && path == '/api/v1/catalog/search') {
+        if (request.url.queryParameters['providerId'] != 'example') {
+          return http.Response('{"items":[]}', 200);
+        }
+        return http.Response(
+          '{"items":[{"providerId":"example","externalId":"book","title":"Hit","contentRating":"safe"}]}',
+          200,
+        );
       }
       if (host == 'inkarr-sfw' && path == '/api/v1/releases') {
         return http.Response(
@@ -1293,15 +1618,15 @@ void main() {
     expect(storedReq.options['customFlag'], isTrue);
 
     // H1b: coverStore.isMediaAdult ratchets createRequest to adult (denied for SFW).
-    const coverAdultId = CanonicalMediaId(
+    final coverAdultId = CanonicalMediaId(
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ777001',
     );
     app.coverStore.registerCover(
       mediaId: coverAdultId,
       isAdult: true,
-      remoteUrl: 'https://img.dlsite.jp/adult-cover.jpg',
+      remoteUrl: 'https://$coverHost/adult-cover.jpg',
     );
     expect(app.coverStore.isMediaAdult(coverAdultId), isTrue);
     await expectLater(
@@ -1310,7 +1635,7 @@ void main() {
         serverAllowAdult: true,
         payload: <String, Object?>{
           'mediaType': 'manga',
-          'providerId': 'dlsite',
+          'providerId': store.key,
           'externalId': 'RJ777001',
           'title': 'Disguised Work',
           'isAdult': false,
@@ -1324,16 +1649,16 @@ void main() {
       () => app.discoverService.searchReleases(
         query: 'Disguised',
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ777001',
         serverAllowAdult: true,
         userAllowAdult: false,
       ),
       throwsA(isA<ForbiddenError>()),
     );
-    const requestAdultId = CanonicalMediaId(
+    final requestAdultId = CanonicalMediaId(
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ777002',
     );
     database.createMediaRequest(
@@ -1346,7 +1671,7 @@ void main() {
       () => app.discoverService.searchReleases(
         query: 'Adult',
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ777002',
         serverAllowAdult: true,
         userAllowAdult: false,
@@ -1506,11 +1831,13 @@ void main() {
     expect(deleteInstResp.statusCode, 204);
     expect(app.discoverService.cache.get('sfw:discover:all:1'), isNull);
 
-    // M4: DLsite status/save filter adult instances for SFW user; DELETE revokes all.
+    // M4: Retail status/save filter adult instances for SFW user; DELETE revokes all.
     final sfwStatusResp = await app.handler(
       shelf.Request(
         'GET',
-        Uri.parse('http://localhost:8080/api/v1/users/me/dlsite/session'),
+        Uri.parse(
+          'http://localhost:8080/api/v1/users/me/providers/${store.key}/session',
+        ),
         headers: <String, String>{'x-api-key': memberSfwKey},
       ),
     );
@@ -1527,12 +1854,14 @@ void main() {
     final saveSfwResp = await app.handler(
       shelf.Request(
         'PUT',
-        Uri.parse('http://localhost:8080/api/v1/users/me/dlsite/session'),
+        Uri.parse(
+          'http://localhost:8080/api/v1/users/me/providers/${store.key}/session',
+        ),
         headers: <String, String>{
           'x-api-key': memberSfwKey,
           'content-type': 'application/json',
         },
-        body: jsonEncode(<String, Object?>{'cookie': '__DLsite_SID=sfw123'}),
+        body: jsonEncode(<String, Object?>{'cookie': '__Retail_SID=sfw123'}),
       ),
     );
     expect(saveSfwResp.statusCode, 200);
@@ -1541,7 +1870,9 @@ void main() {
     final revokeSfwResp = await app.handler(
       shelf.Request(
         'DELETE',
-        Uri.parse('http://localhost:8080/api/v1/users/me/dlsite/session'),
+        Uri.parse(
+          'http://localhost:8080/api/v1/users/me/providers/${store.key}/session',
+        ),
         headers: <String, String>{'x-api-key': memberSfwKey},
       ),
     );
@@ -1574,6 +1905,17 @@ void main() {
     expect(database.getSession(tokenHash), isNull);
 
     // L3: browseCatalog with query forwards providerId.
+    final scoped = await app.discoverService.browseCatalog(
+      mediaTypeFilter: 'manga',
+      providerId: 'example',
+      query: 'hit',
+      serverAllowAdult: false,
+      userAllowAdult: false,
+    );
+    final hit =
+        (scoped['items']! as List<Object?>).single! as Map<String, Object?>;
+    expect(hit['providerId'], 'example');
+    expect(hit['title'], 'Hit');
     final browseResp = await app.discoverService.browseCatalog(
       mediaTypeFilter: 'all',
       providerId: 'anilist',
@@ -1933,7 +2275,7 @@ void main() {
     );
   });
 
-  test('Round 4 regressions: R4-H1 library sync/read ratchet, R4-M1 request lifecycle ratchet & notification isolation, R4-M2 release search & invalid mediaType, R4-M3 webhook local ratchet, R4-L1 DLsite purchases ratchet', () async {
+  test('Round 4 regressions: R4-H1 library sync/read ratchet, R4-M1 request lifecycle ratchet & notification isolation, R4-M2 release search & invalid mediaType, R4-M3 webhook local ratchet, R4-L1 Retail purchases ratchet', () async {
     final now = DateTime.utc(2026, 12, 23, 22, 0);
     final notifiedUrls = <String>[];
     final mockNotifications = MockClient((request) async {
@@ -1947,11 +2289,11 @@ void main() {
         return http.Response(
           jsonEncode(<Map<String, Object?>>[
             <String, Object?>{
-              'providerId': 'dlsite',
+              'providerId': store.key,
               'externalId': 'RJ810001',
               'title': 'Synced Ratcheted Manga',
               'isAdult': false,
-              'canonicalIds': <String, String>{'dlsite': 'RJ810001'},
+              'canonicalIds': <String, String>{store.key: 'RJ810001'},
               'updatedAt': '2026-12-23T22:00:00Z',
             },
           ]),
@@ -1966,38 +2308,7 @@ void main() {
       }
       return http.Response('not found', 404);
     });
-    final mockDlsite = MockClient((request) async {
-      if (request.url.path == '/api/v3/content/sales') {
-        return http.Response(
-          jsonEncode(<String, Object?>{
-            'works': <Map<String, Object?>>[
-              <String, Object?>{
-                'workno': 'RJ777002',
-                'sales_date': '2026-12-01',
-              },
-            ],
-          }),
-          200,
-        );
-      }
-      if (request.url.path == '/api/v3/content/works') {
-        return http.Response(
-          jsonEncode(<String, Object?>{
-            'works': <Map<String, Object?>>[
-              <String, Object?>{
-                'workno': 'RJ777002',
-                'name': <String, Object?>{'en_US': 'Home Work Later Ratcheted'},
-                'work_type': 'SOU',
-                'site_id': 'home',
-                'url': 'https://www.dlsite.com/home/work/=/product_id/RJ777002.html',
-              },
-            ],
-          }),
-          200,
-        );
-      }
-      return http.Response('not found', 404);
-    });
+    final mockRetail = await purchaseFixture('purchase_rating');
 
     final database = UniseerrDatabase.inMemory()
       ..setSetting('allowAdultContent', 'true')
@@ -2008,7 +2319,7 @@ void main() {
       database: database,
       internalHttpClient: mockInternal,
       notificationHttpClient: mockNotifications,
-      dlsiteHttpClient: mockDlsite,
+      providerHttpClient: mockRetail,
       clock: () => now,
     );
     addTearDown(app.close);
@@ -2088,9 +2399,9 @@ void main() {
       );
 
     // R4-H1: Adult request fulfilled by a general instance -> library sync inserts is_adult = 1.
-    const r4h1MediaId = CanonicalMediaId(
+    final r4h1MediaId = CanonicalMediaId(
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ810001',
     );
     database.createMediaRequest(
@@ -2137,7 +2448,7 @@ void main() {
       shelf.Request(
         'GET',
         Uri.parse(
-          'http://localhost:8080/api/v1/library/manga/dlsite/RJ810001/extras',
+          'http://localhost:8080/api/v1/library/manga/${store.key}/RJ810001/extras',
         ),
         headers: <String, String>{'x-api-key': memberSfwKey},
       ),
@@ -2148,7 +2459,7 @@ void main() {
       shelf.Request(
         'POST',
         Uri.parse(
-          'http://localhost:8080/api/v1/library/manga/dlsite/RJ810001/actions/hydrate',
+          'http://localhost:8080/api/v1/library/manga/${store.key}/RJ810001/actions/hydrate',
         ),
         headers: <String, String>{
           'x-api-key': memberSfwKey,
@@ -2162,9 +2473,9 @@ void main() {
     // R4-M1 (approve): non-pending/disabled/incompatible target request pointing at adult instance
     // must return 403 (not 409/404/400) to SFW admin and ratchet is_adult = 1.
     final completedAdultTargetReq = database.createMediaRequest(
-      mediaId: const CanonicalMediaId(
+      mediaId: CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ820001',
       ),
       title: 'Completed With Disabled Incompatible Adult Target',
@@ -2197,9 +2508,9 @@ void main() {
     // R4-M1 (decline & cancel & list): locally adult request blocks SFW decline/cancel,
     // is hidden from SFW listRequests, shows isAdult: true to adult users, and routes
     // decline notifications to adultWebhookUrl (never sfwWebhookUrl).
-    const locallyAdultReqMedia = CanonicalMediaId(
+    final locallyAdultReqMedia = CanonicalMediaId(
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ820002',
     );
     final locallyAdultPending = database.createMediaRequest(
@@ -2212,7 +2523,7 @@ void main() {
     app.coverStore.registerCover(
       mediaId: locallyAdultReqMedia,
       isAdult: true,
-      remoteUrl: 'https://img.dlsite.jp/rj820002.jpg',
+      remoteUrl: 'https://$coverHost/rj820002.jpg',
     );
 
     final sfwListResp = await app.handler(
@@ -2230,9 +2541,9 @@ void main() {
     expect(sfwReqItems, isEmpty);
 
     // Create a second locally-ratcheted pending request to verify adult listRequests emits isAdult: true before write.
-    const locallyAdultListMedia = CanonicalMediaId(
+    final locallyAdultListMedia = CanonicalMediaId(
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ820003',
     );
     final locallyAdultListPending = database.createMediaRequest(
@@ -2245,7 +2556,7 @@ void main() {
     app.coverStore.registerCover(
       mediaId: locallyAdultListMedia,
       isAdult: true,
-      remoteUrl: 'https://img.dlsite.jp/rj820003.jpg',
+      remoteUrl: 'https://$coverHost/rj820003.jpg',
     );
 
     final adultListResp = await app.handler(
@@ -2314,9 +2625,9 @@ void main() {
 
     // R4-M2: GET /api/v1/releases/search with omitted mediaType checks local adult across targetKinds;
     // invalid mediaType returns 400.
-    const r4m2MediaId = CanonicalMediaId(
+    final r4m2MediaId = CanonicalMediaId(
       mediaType: MediaType.audio,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ777001',
     );
     database.upsertLibraryItem(
@@ -2328,7 +2639,7 @@ void main() {
       shelf.Request(
         'GET',
         Uri.parse(
-          'http://localhost:8080/api/v1/releases/search?query=foo&providerId=dlsite&externalId=RJ777001',
+          'http://localhost:8080/api/v1/releases/search?query=foo&providerId=${store.key}&externalId=RJ777001',
         ),
         headers: <String, String>{'x-api-key': memberSfwKey},
       ),
@@ -2348,9 +2659,9 @@ void main() {
 
     // R4-M3: Inbound fulfillment webhook with isAdult: false on a general instance for
     // locally-adult media ratchets request + library item and notifies adultWebhookUrl only.
-    const r4m3MediaId = CanonicalMediaId(
+    final r4m3MediaId = CanonicalMediaId(
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ830001',
     );
     final webhookTargetReq = database.createMediaRequest(
@@ -2365,7 +2676,7 @@ void main() {
     app.coverStore.registerCover(
       mediaId: r4m3MediaId,
       isAdult: true,
-      remoteUrl: 'https://img.dlsite.jp/rj830001.jpg',
+      remoteUrl: 'https://$coverHost/rj830001.jpg',
     );
     notifiedUrls.clear();
     final ts = '${now.millisecondsSinceEpoch ~/ 1000}';
@@ -2404,28 +2715,30 @@ void main() {
     expect(database.getLibraryItem(r4m3MediaId)!.isAdult, isTrue);
     expect(notifiedUrls, const <String>['https://hooks.example.com/adult']);
 
-    // R4-L1: GET /api/v1/dlsite/purchases hides a /home/ purchased work from SFW users
+    // R4-L1: GET /api/v1/users/me/providers/${store.key}/purchases hides a /home/ purchased work from SFW users
     // and marks it isAdult: true for adult users when locally ratcheted as adult.
-    await app.dlsiteService
-        .cookieStoreForUser(memberSfw.id)
+    await app.providerService.sessions
+        .store(memberSfw.id, store.key)
         .save(
           parseCookieHeaderOrNetscapeOrJson(
-            '__DLsite_SID=sfw-test-cookie',
+            domain: cookieDomain,
+            '__Retail_SID=sfw-test-cookie',
             clock: () => now,
           ),
         );
-    await app.dlsiteService
-        .cookieStoreForUser(memberAdult.id)
+    await app.providerService.sessions
+        .store(memberAdult.id, store.key)
         .save(
           parseCookieHeaderOrNetscapeOrJson(
-            '__DLsite_SID=adult-test-cookie',
+            domain: cookieDomain,
+            '__Retail_SID=adult-test-cookie',
             clock: () => now,
           ),
         );
     database.upsertLibraryItem(
-      id: const CanonicalMediaId(
+      id: CanonicalMediaId(
         mediaType: MediaType.audio,
-        providerId: 'dlsite',
+        providerId: store.key,
         externalId: 'RJ777002',
       ),
       title: 'Home Work Later Ratcheted',
@@ -2435,7 +2748,9 @@ void main() {
     final sfwPurchasesResp = await app.handler(
       shelf.Request(
         'GET',
-        Uri.parse('http://localhost:8080/api/v1/dlsite/purchases'),
+        Uri.parse(
+          'http://localhost:8080/api/v1/users/me/providers/${store.key}/purchases',
+        ),
         headers: <String, String>{'x-api-key': memberSfwKey},
       ),
     );
@@ -2449,7 +2764,9 @@ void main() {
     final adultPurchasesResp = await app.handler(
       shelf.Request(
         'GET',
-        Uri.parse('http://localhost:8080/api/v1/dlsite/purchases'),
+        Uri.parse(
+          'http://localhost:8080/api/v1/users/me/providers/${store.key}/purchases',
+        ),
         headers: <String, String>{'x-api-key': memberAdultKey},
       ),
     );
@@ -2520,9 +2837,9 @@ void main() {
 
     // R5-L1: Regular SFW user cancelling another user's request gets uniform 403 'forbidden'
     // for both SFW and adult-resolving requests, without triggering ratchetRequestAdult.
-    const r5l1AdultMedia = CanonicalMediaId(
+    final r5l1AdultMedia = CanonicalMediaId(
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ910001',
     );
     final otherAdultReq = database.createMediaRequest(
@@ -2535,7 +2852,7 @@ void main() {
     app.coverStore.registerCover(
       mediaId: r5l1AdultMedia,
       isAdult: true,
-      remoteUrl: 'https://img.dlsite.jp/rj910001.jpg',
+      remoteUrl: 'https://$coverHost/rj910001.jpg',
     );
     final otherSfwReq = database.createMediaRequest(
       mediaId: const CanonicalMediaId(
@@ -2598,7 +2915,7 @@ void main() {
       userId: memberAdult.id,
       name: 'Adult Rule',
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       query: 'test',
       isAdult: true,
       now: now,
@@ -2688,11 +3005,11 @@ void main() {
     expect(adultAdminDelete.statusCode, 204);
     expect(database.getWatchRuleById(adultRule.id), isNull);
 
-    // R5-L3: Canonical coverUrl `/api/v1/covers/manga/dlsite/<adultId>` is detected as adult
+    // R5-L3: Canonical coverUrl `/api/v1/covers/manga/${store.key}/<adultId>` is detected as adult
     // in CoverStore.isCoverUrlAdult and POST /api/v1/requests.
-    const r5l3AdultMedia = CanonicalMediaId(
+    final r5l3AdultMedia = CanonicalMediaId(
       mediaType: MediaType.manga,
-      providerId: 'dlsite',
+      providerId: store.key,
       externalId: 'RJ950001',
     );
     database.upsertLibraryItem(
@@ -2701,17 +3018,19 @@ void main() {
       isAdult: true,
     );
     expect(
-      app.coverStore.isCoverUrlAdult('/api/v1/covers/manga/dlsite/RJ950001'),
-      isTrue,
-    );
-    expect(
       app.coverStore.isCoverUrlAdult(
-        '/api/v1/covers/manga/dlsite/RJ950001?size=lg#top',
+        '/api/v1/covers/manga/${store.key}/RJ950001',
       ),
       isTrue,
     );
     expect(
-      app.coverStore.isCoverUrlAdult('/api/v1/covers/manga/dlsite/%ZZ'),
+      app.coverStore.isCoverUrlAdult(
+        '/api/v1/covers/manga/${store.key}/RJ950001?size=lg#top',
+      ),
+      isTrue,
+    );
+    expect(
+      app.coverStore.isCoverUrlAdult('/api/v1/covers/manga/${store.key}/%ZZ'),
       isFalse,
     );
 
@@ -2729,7 +3048,7 @@ void main() {
           'externalId': '950002',
           'title': 'Cross Cover Smuggle SFW',
           'isAdult': false,
-          'coverUrl': '/api/v1/covers/manga/dlsite/RJ950001',
+          'coverUrl': '/api/v1/covers/manga/${store.key}/RJ950001',
         }),
       ),
     );
@@ -2755,7 +3074,7 @@ void main() {
           'externalId': '950003',
           'title': 'Cross Cover Smuggle Adult',
           'isAdult': false,
-          'coverUrl': '/api/v1/covers/manga/dlsite/RJ950001',
+          'coverUrl': '/api/v1/covers/manga/${store.key}/RJ950001',
         }),
       ),
     );

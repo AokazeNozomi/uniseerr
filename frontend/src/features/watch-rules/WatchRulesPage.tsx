@@ -20,7 +20,7 @@ export function WatchRulesPage() {
 
   const [name, setName] = useState('');
   const [mediaType, setMediaType] = useState<MediaDomain>('manga');
-  const [providerId, setProviderId] = useState('dlsite');
+  const [providerId, setProviderId] = useState('');
   const [query, setQuery] = useState('');
   const [maxPages, setMaxPages] = useState(3);
   const [isAdult, setIsAdult] = useState(false);
@@ -141,7 +141,7 @@ export function WatchRulesPage() {
             required
             value={providerId}
             onChange={(event) => setProviderId(event.target.value)}
-            placeholder="dlsite"
+            placeholder="Provider ID"
             className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
           />
         </div>

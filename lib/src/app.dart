@@ -27,7 +27,7 @@ import 'services/discover_service.dart';
 import 'services/integration_service.dart';
 import 'services/library_sync_service.dart';
 import 'services/request_service.dart';
-import 'services/user_dlsite_service.dart';
+import 'services/user_provider_service.dart';
 import 'services/watch_rule_service.dart';
 import 'services/webhook_service.dart';
 import 'storage/uniseerr_database.dart';
@@ -40,7 +40,7 @@ class UniseerrApp {
     required this.redactor,
     required this.authService,
     required this.integrationService,
-    required this.dlsiteService,
+    required this.providerService,
     required this.coverStore,
     required this.discoverService,
     required this.requestService,
@@ -60,7 +60,7 @@ class UniseerrApp {
   final SecretRedactor redactor;
   final AuthService authService;
   final IntegrationService integrationService;
-  final UserDlsiteService dlsiteService;
+  final UserProviderService providerService;
   final CoverStore coverStore;
   final DiscoverService discoverService;
   final RequestService requestService;
@@ -88,7 +88,7 @@ class UniseerrApp {
     AniListClient? anilistClient,
     http.Client? internalHttpClient,
     http.Client? publicCoverHttpClient,
-    http.Client? dlsiteHttpClient,
+    http.Client? providerHttpClient,
     http.Client? notificationHttpClient,
     SecretRedactor? redactor,
     Logger? logger,
@@ -163,12 +163,12 @@ class UniseerrApp {
       redactor: resolvedRedactor,
     );
 
-    final dlsiteService = UserDlsiteService(
+    final providerService = UserProviderService(
       configDir: config.configDir,
       database: resolvedDatabase,
       integrationService: integrationService,
       coverStore: coverStore,
-      dlsiteHttpClient: dlsiteHttpClient,
+      providerHttpClient: providerHttpClient,
       redactor: resolvedRedactor,
       clock: clock,
     );
@@ -225,7 +225,7 @@ class UniseerrApp {
     registerAccountRoutes(
       routeRegistry,
       authService: authService,
-      dlsiteService: dlsiteService,
+      providerService: providerService,
     );
     registerDiscoverRoutes(
       routeRegistry,
@@ -300,7 +300,7 @@ class UniseerrApp {
       redactor: resolvedRedactor,
       authService: authService,
       integrationService: integrationService,
-      dlsiteService: dlsiteService,
+      providerService: providerService,
       coverStore: coverStore,
       discoverService: discoverService,
       requestService: requestService,
@@ -318,7 +318,7 @@ class UniseerrApp {
 
   /// Releases owned resources cleanly.
   void close() {
-    dlsiteService.close();
+    providerService.close();
     coverStore.close();
     tmdbClient?.close();
     anilistClient?.close();

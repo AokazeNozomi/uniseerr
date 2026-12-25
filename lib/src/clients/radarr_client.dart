@@ -3,6 +3,7 @@ import 'package:meta/meta.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import 'internal_http_client.dart';
+import 'service_extension.dart';
 
 /// Shared system status response from Radarr, Sonarr, or Whisparr v3.
 @immutable
@@ -133,20 +134,12 @@ class RadarrClient {
   Map<String, String> get _headers => <String, String>{'X-Api-Key': _apiKey};
 
   Future<ArrSystemStatus> getSystemStatus() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/system/status',
-      headers: _headers,
-    );
+    final decoded = await _client.invoke('radarr', 'status', _headers);
     return ArrSystemStatus.fromJson(_requireMap(decoded, 'Radarr'));
   }
 
   Future<List<RadarrMovie>> getMovies() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/movie',
-      headers: _headers,
-    );
+    final decoded = await _client.invoke('radarr', 'library', _headers);
     return _requireMapList(
       decoded,
       'Radarr',
@@ -154,11 +147,7 @@ class RadarrClient {
   }
 
   Future<List<ArrRootFolder>> getRootFolders() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/rootfolder',
-      headers: _headers,
-    );
+    final decoded = await _client.invoke('radarr', 'roots', _headers);
     return _requireMapList(
       decoded,
       'Radarr',
@@ -166,11 +155,7 @@ class RadarrClient {
   }
 
   Future<List<ArrQualityProfile>> getQualityProfiles() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/qualityprofile',
-      headers: _headers,
-    );
+    final decoded = await _client.invoke('radarr', 'profiles', _headers);
     return _requireMapList(
       decoded,
       'Radarr',
@@ -187,11 +172,11 @@ class RadarrClient {
     String minimumAvailability = 'released',
     List<int> tags = const <int>[],
   }) async {
-    final decoded = await _client.sendJson(
-      'POST',
-      '/api/v3/movie',
-      headers: _headers,
-      body: <String, Object?>{
+    final decoded = await _client.invoke(
+      'radarr',
+      'add',
+      _headers,
+      <String, Object?>{
         'tmdbId': tmdbId,
         'title': title,
         'rootFolderPath': rootFolderPath,
@@ -199,7 +184,7 @@ class RadarrClient {
         'monitored': monitored,
         'minimumAvailability': minimumAvailability,
         'tags': tags,
-        'addOptions': <String, Object?>{'searchForMovie': searchForMovie},
+        'searchForMovie': searchForMovie,
       },
     );
     return RadarrMovie.fromJson(_requireMap(decoded, 'Radarr'));

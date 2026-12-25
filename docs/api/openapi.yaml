@@ -18,7 +18,7 @@ tags:
   - name: Auth
     description: Multi-user local Argon2id, OIDC PKCE, external proxy auth, and personal API keys.
   - name: Account
-    description: Per-user DLsite session sync/revocation and purchased works browsing.
+    description: Per-user provider session sync/revocation and purchased works browsing.
   - name: Discover
     description: Multi-domain discovery, omnisearch, provider browse, release search, and opaque cover proxy.
   - name: Requests
@@ -48,6 +48,10 @@ components:
       type: apiKey
       in: header
       name: X-UniSeerr-Signature
+    fulfillmentHmac:
+      type: apiKey
+      in: header
+      name: X-Webhook-Signature
   schemas:
     ErrorEnvelope:
       type: object
@@ -348,36 +352,84 @@ paths:
         '204': { description: API key revoked }
         '403': { description: Interactive browser session required; API keys cannot manage API keys }
 
-  /api/v1/users/me/dlsite/session:
+  /api/v1/users/me/providers:
     get:
       tags: [Account]
-      summary: Get current user DLsite session sync status
+      summary: List provider capabilities and account availability
       responses:
-        '200': { description: Non-secret DLsite session status }
-    put:
+        '200':
+          description: Each item includes id, name and capabilities. accountUnavailable explains disabled account actions. loginOrigin enables sign-in. localSession indicates portal-only storage with no manual import or downstream sync.
+  /api/v1/users/me/providers/{providerId}/login:
+    post:
       tags: [Account]
-      summary: Save per-user DLsite cookies (0600) and sync to Inkarr and Phonarr
+      summary: Sign in to a provider or complete a one-time verification challenge
+      description: Send username and password, then challenge and code if requested. Challenges expire after five minutes and are single use. A localSession provider verifies purchase access before saving. The bundled DLsite client does not support verification-code entry.
+      security:
+        - sessionCookie: []
+      parameters:
+        - { name: providerId, in: path, required: true, schema: { type: string } }
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [cookie]
+              oneOf:
+                - required: [username, password]
+                - required: [challenge, code]
               properties:
-                cookie: { type: string }
+                username: { type: string }
+                password: { type: string, writeOnly: true }
+                challenge: { type: string }
+                code: { type: string, writeOnly: true }
       responses:
+        '503': { description: Provider operation unavailable in this build }
+        '200': { description: Challenge token or verified session sync status }
+        '400': { description: Invalid sign-in or expired challenge }
+        '403': { description: Interactive session or browser verification required, or provider purchase access was rejected }
+  /api/v1/users/me/providers/{providerId}/session:
+    parameters:
+      - { name: providerId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Account]
+      summary: Get current user provider session sync status
+      responses:
+        '200': { description: Non-secret status with saved and connected flags }
+    put:
+      tags: [Account]
+      summary: Save provider cookies or sync a verified session to eligible receivers
+      description: Interactive users send sync=true to refresh all receivers while preserving existing download permissions, or downloadInstanceId with optional downloads (defaults to true) to authorize or revoke originals for one receiver advertising originals-v1.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              oneOf:
+                - required: [cookie]
+                - required: [sync]
+                - required: [downloadInstanceId]
+              properties:
+                cookie: { type: string, writeOnly: true }
+                sync: { type: boolean, enum: [true] }
+                downloadInstanceId: { type: string, minLength: 1 }
+                downloads: { type: boolean }
+      responses:
+        '503': { description: Provider operation unavailable in this build }
         '200': { description: Sync results per fulfillment instance }
     delete:
       tags: [Account]
-      summary: Delete per-user DLsite session and revoke from Inkarr and Phonarr
+      summary: Delete per-user provider session and revoke from Inkarr and Phonarr
       responses:
-        '204': { description: Session cleared and revoked }
-  /api/v1/dlsite/purchases:
+        '204': { description: Local session cleared. Check session status for revocationPending and repeat DELETE to retry. }
+  /api/v1/users/me/providers/{providerId}/purchases:
+    parameters:
+      - { name: providerId, in: path, required: true, schema: { type: string } }
     get:
       tags: [Account]
-      summary: List purchased DLsite works filtered by adult policy
+      summary: List purchased provider works filtered by adult policy
       responses:
+        '503': { description: Provider operation unavailable in this build }
         '200': { description: Purchased works list }
 
   /api/v1/discover:
@@ -420,6 +472,7 @@ paths:
       tags: [Discover]
       summary: Omnisearch across connected providers
       parameters:
+        - { name: providerId, in: query, schema: { type: string } }
         - { name: query, in: query, required: true, schema: { type: string } }
         - { name: mediaType, in: query, schema: { type: string } }
         - { name: page, in: query, schema: { type: integer, minimum: 1 } }
@@ -531,6 +584,7 @@ paths:
                     guid: { type: string }
                 note: { type: string }
       responses:
+        '503': { description: Provider operation unavailable in this build }
         '201': { description: Request created }
         '403': { description: Restricted by adult policy or disabled domain }
         '429': { description: Rolling request quota exceeded }
@@ -829,7 +883,9 @@ paths:
     post:
       tags: [Webhooks]
       summary: Receive an instance-bound HMAC-SHA256 fulfillment webhook event
+      description: Inkarr and Phonarr send X-Webhook-Signature and X-Webhook-Timestamp. The legacy X-UniSeerr-Signature and X-UniSeerr-Timestamp pair remains supported. Send one complete pair with a Unix timestamp in seconds within 300 seconds of server time.
       security:
+        - fulfillmentHmac: []
         - webhookHmac: []
       parameters:
         - { name: instanceId, in: path, required: true, schema: { type: string } }

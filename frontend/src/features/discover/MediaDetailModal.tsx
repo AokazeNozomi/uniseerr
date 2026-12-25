@@ -203,6 +203,11 @@ export function MediaDetailModal({
             </div>
           ) : null}
 
+          {detail.fulfillmentUnavailable && detail.availabilityStatus !== 'available' && (
+            <p role="status" className="text-sm text-amber-200">
+              {detail.fulfillmentUnavailable} {releases.length > 0 && 'Select a release to request it separately.'}
+            </p>
+          )}
           <div className="space-y-2">
             <label htmlFor="request-note" className="block text-xs font-medium text-slate-400">
               Note for admin (optional)
@@ -233,7 +238,8 @@ export function MediaDetailModal({
             ) : (
               <button
                 type="button"
-                disabled={requestMutation.isPending}
+                disabled={requestMutation.isPending || Boolean(detail.fulfillmentUnavailable &&
+                  !releases.some(release => release.id === selectedReleaseId))}
                 onClick={() => requestMutation.mutate()}
                 className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-60"
               >

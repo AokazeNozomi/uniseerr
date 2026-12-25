@@ -167,7 +167,7 @@ final class CanonicalMediaId {
   String toString() => key;
 }
 
-/// Unified discovery summary returned across TMDB, AniList, DLsite, Inkarr,
+/// Unified discovery summary returned across TMDB, AniList, provider, Inkarr,
 /// and Phonarr.
 @immutable
 final class CatalogItem {

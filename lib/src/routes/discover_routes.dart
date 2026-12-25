@@ -100,6 +100,7 @@ void registerDiscoverRoutes(
     );
     final query = request.url.queryParameters;
     final result = await discoverService.search(
+      providerId: query['providerId'],
       query: query['query'] ?? '',
       mediaTypeFilter: query['mediaType'],
       serverAllowAdult: serverAllowAdult,

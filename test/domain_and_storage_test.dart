@@ -32,9 +32,9 @@ void main() {
         providerId: 'anilist',
         externalId: '100',
       );
-      const audioDlsite = CanonicalMediaId(
+      const audioRetail = CanonicalMediaId(
         mediaType: MediaType.audio,
-        providerId: 'dlsite',
+        providerId: 'retail',
         externalId: 'RJ01000001',
       );
 
@@ -43,11 +43,11 @@ void main() {
         tvTmdb.key,
         animeAnilist.key,
         mangaAnilist.key,
-        audioDlsite.key,
+        audioRetail.key,
       };
       expect(keys, hasLength(5));
       expect(movieTmdb.key, 'movie:tmdb:100');
-      expect(audioDlsite.key, 'audio:dlsite:RJ01000001');
+      expect(audioRetail.key, 'audio:retail:RJ01000001');
       expect(CanonicalMediaId.fromJson(movieTmdb.toJson()), equals(movieTmdb));
       expect(CanonicalMediaId.tryParse(movieTmdb.key), equals(movieTmdb));
       expect(
@@ -639,7 +639,7 @@ void main() {
         userId: userA.id,
         name: 'Adult Watch A',
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         query: 'tag',
         isAdult: true,
       );
@@ -647,7 +647,7 @@ void main() {
         userId: userB.id,
         name: 'Adult Watch B',
         mediaType: MediaType.audio,
-        providerId: 'dlsite',
+        providerId: 'retail',
         query: 'voice',
         isAdult: true,
       );
@@ -750,7 +750,7 @@ void main() {
       // A cancelled adult request still causes hasAdultRequestForMedia to return true.
       const cancelledAdultId = CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         externalId: 'RJ999',
       );
       database.createMediaRequest(
@@ -838,12 +838,12 @@ void main() {
 
       const targetLibraryId = CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         externalId: 'RJ100001',
       );
       const otherLibraryId = CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         externalId: 'RJ100002',
       );
       database

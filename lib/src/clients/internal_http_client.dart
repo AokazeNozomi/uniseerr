@@ -145,6 +145,7 @@ class InternalHttpClient {
   /// [UpstreamError] exceptions while rethrowing [DomainError] unchanged.
   Future<http.Response> send(http.BaseRequest request) async {
     try {
+      await HostPacer.shared.wait(request.url);
       final streamed = await httpClient.send(request);
       return await http.Response.fromStream(streamed);
     } on DomainError {

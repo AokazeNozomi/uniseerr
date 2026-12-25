@@ -82,7 +82,7 @@ final class _CoverMetadata {
 /// `<CONFIG_DIR>/image_cache/`.
 ///
 /// Restricts outbound fetches strictly to official clean CDNs
-/// (`image.tmdb.org`, `s4.anilist.co`, `img.dlsite.jp`, `media.dlsite.com`) or
+/// declared by installed providers or
 /// configured `inkarr`/`phonarr`/`jellyfin`/`komga` origins, verifies raster
 /// magic bytes with [detectRasterImage], and enforces [AdultPolicy] BEFORE
 /// fetching or returning image bytes.
@@ -102,7 +102,7 @@ class CoverStore {
            publicHttpClient ??
            PublicHttpClient(
              httpsOnly: true,
-             allowedHosts: allowedCdnHosts,
+             maxRedirects: 0,
              exactHostOnly: true,
              timeout: const Duration(seconds: 20),
            ),
@@ -110,14 +110,6 @@ class CoverStore {
        redactor = redactor ?? SecretRedactor() {
     _loadIndexSync();
   }
-
-  /// Official clean metadata CDN hosts permitted for remote cover fetches.
-  static const Set<String> allowedCdnHosts = <String>{
-    'image.tmdb.org',
-    's4.anilist.co',
-    'img.dlsite.jp',
-    'media.dlsite.com',
-  };
 
   static const Set<ServiceInstanceKind> _allowedInstanceKinds =
       <ServiceInstanceKind>{
@@ -614,7 +606,9 @@ class CoverStore {
     }
     final validated = validateStrictPublicHttpUrl(remoteUrl, httpsOnly: true);
     if (validated == null ||
-        !allowedCdnHosts.contains(validated.host.toLowerCase())) {
+        !(await ProviderExtension.coverHosts()).contains(
+          validated.host.toLowerCase(),
+        )) {
       throw const ForbiddenError(
         'Cover host is not in the allowed official CDN list.',
       );

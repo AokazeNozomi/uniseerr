@@ -179,6 +179,14 @@ class RequestService {
     }
 
     final releaseOverride = _parseReleaseOverride(payload);
+    await _requireOriginalsGrantIfNeeded(
+      mediaType: mediaType,
+      providerId: providerId,
+      isAdult: isAdult,
+      requesterUserId: requester.id,
+      targetInstance: targetInstance,
+      releaseOverride: releaseOverride,
+    );
     final sanitizedOptions = <String, Object?>{
       if (payload['options'] is Map)
         for (final entry in (payload['options'] as Map).entries)
@@ -279,20 +287,31 @@ class RequestService {
         'Only pending requests can be approved (current status: ${ratcheted.status.wireValue}).',
       );
     }
+    ServiceInstanceRecord? resolvedTargetInstance;
     if (resolvedTargetInstanceId != null &&
         resolvedTargetInstanceId.isNotEmpty) {
-      final targetInstance = database.getInstanceById(resolvedTargetInstanceId);
-      if (targetInstance == null || !targetInstance.enabled) {
+      resolvedTargetInstance = database.getInstanceById(
+        resolvedTargetInstanceId,
+      );
+      if (resolvedTargetInstance == null || !resolvedTargetInstance.enabled) {
         throw NotFoundError(
           'Service instance "$resolvedTargetInstanceId" was not found or is disabled.',
         );
       }
-      if (!targetInstance.mediaTypes.contains(ratcheted.mediaType)) {
+      if (!resolvedTargetInstance.mediaTypes.contains(ratcheted.mediaType)) {
         throw ValidationError(
           'Service instance "$resolvedTargetInstanceId" does not support media type "${ratcheted.mediaType.wireValue}".',
         );
       }
     }
+    await _requireOriginalsGrantIfNeeded(
+      mediaType: ratcheted.mediaType,
+      providerId: ratcheted.providerId,
+      isAdult: effectiveIsAdult,
+      requesterUserId: ratcheted.requestedByUserId,
+      targetInstance: resolvedTargetInstance,
+      releaseOverride: ratcheted.releaseOverride,
+    );
     var updated = database.updateMediaRequest(
       requestId,
       status: RequestStatus.approved,
@@ -474,6 +493,17 @@ class RequestService {
             continue;
           }
           final mappedStatus = parseFulfillmentStatus(status.status);
+          final latest = database.getMediaRequestById(target.id);
+          if (latest == null ||
+              latest.fulfillmentInstanceId != instance.id ||
+              latest.remoteRequestId != status.remoteRequestId ||
+              !acceptsFulfillmentUpdate(
+                latest,
+                mappedStatus,
+                status.progressPercent,
+              )) {
+            continue;
+          }
           database.updateMediaRequest(
             target.id,
             status: mappedStatus,
@@ -817,6 +847,89 @@ class RequestService {
     }
   }
 
+  Future<void> _requireOriginalsGrantIfNeeded({
+    required MediaType mediaType,
+    required String providerId,
+    required bool isAdult,
+    required int? requesterUserId,
+    required ServiceInstanceRecord? targetInstance,
+    required Map<String, Object?>? releaseOverride,
+  }) async {
+    final hasRelease =
+        releaseOverride?['guid'] is String &&
+        (releaseOverride!['guid'] as String).trim().isNotEmpty &&
+        releaseOverride['indexerId'] is int;
+    if (hasRelease ||
+        (mediaType != MediaType.manga && mediaType != MediaType.audio)) {
+      return;
+    }
+    final store = (await ProviderExtension.stores())[providerId];
+    if (store?['downloadProtocol'] == 'originals-v1') {
+      final target =
+          targetInstance ??
+          integrationService.selectPreferredInstance(
+            mediaType == MediaType.manga
+                ? ServiceInstanceKind.inkarr
+                : ServiceInstanceKind.phonarr,
+            isAdult: isAdult,
+          );
+      if (target == null) {
+        throw const ServiceUnavailableError(
+          'Configure a fulfillment instance first.',
+        );
+      }
+      if (requesterUserId == null) {
+        throw const ForbiddenError(
+          'Allow downloads for this instance in Account.',
+        );
+      }
+      final client = integrationService.createFulfillmentClient(target);
+      try {
+        final status = await client.providerSession(
+          requesterUserId,
+          providerId,
+        );
+        if (status['downloadProtocol'] != 'originals-v1' ||
+            status['downloads'] != true) {
+          throw const ForbiddenError(
+            'Allow downloads for this instance in Account.',
+          );
+        }
+      } finally {
+        client.close();
+      }
+    }
+    if (store?['fulfillmentUnavailable'] case final String reason) {
+      throw ServiceUnavailableError(reason);
+    }
+  }
+
+  /// A slow response or repeated callback cannot undo a newer job state.
+  static bool acceptsFulfillmentUpdate(
+    MediaRequestRecord current,
+    RequestStatus next,
+    double progress,
+  ) {
+    if (const {
+      RequestStatus.cancelled,
+      RequestStatus.denied,
+      RequestStatus.failed,
+      RequestStatus.available,
+    }.contains(current.status)) {
+      return false;
+    }
+    if (next == RequestStatus.submitted &&
+        (current.status == RequestStatus.downloading ||
+            current.status == RequestStatus.processing)) {
+      return false;
+    }
+    if (next == RequestStatus.downloading &&
+        current.status == RequestStatus.processing) {
+      return false;
+    }
+    return next != current.status || progress >= current.progressPercent;
+  }
+
   Future<MediaRequestRecord> _dispatchFulfillment(
     MediaRequestRecord request,
     ServiceInstanceRecord instance, {
@@ -833,6 +946,12 @@ class RequestService {
           indexerId: request.releaseOverride!['indexerId'] as int,
         );
       }
+      // Fulfillment services can send signed callbacks before POST returns.
+      database.updateMediaRequest(
+        request.id,
+        fulfillmentInstanceId: instance.id,
+        now: _clock(),
+      );
       final job = await client.createRequest(
         FulfillmentRequestPayload(
           externalId: request.externalId,
@@ -845,6 +964,16 @@ class RequestService {
           options: request.options,
         ),
       );
+      final current = database.getMediaRequestById(request.id)!;
+      if (!acceptsFulfillmentUpdate(
+            current,
+            parseFulfillmentStatus(job.status),
+            job.progressPercent,
+          ) ||
+          (current.remoteRequestId != null &&
+              current.remoteRequestId != job.remoteRequestId)) {
+        return current;
+      }
       return database.updateMediaRequest(
         request.id,
         status: parseFulfillmentStatus(job.status),

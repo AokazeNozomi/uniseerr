@@ -20,7 +20,7 @@ export 'src/services/integration_service.dart';
 export 'src/services/library_sync_service.dart';
 export 'src/services/portal_serializers.dart';
 export 'src/services/request_service.dart';
-export 'src/services/user_dlsite_service.dart';
+export 'src/services/user_provider_service.dart';
 export 'src/services/watch_rule_service.dart';
 export 'src/services/webhook_service.dart';
 export 'src/storage/uniseerr_database.dart';

@@ -3,6 +3,7 @@ import 'package:meta/meta.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import 'internal_http_client.dart';
+import 'service_extension.dart';
 
 /// Media item returned by Jellyfin `/Items` for read-only ownership sync.
 @immutable
@@ -56,11 +57,7 @@ class JellyfinClient {
 
   /// Verifies API connectivity and authentication via `/System/Info`.
   Future<Map<String, Object?>> getSystemInfo() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/System/Info',
-      headers: _headers,
-    );
+    final decoded = await _client.invoke('jellyfin', 'status', _headers);
     if (decoded is Map<String, Object?>) {
       return decoded;
     }
@@ -76,50 +73,23 @@ class JellyfinClient {
     int startIndex = 0,
     int limit = 500,
   }) async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/Items',
-      headers: _headers,
-      queryParameters: <String, Object?>{
-        'Recursive': 'true',
-        'Fields': 'ProviderIds',
-        'IncludeItemTypes': includeItemTypes.join(','),
-        'StartIndex': startIndex,
-        'Limit': limit,
-      },
-    );
-    if (decoded is! Map || decoded['Items'] is! List) {
-      throw const UpstreamError('Expected Items array from Jellyfin.');
-    }
-    final items = <JellyfinItem>[];
-    for (final entry in decoded['Items'] as List) {
-      if (entry is! Map) {
-        continue;
-      }
-      final map = Map<String, Object?>.from(entry);
-      final id = map['Id'] as String?;
-      if (id == null || id.isEmpty) {
-        continue;
-      }
-      final rawProviderIds = map['ProviderIds'];
-      final providerIds = <String, String>{
-        if (rawProviderIds is Map)
-          for (final pair in rawProviderIds.entries)
-            if (pair.key is String && pair.value is String)
-              (pair.key as String).toLowerCase(): (pair.value as String).trim(),
-      };
-      items.add(
+    final rows = await _client.invoke('jellyfin', 'library', _headers, {
+      'types': includeItemTypes,
+      'start': startIndex,
+      'limit': limit,
+    });
+    return [
+      for (final row in (rows! as List<Object?>).cast<Map<String, Object?>>())
         JellyfinItem(
-          id: id,
-          name: (map['Name'] as String?) ?? '',
-          type: (map['Type'] as String?) ?? '',
-          productionYear: map['ProductionYear'] as int?,
-          providerIds: providerIds,
-          playbackUrl: buildDetailsUrl(id),
+          id: row['id']! as String,
+          name: row['name']! as String,
+          type: row['type']! as String,
+          productionYear: row['year'] as int?,
+          providerIds: (row['ids']! as Map<String, Object?>)
+              .cast<String, String>(),
+          playbackUrl: buildDetailsUrl(row['id']! as String),
         ),
-      );
-    }
-    return items;
+    ];
   }
 
   /// Builds a Jellyfin web UI deep link (`/web/index.html#!/details?id=...`).

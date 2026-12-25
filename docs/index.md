@@ -22,3 +22,7 @@ UniSeerr mounts **`/config` only**. It contains zero `/data` mounts, zero downlo
 - [Integrations & Webhooks](configuration/integrations.md) — connect `*arr`, fulfillment services, and media servers.
 - [Adult Content Policy](configuration/adult-policy.md) — SFW-by-default global and per-user gating.
 - [API Overview & Security](api/overview.md) — authentication headers, error envelope, and self-hosted Swagger UI.
+
+## Built-in provider runtime
+
+Built-in JavaScript providers share four Dart worker isolates. Each active provider has its own QuickJS-ng runtime. Calls use fresh contexts and yield while the app handles HTTP and credentials. Requests to different hosts can overlap. Idle runtimes expire after five minutes. A native engine crash can affect the app. Source builds require a C compiler. UniSeerr receives no download scripts and still delegates acquisition to external services.

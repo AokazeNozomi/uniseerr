@@ -3,7 +3,7 @@
 ## 1. Pure-API Portal Boundary (Non-Negotiable)
 - **UniSeerr mounts `/config` ONLY.** Zero `/data` mounts, zero downloaders, zero archive extractors, zero `ffmpeg`/`7zip`/`bsdtar`/`unisource`/WebKitGTK/Rust/JVM, zero gray-area site scrapers, zero Prowlarr/SABnzbd/qBittorrent logic.
 - All media acquisition is delegated via API to external `*arr` services: **Radarr v3** (Movies), **Sonarr v3 / Whisparr v3 / Scryer GraphQL** (TV & Anime), **Inkarr** (Manga/Comics/Doujinshi via Fulfillment Protocol v1), and **Phonarr** (Audio/Voiceworks/ASMR via Fulfillment Protocol v1).
-- Built-in catalogs are strictly clean public/retail APIs: **TMDB v3**, **AniList GraphQL**, and read-only **`uniseerr_dlsite`** (with per-user session sync to configured Inkarr & Phonarr instances).
+- Built-in catalogs are strictly clean public/retail APIs: **TMDB v3**, **AniList GraphQL**, and read-only **DLsite Python extension** (with per-user session sync to configured Inkarr & Phonarr instances).
 
 ## 2. Architecture & Security Invariants
 - Strict one-way layering: `domain/` → `config/` → `storage/` → `clients/` → `services/` → `routes/` → `app.dart`.

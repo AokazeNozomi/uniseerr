@@ -309,6 +309,13 @@ class DiscoverService {
       effectiveAdult: effectiveAdult,
       isAdultOverride: effectiveItemIsAdult,
     );
+    if (mediaId.mediaType == MediaType.manga ||
+        mediaId.mediaType == MediaType.audio) {
+      final store = (await ProviderExtension.stores())[mediaId.providerId];
+      if (store?['fulfillmentUnavailable'] case final String reason) {
+        baseItem['fulfillmentUnavailable'] = reason;
+      }
+    }
     return <String, Object?>{
       ...baseItem,
       if (detail.creators.isNotEmpty) 'creator': detail.creators.join(', '),
@@ -608,6 +615,7 @@ class DiscoverService {
         await _searchFulfillmentKind(
           ServiceInstanceKind.inkarr,
           MediaType.manga,
+          providerId: providerId,
           query: query,
           page: page,
           allowAdult: allowAdult,
@@ -620,6 +628,7 @@ class DiscoverService {
         await _searchFulfillmentKind(
           ServiceInstanceKind.phonarr,
           MediaType.audio,
+          providerId: providerId,
           query: query,
           page: page,
           allowAdult: allowAdult,
@@ -757,6 +766,7 @@ class DiscoverService {
   Future<List<CatalogItem>> _searchFulfillmentKind(
     ServiceInstanceKind kind,
     MediaType mediaType, {
+    String? providerId,
     required String query,
     required int page,
     required bool allowAdult,
@@ -768,7 +778,11 @@ class DiscoverService {
       }
       final client = integrationService.createFulfillmentClient(instance);
       try {
-        final items = await client.searchCatalog(query: query, page: page);
+        final items = await client.searchCatalog(
+          query: query,
+          providerId: providerId,
+          page: page,
+        );
         for (final item in items) {
           final canonicalId = CanonicalMediaId(
             mediaType: mediaType,

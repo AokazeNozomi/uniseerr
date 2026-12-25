@@ -223,7 +223,10 @@ String _extractCookieValue(String setCookieHeader, String name) {
   throw StateError('Cookie $name not found in "$setCookieHeader"');
 }
 
-void main() {
+Future<void> main() async {
+  final store = (await ProviderExtension.stores()).entries.single;
+  final coverHost = (store.value['covers']! as List).first as String;
+
   late Directory tempDir;
 
   setUp(() {
@@ -693,7 +696,7 @@ void main() {
         userId: createdUser.id,
         name: 'Adult Watch',
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         query: 'test',
         isAdult: true,
       );
@@ -814,7 +817,7 @@ void main() {
       // Seed adult + SFW library items and cover tokens.
       const adultId = CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         externalId: 'RJ999999',
       );
       const sfwId = CanonicalMediaId(
@@ -933,7 +936,7 @@ void main() {
           body: jsonEncode(<String, Object?>{
             'name': 'Blocked Adult Rule',
             'mediaType': 'manga',
-            'providerId': 'dlsite',
+            'providerId': 'retail',
             'query': 'test',
             'isAdult': true,
           }),
@@ -952,7 +955,7 @@ void main() {
           body: jsonEncode(<String, Object?>{
             'name': 'Admin Adult Rule',
             'mediaType': 'manga',
-            'providerId': 'dlsite',
+            'providerId': 'retail',
             'query': 'test',
             'isAdult': true,
           }),
@@ -971,7 +974,7 @@ void main() {
           },
           body: jsonEncode(<String, Object?>{
             'mediaType': 'manga',
-            'providerId': 'dlsite',
+            'providerId': 'retail',
             'externalId': 'RJ777777',
             'title': 'Adult Notification Test',
             'isAdult': true,
@@ -1250,7 +1253,7 @@ void main() {
       database.upsertLibraryItem(
         id: const CanonicalMediaId(
           mediaType: MediaType.manga,
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ100001',
         ),
         title: 'Adult Lib',
@@ -1266,7 +1269,7 @@ void main() {
           },
           body: jsonEncode(<String, Object?>{
             'mediaType': 'manga',
-            'providerId': 'dlsite',
+            'providerId': 'retail',
             'externalId': 'RJ100001',
             'title': 'Spoofed',
             'isAdult': false,
@@ -1279,7 +1282,7 @@ void main() {
       database.createMediaRequest(
         mediaId: const CanonicalMediaId(
           mediaType: MediaType.manga,
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ100002',
         ),
         title: 'Adult Prior',
@@ -1295,7 +1298,7 @@ void main() {
           },
           body: jsonEncode(<String, Object?>{
             'mediaType': 'manga',
-            'providerId': 'dlsite',
+            'providerId': 'retail',
             'externalId': 'RJ100002',
             'title': 'Spoofed Prior',
             'isAdult': false,
@@ -1308,7 +1311,7 @@ void main() {
       final adultToken = await app.coverStore.storeCoverBytes(
         mediaId: const CanonicalMediaId(
           mediaType: MediaType.manga,
-          providerId: 'dlsite',
+          providerId: 'retail',
           externalId: 'RJ100003',
         ),
         isAdult: true,
@@ -1324,7 +1327,7 @@ void main() {
           },
           body: jsonEncode(<String, Object?>{
             'mediaType': 'manga',
-            'providerId': 'dlsite',
+            'providerId': 'retail',
             'externalId': 'RJ100004',
             'title': 'Spoofed Token',
             'isAdult': false,
@@ -1344,7 +1347,7 @@ void main() {
           },
           body: jsonEncode(<String, Object?>{
             'mediaType': 'manga',
-            'providerId': 'dlsite',
+            'providerId': 'retail',
             'externalId': 'RJ100004',
             'title': 'Admin Token Ratchet',
             'isAdult': false,
@@ -1512,15 +1515,15 @@ void main() {
         jsonEncode(<String, Object?>{
           adultTok: <String, Object?>{
             'token': adultTok,
-            'canonicalKey': 'manga:dlsite:RJ555555',
+            'canonicalKey': 'manga:retail:RJ555555',
             'isAdult': true,
-            'remoteUrl': 'https://img.dlsite.jp/adult.jpg',
+            'remoteUrl': 'https://$coverHost/adult.jpg',
           },
           sfwTok: <String, Object?>{
             'token': sfwTok,
-            'canonicalKey': 'manga:dlsite:RJ555555',
+            'canonicalKey': 'manga:retail:RJ555555',
             'isAdult': false,
-            'remoteUrl': 'https://img.dlsite.jp/sfw.jpg',
+            'remoteUrl': 'https://$coverHost/sfw.jpg',
           },
         }),
       );
@@ -1534,7 +1537,7 @@ void main() {
         () => reloadedStore.fetchByCanonicalId(
           mediaId: const CanonicalMediaId(
             mediaType: MediaType.manga,
-            providerId: 'dlsite',
+            providerId: 'retail',
             externalId: 'RJ555555',
           ),
           serverAllowAdult: true,
@@ -1589,7 +1592,7 @@ void main() {
         userId: user.id,
         name: 'Member Adult Rule',
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         query: 'test',
         isAdult: true,
         enabled: true,
@@ -1937,21 +1940,21 @@ void main() {
       // 3. Marked adult via another cover entry for the same canonical media.
       const siblingMediaId = CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         externalId: 'RJ903',
       );
       final sfwSiblingToken = coverStore
           .registerCover(
             mediaId: siblingMediaId,
             isAdult: false,
-            remoteUrl: 'https://img.dlsite.jp/sfw-903.jpg',
+            remoteUrl: 'https://$coverHost/sfw-903.jpg',
           )
           .split('/')
           .last;
       coverStore.registerCover(
         mediaId: siblingMediaId,
         isAdult: true,
-        remoteUrl: 'https://img.dlsite.jp/adult-903.jpg',
+        remoteUrl: 'https://$coverHost/adult-903.jpg',
       );
       await expectLater(
         () => coverStore.fetchByToken(
@@ -1987,7 +1990,7 @@ void main() {
       coverStore.registerCover(
         mediaId: flippedMediaId,
         isAdult: false,
-        remoteUrl: 'https://img.dlsite.jp/cdn-904.jpg',
+        remoteUrl: 'https://$coverHost/cdn-904.jpg',
       );
       database.updateInstance('komga-flip', isAdult: true);
       expect(coverStore.isMediaAdult(flippedMediaId), isTrue);
@@ -2076,7 +2079,7 @@ void main() {
             .registerCover(
               mediaId: persistMediaId,
               isAdult: false,
-              remoteUrl: 'https://img.dlsite.jp/cdn-951.jpg',
+              remoteUrl: 'https://$coverHost/cdn-951.jpg',
             )
             .split('/')
             .last;
@@ -2162,14 +2165,14 @@ void main() {
 
       const mediaId = CanonicalMediaId(
         mediaType: MediaType.manga,
-        providerId: 'dlsite',
+        providerId: 'retail',
         externalId: 'RJ995001',
       );
       final token = coverStore
           .registerCover(
             mediaId: mediaId,
             isAdult: false,
-            remoteUrl: 'https://img.dlsite.jp/rj995001.jpg',
+            remoteUrl: 'https://$coverHost/rj995001.jpg',
           )
           .split('/')
           .last;

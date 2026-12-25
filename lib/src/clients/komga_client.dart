@@ -3,6 +3,7 @@ import 'package:meta/meta.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import 'internal_http_client.dart';
+import 'service_extension.dart';
 
 /// Series summary returned by Komga `/api/v1/series` for ownership sync.
 @immutable
@@ -59,11 +60,7 @@ class KomgaClient {
 
   /// Verifies API connectivity and authentication via `/api/v2/users/me`.
   Future<Map<String, Object?>> getUserMe() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v2/users/me',
-      headers: _headers,
-    );
+    final decoded = await _client.invoke('komga', 'status', _headers);
     if (decoded is Map<String, Object?>) {
       return decoded;
     }
@@ -75,60 +72,26 @@ class KomgaClient {
 
   /// Lists Komga series entries for read-only ownership synchronization.
   Future<List<KomgaSeries>> listSeries({int page = 0, int size = 200}) async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v1/series',
-      headers: _headers,
-      queryParameters: <String, Object?>{'page': page, 'size': size},
-    );
-    if (decoded is! Map || decoded['content'] is! List) {
-      throw const UpstreamError('Expected content array from Komga.');
-    }
-    final seriesList = <KomgaSeries>[];
-    for (final entry in decoded['content'] as List) {
-      if (entry is! Map) {
-        continue;
-      }
-      final map = Map<String, Object?>.from(entry);
-      final id = map['id'] as String?;
-      if (id == null || id.isEmpty) {
-        continue;
-      }
-      final oneshot = map['oneshot'] == true;
-      final metadata = map['metadata'] is Map
-          ? Map<String, Object?>.from(map['metadata'] as Map)
-          : const <String, Object?>{};
-      final tags = <String>[
-        if (metadata['tags'] is List)
-          for (final tag in metadata['tags'] as List)
-            if (tag is String && tag.trim().isNotEmpty) tag.trim(),
-      ];
-      final links = <String, String>{};
-      if (metadata['links'] is List) {
-        for (final rawLink in metadata['links'] as List) {
-          if (rawLink is Map &&
-              rawLink['label'] is String &&
-              rawLink['url'] is String) {
-            links[(rawLink['label'] as String).trim().toLowerCase()] =
-                (rawLink['url'] as String).trim();
-          }
-        }
-      }
-      seriesList.add(
+    final rows = await _client.invoke('komga', 'library', _headers, {
+      'page': page,
+      'size': size,
+    });
+    return [
+      for (final row in (rows! as List<Object?>).cast<Map<String, Object?>>())
         KomgaSeries(
-          id: id,
-          name:
-              (metadata['title'] as String?) ?? (map['name'] as String?) ?? '',
-          libraryId: (map['libraryId'] as String?) ?? '',
-          oneshot: oneshot,
-          booksCount: (map['booksCount'] as int?) ?? 0,
-          tags: tags,
-          links: links,
-          playbackUrl: buildSeriesUrl(id, oneshot: oneshot),
+          id: row['id']! as String,
+          name: row['name']! as String,
+          libraryId: row['libraryId']! as String,
+          oneshot: row['oneshot']! as bool,
+          booksCount: row['booksCount']! as int,
+          tags: (row['tags']! as List<Object?>).cast<String>(),
+          links: (row['links']! as Map<String, Object?>).cast<String, String>(),
+          playbackUrl: buildSeriesUrl(
+            row['id']! as String,
+            oneshot: row['oneshot']! as bool,
+          ),
         ),
-      );
-    }
-    return seriesList;
+    ];
   }
 
   /// Builds a Komga reader deep link (`/oneshot/<id>`, `/book/<bookId>`, or

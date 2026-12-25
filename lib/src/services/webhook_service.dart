@@ -10,7 +10,7 @@ import 'request_service.dart';
 
 /// Instance-bound Fulfillment Protocol v1 webhook processor.
 ///
-/// Verifies `X-UniSeerr-Signature` and `X-UniSeerr-Timestamp` (300-second
+/// Verifies the signature and timestamp selected by the route (300-second
 /// replay window) against the exact target `instanceId`'s `webhook_secret`, and
 /// rejects cross-instance updates with `403 ForbiddenError`.
 class WebhookService {
@@ -106,6 +106,12 @@ class WebhookService {
       );
     }
 
+    if (target.remoteRequestId != null &&
+        target.remoteRequestId != event.remoteRequestId) {
+      throw const ForbiddenError(
+        'Webhook refers to a different fulfillment job.',
+      );
+    }
     final rawCoverUrl = target.options['coverUrl'];
     final coverIsAdult =
         rawCoverUrl is String &&
@@ -139,8 +145,16 @@ class WebhookService {
       }
     }
 
-    if (target.status == RequestStatus.cancelled ||
-        target.status == RequestStatus.denied) {
+    final nextStatus = RequestService.parseFulfillmentStatus(event.status);
+    if (!RequestService.acceptsFulfillmentUpdate(
+          target,
+          nextStatus,
+          event.progressPercent,
+        ) ||
+        (target.remoteRequestId == event.remoteRequestId &&
+            target.status == nextStatus &&
+            target.progressPercent == event.progressPercent &&
+            target.stage == event.stage)) {
       return <String, Object?>{
         'ok': true,
         'ignored': true,
@@ -151,13 +165,13 @@ class WebhookService {
       };
     }
 
-    final nextStatus = RequestService.parseFulfillmentStatus(event.status);
     final updated = database.updateMediaRequest(
       target.id,
       status: nextStatus,
       remoteRequestId: event.remoteRequestId,
       progressPercent: event.progressPercent,
       stage: event.stage,
+      clearMessage: true,
       error: event.error,
       clearError: event.error == null,
       now: _clock(),

@@ -1,0 +1,46 @@
+import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+
+import '../domain/media_identity.dart';
+
+/// Apply portal policy after decoding the canonical extension result.
+class CatalogProvider {
+  CatalogProvider(this.extension);
+  final CatalogExtension extension;
+
+  Future<List<CatalogItem>> list(
+    String op,
+    Map<String, Object?> input,
+    bool allowAdult,
+  ) async {
+    final items = await extension.items(op, input);
+    return items
+        .map(CatalogItem.fromJson)
+        .where(
+          (item) => AdultPolicy.canView(
+            isAdult: item.isAdult,
+            serverAllowAdult: allowAdult,
+            userAllowAdult: allowAdult,
+          ),
+        )
+        .toList();
+  }
+
+  Future<CatalogDetail> detail(
+    Map<String, Object?> input,
+    bool allowAdult,
+  ) async {
+    final items = await extension.items('detail', input);
+    if (items.isEmpty) throw const NotFoundError('Media not found.');
+    final item = CatalogDetail.fromJson(items.single);
+    if (!AdultPolicy.canView(
+      isAdult: item.isAdult,
+      serverAllowAdult: allowAdult,
+      userAllowAdult: allowAdult,
+    )) {
+      throw const ForbiddenError('Adult content is restricted.');
+    }
+    return item;
+  }
+
+  void close() => extension.close();
+}

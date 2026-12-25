@@ -3,6 +3,7 @@ import 'package:meta/meta.dart';
 import 'package:uniseerr_foundation/uniseerr_foundation.dart';
 
 import 'internal_http_client.dart';
+import 'service_extension.dart';
 
 /// Title record returned by Scryer GraphQL `titles` query.
 @immutable
@@ -87,35 +88,12 @@ class ScryerClient {
   };
 
   /// Checks `GET /health` on the Scryer server.
-  Future<bool> getHealth() async {
-    final request = http.Request('GET', _client.buildUri('/health'))
-      ..headers.addAll(_headers);
-    final response = await _client.send(request);
-    if (response.statusCode >= 200 && response.statusCode < 300) {
-      return true;
-    }
-    throw _client.mapHttpError(response.statusCode, response.body);
-  }
+  Future<bool> getHealth() async =>
+      await _client.invoke('scryer', 'health', _headers) == true;
 
   /// Queries existing library titles for ownership sync.
   Future<List<ScryerTitle>> getTitles({String? facet}) async {
-    const query = '''
-      query Titles(\$facet: MediaFacet) {
-        titles(facet: \$facet) {
-          id
-          name
-          facet
-          monitored
-          tvdbId
-          tmdbId
-          imdbId
-          anilistId
-          malId
-          year
-        }
-      }
-    ''';
-    final data = await _postGraphQl(query, <String, Object?>{
+    final data = await _postGraphQl('titles', <String, Object?>{
       if (facet != null && facet.trim().isNotEmpty)
         'facet': facet.trim().toLowerCase(),
     });
@@ -142,17 +120,7 @@ class ScryerClient {
     bool monitored = true,
     List<String> tags = const <String>[],
   }) async {
-    const mutation = '''
-      mutation AddTitle(\$input: AddTitleInput!) {
-        addTitle(input: \$input) {
-          title {
-            id
-            name
-          }
-        }
-      }
-    ''';
-    final data = await _postGraphQl(mutation, <String, Object?>{
+    final data = await _postGraphQl('addTitle', <String, Object?>{
       'input': _buildAddTitleInput(
         name: name,
         facet: facet,
@@ -189,30 +157,22 @@ class ScryerClient {
     bool monitored = true,
     List<String> tags = const <String>[],
   }) async {
-    const mutation = '''
-      mutation AddTitleAndQueueDownload(\$input: AddTitleInput!) {
-        addTitleAndQueueDownload(input: \$input) {
-          title {
-            id
-            name
-          }
-          downloadJobId
-        }
-      }
-    ''';
-    final data = await _postGraphQl(mutation, <String, Object?>{
-      'input': _buildAddTitleInput(
-        name: name,
-        facet: facet,
-        tvdbId: tvdbId,
-        tmdbId: tmdbId,
-        imdbId: imdbId,
-        anilistId: anilistId,
-        rootFolderPath: rootFolderPath,
-        monitored: monitored,
-        tags: tags,
-      ),
-    });
+    final data = await _postGraphQl(
+      'addTitleAndQueueDownload',
+      <String, Object?>{
+        'input': _buildAddTitleInput(
+          name: name,
+          facet: facet,
+          tvdbId: tvdbId,
+          tmdbId: tmdbId,
+          imdbId: imdbId,
+          anilistId: anilistId,
+          rootFolderPath: rootFolderPath,
+          monitored: monitored,
+          tags: tags,
+        ),
+      },
+    );
     final payload = data['addTitleAndQueueDownload'];
     final title = payload is Map ? payload['title'] : null;
     if (title is! Map) {
@@ -256,31 +216,7 @@ class ScryerClient {
     String query,
     Map<String, Object?> variables,
   ) async {
-    final decoded = await _client.sendJson(
-      'POST',
-      '/graphql',
-      headers: _headers,
-      body: <String, Object?>{'query': query, 'variables': variables},
-    );
-    if (decoded is! Map) {
-      throw const UpstreamError('Expected JSON object from Scryer.');
-    }
-    final envelope = Map<String, Object?>.from(decoded);
-    final errors = envelope['errors'];
-    if (errors is List && errors.isNotEmpty) {
-      final first = errors.first;
-      final message = first is Map && first['message'] is String
-          ? first['message'] as String
-          : 'GraphQL error from Scryer.';
-      throw UpstreamError(_client.redactor.redactString(message));
-    }
-    final data = envelope['data'];
-    if (data is Map<String, Object?>) {
-      return data;
-    }
-    if (data is Map) {
-      return Map<String, Object?>.from(data);
-    }
-    throw const UpstreamError('Scryer GraphQL response is missing data.');
+    final value = await _client.invoke('scryer', query, _headers, variables);
+    return value! as Map<String, Object?>;
   }
 }

@@ -13,10 +13,20 @@ void registerWebhookRoutes(
     String instanceId,
   ) async {
     final rawBody = await readBoundedBytes(request, maxBytes: 1024 * 1024);
+    // Select a complete header family. Never combine different signers' fields.
+    final useWebhook =
+        request.headers.containsKey('x-webhook-signature') ||
+        request.headers.containsKey('x-webhook-timestamp');
     final result = await webhookService.handleFulfillmentWebhook(
       instanceId: decodePathParam(instanceId, 'instanceId'),
-      signatureHeader: request.headers[WebhookService.signatureHeaderName],
-      timestampHeader: request.headers[WebhookService.timestampHeaderName],
+      signatureHeader:
+          request.headers[useWebhook
+              ? 'x-webhook-signature'
+              : WebhookService.signatureHeaderName],
+      timestampHeader:
+          request.headers[useWebhook
+              ? 'x-webhook-timestamp'
+              : WebhookService.timestampHeaderName],
       rawBody: rawBody,
     );
     return jsonResponse(result);

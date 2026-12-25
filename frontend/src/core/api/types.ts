@@ -92,6 +92,7 @@ export interface MediaItem {
   availabilityStatus?: AvailabilityStatus;
   tags?: string[];
   supportsReleasePicker?: boolean;
+  fulfillmentUnavailable?: string;
   mediaServerLinks?: MediaServerLink[];
 }
 
@@ -187,6 +188,7 @@ export interface WatchRule {
 }
 
 export interface SyncedInstanceStatus {
+  downloads?: boolean;
   instanceId: string;
   instanceName: string;
   kind: ServiceInstanceKind;
@@ -195,14 +197,17 @@ export interface SyncedInstanceStatus {
   message?: string;
 }
 
-export interface DLsiteSessionStatus {
+export interface ProviderSessionStatus {
+  downloadGrant?: boolean;
+  revocationPending?: boolean;
+  saved?: boolean;
   connected: boolean;
   cookieHint?: string;
   updatedAt?: string;
   syncedInstances: SyncedInstanceStatus[];
 }
 
-export interface DLsitePurchase {
+export interface ProviderPurchase {
   workId: string;
   title: string;
   circle?: string;
