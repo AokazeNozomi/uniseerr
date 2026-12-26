@@ -37,7 +37,7 @@ final class RequestRepository {
     DateTime? now,
   }) {
     final createdAt = (now ?? DateTime.now()).toUtc();
-    final timestamp = createdAt.toIso8601String();
+    final timestamp = formatSqliteUtcTimestamp(createdAt);
     return _manager.runInImmediateTransaction((database) {
       if (enforceQuota) {
         final countRows = database.select(
@@ -47,7 +47,7 @@ final class RequestRepository {
           ''',
           <Object?>[
             requestedByUserId,
-            quotaWindowStartUtc.toUtc().toIso8601String(),
+            formatSqliteUtcTimestamp(quotaWindowStartUtc),
           ],
         );
         final used = countRows.first['count'] as int;
@@ -383,7 +383,7 @@ final class RequestRepository {
         userId,
         mediaType.wireValue,
         requestId,
-        createdAt.toIso8601String(),
+        formatSqliteUtcTimestamp(createdAt),
       ],
     );
     return QuotaUsageEventRecord(
@@ -401,7 +401,7 @@ final class RequestRepository {
       SELECT COUNT(*) AS count FROM quota_usage_events
       WHERE user_id = ? AND created_at >= ?;
       ''',
-      <Object?>[userId, sinceUtc.toUtc().toIso8601String()],
+      <Object?>[userId, formatSqliteUtcTimestamp(sinceUtc)],
     );
     return rows.first['count'] as int;
   }
@@ -415,7 +415,7 @@ final class RequestRepository {
   }
 
   static String _isoNow([DateTime? timestamp]) =>
-      (timestamp ?? DateTime.now()).toUtc().toIso8601String();
+      formatSqliteUtcTimestamp(timestamp ?? DateTime.now());
 
   static String _requireText(String value, String fieldName) {
     final trimmed = value.trim();

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/src/storage/sqlite_helpers.dart';
 import 'package:uniseerr_core/src/storage/ttl_cache.dart';
 
@@ -159,6 +160,152 @@ void main() {
         cache.set('other:1', 'value');
         cache.clear();
         expect(cache.length, 0);
+      },
+    );
+  });
+
+  group('formatSqliteUtcTimestamp', () {
+    test(
+      'pads fractional seconds to 6 digits for lexicographic UTC ordering',
+      () {
+        final exactMillisecond = DateTime.utc(2026, 12, 26, 18, 5, 59, 807, 0);
+        final plusFifteenMicros = DateTime.utc(
+          2026,
+          12,
+          26,
+          18,
+          5,
+          59,
+          807,
+          15,
+        );
+        final exactSecond = DateTime.utc(2026, 12, 26, 18, 5, 59, 0, 0);
+
+        expect(
+          formatSqliteUtcTimestamp(exactSecond),
+          '2026-12-26T18:05:59.000000Z',
+        );
+        expect(
+          formatSqliteUtcTimestamp(exactMillisecond),
+          '2026-12-26T18:05:59.807000Z',
+        );
+        expect(
+          formatSqliteUtcTimestamp(plusFifteenMicros),
+          '2026-12-26T18:05:59.807015Z',
+        );
+        expect(
+          formatSqliteUtcTimestamp(exactMillisecond)
+              .compareTo(formatSqliteUtcTimestamp(plusFifteenMicros)),
+          lessThan(0),
+        );
+        expect(
+          formatSqliteUtcTimestamp(exactSecond)
+              .compareTo(formatSqliteUtcTimestamp(exactMillisecond)),
+          lessThan(0),
+        );
+      },
+    );
+  });
+
+  group('JobQueueRepository', () {
+    late SqliteDatabaseManager manager;
+    late JobQueueRepository jobs;
+
+    setUp(() {
+      manager = SqliteDatabaseManager.inMemory();
+      manager.database.execute('''
+        CREATE TABLE job_queue (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          job_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 3,
+          next_run_at TEXT NOT NULL,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      ''');
+      jobs = JobQueueRepository(manager);
+    });
+
+    tearDown(() {
+      manager.close();
+    });
+
+    test('claims exact-millisecond jobs immediately and respects microsecond order', () {
+      final exactMillisecond = DateTime.utc(2026, 12, 26, 18, 5, 59, 807, 0);
+      final plusFifteenMicros = DateTime.utc(2026, 12, 26, 18, 5, 59, 807, 15);
+
+      final exactJob = jobs.enqueue(
+        jobType: 'exact',
+        payload: const <String, Object?>{'id': 'exact'},
+        nextRunAt: exactMillisecond,
+      );
+      expect(jobs.claimNextDue(now: plusFifteenMicros)?.id, exactJob.id);
+
+      final futureJob = jobs.enqueue(
+        jobType: 'future',
+        payload: const <String, Object?>{'id': 'future'},
+        nextRunAt: plusFifteenMicros,
+      );
+      expect(jobs.claimNextDue(now: exactMillisecond), isNull);
+      expect(jobs.claimNextDue(now: plusFifteenMicros)?.id, futureJob.id);
+    });
+
+    test(
+      'reschedule and rescheduleWithPayload claim exact-millisecond timestamps',
+      () {
+        final exactMillisecond = DateTime.utc(2026, 12, 26, 18, 5, 59, 807, 0);
+        final plusOneMicro = DateTime.utc(2026, 12, 26, 18, 5, 59, 807, 1);
+
+        final job = jobs.enqueue(
+          jobType: 'retry',
+          payload: const <String, Object?>{'step': 1},
+          nextRunAt: exactMillisecond,
+        );
+        jobs.reschedule(id: job.id, nextRunAt: exactMillisecond, error: 'boom');
+        expect(jobs.claimNextDue(now: plusOneMicro)?.id, job.id);
+
+        jobs.rescheduleWithPayload(
+          job.id,
+          payload: const <String, Object?>{'step': 2},
+          nextRunAt: exactMillisecond,
+        );
+        final claimed = jobs.claimNextDue(now: plusOneMicro);
+        expect(claimed?.id, job.id);
+        expect(claimed?.payload['step'], 2);
+      },
+    );
+
+    test(
+      'normalizes legacy 24-char and 20-char next_run_at rows chronologically',
+      () {
+        final plusFifteenMicros = DateTime.utc(
+          2026,
+          12,
+          26,
+          18,
+          5,
+          59,
+          807,
+          15,
+        );
+        manager.database.execute(
+          'INSERT INTO job_queue (job_type, payload_json, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) '
+          "VALUES ('legacy_ms', '{}', 'pending', 0, 3, '2026-12-26T18:05:59.807Z', NULL, '2026-12-26T18:05:59.807Z', '2026-12-26T18:05:59.807Z');",
+        );
+        manager.database.execute(
+          'INSERT INTO job_queue (job_type, payload_json, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) '
+          "VALUES ('legacy_sec', '{}', 'pending', 0, 3, '2026-12-26T18:05:59Z', NULL, '2026-12-26T18:05:59Z', '2026-12-26T18:05:59Z');",
+        );
+
+        final first = jobs.claimNextDue(now: plusFifteenMicros);
+        final second = jobs.claimNextDue(now: plusFifteenMicros);
+        expect(first?.jobType, 'legacy_sec');
+        expect(second?.jobType, 'legacy_ms');
+        expect(jobs.claimNextDue(now: plusFifteenMicros), isNull);
       },
     );
   });

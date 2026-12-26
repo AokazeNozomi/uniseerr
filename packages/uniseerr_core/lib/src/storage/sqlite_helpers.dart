@@ -275,3 +275,21 @@ class SqliteDatabaseManager {
   /// Releases the underlying SQLite connection.
   void close() => database.dispose();
 }
+
+/// Formats [timestamp] in UTC using fixed-width 6-digit fractional seconds
+/// (`YYYY-MM-DDTHH:MM:SS.mmmmmmZ`) so SQLite lexicographic comparisons (`<=`,
+/// `>=`, `ORDER BY`) match chronological order even when `microsecond == 0`.
+String formatSqliteUtcTimestamp(DateTime timestamp) {
+  final utc = timestamp.toUtc();
+  final year = utc.year < 0
+      ? '-${(-utc.year).toString().padLeft(4, '0')}'
+      : utc.year.toString().padLeft(4, '0');
+  final month = utc.month.toString().padLeft(2, '0');
+  final day = utc.day.toString().padLeft(2, '0');
+  final hour = utc.hour.toString().padLeft(2, '0');
+  final minute = utc.minute.toString().padLeft(2, '0');
+  final second = utc.second.toString().padLeft(2, '0');
+  final microsecondOfSecond = utc.millisecond * 1000 + utc.microsecond;
+  final fraction = microsecondOfSecond.toString().padLeft(6, '0');
+  return '$year-$month-${day}T$hour:$minute:$second.${fraction}Z';
+}

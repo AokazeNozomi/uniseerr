@@ -18,8 +18,9 @@ final class JobQueueRepository {
     int maxAttempts = 3,
     DateTime? nextRunAt,
   }) {
-    final now = DateTime.now().toUtc().toIso8601String();
-    final scheduled = (nextRunAt ?? DateTime.now()).toUtc().toIso8601String();
+    final nowUtc = DateTime.now().toUtc();
+    final now = formatSqliteUtcTimestamp(nowUtc);
+    final scheduled = formatSqliteUtcTimestamp(nextRunAt ?? nowUtc);
     _manager.database.execute(
       'INSERT INTO job_queue ('
       '  job_type, payload_json, status, attempts, max_attempts, '
@@ -45,12 +46,20 @@ final class JobQueueRepository {
 
   /// Atomically claims the next due pending job and increments its attempt count.
   JobRecord? claimNextDue({DateTime? now}) {
-    final reference = (now ?? DateTime.now()).toUtc().toIso8601String();
+    final reference = formatSqliteUtcTimestamp(now ?? DateTime.now());
+    const normalizedNextRunAt =
+        'CASE '
+        "WHEN length(next_run_at) = 24 AND substr(next_run_at, 24, 1) = 'Z' "
+        "  THEN substr(next_run_at, 1, 23) || '000Z' "
+        "WHEN length(next_run_at) = 20 AND substr(next_run_at, 20, 1) = 'Z' "
+        "  THEN substr(next_run_at, 1, 19) || '.000000Z' "
+        'ELSE next_run_at '
+        'END';
     return _manager.runInImmediateTransaction((database) {
       final rows = database.select(
         'SELECT * FROM job_queue '
-        "WHERE status = 'pending' AND next_run_at <= ? "
-        'ORDER BY next_run_at ASC, id ASC LIMIT 1;',
+        "WHERE status = 'pending' AND $normalizedNextRunAt <= ? "
+        'ORDER BY $normalizedNextRunAt ASC, id ASC LIMIT 1;',
         <Object?>[reference],
       );
       if (rows.isEmpty) {
@@ -76,7 +85,7 @@ final class JobQueueRepository {
     _manager.database.execute(
       "UPDATE job_queue SET status = 'completed', last_error = NULL, updated_at = ? "
       "WHERE id = ? AND status != 'cancelled';",
-      <Object?>[DateTime.now().toUtc().toIso8601String(), id],
+      <Object?>[formatSqliteUtcTimestamp(DateTime.now()), id],
     );
   }
 
@@ -89,9 +98,9 @@ final class JobQueueRepository {
       "UPDATE job_queue SET status = 'pending', next_run_at = ?, "
       "last_error = ?, updated_at = ? WHERE id = ? AND status != 'cancelled';",
       <Object?>[
-        nextRunAt.toUtc().toIso8601String(),
+        formatSqliteUtcTimestamp(nextRunAt),
         error,
-        DateTime.now().toUtc().toIso8601String(),
+        formatSqliteUtcTimestamp(DateTime.now()),
         id,
       ],
     );
@@ -110,8 +119,8 @@ final class JobQueueRepository {
       "WHERE id = ? AND status != 'cancelled';",
       <Object?>[
         jsonEncode(payload),
-        nextRunAt.toUtc().toIso8601String(),
-        DateTime.now().toUtc().toIso8601String(),
+        formatSqliteUtcTimestamp(nextRunAt),
+        formatSqliteUtcTimestamp(DateTime.now()),
         id,
       ],
     );
@@ -121,14 +130,14 @@ final class JobQueueRepository {
     _manager.database.execute(
       "UPDATE job_queue SET status = 'failed', last_error = ?, updated_at = ? "
       "WHERE id = ? AND status != 'cancelled';",
-      <Object?>[error, DateTime.now().toUtc().toIso8601String(), id],
+      <Object?>[error, formatSqliteUtcTimestamp(DateTime.now()), id],
     );
   }
 
   void markCancelled(int id) {
     _manager.database.execute(
       "UPDATE job_queue SET status = 'cancelled', updated_at = ? WHERE id = ?;",
-      <Object?>[DateTime.now().toUtc().toIso8601String(), id],
+      <Object?>[formatSqliteUtcTimestamp(DateTime.now()), id],
     );
   }
 
@@ -141,7 +150,7 @@ final class JobQueueRepository {
   /// transitioned to `'failed'` so the worker can emit signed webhooks.
   ({int recoveredCount, List<FulfillmentRequestRecord> failedRequests})
   recoverInterruptedJobsWithFailedRequests({DateTime? now}) {
-    final reference = (now ?? DateTime.now()).toUtc().toIso8601String();
+    final reference = formatSqliteUtcTimestamp(now ?? DateTime.now());
     return _manager.runInImmediateTransaction((database) {
       database.execute(
         "UPDATE job_queue SET status = 'pending', next_run_at = ?, updated_at = ? "
@@ -200,7 +209,7 @@ final class JobQueueRepository {
     final rows = _manager.database.select(
       "SELECT id, payload_json FROM job_queue WHERE status IN ('pending', 'running');",
     );
-    final now = DateTime.now().toUtc().toIso8601String();
+    final now = formatSqliteUtcTimestamp(DateTime.now());
     for (final row in rows) {
       final payload = _decodeObjectMap(row['payload_json'] as String);
       if (payload['remoteRequestId'] == remoteRequestId) {

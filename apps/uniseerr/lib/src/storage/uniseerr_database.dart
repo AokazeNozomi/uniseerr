@@ -509,7 +509,7 @@ class UniseerrDatabase {
     DateTime? now,
   }) {
     final createdAt = (now ?? DateTime.now()).toUtc();
-    final nowIso = createdAt.toIso8601String();
+    final nowIso = formatSqliteUtcTimestamp(createdAt);
     return manager.runInImmediateTransaction((database) {
       database.execute(
         'DELETE FROM oidc_auth_states WHERE expires_at <= ?;',
@@ -528,7 +528,7 @@ class UniseerrDatabase {
           _requireText(codeVerifier, 'codeVerifier'),
           _requireText(browserBindingHash, 'browserBindingHash'),
           _requireText(redirectPath, 'redirectPath'),
-          expiresAt.toUtc().toIso8601String(),
+          formatSqliteUtcTimestamp(expiresAt),
           nowIso,
         ],
       );
