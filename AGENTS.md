@@ -38,6 +38,7 @@ Monorepo housing **UniSeerr** (`apps/uniseerr`), **Inkarr** (`apps/inkarr/{serve
 
 ## 3. Documentation Sync
 - Keep each app's `docs/api/openapi.yaml` synced with all registered `shelf` routes (enforced by `verifyOpenApiRouteCoverage` tests) and its per-app MkDocs docs (`apps/<app>/docs/`, `apps/<app>/mkdocs.yml`, `.env.example`, `compose.yaml`) updated in the same commit.
+- All `.github/workflows/*.yml` actions must be pinned to 40-char commit SHAs with trailing `# vX.Y.Z` comments and target Node 24+ (kept current by `.github/dependabot.yml` and enforced by `scripts/check_workflow_actions.py`).
 
 ## 4. Verification Before Committing
 ```bash
@@ -49,6 +50,7 @@ dart analyze --fatal-infos
 (cd apps/inkarr/server && dart test) && (cd apps/inkarr/runner && dart test)
 (cd apps/phonarr/server && dart test) && (cd apps/phonarr/runner && dart test)
 (cd packages/uniseerr_core/lib/providers && python -m mypy --ignore-missing-imports --explicit-package-bases worker.py provider_errors.py dlsite.py downloads && python -m unittest discover -s ../../test -p 'test_*.py')
+python3 scripts/check_workflow_actions.py --min-node 24
 npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_core/tsconfig.json
 npm run typecheck --workspaces --if-present && npm test --workspaces --if-present && npm run build --workspaces --if-present
 mkdocs build --strict -f apps/uniseerr/mkdocs.yml
