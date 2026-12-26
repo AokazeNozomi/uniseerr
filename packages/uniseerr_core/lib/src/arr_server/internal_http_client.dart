@@ -1,13 +1,14 @@
 import 'dart:async';
 
 import 'package:http/http.dart' as http;
-import 'package:uniseerr_core/uniseerr_core.dart';
+
+import '../../uniseerr_core.dart';
 
 final RegExp _digitsOnly = RegExp(r'^\d+$');
 final RegExp _whitespacePattern = RegExp(r'\s');
 
-/// Minimal HTTP helper for internal homelab services (runner, Komga, webhook
-/// targets) built on `NoRedirectHttpClient`.
+/// Minimal HTTP helper for internal homelab services (runners, media servers,
+/// KeigoSub, webhook targets) built on `NoRedirectHttpClient`.
 final class InternalHttpClient {
   InternalHttpClient({
     required String baseUrl,

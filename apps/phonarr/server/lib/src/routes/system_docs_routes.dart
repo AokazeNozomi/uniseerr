@@ -1,12 +1,11 @@
 import 'dart:io';
 
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../config/phonarr_config.dart';
 import '../services/fulfillment_service.dart';
-import 'http_json.dart';
-import 'route_registry.dart';
 
 const String _swaggerDocsHtml = '''<!doctype html>
 <html lang="en">

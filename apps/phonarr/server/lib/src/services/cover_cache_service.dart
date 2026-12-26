@@ -4,10 +4,10 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/runner_rpc_client.dart';
-import '../pipeline/image_magic.dart';
 
 @immutable
 final class _CoverSourceDescriptor {

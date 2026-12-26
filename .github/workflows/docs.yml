@@ -39,10 +39,10 @@ jobs:
 
       - name: Build MkDocs sites (strict)
         run: |
-          rm -rf site
-          mkdocs build --strict -f apps/uniseerr/mkdocs.yml -d ../../site
-          mkdocs build --strict -f apps/inkarr/mkdocs.yml -d ../../site/inkarr
-          mkdocs build --strict -f apps/phonarr/mkdocs.yml -d ../../site/phonarr
+          rm -rf "$PWD/site"
+          mkdocs build --strict -f apps/uniseerr/mkdocs.yml -d "$PWD/site"
+          mkdocs build --strict -f apps/inkarr/mkdocs.yml -d "$PWD/site/inkarr"
+          mkdocs build --strict -f apps/phonarr/mkdocs.yml -d "$PWD/site/phonarr"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa

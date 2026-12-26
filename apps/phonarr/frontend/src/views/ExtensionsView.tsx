@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError, formatShortSha } from '../api/client';
 import type { ExtensionBundle, ExtensionRepo, ExtensionTrustStatus } from '../api/types';
-import { Badge, ErrorBanner, Modal, NoticeBanner, type BadgeTone } from '../components/ui';
+import { Badge, ErrorBanner, Modal, NoticeBanner, type BadgeTone } from '@uniseerr/arr-ui';
 
 function trustBadge(status: ExtensionTrustStatus): { label: string; tone: BadgeTone } {
   switch (status) {

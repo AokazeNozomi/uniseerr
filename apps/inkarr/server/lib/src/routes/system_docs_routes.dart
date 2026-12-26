@@ -2,12 +2,11 @@ import 'dart:io';
 
 import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../config/inkarr_config.dart';
 import '../services/fulfillment_service.dart';
-import 'http_json.dart';
-import 'route_registry.dart';
 
 const Map<String, String> _swaggerUiAssetContentTypes = <String, String>{
   'swagger-ui.css': 'text/css; charset=utf-8',

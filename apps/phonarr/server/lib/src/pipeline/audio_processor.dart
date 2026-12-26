@@ -6,10 +6,8 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
-
-import 'concurrency_gate.dart';
-import 'image_magic.dart';
 
 /// Injectable process execution signature enabling unit tests without `ffmpeg`
 /// or `metaflac` installed.

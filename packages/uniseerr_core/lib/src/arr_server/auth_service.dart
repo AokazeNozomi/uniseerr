@@ -3,10 +3,10 @@ import 'dart:math';
 
 import 'package:meta/meta.dart';
 import 'package:shelf/shelf.dart' as shelf;
-import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../config/phonarr_config.dart';
-import '../storage/phonarr_database.dart';
+import '../../uniseerr_core.dart';
+import 'auth_config.dart';
+import 'auth_repository.dart';
 
 /// Origin of an authenticated request identity.
 enum AuthPrincipalKind { session, externalProxy, apiKey }
@@ -39,7 +39,8 @@ final class AuthSessionResult {
 final class AuthService {
   AuthService({
     required this.config,
-    required this.database,
+    required this.authRepository,
+    this.sessionCookieName = 'arr_session',
     PasswordHasher? passwordHasher,
     BoundedRateLimiter? rateLimiter,
     this.sessionDuration = const Duration(days: 7),
@@ -56,7 +57,6 @@ final class AuthService {
            ),
        _clock = clock ?? DateTime.now;
 
-  static const String sessionCookieName = 'phonarr_session';
   static const int minimumPasswordLength = 10;
   static const Set<String> _forbiddenQueryKeyNames = <String>{
     'apikey',
@@ -65,8 +65,9 @@ final class AuthService {
   };
   static final Random _random = Random.secure();
 
-  final PhonarrConfig config;
-  final PhonarrDatabase database;
+  final ArrAuthConfig config;
+  final AuthRepository authRepository;
+  final String sessionCookieName;
   final PasswordHasher _passwordHasher;
   final BoundedRateLimiter _rateLimiter;
   final Duration sessionDuration;
@@ -76,7 +77,7 @@ final class AuthService {
   /// Returns `true` when running in `local` mode and no admin account exists.
   bool get isSetupRequired =>
       config.authMode == AuthMode.local &&
-      database.auth.getAdminAccount() == null;
+      authRepository.getAdminAccount() == null;
 
   /// Returns authentication state without throwing on unauthenticated requests.
   Map<String, Object?> describeStatus(shelf.Request request) {
@@ -118,12 +119,12 @@ final class AuthService {
         'Password must be at least $minimumPasswordLength characters long.',
       );
     }
-    if (database.auth.getAdminAccount() != null) {
+    if (authRepository.getAdminAccount() != null) {
       throw const ConflictError('Admin account has already been configured.');
     }
 
     final passwordHash = await _passwordHasher.hash(password);
-    database.auth.createAdminAccount(
+    authRepository.createAdminAccount(
       username: trimmedUsername,
       passwordHash: passwordHash,
     );
@@ -144,7 +145,7 @@ final class AuthService {
     }
     _rateLimiter.check(_resolveClientIp(request));
 
-    final account = database.auth.getAdminAccount();
+    final account = authRepository.getAdminAccount();
     final trimmedUsername = username.trim();
     final usernameMatches =
         account != null &&
@@ -164,7 +165,7 @@ final class AuthService {
   String logout(shelf.Request request) {
     final token = _extractCookie(request, sessionCookieName);
     if (token != null && token.isNotEmpty) {
-      database.auth.deleteSession(sha256Hex(token));
+      authRepository.deleteSession(sha256Hex(token));
     }
     return _buildCookieHeader(
       value: '',
@@ -180,7 +181,8 @@ final class AuthService {
   /// - Presence of `X-Api-Key` or `Authorization: Bearer` NEVER falls back to
   ///   cookie or proxy authentication if invalid.
   /// - `AUTH_MODE=external` fails closed if `TRUSTED_PROXIES` is empty/invalid,
-  ///   if the direct peer is untrusted, or if `Remote-User` is missing.
+  ///   if the direct peer is untrusted, or if `Remote-User` is missing or
+  ///   ambiguous.
   AuthPrincipal authenticate(shelf.Request request) {
     for (final key in request.requestedUri.queryParameters.keys) {
       if (_forbiddenQueryKeyNames.contains(key.trim().toLowerCase())) {
@@ -212,7 +214,7 @@ final class AuthService {
     if (sessionToken == null || sessionToken.isEmpty) {
       throw const UnauthorizedError('Authentication required.');
     }
-    final session = database.auth.findActiveSession(
+    final session = authRepository.findActiveSession(
       sha256Hex(sessionToken),
       now: _clock(),
     );
@@ -268,8 +270,8 @@ final class AuthService {
         .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
         .join();
     final expiresAt = _clock().toUtc().add(sessionDuration);
-    database.auth.pruneExpiredSessions(now: _clock());
-    database.auth.createSession(
+    authRepository.pruneExpiredSessions(now: _clock());
+    authRepository.createSession(
       tokenHash: sha256Hex(token),
       username: username,
       expiresAt: expiresAt,
@@ -373,7 +375,7 @@ final class AuthService {
     return null;
   }
 
-  static String _buildCookieHeader({
+  String _buildCookieHeader({
     required String value,
     required int maxAgeSeconds,
     required bool secure,

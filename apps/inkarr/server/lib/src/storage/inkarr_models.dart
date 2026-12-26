@@ -166,38 +166,6 @@ enum ExtensionStatus {
   }
 }
 
-/// Persisted single local admin credential record.
-@immutable
-final class AdminAccount {
-  const AdminAccount({
-    required this.username,
-    required this.passwordHash,
-    required this.createdAt,
-    required this.updatedAt,
-  });
-
-  final String username;
-  final String passwordHash;
-  final String createdAt;
-  final String updatedAt;
-}
-
-/// Persisted hashed browser session record.
-@immutable
-final class AdminSession {
-  const AdminSession({
-    required this.tokenHash,
-    required this.username,
-    required this.expiresAt,
-    required this.createdAt,
-  });
-
-  final String tokenHash;
-  final String username;
-  final DateTime expiresAt;
-  final String createdAt;
-}
-
 /// Configured external multi-ecosystem extension repository.
 @immutable
 final class ExtensionRepository {

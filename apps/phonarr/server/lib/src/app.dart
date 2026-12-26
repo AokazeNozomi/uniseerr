@@ -6,22 +6,19 @@ import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
 import 'package:shelf_static/shelf_static.dart';
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'clients/jellyfin_notifier.dart';
 import 'clients/keigosub_client.dart';
 import 'clients/runner_rpc_client.dart';
-import 'clients/webhook_dispatcher.dart';
 import 'config/phonarr_config.dart';
 import 'pipeline/asmr_importer.dart';
 import 'pipeline/audio_processor.dart';
 import 'pipeline/extras_service.dart';
-import 'routes/auth_routes.dart';
 import 'routes/extension_settings_routes.dart';
 import 'routes/fulfillment_routes.dart';
-import 'routes/route_registry.dart';
 import 'routes/system_docs_routes.dart';
-import 'services/auth_service.dart';
 import 'services/cover_cache_service.dart';
 import 'services/extension_service.dart';
 import 'services/fulfillment_service.dart';
@@ -125,7 +122,7 @@ final class PhonarrApp {
       instanceId: config.webhookInstanceId,
       httpClient: webhookHttpClient,
       redactor: effectiveRedactor,
-      logger: effectiveLogger,
+      logger: logger ?? Logger('phonarr.webhook'),
       clock: clock,
     );
 
@@ -171,7 +168,8 @@ final class PhonarrApp {
 
     final authService = AuthService(
       config: config,
-      database: effectiveDatabase,
+      authRepository: effectiveDatabase.auth,
+      sessionCookieName: 'phonarr_session',
       passwordHasher: passwordHasher,
       rateLimiter: rateLimiter,
       directHostResolver: directHostResolver,
@@ -249,7 +247,11 @@ final class PhonarrApp {
     final router = Router(
       notFoundHandler: _buildFallbackHandler(config.staticDir),
     );
-    final registry = RouteRegistry(router: router, authService: authService);
+    final registry = RouteRegistry(
+      router: router,
+      authService: authService,
+      principalContextKey: 'phonarr.principal',
+    );
 
     registerSystemDocsRoutes(
       registry: registry,

@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError, formatBytes } from '../api/client';
 import type { MediaRequest, QueueJob, ReleaseSearchResult } from '../api/types';
-import { Badge, ErrorBanner, NoticeBanner, type BadgeTone } from '../components/ui';
+import { Badge, ErrorBanner, NoticeBanner, type BadgeTone } from '@uniseerr/arr-ui';
 
 const WORK_CODE_PATTERN = /(?<![A-Za-z0-9])([RBV]J\d{6,8})(?![A-Za-z0-9])/i;
 const NON_CANCELLABLE_STATUSES = new Set(['cancelled', 'completed', 'failed']);

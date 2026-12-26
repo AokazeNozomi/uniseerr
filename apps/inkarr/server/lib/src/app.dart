@@ -6,21 +6,18 @@ import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
 import 'package:shelf_static/shelf_static.dart';
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'clients/anilist_client.dart';
 import 'clients/komga_notifier.dart';
 import 'clients/runner_rpc_client.dart';
-import 'clients/webhook_dispatcher.dart';
 import 'config/inkarr_config.dart';
 import 'pipeline/cbz_packager.dart';
 import 'pipeline/metadata_hydrator.dart';
-import 'routes/auth_routes.dart';
 import 'routes/extension_settings_routes.dart';
 import 'routes/fulfillment_routes.dart';
-import 'routes/route_registry.dart';
 import 'routes/system_docs_routes.dart';
-import 'services/auth_service.dart';
 import 'services/cover_cache_service.dart';
 import 'services/extension_service.dart';
 import 'services/fulfillment_service.dart';
@@ -119,7 +116,7 @@ final class InkarrApp {
       instanceId: config.webhookInstanceId,
       httpClient: webhookHttpClient,
       redactor: effectiveRedactor,
-      logger: effectiveLogger,
+      logger: logger ?? Logger('inkarr.webhook'),
       clock: clock,
     );
 
@@ -165,7 +162,8 @@ final class InkarrApp {
 
     final authService = AuthService(
       config: config,
-      database: effectiveDatabase,
+      authRepository: effectiveDatabase.auth,
+      sessionCookieName: 'inkarr_session',
       passwordHasher: passwordHasher,
       rateLimiter: rateLimiter,
       directHostResolver: directHostResolver,
@@ -247,7 +245,11 @@ final class InkarrApp {
     final router = Router(
       notFoundHandler: _buildFallbackHandler(config.staticDir),
     );
-    final registry = RouteRegistry(router: router, authService: authService);
+    final registry = RouteRegistry(
+      router: router,
+      authService: authService,
+      principalContextKey: 'inkarr.principal',
+    );
 
     registerSystemDocsRoutes(
       registry: registry,

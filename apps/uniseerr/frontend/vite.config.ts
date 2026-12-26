@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
@@ -10,7 +11,8 @@ function copySelfHostedSwaggerUi(outDir: string): Plugin {
   return {
     name: 'copy-self-hosted-swagger-ui',
     closeBundle() {
-      const sourceDir = path.resolve(__dirname, 'node_modules/swagger-ui-dist');
+      const require = createRequire(import.meta.url);
+      const sourceDir = path.dirname(require.resolve('swagger-ui-dist/package.json'));
       const targetDir = path.join(outDir, 'swagger-ui');
       fs.mkdirSync(targetDir, { recursive: true });
       for (const fileName of SWAGGER_UI_ASSETS) {

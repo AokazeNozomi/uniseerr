@@ -2,9 +2,9 @@ import 'dart:async';
 
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../services/auth_service.dart';
+import '../../uniseerr_core.dart';
+import 'auth_service.dart';
 
 typedef RouteHandler1 = FutureOr<shelf.Response> Function(
   shelf.Request request,
@@ -19,10 +19,15 @@ typedef RouteHandler2 = FutureOr<shelf.Response> Function(
 /// Pairs `shelf_router.Router` registration with automatic [RegisteredRoute]
 /// recording so OpenAPI coverage tests verify the exact live route table.
 final class RouteRegistry {
-  RouteRegistry({required this.router, required this.authService});
+  RouteRegistry({
+    required this.router,
+    required this.authService,
+    this.principalContextKey = 'arr.principal',
+  });
 
   final Router router;
   final AuthService authService;
+  final String principalContextKey;
   final List<RegisteredRoute> _routes = <RegisteredRoute>[];
 
   List<RegisteredRoute> get routes =>
@@ -72,13 +77,13 @@ final class RouteRegistry {
   shelf.Request _attachPrincipal(shelf.Request request) {
     final principal = authService.authenticate(request);
     return request.change(
-      context: <String, Object>{'phonarr.principal': principal},
+      context: <String, Object>{principalContextKey: principal},
     );
   }
 }
 
-/// Convenience helper extracting query parameter list supporting both repeated
-/// (`?ids=a&ids=b`) and comma-separated (`?ids=a,b`) forms.
+/// Extracts a list query parameter supporting both repeated (`?ids=a&ids=b`)
+/// and comma-separated (`?ids=a,b`) forms.
 List<String> readListQueryParameter(shelf.Request request, String name) {
   final values = request.requestedUri.queryParametersAll[name];
   if (values == null || values.isEmpty) {

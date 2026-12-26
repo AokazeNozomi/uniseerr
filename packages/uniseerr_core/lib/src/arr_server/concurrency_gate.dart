@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 /// Bounded asynchronous semaphore limiting concurrent execution of heavy jobs
-/// such as downloads or `ffmpeg` invocations.
+/// such as downloads, CBZ packaging, or `ffmpeg` invocations.
 final class ConcurrencyGate {
   ConcurrencyGate(this.maxConcurrency) {
     if (maxConcurrency <= 0) {

@@ -1,9 +1,9 @@
 import 'dart:convert';
 
 import 'package:shelf/shelf.dart' as shelf;
-import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../services/auth_service.dart';
+import '../../uniseerr_core.dart';
+import 'auth_service.dart';
 import 'http_json.dart';
 import 'route_registry.dart';
 

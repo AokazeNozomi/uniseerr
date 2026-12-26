@@ -1,9 +1,8 @@
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
-
-import 'internal_http_client.dart';
 
 /// Authenticated RPC client targeting the isolated `phonarr-runner` container.
 final class RunnerRpcClient {

@@ -2,9 +2,8 @@ import 'dart:async';
 
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
-
-import 'internal_http_client.dart';
 
 /// Debounced Jellyfin library refresh notifier using `X-Emby-Token`.
 final class JellyfinNotifier {

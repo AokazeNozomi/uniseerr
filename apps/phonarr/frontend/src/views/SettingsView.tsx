@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { BookText, ExternalLink, FolderOpen, RefreshCw, Save } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import type { PhonarrSettings } from '../api/types';
-import { Badge, ErrorBanner, NoticeBanner } from '../components/ui';
+import { Badge, ErrorBanner, NoticeBanner } from '@uniseerr/arr-ui';
 
 const DOCS_URL = 'https://aokazenozomi.github.io/uniseerr/phonarr/';
 

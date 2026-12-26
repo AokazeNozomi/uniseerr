@@ -3,34 +3,12 @@ import 'dart:io';
 
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
-
-/// Authentication mode governing browser access to Inkarr.
-enum AuthMode {
-  local('local'),
-  external('external');
-
-  const AuthMode(this.wireValue);
-
-  final String wireValue;
-
-  /// Parses an `AUTH_MODE` value, throwing [FormatException] for unknown modes.
-  static AuthMode parse(String raw) {
-    final normalized = raw.trim().toLowerCase();
-    for (final mode in AuthMode.values) {
-      if (mode.wireValue == normalized) {
-        return mode;
-      }
-    }
-    throw FormatException(
-      'Invalid AUTH_MODE "$raw". Expected "local" or "external".',
-    );
-  }
-}
 
 /// Immutable runtime configuration loaded from environment variables.
 @immutable
-final class InkarrConfig {
+final class InkarrConfig implements ArrAuthConfig {
   InkarrConfig({
     this.port = 8092,
     this.bindHost = '0.0.0.0',
@@ -141,10 +119,14 @@ final class InkarrConfig {
   final String dataDir;
   final String mangaDir;
   final String doujinshiDir;
+  @override
   final AuthMode authMode;
+  @override
   final String? publicBaseUrl;
   final String? trustedProxies;
+  @override
   final TrustedProxyPolicy trustedProxyPolicy;
+  @override
   final String? apiKey;
   final String? runnerUrl;
   final String? runnerToken;
@@ -175,6 +157,7 @@ final class InkarrConfig {
       path.join(configDir, 'provider_sessions');
   String get stagingDirectory => path.join(mangaDir, '.staging');
 
+  @override
   bool get hasValidTrustedProxyPolicy =>
       trustedProxyPolicy.isConfigured &&
       trustedProxyPolicy.invalidEntries.isEmpty &&

@@ -1,11 +1,10 @@
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../services/extension_service.dart';
 import '../storage/inkarr_database.dart';
 import '../storage/inkarr_models.dart';
-import 'http_json.dart';
-import 'route_registry.dart';
 
 /// Registers multi-ecosystem extension repository, SHA-256 TrustGate, and
 /// non-secret app settings routes.

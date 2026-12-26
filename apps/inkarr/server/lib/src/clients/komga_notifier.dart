@@ -3,9 +3,8 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
-
-import 'internal_http_client.dart';
 
 /// Debounced Komga library scan notifier supporting `X-API-Key` or HTTP Basic
 /// authentication (`POST /api/v1/libraries/{id}/scan`).

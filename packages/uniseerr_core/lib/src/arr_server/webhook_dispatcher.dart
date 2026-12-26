@@ -2,8 +2,8 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
 
+import '../../uniseerr_core.dart';
 import 'internal_http_client.dart';
 
 /// Sends timestamped HMAC-SHA256 signed Fulfillment Protocol v1 webhooks.
@@ -17,7 +17,7 @@ final class WebhookDispatcher {
     Logger? logger,
     DateTime Function()? clock,
     Duration timeout = const Duration(seconds: 15),
-  }) : _logger = logger ?? Logger('inkarr.webhook'),
+  }) : _logger = logger ?? Logger('arr.webhook'),
        _clock = clock ?? DateTime.now,
        _serviceClient = webhookUrl == null || webhookUrl.trim().isEmpty
            ? null

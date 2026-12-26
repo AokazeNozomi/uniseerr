@@ -1,12 +1,17 @@
 # syntax=docker/dockerfile:1
 
 FROM node:22-bookworm-slim AS frontend-builder
-WORKDIR /src/frontend
+WORKDIR /src
 ENV SCARF_ANALYTICS=false
-COPY apps/uniseerr/frontend/package.json apps/uniseerr/frontend/package-lock.json ./
+COPY package.json package-lock.json ./
+COPY packages/arr-ui/package.json packages/arr-ui/package.json
+COPY apps/uniseerr/frontend/package.json apps/uniseerr/frontend/package.json
+COPY apps/inkarr/frontend/package.json apps/inkarr/frontend/package.json
+COPY apps/phonarr/frontend/package.json apps/phonarr/frontend/package.json
 RUN npm ci --no-audit --no-fund
-COPY apps/uniseerr/frontend/ ./
-RUN npm run build
+COPY packages/arr-ui/ packages/arr-ui/
+COPY apps/uniseerr/frontend/ apps/uniseerr/frontend/
+RUN npm run build --workspace=apps/uniseerr/frontend
 
 FROM dart:3.14-sdk AS dart-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -51,7 +56,7 @@ COPY --from=provider-python /opt/provider-packages/ /usr/local/lib/python3.13/di
 ENV PROVIDER_DIRECTORY=/app/providers PROVIDER_PYTHON=/usr/bin/python3
 RUN /usr/bin/python3 -I -B -c "from dlsite_async import DlsiteAPI, PlayAPI"
 COPY --from=dart-builder --chown=1000:10000 /out/bundle/ /app/
-COPY --from=frontend-builder --chown=1000:10000 /src/frontend/dist/ /app/static/
+COPY --from=frontend-builder --chown=1000:10000 /src/apps/uniseerr/frontend/dist/ /app/static/
 COPY --chown=1000:10000 apps/uniseerr/docs/api/openapi.yaml /app/docs/api/openapi.yaml
 
 ENV PORT=8080 \

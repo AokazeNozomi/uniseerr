@@ -2,9 +2,8 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
-
-import 'internal_http_client.dart';
 
 /// Response returned by KeigoSub when submitting a subtitle generation job.
 @immutable

@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError, formatBytes, isSafeHttpOrRelativeUrl } from '../api/client';
 import type { KeigoSubStatus, LibraryWork, WorkExtrasResponse } from '../api/types';
-import { Badge, ErrorBanner, Modal, NoticeBanner, type BadgeTone } from '../components/ui';
+import { Badge, ErrorBanner, Modal, NoticeBanner, type BadgeTone } from '@uniseerr/arr-ui';
 
 function keigoSubBadge(status: KeigoSubStatus): { label: string; tone: BadgeTone } {
   switch (status) {

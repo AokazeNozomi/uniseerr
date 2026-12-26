@@ -1,0 +1,10 @@
+{
+  "name": "uniseerr-monorepo",
+  "private": true,
+  "workspaces": [
+    "packages/arr-ui",
+    "apps/uniseerr/frontend",
+    "apps/inkarr/frontend",
+    "apps/phonarr/frontend"
+  ]
+}

@@ -1,11 +1,12 @@
 import 'dart:math';
 
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/anilist_client.dart';
 import '../clients/komga_notifier.dart';
 import '../clients/runner_rpc_client.dart';
-import '../clients/webhook_dispatcher.dart';
+
 import '../pipeline/cbz_packager.dart';
 import '../pipeline/metadata_hydrator.dart';
 import '../storage/inkarr_database.dart';

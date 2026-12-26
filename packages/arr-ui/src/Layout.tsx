@@ -1,23 +1,17 @@
-import type { ReactNode } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 import {
-  Disc3,
+  ExternalLink,
   ListChecks,
   LogOut,
   Puzzle,
   Settings,
-  ExternalLink,
 } from 'lucide-react';
 
 export type NavTab = 'library' | 'queue' | 'extensions' | 'settings';
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Disc3 }> = [
-  { id: 'library', label: 'Library', icon: Disc3 },
-  { id: 'queue', label: 'Queue & Requests', icon: ListChecks },
-  { id: 'extensions', label: 'Extensions', icon: Puzzle },
-  { id: 'settings', label: 'Settings', icon: Settings },
-];
-
 export function Layout({
+  appName,
+  AppIcon,
   activeTab,
   onSelectTab,
   username,
@@ -25,6 +19,8 @@ export function Layout({
   onLogout,
   children,
 }: {
+  appName: string;
+  AppIcon: ComponentType<{ className?: string }>;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   username?: string | null;
@@ -33,21 +29,28 @@ export function Layout({
   children: ReactNode;
 }) {
   const showSignOut = authMode !== 'external';
+  const navItems: Array<{ id: NavTab; label: string; icon: ComponentType<{ className?: string }> }> = [
+    { id: 'library', label: 'Library', icon: AppIcon },
+    { id: 'queue', label: 'Queue & Requests', icon: ListChecks },
+    { id: 'extensions', label: 'Extensions', icon: Puzzle },
+    { id: 'settings', label: 'Settings', icon: Settings },
+  ];
+
   return (
     <div className="flex min-h-screen bg-[#0B0D14] text-slate-100">
       <aside className="hidden w-60 shrink-0 flex-col border-r border-[#1F2638] bg-[#0E111A] md:flex">
         <div className="flex items-center gap-2.5 border-b border-[#1F2638] px-5 py-4">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-500/40">
-            <Disc3 className="h-5 w-5" />
+            <AppIcon className="h-5 w-5" />
           </div>
           <div>
-            <div className="text-sm font-semibold tracking-wide text-white">Phonarr</div>
+            <div className="text-sm font-semibold tracking-wide text-white">{appName}</div>
             <div className="text-[11px] uppercase tracking-wider text-indigo-300/80">Beta</div>
           </div>
         </div>
 
         <nav aria-label="Primary navigation" className="flex-1 space-y-1 p-3">
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {navItems.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
             return (
               <button
@@ -96,8 +99,8 @@ export function Layout({
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex items-center justify-between border-b border-[#1F2638] bg-[#0E111A] px-4 py-3 md:hidden">
           <div className="flex items-center gap-2">
-            <Disc3 className="h-5 w-5 text-indigo-400" />
-            <span className="font-semibold text-white">Phonarr</span>
+            <AppIcon className="h-5 w-5 text-indigo-400" />
+            <span className="font-semibold text-white">{appName}</span>
           </div>
           {showSignOut ? (
             <button
@@ -115,7 +118,7 @@ export function Layout({
           aria-label="Mobile navigation"
           className="flex gap-1 overflow-x-auto border-b border-[#1F2638] bg-[#0E111A] px-3 py-2 md:hidden"
         >
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {navItems.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
             return (
               <button

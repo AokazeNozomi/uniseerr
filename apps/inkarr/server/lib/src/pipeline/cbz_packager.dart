@@ -5,13 +5,13 @@ import 'package:archive/archive.dart';
 import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/komga_notifier.dart';
 import '../storage/inkarr_database.dart';
 import '../storage/inkarr_models.dart';
 import 'comicinfo_builder.dart';
-import 'image_magic.dart';
 
 /// Input describing a single CBZ packaging job from a directory of pages.
 @immutable

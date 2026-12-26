@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError, isSafeHttpOrRelativeUrl } from '../api/client';
 import type { HydrationStatus, LibraryWork } from '../api/types';
-import { Badge, ErrorBanner, NoticeBanner, type BadgeTone } from '../components/ui';
+import { Badge, ErrorBanner, NoticeBanner, type BadgeTone } from '@uniseerr/arr-ui';
 
 function hydrationBadge(status: HydrationStatus): { label: string; tone: BadgeTone } {
   switch (status) {

@@ -3,34 +3,12 @@ import 'dart:io';
 
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
-
-/// Authentication mode governing browser access to Phonarr.
-enum AuthMode {
-  local('local'),
-  external('external');
-
-  const AuthMode(this.wireValue);
-
-  final String wireValue;
-
-  /// Parses an `AUTH_MODE` value, throwing [FormatException] for unknown modes.
-  static AuthMode parse(String raw) {
-    final normalized = raw.trim().toLowerCase();
-    for (final mode in AuthMode.values) {
-      if (mode.wireValue == normalized) {
-        return mode;
-      }
-    }
-    throw FormatException(
-      'Invalid AUTH_MODE "$raw". Expected "local" or "external".',
-    );
-  }
-}
 
 /// Immutable runtime configuration loaded from environment variables.
 @immutable
-final class PhonarrConfig {
+final class PhonarrConfig implements ArrAuthConfig {
   PhonarrConfig({
     this.port = 8090,
     this.bindHost = '0.0.0.0',
@@ -139,10 +117,14 @@ final class PhonarrConfig {
   final String dataDir;
   final String asmrDir;
   final String doujinshiDir;
+  @override
   final AuthMode authMode;
   final String? trustedProxies;
+  @override
   final TrustedProxyPolicy trustedProxyPolicy;
+  @override
   final String? publicBaseUrl;
+  @override
   final String? apiKey;
   final String? runnerUrl;
   final String? runnerToken;
@@ -172,6 +154,7 @@ final class PhonarrConfig {
       path.join(configDir, 'provider_sessions');
   String get stagingDirectory => path.join(asmrDir, '.staging');
 
+  @override
   bool get hasValidTrustedProxyPolicy =>
       trustedProxyPolicy.isConfigured &&
       trustedProxyPolicy.invalidEntries.isEmpty &&
