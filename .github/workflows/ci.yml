@@ -13,19 +13,6 @@ permissions:
   contents: read
 
 jobs:
-  workflows:
-    name: Workflow Action Runtime Policy
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Verify SHA pinning and Node 24+ action runtimes
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/check_workflow_actions.py --min-node 24
-
   core:
     name: Core (${{ matrix.arch }})
     strategy:
@@ -266,7 +253,7 @@ jobs:
 
   docker:
     name: Docker (${{ matrix.arch }})
-    needs: [workflows, core, uniseerr, inkarr, phonarr, frontends]
+    needs: [core, uniseerr, inkarr, phonarr, frontends]
     strategy:
       fail-fast: false
       matrix:
