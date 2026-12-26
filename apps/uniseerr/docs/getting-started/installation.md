@@ -1,13 +1,13 @@
 # Installation
 
-UniSeerr ships as a multi-arch (`linux/amd64` and `linux/arm64`) `debian:trixie-slim` container containing only the compiled Dart binary, static React bundle, OpenAPI spec, `ca-certificates`, `libsqlite3-0`, and `libargon2-1`.
+UniSeerr ships as a multi-arch (`linux/amd64` and `linux/arm64`) `debian:trixie-slim` container containing only the compiled Dart binary, static React bundle, OpenAPI spec, `ca-certificates`, `libsqlite3-0`, `libargon2-1`, and `python3` with the pinned `dlsite-async` and `curl-cffi` packages (zero download, archive-extraction, or transcoding binaries).
 
 ## Docker Compose (Recommended)
 
 Download the zero-`.env` ready `compose.yaml` and start the container:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/AokazeNozomi/uniseerr/main/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/AokazeNozomi/uniseerr/main/apps/uniseerr/compose.yaml
 docker compose up -d
 ```
 

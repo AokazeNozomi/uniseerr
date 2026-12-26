@@ -38,7 +38,7 @@ services:
       # JELLYFIN_URL: http://jellyfin:8096
       # JELLYFIN_API_KEY: ""
       # JELLYFIN_ASMR_LIBRARY_ID: ""
-      # WEBHOOK_URL: http://uniseerr:8080/api/webhooks/fulfillment/phonarr-1
+      # WEBHOOK_URL: http://uniseerr:8080/api/v1/webhooks/fulfillment/phonarr-1
       # WEBHOOK_SECRET: ""
       # WEBHOOK_INSTANCE_ID: "phonarr-1"
       # KEIGOSUB_URL: http://keigosub:8492

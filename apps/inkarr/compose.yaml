@@ -39,7 +39,7 @@ services:
       # KOMGA_API_KEY: ""
       # KOMGA_LIBRARY_ID: ""
       # ANILIST_ENABLED: "true"
-      # WEBHOOK_URL: http://uniseerr:8080/api/webhooks/fulfillment/inkarr-1
+      # WEBHOOK_URL: http://uniseerr:8080/api/v1/webhooks/fulfillment/inkarr-1
       # WEBHOOK_SECRET: ""
       # WEBHOOK_INSTANCE_ID: "inkarr-1"
     volumes:

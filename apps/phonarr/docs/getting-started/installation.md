@@ -25,4 +25,4 @@ The default Compose stack runs both services with:
 
 ## Environment Variables
 
-See `.env.example` in the repository root for all supported variables, including reverse-proxy trust (`TRUSTED_PROXIES`), download clients, media servers, JP proxy settings, UniSeerr webhooks, and optional KeigoSub endpoints.
+See `apps/phonarr/.env.example` for all supported variables, including reverse-proxy trust (`TRUSTED_PROXIES`), download clients, media servers, JP proxy settings, UniSeerr webhooks, and optional KeigoSub endpoints.

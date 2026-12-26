@@ -31,7 +31,7 @@ once. This also applies to paired folders such as `wav(no_se)` and
 
 ## Built-in provider runtime
 
-Built-in JavaScript providers share four Dart worker isolates. Each active provider has its own QuickJS-ng runtime. Calls use fresh contexts and yield while the app handles HTTP and credentials. Requests to different hosts can overlap. Idle runtimes expire after five minutes. A native engine crash can affect the app. Source builds require a C compiler. Community extensions continue to run in the separate sidecar.
+Prowlarr, SABnzbd, qBittorrent, Jellyfin, KeigoSub, and Fulfillment webhook integrations use direct Dart `ServiceHttpClient` clients. The only bundled external provider is the removable DLsite Python extension. Third-party `.px` JavaScript community extensions run in the isolated `phonarr-runner` QuickJS-ng sidecar.
 
 ### Python provider runtime
 
