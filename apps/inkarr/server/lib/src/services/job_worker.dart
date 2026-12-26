@@ -8,7 +8,6 @@ import 'package:path/path.dart' as path;
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../clients/komga_notifier.dart';
 import '../clients/runner_rpc_client.dart';
 import '../pipeline/cbz_packager.dart';
 import '../storage/inkarr_database.dart';
@@ -36,7 +35,6 @@ final class JobWorker {
     required this.runnerClient,
     required this.providerSession,
     required this.cbzPackager,
-    required this.komgaNotifier,
     required this.webhookDispatcher,
     this.metadataHydrator,
     this.anilistEnabled = true,
@@ -99,7 +97,6 @@ final class JobWorker {
   final RunnerRpcClient runnerClient;
   final ProviderSession providerSession;
   final CbzPackager cbzPackager;
-  final KomgaNotifier komgaNotifier;
   final WebhookDispatcher webhookDispatcher;
   final MetadataHydrator? metadataHydrator;
   final bool anilistEnabled;
@@ -736,9 +733,9 @@ final class JobWorker {
         ? rawPollCount
         : 0;
 
-    final sab = sabnzbdClient;
-    if (sab != null) {
-      final history = await sab.getHistory(category: 'manga', limit: 50);
+    final sabnzbd = sabnzbdClient;
+    if (sabnzbd != null) {
+      final history = await sabnzbd.getHistory(category: 'manga', limit: 50);
       for (final item in history) {
         final matches = _matchesDownload(
           itemId: item.nzoId,
@@ -770,9 +767,9 @@ final class JobWorker {
       }
     }
 
-    final qb = qbittorrentClient;
-    if (qb != null) {
-      final torrents = await qb.listTorrents(category: 'manga');
+    final qbittorrent = qbittorrentClient;
+    if (qbittorrent != null) {
+      final torrents = await qbittorrent.listTorrents(category: 'manga');
       for (final item in torrents) {
         final matches = _matchesDownload(
           itemId: item.hash,

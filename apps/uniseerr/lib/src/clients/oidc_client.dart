@@ -141,12 +141,6 @@ class OidcClient {
     return PkcePair(codeVerifier: codeVerifier, codeChallenge: codeChallenge);
   }
 
-  /// Computes the S256 code challenge for an existing [codeVerifier].
-  static String computeCodeChallenge(String codeVerifier) {
-    final challengeBytes = sha256.convert(ascii.encode(codeVerifier)).bytes;
-    return _base64UrlNoPadding(Uint8List.fromList(challengeBytes));
-  }
-
   /// Fetches and caches the provider's HTTPS OIDC discovery document.
   Future<OidcDiscoveryDocument> discover({bool forceRefresh = false}) async {
     if (_discovery != null && !forceRefresh) {

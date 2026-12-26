@@ -155,7 +155,7 @@ export function LibraryPage() {
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
           {items.map((item) => {
-            const caps = item.capabilities ?? {};
+            const capabilities = item.capabilities ?? {};
             const showAdultBadge = auth.effectiveAllowAdult && item.isAdult === true;
             const nextLrcMode = item.lrcMode === 'bilingual' ? 'en' : 'bilingual';
             const links = (item.mediaServerLinks ?? [])
@@ -189,7 +189,7 @@ export function LibraryPage() {
                   </div>
 
                   <div className="flex flex-wrap gap-1.5">
-                    {caps.hydrate ? (
+                    {capabilities.hydrate ? (
                       <button
                         type="button"
                         disabled={itemActionMutation.isPending}
@@ -200,7 +200,7 @@ export function LibraryPage() {
                         Hydrate
                       </button>
                     ) : null}
-                    {caps.generateSubtitles ? (
+                    {capabilities.generateSubtitles ? (
                       <button
                         type="button"
                         disabled={itemActionMutation.isPending}
@@ -211,7 +211,7 @@ export function LibraryPage() {
                         Generate Subs
                       </button>
                     ) : null}
-                    {caps.lrcToggle ? (
+                    {capabilities.lrcToggle ? (
                       <button
                         type="button"
                         disabled={itemActionMutation.isPending}
@@ -228,7 +228,7 @@ export function LibraryPage() {
                         {item.lrcMode === 'bilingual' ? 'Switch to EN LRC' : 'Switch to Bilingual LRC'}
                       </button>
                     ) : null}
-                    {caps.extrasGallery ? (
+                    {capabilities.extrasGallery ? (
                       <button
                         type="button"
                         onClick={() => setExtrasItem(item)}

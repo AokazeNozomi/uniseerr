@@ -1,12 +1,15 @@
-import 'dart:convert';
-
 import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
+import 'library_repository.dart';
+import 'request_repository.dart';
+import 'service_instance_repository.dart';
 import 'uniseerr_models.dart';
+import 'user_repository.dart';
+import 'watch_rule_repository.dart';
 
-/// SQLite WAL database and repository layer for UniSeerr.
+/// SQLite WAL database and repository facade for UniSeerr.
 class UniseerrDatabase {
   UniseerrDatabase._(this.manager);
 
@@ -14,6 +17,16 @@ class UniseerrDatabase {
   static const int maxOidcAuthStates = 1000;
 
   final SqliteDatabaseManager manager;
+  late final UserRepository users = UserRepository(manager);
+  late final ServiceInstanceRepository instances = ServiceInstanceRepository(
+    manager,
+  );
+  late final RequestRepository requests = RequestRepository(manager);
+  late final LibraryRepository library = LibraryRepository(
+    manager,
+    hasAdultRequestForMedia: requests.hasAdultRequestForMedia,
+  );
+  late final WatchRuleRepository watchRules = WatchRuleRepository(manager);
 
   Database get _database => manager.database;
 
@@ -240,14 +253,8 @@ class UniseerrDatabase {
   // Users
   // ---------------------------------------------------------------------------
 
-  /// Returns the total number of user records.
-  int countUsers() {
-    final rows = _database.select('SELECT COUNT(*) AS count FROM users;');
-    return rows.first['count'] as int;
-  }
+  int countUsers() => users.countUsers();
 
-  /// Atomically creates the initial administrator account only when the `users`
-  /// table is empty, preventing race conditions during first-run setup.
   UserRecord createInitialAdmin({
     required String username,
     required String displayName,
@@ -257,44 +264,17 @@ class UniseerrDatabase {
     String? oidcIssuer,
     String? oidcSubject,
     DateTime? now,
-  }) {
-    final cleanUsername = _requireText(username, 'username');
-    final cleanDisplayName = _requireText(displayName, 'displayName');
-    final timestamp = _isoNow(now);
-    return manager.runInImmediateTransaction((database) {
-      final existing = database.select('SELECT COUNT(*) AS count FROM users;');
-      if ((existing.first['count'] as int) > 0) {
-        throw const ConflictError(
-          'Initial administrator account has already been created.',
-          code: 'setup_already_completed',
-        );
-      }
-      database.execute(
-        '''
-        INSERT INTO users (
-          username, display_name, email, password_hash, role, allow_adult,
-          oidc_issuer, oidc_subject, auto_approve, quota_limit,
-          quota_window_days, is_active, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'admin', ?, ?, ?, 1, NULL, 7, 1, ?, ?);
-        ''',
-        <Object?>[
-          cleanUsername,
-          cleanDisplayName,
-          _normalizeOptional(email),
-          passwordHash,
-          allowAdult ? 1 : 0,
-          _normalizeOptional(oidcIssuer),
-          _normalizeOptional(oidcSubject),
-          timestamp,
-          timestamp,
-        ],
-      );
-      final userId = database.lastInsertRowId;
-      return _selectUserById(database, userId)!;
-    });
-  }
+  }) => users.createInitialAdmin(
+    username: username,
+    displayName: displayName,
+    email: email,
+    passwordHash: passwordHash,
+    allowAdult: allowAdult,
+    oidcIssuer: oidcIssuer,
+    oidcSubject: oidcSubject,
+    now: now,
+  );
 
-  /// Creates a user record, mapping uniqueness violations to [ConflictError].
   UserRecord createUser({
     required String username,
     required String displayName,
@@ -309,89 +289,34 @@ class UniseerrDatabase {
     int quotaWindowDays = 7,
     bool isActive = true,
     DateTime? now,
-  }) {
-    final cleanUsername = _requireText(username, 'username');
-    final cleanDisplayName = _requireText(displayName, 'displayName');
-    if (quotaLimit != null && quotaLimit < 0) {
-      throw const ValidationError('quotaLimit must be non-negative.');
-    }
-    if (quotaWindowDays < 1) {
-      throw const ValidationError('quotaWindowDays must be at least 1.');
-    }
-    final timestamp = _isoNow(now);
-    try {
-      _database.execute(
-        '''
-        INSERT INTO users (
-          username, display_name, email, password_hash, role, allow_adult,
-          oidc_issuer, oidc_subject, auto_approve, quota_limit,
-          quota_window_days, is_active, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        ''',
-        <Object?>[
-          cleanUsername,
-          cleanDisplayName,
-          _normalizeOptional(email),
-          passwordHash,
-          role.wireValue,
-          allowAdult ? 1 : 0,
-          _normalizeOptional(oidcIssuer),
-          _normalizeOptional(oidcSubject),
-          autoApprove ? 1 : 0,
-          quotaLimit,
-          quotaWindowDays,
-          isActive ? 1 : 0,
-          timestamp,
-          timestamp,
-        ],
-      );
-    } on SqliteException catch (error) {
-      if (error.extendedResultCode == 2067 || error.resultCode == 19) {
-        throw const ConflictError(
-          'A user with that username or OIDC identity already exists.',
-        );
-      }
-      rethrow;
-    }
-    return getUserById(_database.lastInsertRowId)!;
-  }
+  }) => users.createUser(
+    username: username,
+    displayName: displayName,
+    email: email,
+    passwordHash: passwordHash,
+    role: role,
+    allowAdult: allowAdult,
+    oidcIssuer: oidcIssuer,
+    oidcSubject: oidcSubject,
+    autoApprove: autoApprove,
+    quotaLimit: quotaLimit,
+    quotaWindowDays: quotaWindowDays,
+    isActive: isActive,
+    now: now,
+  );
 
-  UserRecord? getUserById(int userId) => _selectUserById(_database, userId);
+  UserRecord? getUserById(int userId) => users.getUserById(userId);
 
-  UserRecord? _selectUserById(Database database, int userId) {
-    final rows = database.select(
-      'SELECT * FROM users WHERE id = ? LIMIT 1;',
-      <Object?>[userId],
-    );
-    return rows.isEmpty ? null : UserRecord.fromRow(rows.first);
-  }
-
-  UserRecord? getUserByUsername(String username) {
-    final rows = _database.select(
-      'SELECT * FROM users WHERE username = ? LIMIT 1;',
-      <Object?>[username.trim()],
-    );
-    return rows.isEmpty ? null : UserRecord.fromRow(rows.first);
-  }
+  UserRecord? getUserByUsername(String username) =>
+      users.getUserByUsername(username);
 
   UserRecord? getUserByOidcIdentity({
     required String issuer,
     required String subject,
-  }) {
-    final rows = _database.select(
-      'SELECT * FROM users WHERE oidc_issuer = ? AND oidc_subject = ? LIMIT 1;',
-      <Object?>[issuer.trim(), subject.trim()],
-    );
-    return rows.isEmpty ? null : UserRecord.fromRow(rows.first);
-  }
+  }) => users.getUserByOidcIdentity(issuer: issuer, subject: subject);
 
-  List<UserRecord> listUsers() {
-    final rows = _database.select('SELECT * FROM users ORDER BY id ASC;');
-    return rows.map(UserRecord.fromRow).toList(growable: false);
-  }
+  List<UserRecord> listUsers() => users.listUsers();
 
-  /// Updates mutable user attributes. Automatically pauses adult watch rules
-  /// if [allowAdult] transitions from `true` to `false`.
   UserRecord updateUser(
     int userId, {
     String? displayName,
@@ -406,63 +331,21 @@ class UniseerrDatabase {
     int? quotaWindowDays,
     bool? isActive,
     DateTime? now,
-  }) {
-    if (quotaLimit != null && quotaLimit < 0) {
-      throw const ValidationError('quotaLimit must be non-negative.');
-    }
-    if (quotaWindowDays != null && quotaWindowDays < 1) {
-      throw const ValidationError('quotaWindowDays must be at least 1.');
-    }
-    final timestamp = _isoNow(now);
-    return manager.runInImmediateTransaction((database) {
-      final existing = _selectUserById(database, userId);
-      if (existing == null) {
-        throw NotFoundError('User $userId was not found.');
-      }
-      final nextAllowAdult = allowAdult ?? existing.allowAdult;
-      database.execute(
-        '''
-        UPDATE users SET
-          display_name = ?,
-          email = ?,
-          password_hash = ?,
-          role = ?,
-          allow_adult = ?,
-          auto_approve = ?,
-          quota_limit = ?,
-          quota_window_days = ?,
-          is_active = ?,
-          updated_at = ?
-        WHERE id = ?;
-        ''',
-        <Object?>[
-          displayName != null
-              ? _requireText(displayName, 'displayName')
-              : existing.displayName,
-          clearEmail ? null : (_normalizeOptional(email) ?? existing.email),
-          passwordHash ?? existing.passwordHash,
-          (role ?? existing.role).wireValue,
-          nextAllowAdult ? 1 : 0,
-          (autoApprove ?? existing.autoApprove) ? 1 : 0,
-          clearQuotaLimit ? null : (quotaLimit ?? existing.quotaLimit),
-          quotaWindowDays ?? existing.quotaWindowDays,
-          (isActive ?? existing.isActive) ? 1 : 0,
-          timestamp,
-          userId,
-        ],
-      );
-      if (existing.allowAdult && !nextAllowAdult) {
-        _pauseAdultRulesForUser(database, userId, timestamp);
-      }
-      return _selectUserById(database, userId)!;
-    });
-  }
-
-  /// Deletes a user record by ID. Returns `true` if a row was removed.
-  bool deleteUser(int userId) {
-    _database.execute('DELETE FROM users WHERE id = ?;', <Object?>[userId]);
-    return _database.updatedRows > 0;
-  }
+  }) => users.updateUser(
+    userId,
+    displayName: displayName,
+    email: email,
+    clearEmail: clearEmail,
+    passwordHash: passwordHash,
+    role: role,
+    allowAdult: allowAdult,
+    autoApprove: autoApprove,
+    quotaLimit: quotaLimit,
+    clearQuotaLimit: clearQuotaLimit,
+    quotaWindowDays: quotaWindowDays,
+    isActive: isActive,
+    now: now,
+  );
 
   // ---------------------------------------------------------------------------
   // Sessions
@@ -767,90 +650,31 @@ class UniseerrDatabase {
     int? defaultQualityProfileId,
     Map<String, Object?> extra = const <String, Object?>{},
     DateTime? now,
-  }) {
-    final cleanId = _requireText(id, 'id');
-    final cleanName = _requireText(name, 'name');
-    final cleanBaseUrl = _requireText(baseUrl, 'baseUrl');
-    if (normalizeOrigin(cleanBaseUrl) == null) {
-      throw const ValidationError('Invalid service instance base URL.');
-    }
-    final cleanPublicUrl = _normalizeOptional(publicUrl);
-    if (cleanPublicUrl != null && normalizeOrigin(cleanPublicUrl) == null) {
-      throw const ValidationError('Invalid service instance public URL.');
-    }
-    final timestamp = _isoNow(now);
-    try {
-      _database.execute(
-        '''
-        INSERT INTO service_instances (
-          id, kind, name, base_url, public_url, api_key, webhook_secret,
-          media_types_json, is_adult, enabled, default_root_folder,
-          default_quality_profile_id, extra_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        ''',
-        <Object?>[
-          cleanId,
-          kind.wireValue,
-          cleanName,
-          cleanBaseUrl,
-          cleanPublicUrl,
-          _normalizeOptional(apiKey),
-          _normalizeOptional(webhookSecret),
-          jsonEncode(mediaTypes.map((type) => type.wireValue).toList()),
-          isAdult ? 1 : 0,
-          enabled ? 1 : 0,
-          _normalizeOptional(defaultRootFolder),
-          defaultQualityProfileId,
-          jsonEncode(extra),
-          timestamp,
-          timestamp,
-        ],
-      );
-    } on SqliteException catch (error) {
-      if (error.extendedResultCode == 2067 || error.resultCode == 19) {
-        throw ConflictError('Service instance "$cleanId" already exists.');
-      }
-      rethrow;
-    }
-    return getInstanceById(cleanId)!;
-  }
+  }) => instances.createInstance(
+    id: id,
+    kind: kind,
+    name: name,
+    baseUrl: baseUrl,
+    publicUrl: publicUrl,
+    apiKey: apiKey,
+    webhookSecret: webhookSecret,
+    mediaTypes: mediaTypes,
+    isAdult: isAdult,
+    enabled: enabled,
+    defaultRootFolder: defaultRootFolder,
+    defaultQualityProfileId: defaultQualityProfileId,
+    extra: extra,
+    now: now,
+  );
 
   ServiceInstanceRecord? getInstanceById(String id) =>
-      _selectInstanceById(_database, id);
-
-  ServiceInstanceRecord? _selectInstanceById(Database database, String id) {
-    final rows = database.select(
-      'SELECT * FROM service_instances WHERE id = ? LIMIT 1;',
-      <Object?>[id],
-    );
-    return rows.isEmpty ? null : ServiceInstanceRecord.fromRow(rows.first);
-  }
+      instances.getInstanceById(id);
 
   List<ServiceInstanceRecord> listInstances({
     ServiceInstanceKind? kind,
     bool? enabled,
-  }) {
-    final clauses = <String>[];
-    final arguments = <Object?>[];
-    if (kind != null) {
-      clauses.add('kind = ?');
-      arguments.add(kind.wireValue);
-    }
-    if (enabled != null) {
-      clauses.add('enabled = ?');
-      arguments.add(enabled ? 1 : 0);
-    }
-    final where = clauses.isEmpty ? '' : 'WHERE ${clauses.join(' AND ')}';
-    final rows = _database.select(
-      'SELECT * FROM service_instances $where ORDER BY name ASC, id ASC;',
-      arguments,
-    );
-    return rows.map(ServiceInstanceRecord.fromRow).toList(growable: false);
-  }
+  }) => instances.listInstances(kind: kind, enabled: enabled);
 
-  /// Updates a service instance while enforcing the origin-change secret guard:
-  /// changing `baseUrl` to a different origin fails unless existing secrets
-  /// (`apiKey` and `webhookSecret`) are each explicitly re-supplied or cleared.
   ServiceInstanceRecord updateInstance(
     String id, {
     String? name,
@@ -870,129 +694,28 @@ class UniseerrDatabase {
     bool clearDefaultQualityProfileId = false,
     Map<String, Object?>? extra,
     DateTime? now,
-  }) {
-    if (clearApiKey && apiKey != null && apiKey.trim().isNotEmpty) {
-      throw const ValidationError(
-        'Cannot simultaneously supply and clear apiKey.',
-      );
-    }
-    if (clearWebhookSecret &&
-        webhookSecret != null &&
-        webhookSecret.trim().isNotEmpty) {
-      throw const ValidationError(
-        'Cannot simultaneously supply and clear webhookSecret.',
-      );
-    }
-    if (apiKey != null && apiKey.trim().isEmpty) {
-      throw const ValidationError(
-        'Supply a non-empty apiKey or pass clearApiKey: true.',
-      );
-    }
-    if (webhookSecret != null && webhookSecret.trim().isEmpty) {
-      throw const ValidationError(
-        'Supply a non-empty webhookSecret or pass clearWebhookSecret: true.',
-      );
-    }
+  }) => instances.updateInstance(
+    id,
+    name: name,
+    baseUrl: baseUrl,
+    publicUrl: publicUrl,
+    clearPublicUrl: clearPublicUrl,
+    apiKey: apiKey,
+    clearApiKey: clearApiKey,
+    webhookSecret: webhookSecret,
+    clearWebhookSecret: clearWebhookSecret,
+    mediaTypes: mediaTypes,
+    isAdult: isAdult,
+    enabled: enabled,
+    defaultRootFolder: defaultRootFolder,
+    clearDefaultRootFolder: clearDefaultRootFolder,
+    defaultQualityProfileId: defaultQualityProfileId,
+    clearDefaultQualityProfileId: clearDefaultQualityProfileId,
+    extra: extra,
+    now: now,
+  );
 
-    final timestamp = _isoNow(now);
-    return manager.runInImmediateTransaction((database) {
-      final existing = _selectInstanceById(database, id);
-      if (existing == null) {
-        throw NotFoundError('Service instance "$id" was not found.');
-      }
-
-      final nextBaseUrl = baseUrl != null
-          ? _requireText(baseUrl, 'baseUrl')
-          : existing.baseUrl;
-      final nextOrigin = normalizeOrigin(nextBaseUrl);
-      if (nextOrigin == null) {
-        throw const ValidationError('Invalid service instance base URL.');
-      }
-      final existingOrigin = normalizeOrigin(existing.baseUrl);
-      final originChanged =
-          existingOrigin == null || nextOrigin != existingOrigin;
-
-      if (originChanged) {
-        final hasApiKey =
-            existing.apiKey != null && existing.apiKey!.isNotEmpty;
-        final hasWebhookSecret =
-            existing.webhookSecret != null &&
-            existing.webhookSecret!.isNotEmpty;
-        final apiKeyHandled = !hasApiKey || clearApiKey || apiKey != null;
-        final webhookSecretHandled =
-            !hasWebhookSecret || clearWebhookSecret || webhookSecret != null;
-        if (!apiKeyHandled || !webhookSecretHandled) {
-          throw const ValidationError(
-            'Changing base_url to a different origin requires explicitly '
-            're-supplying or clearing api_key and webhook_secret.',
-            code: 'origin_change_requires_secret_confirmation',
-          );
-        }
-      }
-
-      final nextPublicUrl = clearPublicUrl
-          ? null
-          : (_normalizeOptional(publicUrl) ?? existing.publicUrl);
-      if (nextPublicUrl != null && normalizeOrigin(nextPublicUrl) == null) {
-        throw const ValidationError('Invalid service instance public URL.');
-      }
-
-      final nextApiKey = clearApiKey
-          ? null
-          : (_normalizeOptional(apiKey) ?? existing.apiKey);
-      final nextWebhookSecret = clearWebhookSecret
-          ? null
-          : (_normalizeOptional(webhookSecret) ?? existing.webhookSecret);
-      final nextMediaTypes = mediaTypes ?? existing.mediaTypes;
-
-      database.execute(
-        '''
-        UPDATE service_instances SET
-          name = ?,
-          base_url = ?,
-          public_url = ?,
-          api_key = ?,
-          webhook_secret = ?,
-          media_types_json = ?,
-          is_adult = ?,
-          enabled = ?,
-          default_root_folder = ?,
-          default_quality_profile_id = ?,
-          extra_json = ?,
-          updated_at = ?
-        WHERE id = ?;
-        ''',
-        <Object?>[
-          name != null ? _requireText(name, 'name') : existing.name,
-          nextBaseUrl,
-          nextPublicUrl,
-          nextApiKey,
-          nextWebhookSecret,
-          jsonEncode(nextMediaTypes.map((type) => type.wireValue).toList()),
-          (isAdult ?? existing.isAdult) ? 1 : 0,
-          (enabled ?? existing.enabled) ? 1 : 0,
-          clearDefaultRootFolder
-              ? null
-              : (_normalizeOptional(defaultRootFolder) ??
-                    existing.defaultRootFolder),
-          clearDefaultQualityProfileId
-              ? null
-              : (defaultQualityProfileId ?? existing.defaultQualityProfileId),
-          jsonEncode(extra ?? existing.extra),
-          timestamp,
-          id,
-        ],
-      );
-      return _selectInstanceById(database, id)!;
-    });
-  }
-
-  bool deleteInstance(String id) {
-    _database.execute('DELETE FROM service_instances WHERE id = ?;', <Object?>[
-      id,
-    ]);
-    return _database.updatedRows > 0;
-  }
+  bool deleteInstance(String id) => instances.deleteInstance(id);
 
   // ---------------------------------------------------------------------------
   // Library Items
@@ -1009,72 +732,24 @@ class UniseerrDatabase {
     String? coverRef,
     Map<String, Object?> capabilitiesState = const <String, Object?>{},
     DateTime? updatedAt,
-  }) {
-    final effectiveIsAdult = isAdult || hasAdultRequestForMedia(id);
-    _database.execute(
-      '''
-      INSERT INTO library_items (
-        media_type, provider_id, external_id, canonical_ids_json, title,
-        subtitle, is_adult, instance_id, playback_url, cover_ref,
-        capabilities_state_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(media_type, provider_id, external_id) DO UPDATE SET
-        canonical_ids_json = excluded.canonical_ids_json,
-        title = excluded.title,
-        subtitle = excluded.subtitle,
-        is_adult = MAX(library_items.is_adult, excluded.is_adult),
-        instance_id = excluded.instance_id,
-        playback_url = excluded.playback_url,
-        cover_ref = excluded.cover_ref,
-        capabilities_state_json = excluded.capabilities_state_json,
-        updated_at = excluded.updated_at;
-      ''',
-      <Object?>[
-        id.mediaType.wireValue,
-        id.providerId,
-        id.externalId,
-        jsonEncode(canonicalIds),
-        _requireText(title, 'title'),
-        _normalizeOptional(subtitle),
-        effectiveIsAdult ? 1 : 0,
-        _normalizeOptional(instanceId),
-        _normalizeOptional(playbackUrl),
-        _normalizeOptional(coverRef),
-        jsonEncode(capabilitiesState),
-        _isoNow(updatedAt),
-      ],
-    );
-  }
+  }) => library.upsertLibraryItem(
+    id: id,
+    canonicalIds: canonicalIds,
+    title: title,
+    subtitle: subtitle,
+    isAdult: isAdult,
+    instanceId: instanceId,
+    playbackUrl: playbackUrl,
+    coverRef: coverRef,
+    capabilitiesState: capabilitiesState,
+    updatedAt: updatedAt,
+  );
 
-  /// Permanently marks a library item as adult (`is_adult = 1`).
-  void ratchetLibraryItemAdult(CanonicalMediaId mediaId, {DateTime? now}) {
-    _database.execute(
-      '''
-      UPDATE library_items
-      SET is_adult = 1, updated_at = ?
-      WHERE media_type = ? AND provider_id = ? AND external_id = ?
-        AND is_adult = 0;
-      ''',
-      <Object?>[
-        _isoNow(now),
-        mediaId.mediaType.wireValue,
-        mediaId.providerId,
-        mediaId.externalId,
-      ],
-    );
-  }
+  void ratchetLibraryItemAdult(CanonicalMediaId mediaId, {DateTime? now}) =>
+      library.ratchetLibraryItemAdult(mediaId, now: now);
 
-  LibraryItemRecord? getLibraryItem(CanonicalMediaId id) {
-    final rows = _database.select(
-      '''
-      SELECT * FROM library_items
-      WHERE media_type = ? AND provider_id = ? AND external_id = ?
-      LIMIT 1;
-      ''',
-      <Object?>[id.mediaType.wireValue, id.providerId, id.externalId],
-    );
-    return rows.isEmpty ? null : LibraryItemRecord.fromRow(rows.first);
-  }
+  LibraryItemRecord? getLibraryItem(CanonicalMediaId id) =>
+      library.getLibraryItem(id);
 
   List<LibraryItemRecord> listLibraryItems({
     required bool allowAdult,
@@ -1082,38 +757,18 @@ class UniseerrDatabase {
     String? instanceId,
     int limit = 100,
     int offset = 0,
-  }) {
-    final clauses = <String>[];
-    final arguments = <Object?>[];
-    if (!allowAdult) {
-      clauses.add('is_adult = 0');
-    }
-    if (mediaType != null) {
-      clauses.add('media_type = ?');
-      arguments.add(mediaType.wireValue);
-    }
-    if (instanceId != null) {
-      clauses.add('instance_id = ?');
-      arguments.add(instanceId);
-    }
-    final where = clauses.isEmpty ? '' : 'WHERE ${clauses.join(' AND ')}';
-    arguments
-      ..add(limit)
-      ..add(offset);
-    final rows = _database.select(
-      'SELECT * FROM library_items $where ORDER BY updated_at DESC LIMIT ? OFFSET ?;',
-      arguments,
-    );
-    return rows.map(LibraryItemRecord.fromRow).toList(growable: false);
-  }
+  }) => library.listLibraryItems(
+    allowAdult: allowAdult,
+    mediaType: mediaType,
+    instanceId: instanceId,
+    limit: limit,
+    offset: offset,
+  );
 
   // ---------------------------------------------------------------------------
   // Media Requests
   // ---------------------------------------------------------------------------
 
-  /// Atomically enforces [quotaLimit] (when [enforceQuota] is `true`),
-  /// inserts a new media request, and records its quota usage event inside one
-  /// `IMMEDIATE` transaction.
   MediaRequestRecord createMediaRequestWithQuota({
     required CanonicalMediaId mediaId,
     required String title,
@@ -1132,108 +787,30 @@ class UniseerrDatabase {
     Map<String, Object?>? releaseOverride,
     Map<String, Object?> options = const <String, Object?>{},
     DateTime? now,
-  }) {
-    final createdAt = (now ?? DateTime.now()).toUtc();
-    final timestamp = createdAt.toIso8601String();
-    return manager.runInImmediateTransaction((database) {
-      if (enforceQuota) {
-        final countRows = database.select(
-          '''
-          SELECT COUNT(*) AS count FROM quota_usage_events
-          WHERE user_id = ? AND created_at >= ?;
-          ''',
-          <Object?>[
-            requestedByUserId,
-            quotaWindowStartUtc.toUtc().toIso8601String(),
-          ],
-        );
-        final used = countRows.first['count'] as int;
-        if (used >= quotaLimit) {
-          throw const RateLimitError(
-            'Request quota exceeded for the current rolling window.',
-            code: 'quota_exceeded',
-          );
-        }
-      }
-      database.execute(
-        '''
-        INSERT INTO media_requests (
-          media_type, provider_id, external_id, title, is_adult,
-          requested_by_user_id, status, fulfillment_instance_id,
-          remote_request_id, progress_percent, stage, message, error,
-          release_override_json, options_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        ''',
-        <Object?>[
-          mediaId.mediaType.wireValue,
-          mediaId.providerId,
-          mediaId.externalId,
-          _requireText(title, 'title'),
-          isAdult ? 1 : 0,
-          requestedByUserId,
-          status.wireValue,
-          _normalizeOptional(fulfillmentInstanceId),
-          _normalizeOptional(remoteRequestId),
-          progressPercent,
-          stage,
-          _normalizeOptional(message),
-          _normalizeOptional(error),
-          releaseOverride != null ? jsonEncode(releaseOverride) : null,
-          jsonEncode(options),
-          timestamp,
-          timestamp,
-        ],
-      );
-      final requestId = database.lastInsertRowId;
-      database.execute(
-        '''
-        INSERT INTO quota_usage_events (user_id, media_type, request_id, created_at)
-        VALUES (?, ?, ?, ?);
-        ''',
-        <Object?>[
-          requestedByUserId,
-          mediaId.mediaType.wireValue,
-          requestId,
-          timestamp,
-        ],
-      );
-      return _selectMediaRequestById(database, requestId)!;
-    });
-  }
+  }) => requests.createMediaRequestWithQuota(
+    mediaId: mediaId,
+    title: title,
+    isAdult: isAdult,
+    requestedByUserId: requestedByUserId,
+    enforceQuota: enforceQuota,
+    quotaLimit: quotaLimit,
+    quotaWindowStartUtc: quotaWindowStartUtc,
+    status: status,
+    fulfillmentInstanceId: fulfillmentInstanceId,
+    remoteRequestId: remoteRequestId,
+    progressPercent: progressPercent,
+    stage: stage,
+    message: message,
+    error: error,
+    releaseOverride: releaseOverride,
+    options: options,
+    now: now,
+  );
 
-  /// Atomically transitions a `pending` request to `approved`, throwing
-  /// [ConflictError] if another caller already moved it out of `pending`.
   MediaRequestRecord approvePendingMediaRequest(
     int requestId, {
     DateTime? now,
-  }) {
-    final timestamp = _isoNow(now);
-    return manager.runInImmediateTransaction((database) {
-      final existing = _selectMediaRequestById(database, requestId);
-      if (existing == null) {
-        throw NotFoundError('Media request $requestId was not found.');
-      }
-      if (existing.status != RequestStatus.pending) {
-        throw ConflictError(
-          'Only pending requests can be approved (current status: ${existing.status.wireValue}).',
-        );
-      }
-      database.execute(
-        '''
-        UPDATE media_requests
-        SET status = ?, stage = ?, updated_at = ?
-        WHERE id = ?;
-        ''',
-        <Object?>[
-          RequestStatus.approved.wireValue,
-          'approved',
-          timestamp,
-          requestId,
-        ],
-      );
-      return _selectMediaRequestById(database, requestId)!;
-    });
-  }
+  }) => requests.approvePendingMediaRequest(requestId, now: now);
 
   MediaRequestRecord createMediaRequest({
     required CanonicalMediaId mediaId,
@@ -1250,148 +827,47 @@ class UniseerrDatabase {
     Map<String, Object?>? releaseOverride,
     Map<String, Object?> options = const <String, Object?>{},
     DateTime? now,
-  }) {
-    final timestamp = _isoNow(now);
-    _database.execute(
-      '''
-      INSERT INTO media_requests (
-        media_type, provider_id, external_id, title, is_adult,
-        requested_by_user_id, status, fulfillment_instance_id,
-        remote_request_id, progress_percent, stage, message, error,
-        release_override_json, options_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-      ''',
-      <Object?>[
-        mediaId.mediaType.wireValue,
-        mediaId.providerId,
-        mediaId.externalId,
-        _requireText(title, 'title'),
-        isAdult ? 1 : 0,
-        requestedByUserId,
-        status.wireValue,
-        _normalizeOptional(fulfillmentInstanceId),
-        _normalizeOptional(remoteRequestId),
-        progressPercent,
-        stage,
-        _normalizeOptional(message),
-        _normalizeOptional(error),
-        releaseOverride != null ? jsonEncode(releaseOverride) : null,
-        jsonEncode(options),
-        timestamp,
-        timestamp,
-      ],
-    );
-    return getMediaRequestById(_database.lastInsertRowId)!;
-  }
+  }) => requests.createMediaRequest(
+    mediaId: mediaId,
+    title: title,
+    isAdult: isAdult,
+    requestedByUserId: requestedByUserId,
+    status: status,
+    fulfillmentInstanceId: fulfillmentInstanceId,
+    remoteRequestId: remoteRequestId,
+    progressPercent: progressPercent,
+    stage: stage,
+    message: message,
+    error: error,
+    releaseOverride: releaseOverride,
+    options: options,
+    now: now,
+  );
 
   MediaRequestRecord? getMediaRequestById(int requestId) =>
-      _selectMediaRequestById(_database, requestId);
-
-  MediaRequestRecord? _selectMediaRequestById(
-    Database database,
-    int requestId,
-  ) {
-    final rows = database.select(
-      'SELECT * FROM media_requests WHERE id = ? LIMIT 1;',
-      <Object?>[requestId],
-    );
-    return rows.isEmpty ? null : MediaRequestRecord.fromRow(rows.first);
-  }
+      requests.getMediaRequestById(requestId);
 
   MediaRequestRecord? getMediaRequestByRemote({
     required String fulfillmentInstanceId,
     required String remoteRequestId,
-  }) {
-    final rows = _database.select(
-      '''
-      SELECT * FROM media_requests
-      WHERE fulfillment_instance_id = ? AND remote_request_id = ?
-      LIMIT 1;
-      ''',
-      <Object?>[fulfillmentInstanceId, remoteRequestId],
-    );
-    return rows.isEmpty ? null : MediaRequestRecord.fromRow(rows.first);
-  }
+  }) => requests.getMediaRequestByRemote(
+    fulfillmentInstanceId: fulfillmentInstanceId,
+    remoteRequestId: remoteRequestId,
+  );
 
-  /// Returns the latest non-cancelled, non-denied request for [mediaId],
-  /// enforcing `is_adult = 0` when [allowAdult] is `false`.
   MediaRequestRecord? findActiveRequestForMedia(
     CanonicalMediaId mediaId, {
     required bool allowAdult,
-  }) {
-    final adultClause = allowAdult ? '' : ' AND is_adult = 0';
-    final rows = _database.select(
-      '''
-      SELECT * FROM media_requests
-      WHERE media_type = ? AND provider_id = ? AND external_id = ?
-        AND status NOT IN (?, ?)$adultClause
-      ORDER BY id DESC
-      LIMIT 1;
-      ''',
-      <Object?>[
-        mediaId.mediaType.wireValue,
-        mediaId.providerId,
-        mediaId.externalId,
-        RequestStatus.cancelled.wireValue,
-        RequestStatus.denied.wireValue,
-      ],
-    );
-    return rows.isEmpty ? null : MediaRequestRecord.fromRow(rows.first);
-  }
+  }) => requests.findActiveRequestForMedia(mediaId, allowAdult: allowAdult);
 
-  /// Returns `true` if any stored request for [mediaId] is marked adult.
-  bool hasAdultRequestForMedia(CanonicalMediaId mediaId) {
-    final rows = _database.select(
-      '''
-      SELECT 1 FROM media_requests
-      WHERE media_type = ? AND provider_id = ? AND external_id = ?
-        AND is_adult = 1
-      LIMIT 1;
-      ''',
-      <Object?>[
-        mediaId.mediaType.wireValue,
-        mediaId.providerId,
-        mediaId.externalId,
-      ],
-    );
-    return rows.isNotEmpty;
-  }
+  bool hasAdultRequestForMedia(CanonicalMediaId mediaId) =>
+      requests.hasAdultRequestForMedia(mediaId);
 
-  /// Permanently marks a media request as adult (`is_adult = 1`).
-  void ratchetRequestAdult(int requestId, {DateTime? now}) {
-    _database.execute(
-      '''
-      UPDATE media_requests
-      SET is_adult = 1, updated_at = ?
-      WHERE id = ?;
-      ''',
-      <Object?>[_isoNow(now), requestId],
-    );
-  }
+  void ratchetRequestAdult(int requestId, {DateTime? now}) =>
+      requests.ratchetRequestAdult(requestId, now: now);
 
-  /// Permanently marks all library items and media requests associated with
-  /// [instanceId] as adult (`is_adult = 1`).
-  void ratchetInstanceAdultData(String instanceId, {DateTime? now}) {
-    final timestamp = _isoNow(now);
-    manager.runInImmediateTransaction((database) {
-      database.execute(
-        '''
-        UPDATE library_items
-        SET is_adult = 1, updated_at = ?
-        WHERE instance_id = ? AND is_adult = 0;
-        ''',
-        <Object?>[timestamp, instanceId],
-      );
-      database.execute(
-        '''
-        UPDATE media_requests
-        SET is_adult = 1, updated_at = ?
-        WHERE fulfillment_instance_id = ? AND is_adult = 0;
-        ''',
-        <Object?>[timestamp, instanceId],
-      );
-    });
-  }
+  void ratchetInstanceAdultData(String instanceId, {DateTime? now}) =>
+      requests.ratchetInstanceAdultData(instanceId, now: now);
 
   List<MediaRequestRecord> listMediaRequests({
     required bool allowAdult,
@@ -1399,30 +875,13 @@ class UniseerrDatabase {
     RequestStatus? status,
     int limit = 100,
     int offset = 0,
-  }) {
-    final clauses = <String>[];
-    final arguments = <Object?>[];
-    if (!allowAdult) {
-      clauses.add('is_adult = 0');
-    }
-    if (requestedByUserId != null) {
-      clauses.add('requested_by_user_id = ?');
-      arguments.add(requestedByUserId);
-    }
-    if (status != null) {
-      clauses.add('status = ?');
-      arguments.add(status.wireValue);
-    }
-    final where = clauses.isEmpty ? '' : 'WHERE ${clauses.join(' AND ')}';
-    arguments
-      ..add(limit)
-      ..add(offset);
-    final rows = _database.select(
-      'SELECT * FROM media_requests $where ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?;',
-      arguments,
-    );
-    return rows.map(MediaRequestRecord.fromRow).toList(growable: false);
-  }
+  }) => requests.listMediaRequests(
+    allowAdult: allowAdult,
+    requestedByUserId: requestedByUserId,
+    status: status,
+    limit: limit,
+    offset: offset,
+  );
 
   MediaRequestRecord updateMediaRequest(
     int requestId, {
@@ -1436,44 +895,19 @@ class UniseerrDatabase {
     String? error,
     bool clearError = false,
     DateTime? now,
-  }) {
-    final timestamp = _isoNow(now);
-    return manager.runInImmediateTransaction((database) {
-      final existing = _selectMediaRequestById(database, requestId);
-      if (existing == null) {
-        throw NotFoundError('Media request $requestId was not found.');
-      }
-      database.execute(
-        '''
-        UPDATE media_requests SET
-          status = ?,
-          fulfillment_instance_id = ?,
-          remote_request_id = ?,
-          progress_percent = ?,
-          stage = ?,
-          message = ?,
-          error = ?,
-          updated_at = ?
-        WHERE id = ?;
-        ''',
-        <Object?>[
-          (status ?? existing.status).wireValue,
-          _normalizeOptional(fulfillmentInstanceId) ??
-              existing.fulfillmentInstanceId,
-          _normalizeOptional(remoteRequestId) ?? existing.remoteRequestId,
-          progressPercent ?? existing.progressPercent,
-          stage ?? existing.stage,
-          clearMessage
-              ? null
-              : (_normalizeOptional(message) ?? existing.message),
-          clearError ? null : (_normalizeOptional(error) ?? existing.error),
-          timestamp,
-          requestId,
-        ],
-      );
-      return _selectMediaRequestById(database, requestId)!;
-    });
-  }
+  }) => requests.updateMediaRequest(
+    requestId,
+    status: status,
+    fulfillmentInstanceId: fulfillmentInstanceId,
+    remoteRequestId: remoteRequestId,
+    progressPercent: progressPercent,
+    stage: stage,
+    message: message,
+    clearMessage: clearMessage,
+    error: error,
+    clearError: clearError,
+    now: now,
+  );
 
   // ---------------------------------------------------------------------------
   // Quota Usage Events
@@ -1484,39 +918,15 @@ class UniseerrDatabase {
     required MediaType mediaType,
     int? requestId,
     DateTime? now,
-  }) {
-    final createdAt = (now ?? DateTime.now()).toUtc();
-    _database.execute(
-      '''
-      INSERT INTO quota_usage_events (user_id, media_type, request_id, created_at)
-      VALUES (?, ?, ?, ?);
-      ''',
-      <Object?>[
-        userId,
-        mediaType.wireValue,
-        requestId,
-        createdAt.toIso8601String(),
-      ],
-    );
-    return QuotaUsageEventRecord(
-      id: _database.lastInsertRowId,
-      userId: userId,
-      mediaType: mediaType,
-      requestId: requestId,
-      createdAt: createdAt,
-    );
-  }
+  }) => requests.recordQuotaEvent(
+    userId: userId,
+    mediaType: mediaType,
+    requestId: requestId,
+    now: now,
+  );
 
-  int countQuotaEventsSince(int userId, DateTime sinceUtc) {
-    final rows = _database.select(
-      '''
-      SELECT COUNT(*) AS count FROM quota_usage_events
-      WHERE user_id = ? AND created_at >= ?;
-      ''',
-      <Object?>[userId, sinceUtc.toUtc().toIso8601String()],
-    );
-    return rows.first['count'] as int;
-  }
+  int countQuotaEventsSince(int userId, DateTime sinceUtc) =>
+      requests.countQuotaEventsSince(userId, sinceUtc);
 
   // ---------------------------------------------------------------------------
   // Watch Rules
@@ -1532,44 +942,21 @@ class UniseerrDatabase {
     bool isAdult = false,
     bool enabled = true,
     DateTime? now,
-  }) {
-    if (maxPages < 1) {
-      throw const ValidationError('maxPages must be at least 1.');
-    }
-    final timestamp = _isoNow(now);
-    _database.execute(
-      '''
-      INSERT INTO watch_rules (
-        user_id, name, media_type, provider_id, query, max_pages,
-        is_adult, enabled, auto_paused, last_checked_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?);
-      ''',
-      <Object?>[
-        userId,
-        _requireText(name, 'name'),
-        mediaType.wireValue,
-        _requireText(providerId, 'providerId').toLowerCase(),
-        _requireText(query, 'query'),
-        maxPages,
-        isAdult ? 1 : 0,
-        enabled ? 1 : 0,
-        timestamp,
-        timestamp,
-      ],
-    );
-    return getWatchRuleById(_database.lastInsertRowId)!;
-  }
+  }) => watchRules.createWatchRule(
+    userId: userId,
+    name: name,
+    mediaType: mediaType,
+    providerId: providerId,
+    query: query,
+    maxPages: maxPages,
+    isAdult: isAdult,
+    enabled: enabled,
+    now: now,
+  );
 
-  WatchRuleRecord? getWatchRuleById(int ruleId) {
-    final rows = _database.select(
-      'SELECT * FROM watch_rules WHERE id = ? LIMIT 1;',
-      <Object?>[ruleId],
-    );
-    return rows.isEmpty ? null : WatchRuleRecord.fromRow(rows.first);
-  }
+  WatchRuleRecord? getWatchRuleById(int ruleId) =>
+      watchRules.getWatchRuleById(ruleId);
 
-  /// Updates mutable fields on watch rule [id], returning `null` if it does not
-  /// exist.
   WatchRuleRecord? updateWatchRule(
     int id, {
     String? name,
@@ -1579,133 +966,38 @@ class UniseerrDatabase {
     bool? enabled,
     bool? autoPaused,
     DateTime? now,
-  }) {
-    if (maxPages != null && maxPages < 1) {
-      throw const ValidationError('maxPages must be at least 1.');
-    }
-    final timestamp = _isoNow(now);
-    return manager.runInImmediateTransaction((database) {
-      final rows = database.select(
-        'SELECT * FROM watch_rules WHERE id = ? LIMIT 1;',
-        <Object?>[id],
-      );
-      if (rows.isEmpty) {
-        return null;
-      }
-      final existing = WatchRuleRecord.fromRow(rows.first);
-      database.execute(
-        '''
-        UPDATE watch_rules SET
-          name = ?,
-          query = ?,
-          max_pages = ?,
-          is_adult = ?,
-          enabled = ?,
-          auto_paused = ?,
-          updated_at = ?
-        WHERE id = ?;
-        ''',
-        <Object?>[
-          name != null ? _requireText(name, 'name') : existing.name,
-          query != null ? _requireText(query, 'query') : existing.query,
-          maxPages ?? existing.maxPages,
-          (isAdult ?? existing.isAdult) ? 1 : 0,
-          (enabled ?? existing.enabled) ? 1 : 0,
-          (autoPaused ?? existing.autoPaused) ? 1 : 0,
-          timestamp,
-          id,
-        ],
-      );
-      final updatedRows = database.select(
-        'SELECT * FROM watch_rules WHERE id = ? LIMIT 1;',
-        <Object?>[id],
-      );
-      return WatchRuleRecord.fromRow(updatedRows.first);
-    });
-  }
+  }) => watchRules.updateWatchRule(
+    id,
+    name: name,
+    query: query,
+    maxPages: maxPages,
+    isAdult: isAdult,
+    enabled: enabled,
+    autoPaused: autoPaused,
+    now: now,
+  );
 
-  /// Updates `last_checked_at` and `updated_at` on watch rule [id].
-  void touchWatchRuleChecked(int id, DateTime checkedAt) {
-    final timestamp = checkedAt.toUtc().toIso8601String();
-    _database.execute(
-      '''
-      UPDATE watch_rules
-      SET last_checked_at = ?, updated_at = ?
-      WHERE id = ?;
-      ''',
-      <Object?>[timestamp, timestamp, id],
-    );
-  }
+  void touchWatchRuleChecked(int id, DateTime checkedAt) =>
+      watchRules.touchWatchRuleChecked(id, checkedAt);
 
   List<WatchRuleRecord> listWatchRules({
     int? userId,
     bool? allowAdult,
     bool? enabledOnly,
-  }) {
-    final clauses = <String>[];
-    final arguments = <Object?>[];
-    if (userId != null) {
-      clauses.add('user_id = ?');
-      arguments.add(userId);
-    }
-    if (allowAdult == false) {
-      clauses.add('is_adult = 0');
-    }
-    if (enabledOnly == true) {
-      clauses.add('enabled = 1');
-    }
-    final where = clauses.isEmpty ? '' : 'WHERE ${clauses.join(' AND ')}';
-    final rows = _database.select(
-      'SELECT * FROM watch_rules $where ORDER BY id ASC;',
-      arguments,
-    );
-    return rows.map(WatchRuleRecord.fromRow).toList(growable: false);
-  }
+  }) => watchRules.listWatchRules(
+    userId: userId,
+    allowAdult: allowAdult,
+    enabledOnly: enabledOnly,
+  );
 
-  /// Disables and flags all enabled adult watch rules belonging to [userId].
-  int pauseAdultRulesForUser(int userId, {DateTime? now}) {
-    return _pauseAdultRulesForUser(_database, userId, _isoNow(now));
-  }
+  int pauseAdultRulesForUser(int userId, {DateTime? now}) =>
+      watchRules.pauseAdultRulesForUser(userId, now: now);
 
-  int _pauseAdultRulesForUser(Database database, int userId, String timestamp) {
-    database.execute(
-      '''
-      UPDATE watch_rules
-      SET enabled = 0, auto_paused = 1, updated_at = ?
-      WHERE user_id = ? AND is_adult = 1 AND enabled = 1;
-      ''',
-      <Object?>[timestamp, userId],
-    );
-    return database.updatedRows;
-  }
+  int pauseAllAdultRules({DateTime? now}) =>
+      watchRules.pauseAllAdultRules(now: now);
 
-  /// Disables and flags all enabled adult watch rules globally when server
-  /// adult content access is revoked.
-  int pauseAllAdultRules({DateTime? now}) {
-    _database.execute(
-      '''
-      UPDATE watch_rules
-      SET enabled = 0, auto_paused = 1, updated_at = ?
-      WHERE is_adult = 1 AND enabled = 1;
-      ''',
-      <Object?>[_isoNow(now)],
-    );
-    return _database.updatedRows;
-  }
-
-  bool deleteWatchRule(int ruleId, {int? userId}) {
-    if (userId != null) {
-      _database.execute(
-        'DELETE FROM watch_rules WHERE id = ? AND user_id = ?;',
-        <Object?>[ruleId, userId],
-      );
-    } else {
-      _database.execute('DELETE FROM watch_rules WHERE id = ?;', <Object?>[
-        ruleId,
-      ]);
-    }
-    return _database.updatedRows > 0;
-  }
+  bool deleteWatchRule(int ruleId, {int? userId}) =>
+      watchRules.deleteWatchRule(ruleId, userId: userId);
 
   static String _requireText(String value, String fieldName) {
     final trimmed = value.trim();
@@ -1713,13 +1005,5 @@ class UniseerrDatabase {
       throw ValidationError('$fieldName must not be empty.');
     }
     return trimmed;
-  }
-
-  static String? _normalizeOptional(String? value) {
-    if (value == null) {
-      return null;
-    }
-    final trimmed = value.trim();
-    return trimmed.isEmpty ? null : trimmed;
   }
 }

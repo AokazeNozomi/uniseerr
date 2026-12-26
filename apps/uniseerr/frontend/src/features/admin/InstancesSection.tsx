@@ -220,11 +220,11 @@ export function InstancesSection() {
 
         <div className="grid gap-4 md:grid-cols-2">
           <div>
-            <label htmlFor="inst-name" className="mb-1 block text-xs font-medium text-slate-300">
+            <label htmlFor="instance-name" className="mb-1 block text-xs font-medium text-slate-300">
               Display Name
             </label>
             <input
-              id="inst-name"
+              id="instance-name"
               required
               value={name}
               onChange={(event) => setName(event.target.value)}
@@ -234,11 +234,11 @@ export function InstancesSection() {
           </div>
 
           <div>
-            <label htmlFor="inst-kind" className="mb-1 block text-xs font-medium text-slate-300">
+            <label htmlFor="instance-kind" className="mb-1 block text-xs font-medium text-slate-300">
               Service Type
             </label>
             <select
-              id="inst-kind"
+              id="instance-kind"
               value={kind}
               disabled={Boolean(editing)}
               onChange={(event) => setKind(event.target.value as ServiceInstanceKind)}
@@ -253,11 +253,11 @@ export function InstancesSection() {
           </div>
 
           <div className="md:col-span-2">
-            <label htmlFor="inst-url" className="mb-1 block text-xs font-medium text-slate-300">
+            <label htmlFor="instance-url" className="mb-1 block text-xs font-medium text-slate-300">
               Base URL
             </label>
             <input
-              id="inst-url"
+              id="instance-url"
               type="url"
               required
               value={baseUrl}
@@ -268,11 +268,11 @@ export function InstancesSection() {
           </div>
 
           <div className="md:col-span-2">
-            <label htmlFor="inst-public-url" className="mb-1 block text-xs font-medium text-slate-300">
+            <label htmlFor="instance-public-url" className="mb-1 block text-xs font-medium text-slate-300">
               Public URL (optional)
             </label>
             <input
-              id="inst-public-url"
+              id="instance-public-url"
               type="url"
               value={publicUrl}
               onChange={(event) => setPublicUrl(event.target.value)}
@@ -336,11 +336,11 @@ export function InstancesSection() {
           ) : null}
 
           <div>
-            <label htmlFor="inst-apikey" className="mb-1 block text-xs font-medium text-slate-300">
+            <label htmlFor="instance-apikey" className="mb-1 block text-xs font-medium text-slate-300">
               API Key (write-only)
             </label>
             <input
-              id="inst-apikey"
+              id="instance-apikey"
               ref={apiKeyInput}
               aria-describedby={kind === 'scryer' ? 'scryer-key-help' : undefined}
               type="password"
@@ -382,11 +382,11 @@ export function InstancesSection() {
           </div>
 
           <div>
-            <label htmlFor="inst-webhook-secret" className="mb-1 block text-xs font-medium text-slate-300">
+            <label htmlFor="instance-webhook-secret" className="mb-1 block text-xs font-medium text-slate-300">
               Webhook Secret (write-only)
             </label>
             <input
-              id="inst-webhook-secret"
+              id="instance-webhook-secret"
               type="password"
               autoComplete="off"
               disabled={clearWebhookSecret}

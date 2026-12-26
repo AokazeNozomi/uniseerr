@@ -12,6 +12,7 @@ import '../clients/komga_notifier.dart';
 import '../storage/inkarr_database.dart';
 import '../storage/inkarr_models.dart';
 import 'comicinfo_builder.dart';
+import 'library_scanner.dart';
 
 /// Input describing a single CBZ packaging job from a directory of pages.
 @immutable
@@ -98,11 +99,6 @@ final class CbzPackager {
     '.js',
     '.mjs',
   };
-  static final RegExp _idFilenamePattern = RegExp(
-    r'\s-ID\s+([A-Za-z0-9._-]+)$',
-    caseSensitive: false,
-  );
-  static final RegExp _numberChunkPattern = RegExp(r'(\d+|\D+)');
   static final Random _random = Random.secure();
 
   final Directory mangaDirectory;
@@ -110,6 +106,17 @@ final class CbzPackager {
   final InkarrDatabase database;
   final KomgaNotifier komgaNotifier;
   final Logger _logger;
+  final Map<String, ({int modifiedMillis, int sizeBytes, int pageCount})>
+  _siblingPageCountCache =
+      <String, ({int modifiedMillis, int sizeBytes, int pageCount})>{};
+
+  late final LibraryScanner _scanner = LibraryScanner(
+    mangaDirectory: mangaDirectory,
+    doujinshiDirectory: doujinshiDirectory,
+    database: database,
+    komgaNotifier: komgaNotifier,
+    logger: _logger,
+  );
 
   /// Collects, magic-byte validates, naturally sorts, and packages raster pages
   /// from [request.sourceDirectory] into a deterministic `.cbz` archive.
@@ -188,7 +195,7 @@ final class CbzPackager {
     }
 
     discoveredPages.sort(
-      (left, right) => _compareNatural(left.relativeKey, right.relativeKey),
+      (left, right) => compareNaturalNames(left.relativeKey, right.relativeKey),
     );
 
     final targetFile = _computeTargetCbzFile(request);
@@ -312,15 +319,39 @@ final class CbzPackager {
               !baseName.toLowerCase().endsWith('.cbz')) {
             continue;
           }
-          if (path.normalize(entity.path) == path.normalize(promoted.path)) {
+          final normalizedSiblingPath = path.normalize(entity.path);
+          if (normalizedSiblingPath == path.normalize(promoted.path)) {
+            final promotedStat = await promoted.stat();
+            _siblingPageCountCache[normalizedSiblingPath] = (
+              modifiedMillis: promotedStat.modified.millisecondsSinceEpoch,
+              sizeBytes: promotedStat.size,
+              pageCount: discoveredPages.length,
+            );
             totalChapters += 1;
             totalPages += discoveredPages.length;
             continue;
           }
           try {
-            final summary = await inspectCbzFile(File(entity.path));
+            final siblingFile = File(entity.path);
+            final siblingStat = await siblingFile.stat();
+            final modifiedMillis = siblingStat.modified.millisecondsSinceEpoch;
+            final cached = _siblingPageCountCache[normalizedSiblingPath];
+            final int pageCount;
+            if (cached != null &&
+                cached.modifiedMillis == modifiedMillis &&
+                cached.sizeBytes == siblingStat.size) {
+              pageCount = cached.pageCount;
+            } else {
+              final summary = await inspectCbzFile(siblingFile);
+              pageCount = summary.imagePageCount;
+              _siblingPageCountCache[normalizedSiblingPath] = (
+                modifiedMillis: modifiedMillis,
+                sizeBytes: siblingStat.size,
+                pageCount: pageCount,
+              );
+            }
             totalChapters += 1;
-            totalPages += summary.imagePageCount;
+            totalPages += pageCount;
           } on DomainError catch (error) {
             _logger.warning(
               'Skipping invalid sibling CBZ "${entity.path}": ${error.message}',
@@ -386,23 +417,7 @@ final class CbzPackager {
   /// Scans both `DOUJINSHI_DIR` and `MANGA_DIR` for existing `.cbz` archives
   /// (including `-ID <id>.cbz` and `[RJxxxxxx]` patterns) and indexes them into
   /// `manga_works`.
-  Future<int> scanLibrary() async {
-    var indexedCount = 0;
-    indexedCount += await _scanRoot(
-      rootDirectory: doujinshiDirectory,
-      prefix: 'doujinshi',
-      defaultIsAdult: true,
-    );
-    indexedCount += await _scanRoot(
-      rootDirectory: mangaDirectory,
-      prefix: 'manga',
-      defaultIsAdult: false,
-    );
-    if (indexedCount > 0) {
-      komgaNotifier.scheduleScan();
-    }
-    return indexedCount;
-  }
+  Future<int> scanLibrary() => _scanner.scanLibrary();
 
   /// Resolves the promoted `.cbz` file(s) belonging to [work] safely within
   /// `DOUJINSHI_DIR` or `MANGA_DIR`.
@@ -443,210 +458,12 @@ final class CbzPackager {
           files.add(File(entity.path));
         }
       }
-      files.sort((left, right) => _compareNatural(left.path, right.path));
+      files.sort((left, right) => compareNaturalNames(left.path, right.path));
       return files;
     }
     throw NotFoundError(
       'Promoted library path "${work.relativePath}" missing.',
     );
-  }
-
-  Future<int> _scanRoot({
-    required Directory rootDirectory,
-    required String prefix,
-    required bool defaultIsAdult,
-  }) async {
-    if (!await rootDirectory.exists()) {
-      return 0;
-    }
-    var count = 0;
-    final seriesGroups = <String, List<File>>{};
-    await for (final entity in rootDirectory.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      final entityType = await FileSystemEntity.type(
-        entity.path,
-        followLinks: false,
-      );
-      if (entityType != FileSystemEntityType.file) {
-        continue;
-      }
-      final relative = path
-          .relative(entity.path, from: rootDirectory.path)
-          .replaceAll(r'\', '/');
-      if (relative.split('/').any((segment) => segment.startsWith('.'))) {
-        continue;
-      }
-      if (!relative.toLowerCase().endsWith('.cbz')) {
-        continue;
-      }
-      if (prefix == 'manga' && relative.contains('/')) {
-        final seriesFolder = relative.split('/').first;
-        seriesGroups
-            .putIfAbsent(seriesFolder, () => <File>[])
-            .add(File(entity.path));
-      } else {
-        final ok = await _indexSingleCbz(
-          cbzFile: File(entity.path),
-          storedRelativePath: '$prefix/$relative',
-          defaultIsAdult: defaultIsAdult,
-        );
-        if (ok) {
-          count += 1;
-        }
-      }
-    }
-
-    for (final entry in seriesGroups.entries) {
-      final ok = await _indexSeriesDirectory(
-        seriesFolder: entry.key,
-        cbzFiles: entry.value,
-        storedRelativePath: '$prefix/${entry.key}',
-        defaultIsAdult: defaultIsAdult,
-      );
-      if (ok) {
-        count += 1;
-      }
-    }
-    return count;
-  }
-
-  Future<bool> _indexSingleCbz({
-    required File cbzFile,
-    required String storedRelativePath,
-    required bool defaultIsAdult,
-  }) async {
-    final CbzInspectionSummary summary;
-    try {
-      summary = await inspectCbzFile(cbzFile);
-    } on DomainError catch (error) {
-      _logger.warning(
-        'Skipping invalid CBZ "${cbzFile.path}": ${error.message}',
-      );
-      return false;
-    }
-
-    final stem = path.basenameWithoutExtension(cbzFile.path);
-    final extracted = await _parseFilenameIdentity(stem);
-    final comicInfo = summary.comicInfo;
-    final canonicalIds = <String, String>{
-      ...?comicInfo?.canonicalIds,
-      if (extracted.identity case final identity?)
-        identity.providerId: identity.externalId,
-    };
-    final providerId =
-        extracted.identity?.providerId ??
-        (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local');
-    final externalId =
-        extracted.explicitId ??
-        extracted.identity?.externalId ??
-        canonicalIds[providerId] ??
-        sanitizePathSegment(stem, fallback: 'cbz');
-    final title = comicInfo?.title ?? extracted.cleanTitle;
-
-    final existing = database.works.findByKey(providerId, externalId);
-    database.works.upsert(
-      MangaWorkRecord(
-        externalId: externalId,
-        providerId: providerId,
-        canonicalIds: <String, String>{
-          ...?existing?.canonicalIds,
-          providerId: externalId,
-          ...canonicalIds,
-        },
-        title: title,
-        subtitle: existing?.subtitle,
-        authors: comicInfo?.writers ?? existing?.authors ?? const <String>[],
-        artists: comicInfo?.pencillers ?? existing?.artists ?? const <String>[],
-        tags: comicInfo?.tags ?? existing?.tags ?? const <String>[],
-        language: comicInfo?.languageIso ?? existing?.language,
-        isAdult: comicInfo?.isAdult ?? existing?.isAdult ?? defaultIsAdult,
-        relativePath: storedRelativePath,
-        pageCount: summary.imagePageCount,
-        chapterCount: 1,
-        komgaBookId: existing?.komgaBookId,
-        komgaSeriesId: existing?.komgaSeriesId,
-        hydratedSource: existing?.hydratedSource,
-        hydratedExternalId: existing?.hydratedExternalId,
-        updatedAt: DateTime.now().toUtc().toIso8601String(),
-      ),
-    );
-    return true;
-  }
-
-  Future<bool> _indexSeriesDirectory({
-    required String seriesFolder,
-    required List<File> cbzFiles,
-    required String storedRelativePath,
-    required bool defaultIsAdult,
-  }) async {
-    cbzFiles.sort((left, right) => _compareNatural(left.path, right.path));
-    var totalPages = 0;
-    var validChapters = 0;
-    ComicInfoMetadata? primaryInfo;
-    for (final file in cbzFiles) {
-      try {
-        final summary = await inspectCbzFile(file);
-        totalPages += summary.imagePageCount;
-        validChapters += 1;
-        primaryInfo ??= summary.comicInfo;
-      } on DomainError catch (error) {
-        _logger.warning(
-          'Skipping invalid CBZ "${file.path}": ${error.message}',
-        );
-      }
-    }
-    if (validChapters == 0) {
-      return false;
-    }
-
-    final extracted = await _parseFilenameIdentity(seriesFolder);
-    final canonicalIds = <String, String>{
-      ...?primaryInfo?.canonicalIds,
-      if (extracted.identity case final identity?)
-        identity.providerId: identity.externalId,
-    };
-    final providerId =
-        extracted.identity?.providerId ??
-        (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local');
-    final externalId =
-        extracted.explicitId ??
-        extracted.identity?.externalId ??
-        canonicalIds[providerId] ??
-        sanitizePathSegment(seriesFolder, fallback: 'series');
-    final title =
-        primaryInfo?.series ?? primaryInfo?.title ?? extracted.cleanTitle;
-
-    final existing = database.works.findByKey(providerId, externalId);
-    database.works.upsert(
-      MangaWorkRecord(
-        externalId: externalId,
-        providerId: providerId,
-        canonicalIds: <String, String>{
-          ...?existing?.canonicalIds,
-          providerId: externalId,
-          ...canonicalIds,
-        },
-        title: title,
-        subtitle: existing?.subtitle,
-        authors: primaryInfo?.writers ?? existing?.authors ?? const <String>[],
-        artists:
-            primaryInfo?.pencillers ?? existing?.artists ?? const <String>[],
-        tags: primaryInfo?.tags ?? existing?.tags ?? const <String>[],
-        language: primaryInfo?.languageIso ?? existing?.language,
-        isAdult: primaryInfo?.isAdult ?? existing?.isAdult ?? defaultIsAdult,
-        relativePath: storedRelativePath,
-        pageCount: totalPages,
-        chapterCount: validChapters,
-        komgaBookId: existing?.komgaBookId,
-        komgaSeriesId: existing?.komgaSeriesId,
-        hydratedSource: existing?.hydratedSource,
-        hydratedExternalId: existing?.hydratedExternalId,
-        updatedAt: DateTime.now().toUtc().toIso8601String(),
-      ),
-    );
-    return true;
   }
 
   File _computeTargetCbzFile(CbzPackageRequest request) {
@@ -683,60 +500,13 @@ final class CbzPackager {
     return File(resolvedPath);
   }
 
-  static Future<_ParsedFilenameIdentity> _parseFilenameIdentity(
-    String stem,
-  ) async {
-    var working = stem.trim();
-    String? explicitId;
-    final idMatch = _idFilenamePattern.firstMatch(working);
-    if (idMatch != null) {
-      explicitId = idMatch.group(1);
-      working = working.substring(0, idMatch.start).trim();
-    }
-    final identity = await ProviderExtension.identify(working);
-    return _ParsedFilenameIdentity(
-      cleanTitle: working.isEmpty ? stem.trim() : working,
-      explicitId: explicitId,
-      identity: identity,
-    );
-  }
-
   static Future<List<int>> _readLeadingBytes(File file, int count) async {
-    final raf = await file.open();
+    final randomAccessFile = await file.open();
     try {
-      return await raf.read(count);
+      return await randomAccessFile.read(count);
     } finally {
-      await raf.close();
+      await randomAccessFile.close();
     }
-  }
-
-  static int _compareNatural(String left, String right) {
-    final leftMatches = _numberChunkPattern
-        .allMatches(left.toLowerCase())
-        .map((match) => match.group(0)!)
-        .toList(growable: false);
-    final rightMatches = _numberChunkPattern
-        .allMatches(right.toLowerCase())
-        .map((match) => match.group(0)!)
-        .toList(growable: false);
-    final limit = min(leftMatches.length, rightMatches.length);
-    for (var index = 0; index < limit; index++) {
-      final leftPart = leftMatches[index];
-      final rightPart = rightMatches[index];
-      if (leftPart == rightPart) {
-        continue;
-      }
-      final leftNumber = BigInt.tryParse(leftPart);
-      final rightNumber = BigInt.tryParse(rightPart);
-      if (leftNumber != null && rightNumber != null) {
-        final compared = leftNumber.compareTo(rightNumber);
-        if (compared != 0) {
-          return compared;
-        }
-      }
-      return leftPart.compareTo(rightPart);
-    }
-    return leftMatches.length.compareTo(rightMatches.length);
   }
 
   static String _randomHexToken() {
@@ -755,16 +525,4 @@ final class _ValidatedPageSource {
   final File file;
   final String relativeKey;
   final String extension;
-}
-
-final class _ParsedFilenameIdentity {
-  const _ParsedFilenameIdentity({
-    required this.cleanTitle,
-    this.explicitId,
-    this.identity,
-  });
-
-  final String cleanTitle;
-  final String? explicitId;
-  final ({String providerId, String externalId})? identity;
 }

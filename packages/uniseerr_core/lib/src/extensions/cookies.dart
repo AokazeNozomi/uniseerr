@@ -454,53 +454,6 @@ class ProviderCookieStore {
     }
   }
 
-  /// Synchronous variant of [save].
-  void saveSync(List<ProviderCookie> cookies) {
-    _rejectSymlinks();
-    final payload = _encodeCookiePayload(cookies);
-
-    final parentDirectory = file.parent;
-    if (!parentDirectory.existsSync()) {
-      parentDirectory.createSync(recursive: true);
-    }
-    final temporaryFile = _createTemporaryFile(parentDirectory);
-
-    try {
-      // Create empty file first and restrict permissions before writing any
-      // secret bytes so no 0644 secret exposure window occurs.
-      temporaryFile.createSync(exclusive: true);
-      if (!Platform.isWindows) {
-        final chmodResult = Process.runSync('chmod', <String>[
-          _privateModeOctal,
-          '--',
-          temporaryFile.path,
-        ]);
-        if (chmodResult.exitCode != 0) {
-          throw const FileSystemException(
-            'Failed to set 0600 permissions on Provider cookie temporary file.',
-          );
-        }
-      }
-      final handle = temporaryFile.openSync(mode: FileMode.writeOnly);
-      try {
-        handle.writeStringSync(payload);
-        handle.flushSync();
-      } finally {
-        handle.closeSync();
-      }
-      temporaryFile.renameSync(file.path);
-    } on Object {
-      if (temporaryFile.existsSync()) {
-        try {
-          temporaryFile.deleteSync();
-        } on FileSystemException {
-          // Best-effort cleanup of failed temporary file.
-        }
-      }
-      rethrow;
-    }
-  }
-
   /// Loads and re-filters persisted cookies from [file] asynchronously.
   ///
   /// Returns an empty list if [file] does not exist, is a symlink, or cannot
@@ -527,39 +480,10 @@ class ProviderCookieStore {
     return _decodeStoredCookies(rawContent);
   }
 
-  /// Synchronous variant of [load].
-  List<ProviderCookie> loadSync() {
-    if (_isSymlink(file.parent.path) || _isSymlink(file.path)) {
-      return const <ProviderCookie>[];
-    }
-    if (!file.existsSync()) {
-      return const <ProviderCookie>[];
-    }
-    final stat = file.statSync();
-    if (stat.type != FileSystemEntityType.file ||
-        stat.size > _maximumRawCookiePayloadBytes * 2) {
-      return const <ProviderCookie>[];
-    }
-    final String rawContent;
-    try {
-      rawContent = file.readAsStringSync();
-    } on Object {
-      return const <ProviderCookie>[];
-    }
-    return _decodeStoredCookies(rawContent);
-  }
-
   /// Deletes the persisted cookie file asynchronously if present.
   Future<void> clear() async {
     if (await _isSymlinkAsync(file.path) || await file.exists()) {
       await file.delete();
-    }
-  }
-
-  /// Synchronous variant of [clear].
-  void clearSync() {
-    if (_isSymlink(file.path) || file.existsSync()) {
-      file.deleteSync();
     }
   }
 
@@ -637,20 +561,8 @@ class ProviderCookieStore {
     }
   }
 
-  void _rejectSymlinks() {
-    if (_isSymlink(file.parent.path) || _isSymlink(file.path)) {
-      throw const ValidationError(
-        'Refusing to write Provider session cookies through a symlink.',
-      );
-    }
-  }
-
   static Future<bool> _isSymlinkAsync(String entityPath) async =>
       await FileSystemEntity.type(entityPath, followLinks: false) ==
-      FileSystemEntityType.link;
-
-  static bool _isSymlink(String entityPath) =>
-      FileSystemEntity.typeSync(entityPath, followLinks: false) ==
       FileSystemEntityType.link;
 
   @override

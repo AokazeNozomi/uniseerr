@@ -190,7 +190,7 @@ export function LibraryView() {
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {filteredWorks.map((work) => {
-            const hBadge = hydrationBadge(work.hydrationStatus);
+            const hydrationBadgeInfo = hydrationBadge(work.hydrationStatus);
             const busy = busyWorkIds.has(work.id);
             const safeCover = isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
             const canonicalEntries = Object.entries(work.canonicalIds);
@@ -213,9 +213,9 @@ export function LibraryView() {
                     <div className="flex flex-wrap items-center gap-2">
                       {work.format ? <Badge>{work.format.toUpperCase()}</Badge> : null}
                       {work.isAdult ? <Badge tone="rose">18+</Badge> : null}
-                      <Badge tone={hBadge.tone}>
+                      <Badge tone={hydrationBadgeInfo.tone}>
                         <Sparkles className="h-3 w-3" />
-                        {hBadge.label}
+                        {hydrationBadgeInfo.label}
                       </Badge>
                       {work.hasComicInfo ? (
                         <Badge tone="indigo">ComicInfo.xml</Badge>

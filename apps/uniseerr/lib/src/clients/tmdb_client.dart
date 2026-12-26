@@ -62,32 +62,6 @@ class TmdbClient extends CatalogProvider {
     }, allowAdult);
   }
 
-  Future<List<CatalogItem>> trending({
-    String mediaType = 'all',
-    String timeWindow = 'week',
-    int page = 1,
-    bool allowAdult = false,
-  }) async {
-    final normalizedType = mediaType.trim().toLowerCase();
-    final normalizedWindow = timeWindow.trim().toLowerCase();
-    if (!const <String>{'all', 'movie', 'tv'}.contains(normalizedType)) {
-      throw ValidationError(
-        'Unsupported TMDB trending mediaType "$mediaType".',
-      );
-    }
-    if (!const <String>{'day', 'week'}.contains(normalizedWindow)) {
-      throw ValidationError(
-        'Unsupported TMDB trending timeWindow "$timeWindow".',
-      );
-    }
-    return list('trending', {
-      'page': page,
-      'allowAdult': allowAdult,
-      'timeWindow': normalizedWindow,
-      'mediaType': normalizedType,
-    }, allowAdult);
-  }
-
   Future<List<CatalogItem>> searchMulti({
     required String query,
     int page = 1,

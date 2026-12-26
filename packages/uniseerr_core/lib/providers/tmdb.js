@@ -8,9 +8,9 @@ function text(value) {
 function names(list) {
   return (list || []).map((v) => text(v?.name)).filter(Boolean);
 }
-/** @param {string} op @param {Row} input @returns {Generator<Row,Row,{body:string}>} */
-function* provider(op, input) {
-  if (op === "manifest")
+/** @param {string} operation @param {Row} input @returns {Generator<Row,Row,{body:string}>} */
+function* provider(operation, input) {
+  if (operation === "manifest")
     return {
       apps: ["uniseerr"],
       name: "TMDB",
@@ -32,7 +32,7 @@ function* provider(op, input) {
   if (sortBy) query.sort_by = sortBy;
   if (withGenres != null) query.with_genres = String(withGenres);
   let path;
-  switch (op) {
+  switch (operation) {
     case "discover":
       if (type !== "movie" && type !== "tv") {
         throw Error("Invalid media type");
@@ -73,7 +73,7 @@ function* provider(op, input) {
   const response = yield { path: "/3" + path, query, credential: "api_key" };
   const data = JSON.parse(response.body);
   const items = [];
-  const rows = op === "detail" ? [data] : Array.isArray(data?.results) ? data.results : [];
+  const rows = operation === "detail" ? [data] : Array.isArray(data?.results) ? data.results : [];
   for (const row of rows) {
     if (!Number.isInteger(row?.id)) continue;
     const mediaType = row.media_type ?? (type === "all" ? "movie" : type);
@@ -81,7 +81,7 @@ function* provider(op, input) {
     const title =
       text(row.title) ||
       text(row.name) ||
-      (op === "detail" ? "Untitled (" + row.id + ")" : null);
+      (operation === "detail" ? "Untitled (" + row.id + ")" : null);
     if (!title) continue;
     const original = text(row.original_title) || text(row.original_name);
     items.push({

@@ -638,7 +638,6 @@ void main() {
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: packager,
-          komgaNotifier: komga,
           webhookDispatcher: WebhookDispatcher(
             webhookUrl: null,
             webhookSecret: null,
@@ -707,7 +706,6 @@ void main() {
               database: db,
               komgaNotifier: komga,
             ),
-            komgaNotifier: komga,
             webhookDispatcher: WebhookDispatcher(
               webhookUrl: null,
               webhookSecret: null,
@@ -899,7 +897,6 @@ void main() {
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: packager,
-          komgaNotifier: komga,
           webhookDispatcher: WebhookDispatcher(
             webhookUrl: null,
             webhookSecret: null,
@@ -1042,7 +1039,6 @@ void main() {
             database: db,
             komgaNotifier: komga,
           ),
-          komgaNotifier: komga,
           webhookDispatcher: WebhookDispatcher(
             webhookUrl: null,
             webhookSecret: null,
@@ -1272,7 +1268,6 @@ void main() {
             database: db,
             komgaNotifier: komga,
           ),
-          komgaNotifier: komga,
           webhookDispatcher: WebhookDispatcher(
             webhookUrl: null,
             webhookSecret: null,
@@ -1404,7 +1399,6 @@ void main() {
             secretRedactor: SecretRedactor(),
           ),
           cbzPackager: packager,
-          komgaNotifier: komga,
           webhookDispatcher: WebhookDispatcher(
             webhookUrl: null,
             webhookSecret: null,
@@ -1601,7 +1595,6 @@ void main() {
             database: db,
             komgaNotifier: komga,
           ),
-          komgaNotifier: komga,
           webhookDispatcher: WebhookDispatcher(
             webhookUrl: null,
             webhookSecret: null,
@@ -1731,7 +1724,6 @@ void main() {
         database: db,
         komgaNotifier: komga,
       ),
-      komgaNotifier: komga,
       webhookDispatcher: WebhookDispatcher(
         webhookUrl: null,
         webhookSecret: null,

@@ -9,7 +9,6 @@ import '../storage/uniseerr_models.dart';
 final class PortalSerializers {
   const PortalSerializers._();
 
-  static const String defaultMediaDomainsSetting = 'movie,tv,anime,manga,audio';
   static const int defaultWeeklyQuotaSetting = 10;
 
   /// Reads the authoritative server-level `allowAdultContent` flag from

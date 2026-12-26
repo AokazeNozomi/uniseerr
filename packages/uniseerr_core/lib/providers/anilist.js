@@ -163,20 +163,20 @@ const queries = {
 function clean(v) {
   return typeof v === "string" ? v.trim() || undefined : undefined;
 }
-/** @param {string} op @param {Row} input @returns {Generator<Row,Row,{body:string}>} */
-function* provider(op, input) {
-  if (op === "manifest")
+/** @param {string} operation @param {Row} input @returns {Generator<Row,Row,{body:string}>} */
+function* provider(operation, input) {
+  if (operation === "manifest")
     return {
       apps: ["uniseerr", "inkarr"],
       name: "AniList",
       covers: ["s4.anilist.co"],
       media: ["manga", "anime"],
     };
-  const query = queries[op];
+  const query = queries[operation];
   if (!query) throw Error("Unknown operation");
   const response = yield { path: "/", body: { query, variables: input } };
   const { data, errors } = JSON.parse(response.body);
-  if (op === "mangaById" && /not found/i.test(errors?.[0]?.message))
+  if (operation === "mangaById" && /not found/i.test(errors?.[0]?.message))
     return { items: [] };
   if (errors?.length || !data) throw Error("GraphQL failed");
   const items = [];

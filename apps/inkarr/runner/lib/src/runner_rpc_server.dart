@@ -11,7 +11,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:unisource_api/unisource_api.dart';
 
 import 'artifact_stage_store.dart';
-import 'inkarr_unisource_host.dart';
+import 'host/inkarr_unisource_host.dart';
 
 /// Authenticated HTTP server exposing Inkarr Runner RPC v1 over `shelf`.
 final class RunnerRpcServer {

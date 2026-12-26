@@ -152,7 +152,6 @@ final class PhonarrConfig implements ArrAuthConfig {
   String get coversDirectory => path.join(configDir, 'covers');
   String get providerCookiesDirectory =>
       path.join(configDir, 'provider_sessions');
-  String get stagingDirectory => path.join(asmrDir, '.staging');
 
   @override
   bool get hasValidTrustedProxyPolicy =>

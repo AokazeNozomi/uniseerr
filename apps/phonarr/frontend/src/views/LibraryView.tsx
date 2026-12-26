@@ -228,7 +228,7 @@ export function LibraryView() {
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {filteredWorks.map((work) => {
-            const subBadge = keigoSubBadge(work.keigoSubStatus);
+            const subtitleBadgeInfo = keigoSubBadge(work.keigoSubStatus);
             const busy = busyWorkIds.has(work.id);
             const nextLrcLabel = work.lrcMode === 'bilingual' ? 'Switch to EN LRC' : 'Switch to Bilingual LRC';
             const safeCover = isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
@@ -251,9 +251,9 @@ export function LibraryView() {
                     <div className="flex flex-wrap items-center gap-2">
                       {work.workCode ? <Badge tone="indigo">{work.workCode}</Badge> : null}
                       {work.format ? <Badge>{work.format.toUpperCase()}</Badge> : null}
-                      <Badge tone={subBadge.tone}>
+                      <Badge tone={subtitleBadgeInfo.tone}>
                         <Sparkles className="h-3 w-3" />
-                        {subBadge.label}
+                        {subtitleBadgeInfo.label}
                       </Badge>
                     </div>
                     <h2 className="mt-2 truncate text-base font-semibold text-white">{work.title}</h2>

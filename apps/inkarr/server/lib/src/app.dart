@@ -229,7 +229,6 @@ final class InkarrApp {
       runnerClient: runnerClient,
       providerSession: providerSession,
       cbzPackager: cbzPackager,
-      komgaNotifier: komgaNotifier,
       webhookDispatcher: webhookDispatcher,
       metadataHydrator: metadataHydrator,
       anilistEnabled: config.anilistEnabled,

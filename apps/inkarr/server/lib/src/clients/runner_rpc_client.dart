@@ -175,7 +175,6 @@ final class RunnerPageEntry {
     required this.index,
     this.imageUrl,
     this.base64Data,
-    this.text,
     this.headers = const <String, String>{},
   });
 
@@ -189,7 +188,6 @@ final class RunnerPageEntry {
       base64Data: json['base64Data'] is String
           ? json['base64Data'] as String
           : null,
-      text: json['text'] is String ? json['text'] as String : null,
       headers: <String, String>{
         if (rawHeaders is Map)
           for (final entry in rawHeaders.entries)
@@ -202,7 +200,6 @@ final class RunnerPageEntry {
   final int index;
   final String? imageUrl;
   final String? base64Data;
-  final String? text;
   final Map<String, String> headers;
 }
 
@@ -229,11 +226,6 @@ final class RunnerRpcClient {
 
   /// Maximum raw page or media payload expected from `inkarr-runner` (`64 MiB`).
   static const int defaultMaxMediaBytes = 64 * 1024 * 1024;
-
-  /// Computes a safe JSON response cap accommodating base64-encoded media plus
-  /// envelope overhead.
-  static int responseBudgetForMediaBytes(int maxMediaBytes) =>
-      ((maxMediaBytes + 2) ~/ 3) * 4 + 65536;
 
   /// Default RPC response budget matching [defaultMaxMediaBytes] (`~85.4 MiB`).
   static const int defaultMaxResponseBytes =

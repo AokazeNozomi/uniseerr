@@ -14,8 +14,8 @@
 | [`apps/uniseerr`](./apps/uniseerr) | **UniSeerr** — pure-API multi-media discovery & request portal (`/config` only) | [UniSeerr Docs](https://aokazenozomi.github.io/uniseerr/) | `ghcr.io/aokazenozomi/uniseerr` |
 | [`apps/inkarr`](./apps/inkarr) | **Inkarr** (`inkarr` + `inkarr_runner`) — zero-scraper Manga/Comics/Doujinshi `*arr` service | [Inkarr Docs](https://aokazenozomi.github.io/uniseerr/inkarr/) | `ghcr.io/aokazenozomi/inkarr`, `ghcr.io/aokazenozomi/inkarr-runner` |
 | [`apps/phonarr`](./apps/phonarr) | **Phonarr** (`phonarr` + `phonarr_runner`) — zero-scraper Audio/Voiceworks/ASMR `*arr` service | [Phonarr Docs](https://aokazenozomi.github.io/uniseerr/phonarr/) | `ghcr.io/aokazenozomi/phonarr`, `ghcr.io/aokazenozomi/phonarr-runner` |
-| [`packages/uniseerr_core`](./packages/uniseerr_core) | Shared Dart security/HTTP/Fulfillment/provider foundation (`uniseerr_core`) + removable JS/Python providers | — | Bundled into each server image |
-| [`packages/arr-ui`](./packages/arr-ui) | Shared React UI primitives for Inkarr and Phonarr frontends | — | Bundled into Inkarr/Phonarr images |
+| [`packages/uniseerr_core`](./packages/uniseerr_core) | Shared Dart security/HTTP/Fulfillment core (`uniseerr_core`), receiver boilerplate (`arr_server.dart`), runner primitives (`arr_runner.dart`), and external JS/Python providers | — | Bundled into each server/runner image |
+| [`packages/arr-ui`](./packages/arr-ui) | Shared React app shell, queue view, HTTP client, and UI primitives for Inkarr and Phonarr frontends | — | Bundled into Inkarr/Phonarr images |
 | [`tests/integration`](./tests/integration) | Offline multi-app Docker smoke tests | — | — |
 
 External companion repositories remain separate: **`AokazeNozomi/unisource`** and **`AokazeNozomi/phonarr-extensions`**.

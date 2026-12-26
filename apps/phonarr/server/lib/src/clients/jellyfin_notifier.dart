@@ -90,26 +90,6 @@ final class JellyfinNotifier {
     }
   }
 
-  /// Triggers an immediate refresh for a single Jellyfin [itemId].
-  Future<void> refreshItem(String itemId) async {
-    if (!isConfigured || _disposed) {
-      return;
-    }
-    final client = _serviceClient!;
-    final uri = client.buildUriWithSegments(
-      <String>['Items', itemId, 'Refresh'],
-      queryParameters: const <String, Object?>{'Recursive': 'true'},
-    );
-    final response = await client.send(
-      http.Request('POST', uri)..headers['x-emby-token'] = _apiKey!,
-    );
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw UpstreamError(
-        client.formatHttpErrorMessage(response.statusCode, response.body),
-      );
-    }
-  }
-
   bool get hasPendingRefresh => _pendingRefresh;
 
   void dispose() {

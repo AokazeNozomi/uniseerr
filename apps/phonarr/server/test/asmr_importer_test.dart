@@ -1,0 +1,296 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:archive/archive.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:path/path.dart' as path;
+import 'package:phonarr/phonarr.dart';
+import 'package:test/test.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
+
+final List<int> _jpegBytes = <int>[
+  0xFF,
+  0xD8,
+  0xFF,
+  0xE0,
+  0x00,
+  0x10,
+  0x4A,
+  0x46,
+];
+final List<int> _pngBytes = <int>[
+  0x89,
+  0x50,
+  0x4E,
+  0x47,
+  0x0D,
+  0x0A,
+  0x1A,
+  0x0A,
+  0x00,
+];
+
+void main() {
+  late Directory tempDir;
+
+  setUp(() async {
+    tempDir = await Directory.systemTemp.createTemp('phonarr_pipeline_test_');
+  });
+
+  tearDown(() async {
+    if (await tempDir.exists()) {
+      await tempDir.delete(recursive: true);
+    }
+  });
+
+  group('AsmrImporter & ExtrasService', () {
+    test(
+      'imports work atomically and treats KeigoSub failure as non-fatal',
+      () async {
+        final db = PhonarrDatabase.inMemory();
+        addTearDown(db.close);
+        final sourceDir = Directory(path.join(tempDir.path, 'source'));
+        await Directory(path.join(sourceDir.path, 'wav'))
+            .create(recursive: true);
+        await Directory(path.join(sourceDir.path, 'mp3'))
+            .create(recursive: true);
+        await Directory(path.join(sourceDir.path, 'scripts'))
+            .create(recursive: true);
+        await Directory(path.join(sourceDir.path, 'bonus'))
+            .create(recursive: true);
+
+        await File(path.join(sourceDir.path, 'wav', '01_intro.wav'))
+            .writeAsBytes(<int>[1, 2]);
+        await File(path.join(sourceDir.path, 'mp3', '01_intro.mp3'))
+            .writeAsBytes(<int>[3, 4]);
+        await File(path.join(sourceDir.path, 'cover.png'))
+            .writeAsBytes(_pngBytes);
+        await File(path.join(sourceDir.path, 'scripts', '01_intro.txt'))
+            .writeAsString('line');
+        await File(path.join(sourceDir.path, 'readme.txt'))
+            .writeAsString('ignore');
+        await File(path.join(sourceDir.path, 'bonus', 'card.jpg'))
+            .writeAsBytes(_jpegBytes);
+        await File(path.join(sourceDir.path, 'bonus', 'vector.svg'))
+            .writeAsString('<svg><script>x()</script></svg>');
+        await File(path.join(sourceDir.path, 'bonus', 'fake.jpg'))
+            .writeAsString('<html>not a jpg</html>');
+
+        final processor = AudioProcessor(
+          commandRunner: (executable, arguments) async {
+            if (executable == 'ffmpeg') {
+              await File(arguments.last).writeAsBytes(_jpegBytes);
+            }
+            return ProcessResult(0, 0, '', '');
+          },
+        );
+
+        final jellyfinNotifier = JellyfinNotifier(
+          baseUrl: 'http://jellyfin.local:8096',
+          apiKey: 'jf-key',
+          debounceDuration: const Duration(hours: 1),
+          httpClient: MockClient((_) async => http.Response('', 204)),
+        );
+        addTearDown(jellyfinNotifier.dispose);
+
+        final keigoSubClient = KeigoSubClient(
+          baseUrl: 'http://keigosub.local:8080',
+          apiKey: 'ks-key',
+          httpClient: MockClient((_) async => http.Response('boom', 500)),
+        );
+        addTearDown(keigoSubClient.close);
+
+        final asmrDir = Directory(path.join(tempDir.path, 'asmr'));
+        final doujinshiDir = Directory(path.join(tempDir.path, 'doujinshi'));
+        final importer = AsmrImporter(
+          asmrDirectory: asmrDir,
+          database: db,
+          audioProcessor: processor,
+          jellyfinNotifier: jellyfinNotifier,
+          keigoSubClient: keigoSubClient,
+        );
+
+        final result = await importer.importWork(
+          AsmrImportRequest(
+            providerId: 'retail',
+            externalId: 'RJ01234567',
+            workCode: 'RJ01234567',
+            title: 'Starlight Whisper',
+            circle: 'Quiet Circle',
+            voiceActors: const <String>['Alice'],
+            sourceDirectory: sourceDir,
+          ),
+        );
+
+        expect(result.workRecord.trackCount, 1);
+        expect(result.workRecord.hasScripts, isTrue);
+        expect(result.workRecord.hasExtras, isTrue);
+        expect(result.workRecord.extrasCount, 3);
+        expect(result.keigosubJobSubmitted, isFalse);
+        expect(result.warnings, isNotEmpty);
+        expect(jellyfinNotifier.hasPendingRefresh, isTrue);
+        expect(
+          await File(path.join(result.targetDirectory.path, 'folder.jpg'))
+              .exists(),
+          isTrue,
+        );
+        expect(
+          await File(
+            path.join(result.targetDirectory.path, '_scripts', '01_intro.txt'),
+          ).exists(),
+          isTrue,
+        );
+        expect(
+          await File(
+            path.join(result.targetDirectory.path, '_scripts', 'readme.txt'),
+          ).exists(),
+          isFalse,
+        );
+
+        // ExtrasService safety checks
+        final extrasService = ExtrasService(
+          asmrDirectory: asmrDir,
+          doujinshiDirectory: doujinshiDir,
+          database: db,
+        );
+        final card = await extrasService.readExtraFile(
+          'RJ01234567',
+          'card.jpg',
+        );
+        expect(card.isRasterImage, isTrue);
+        expect(card.contentType, 'image/jpeg');
+        expect(card.contentDisposition, 'inline');
+        expect(card.toHeaders()['x-content-type-options'], 'nosniff');
+        expect(
+          card.toHeaders()['content-security-policy'],
+          "default-src 'none'; sandbox",
+        );
+
+        final svg = await extrasService.readExtraFile(
+          'RJ01234567',
+          'vector.svg',
+        );
+        expect(svg.isRasterImage, isFalse);
+        expect(svg.contentType, 'application/octet-stream');
+        expect(svg.contentDisposition, contains('attachment'));
+
+        final fakeJpg = await extrasService.readExtraFile(
+          'RJ01234567',
+          'fake.jpg',
+        );
+        expect(fakeJpg.isRasterImage, isFalse);
+        expect(fakeJpg.contentType, 'application/octet-stream');
+        expect(fakeJpg.contentDisposition, contains('attachment'));
+
+        await expectLater(
+          extrasService.readExtraFile('RJ01234567', '../folder.jpg'),
+          throwsA(isA<ForbiddenError>()),
+        );
+
+        // CBZ export includes only verified raster images.
+        final cbzBytes = await extrasService.buildExtrasCbzBytes('RJ01234567');
+        final decodedArchive = ZipDecoder().decodeBytes(cbzBytes);
+        expect(decodedArchive.files.map((file) => file.name).toList(), <String>[
+          'card.jpg',
+        ]);
+
+        final savedCbz = await extrasService.exportExtrasCbzToDoujinshiDir(
+          'RJ01234567',
+        );
+        expect(await savedCbz.exists(), isTrue);
+        expect(savedCbz.path.endsWith('.cbz'), isTrue);
+
+        // Pre-read byte quota in buildExtrasCbzBytes (M7).
+        final cappedExtras = ExtrasService(
+          asmrDirectory: asmrDir,
+          doujinshiDirectory: doujinshiDir,
+          database: db,
+          maxSingleExtraBytes: 4,
+        );
+        await expectLater(
+          cappedExtras.buildExtrasCbzBytes('RJ01234567'),
+          throwsA(isA<ValidationError>()),
+        );
+      },
+    );
+
+    test('honors preferLossless, transcodeWavToFlac, and defaultLrcMode settings (L3)', () async {
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+      db.settings.setMany(const <String, String>{
+        'preferLossless': 'false',
+        'transcodeWavToFlac': 'false',
+        'defaultLrcMode': 'en-only',
+      });
+
+      final sourceDir = Directory(path.join(tempDir.path, 'source_prefs'));
+      await Directory(path.join(sourceDir.path, 'wav')).create(recursive: true);
+      await Directory(path.join(sourceDir.path, 'mp3')).create(recursive: true);
+      await File(path.join(sourceDir.path, 'wav', '01_track.wav'))
+          .writeAsBytes(<int>[1, 2]);
+      await File(path.join(sourceDir.path, 'mp3', '01_track.mp3'))
+          .writeAsBytes(<int>[3, 4]);
+
+      final invokedCommands = <String>[];
+      String? submittedLrcMode;
+      final processor = AudioProcessor(
+        commandRunner: (executable, arguments) async {
+          invokedCommands.add('$executable ${arguments.join(' ')}');
+          if (executable == 'ffmpeg') {
+            await File(arguments.last).writeAsBytes(<int>[1, 2, 3]);
+          }
+          return ProcessResult(0, 0, '', '');
+        },
+      );
+      final jellyfinNotifier = JellyfinNotifier(baseUrl: null, apiKey: null);
+      addTearDown(jellyfinNotifier.dispose);
+      final keigoSubClient = KeigoSubClient(
+        baseUrl: 'http://keigosub.local:8080',
+        apiKey: 'ks-key',
+        httpClient: MockClient((http.Request request) async {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          submittedLrcMode = body['lrc_mode'] as String?;
+          return http.Response(
+            jsonEncode(const <String, Object?>{'status': 'queued'}),
+            202,
+          );
+        }),
+      );
+      addTearDown(keigoSubClient.close);
+
+      final importer = AsmrImporter(
+        asmrDirectory: Directory(path.join(tempDir.path, 'asmr_prefs')),
+        database: db,
+        audioProcessor: processor,
+        jellyfinNotifier: jellyfinNotifier,
+        keigoSubClient: keigoSubClient,
+      );
+      final result = await importer.importWork(
+        AsmrImportRequest(
+          providerId: 'retail',
+          externalId: 'RJ11111111',
+          workCode: 'RJ11111111',
+          title: 'Prefs Work',
+          sourceDirectory: sourceDir,
+        ),
+      );
+      expect(result.workRecord.trackCount, 2);
+      expect(
+        await File(path.join(result.targetDirectory.path, '01_track.wav'))
+            .exists(),
+        isTrue,
+      );
+      expect(
+        await File(path.join(result.targetDirectory.path, '01_track.mp3'))
+            .exists(),
+        isTrue,
+      );
+      expect(
+        invokedCommands.any((cmd) => cmd.contains('-compression_level 8')),
+        isFalse,
+      );
+      expect(submittedLrcMode, 'en-only');
+    });
+  });
+}

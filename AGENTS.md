@@ -1,6 +1,6 @@
 # AGENTS.md — UniSeerr Monorepo Engineering & Documentation Guidelines
 
-Monorepo housing **UniSeerr** (`apps/uniseerr`), **Inkarr** (`apps/inkarr/{server,runner,frontend}`), **Phonarr** (`apps/phonarr/{server,runner,frontend}`), shared Dart core and providers (`packages/uniseerr_core`), and shared `*arr` frontend primitives (`packages/arr-ui`).
+Monorepo housing **UniSeerr** (`apps/uniseerr`), **Inkarr** (`apps/inkarr/{server,runner,frontend}`), **Phonarr** (`apps/phonarr/{server,runner,frontend}`), shared Dart core, runner, receiver, and external providers (`packages/uniseerr_core`), and shared `*arr` frontend shell/queue/HTTP/UI primitives (`packages/arr-ui`).
 
 ## 1. Global Security & Legal Invariants
 - **Strict legal cleanliness:** Zero gray-area site scrapers, zero DRM circumvention or image tile descrambling, zero private hostnames/LAN/Tailscale IPs, personal emails, local paths, or real credentials.
@@ -11,8 +11,9 @@ Monorepo housing **UniSeerr** (`apps/uniseerr`), **Inkarr** (`apps/inkarr/{serve
 
 ### `packages/uniseerr_core`
 - Strict one-way layering: `errors/` & `security/` -> `storage/` & `files/` -> `fulfillment/`, `indexers/`, `openapi/`.
-- `arr_server.dart` holds shared Inkarr/Phonarr receiver server boilerplate and MUST never be exported from `uniseerr_core.dart` or imported by `apps/uniseerr/`.
-- Bundled JavaScript and Python providers remain removable distribution artifacts packaged via `dart run uniseerr_core:copy_providers <dest> <app>`.
+- `arr_server.dart` holds shared Inkarr/Phonarr receiver server boilerplate and `arr_runner.dart` holds shared runner host/HTTP/stage/preflight primitives; neither may ever be exported from `uniseerr_core.dart` or imported by `apps/uniseerr/`.
+- Self-hosted `*arr` and media-server integrations (`radarr`, `sonarr`/`whisparr`, `scryer`, `jellyfin`, `komga`, `shoko`, `prowlarr`, `sabnzbd`, `qbittorrent`, Fulfillment v1) use direct Dart `ServiceHttpClient` clients with zero internal JS shims.
+- Bundled JavaScript and Python providers are strictly external catalogs/extensions (`tmdb.js`, `anilist.js`, and the DLsite Python extension), packaged via `dart run uniseerr_core:copy_providers <dest> <app>`.
 
 ### `apps/uniseerr` (Pure-API Portal Boundary — Non-Negotiable)
 - **UniSeerr mounts `/config` ONLY.** Zero `/data` mounts, zero downloaders, zero archive extractors, zero `ffmpeg`/`7zip`/`bsdtar`/`unisource`/WebKitGTK/Rust/JVM, zero gray-area site scrapers, zero Prowlarr/SABnzbd/qBittorrent logic.
@@ -49,7 +50,7 @@ dart analyze --fatal-infos
 (cd apps/phonarr/server && dart test) && (cd apps/phonarr/runner && dart test)
 (cd packages/uniseerr_core/lib/providers && python -m mypy --ignore-missing-imports --explicit-package-bases worker.py provider_errors.py dlsite.py downloads && python -m unittest discover -s ../../test -p 'test_*.py')
 npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_core/tsconfig.json
-npm test --workspaces --if-present && npm run build --workspaces --if-present
+npm run typecheck --workspaces --if-present && npm test --workspaces --if-present && npm run build --workspaces --if-present
 mkdocs build --strict -f apps/uniseerr/mkdocs.yml
 mkdocs build --strict -f apps/inkarr/mkdocs.yml
 mkdocs build --strict -f apps/phonarr/mkdocs.yml

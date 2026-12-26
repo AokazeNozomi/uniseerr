@@ -28,11 +28,6 @@ final class RunnerRpcClient {
   /// Maximum raw media payload expected from `phonarr-runner` (`256 MiB`).
   static const int defaultMaxMediaBytes = 256 * 1024 * 1024;
 
-  /// Computes a safe JSON response cap accommodating base64-encoded media plus
-  /// envelope overhead.
-  static int responseBudgetForMediaBytes(int maxMediaBytes) =>
-      ((maxMediaBytes + 2) ~/ 3) * 4 + 65536;
-
   /// Default RPC response budget for [defaultMaxMediaBytes] (`~342 MiB`).
   static const int defaultMaxResponseBytes =
       ((defaultMaxMediaBytes + 2) ~/ 3) * 4 + 65536;

@@ -8,11 +8,11 @@ class CatalogProvider {
   final CatalogExtension extension;
 
   Future<List<CatalogItem>> list(
-    String op,
+    String operation,
     Map<String, Object?> input,
     bool allowAdult,
   ) async {
-    final items = await extension.items(op, input);
+    final items = await extension.items(operation, input);
     return items
         .map(CatalogItem.fromJson)
         .where(
