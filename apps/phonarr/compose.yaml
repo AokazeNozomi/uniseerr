@@ -1,0 +1,77 @@
+services:
+  phonarr:
+    image: ghcr.io/aokazenozomi/phonarr:latest
+    container_name: phonarr
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-10000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    ports:
+      - "${PHONARR_PORT:-8090}:8090"
+    environment:
+      PORT: "8090"
+      STATIC_DIR: /app/static
+      CONFIG_DIR: /config
+      DATA_DIR: /data
+      ASMR_DIR: /data/media/asmr
+      DOUJINSHI_DIR: /data/doujinshi
+      RUNNER_URL: http://phonarr-runner:8091
+      RUNNER_TOKEN: "${RUNNER_TOKEN:?Generate RUNNER_TOKEN (e.g. openssl rand -hex 32)}"
+      # Optional integrations
+      # PUBLIC_BASE_URL: https://phonarr.example.com
+      # API_KEY: ""
+      # AUTH_MODE: local
+      # TRUSTED_PROXIES: ""
+      # PROWLARR_URL: http://prowlarr:9696
+      # PROWLARR_API_KEY: ""
+      # SABNZBD_URL: http://sabnzbd:8080
+      # SABNZBD_API_KEY: ""
+      # QBITTORRENT_URL: http://qbittorrent:8080
+      # QBITTORRENT_USERNAME: ""
+      # QBITTORRENT_PASSWORD: ""
+      # REMOTE_PATH_MAPPINGS_JSON: "[]"
+      # JELLYFIN_URL: http://jellyfin:8096
+      # JELLYFIN_API_KEY: ""
+      # JELLYFIN_ASMR_LIBRARY_ID: ""
+      # WEBHOOK_URL: http://uniseerr:8080/api/webhooks/fulfillment/phonarr-1
+      # WEBHOOK_SECRET: ""
+      # WEBHOOK_INSTANCE_ID: "phonarr-1"
+      # KEIGOSUB_URL: http://keigosub:8492
+      # KEIGOSUB_API_KEY: ""
+    volumes:
+      - ./config:/config
+      - ./data:/data
+    depends_on:
+      phonarr-runner:
+        condition: service_healthy
+    networks:
+      - phonarr-net
+
+  phonarr-runner:
+    image: ghcr.io/aokazenozomi/phonarr-runner:latest
+    container_name: phonarr-runner
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    # Zero /config or /data mounts — isolated QuickJS-ng egress sandbox
+    environment:
+      RUNNER_PORT: "8091"
+      RUNNER_TOKEN: "${RUNNER_TOKEN:?Generate RUNNER_TOKEN (e.g. openssl rand -hex 32)}"
+      # JP_PROXY_URL: http://jp-proxy:8888
+    networks:
+      - phonarr-net
+
+networks:
+  phonarr-net:
+    driver: bridge

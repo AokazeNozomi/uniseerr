@@ -1,0 +1,192 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ExtensionsView } from './ExtensionsView';
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('ExtensionsView Trust Gate', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('displays SHA-256 digest, allowedHosts, jpProxyPolicy, and supports Approve', async () => {
+    const user = userEvent.setup();
+    const sha = 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0';
+    const prevSha = '0000000000000000000000000000000000000000000000000000000000001111';
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/extensions/repos') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'repo-1',
+              name: 'Community Audio Index',
+              indexUrl: 'https://example.org/extensions/index.json',
+              enabled: true,
+              createdAt: '2026-12-01T00:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'sample-audio',
+              repoId: 'repo-1',
+              name: 'Sample Audio Source',
+              version: '1.2.0',
+              downloadUrl: 'https://example.org/extensions/sample-audio.px',
+              sha256: sha,
+              approvedSha256: prevSha,
+              allowedHosts: ['audio.example.org', 'cdn.example.org'],
+              jpProxyPolicy: 'fallback_403_451',
+              contentRating: 'safe',
+              capabilities: ['browse', 'search'],
+              settings: {},
+              status: 'digest_changed',
+              installed: true,
+              updatedAt: '2026-12-02T00:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions/sample-audio/approve' && init?.method === 'POST') {
+        return jsonResponse({
+          id: 'sample-audio',
+          repoId: 'repo-1',
+          name: 'Sample Audio Source',
+          version: '1.2.0',
+          downloadUrl: 'https://example.org/extensions/sample-audio.px',
+          sha256: sha,
+          approvedSha256: sha,
+          allowedHosts: ['audio.example.org', 'cdn.example.org'],
+          jpProxyPolicy: 'fallback_403_451',
+          contentRating: 'safe',
+          capabilities: ['browse', 'search'],
+          settings: {},
+          status: 'approved',
+          installed: true,
+          updatedAt: '2026-12-03T00:00:00Z',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<ExtensionsView />);
+
+    expect(await screen.findByText('Sample Audio Source')).toBeInTheDocument();
+    expect(screen.getByText('Digest Changed')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
+
+    expect(
+      screen.getByRole('dialog', { name: 'UnisourceTrustGate — Sample Audio Source' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(sha)).toBeInTheDocument();
+    expect(screen.getByText(prevSha)).toBeInTheDocument();
+    expect(screen.getByText('audio.example.org')).toBeInTheDocument();
+    expect(screen.getByText('cdn.example.org')).toBeInTheDocument();
+    expect(screen.getByText('fallback_403_451')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Approve' }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/v1/extensions/sample-audio/approve',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ expectedSha256: sha }),
+        }),
+      );
+    });
+    const approveCall = fetchMock.mock.calls.find(
+      ([url]) => url === '/api/v1/extensions/sample-audio/approve',
+    );
+    expect(approveCall).toBeDefined();
+    expect(new Headers(approveCall?.[1]?.headers).get('Content-Type')).toBe('application/json');
+    expect(await screen.findByText('Approved')).toBeInTheDocument();
+  });
+
+  it('removes a deleted repository bundles from the rendered list immediately', async () => {
+    const user = userEvent.setup();
+    const sha = 'b'.repeat(64);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/extensions/repos') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'repo-1',
+              name: 'First Repo',
+              indexUrl: 'https://example.org/first/index.json',
+              enabled: true,
+            },
+            {
+              id: 'repo-2',
+              name: 'Second Repo',
+              indexUrl: 'https://example.org/second/index.json',
+              enabled: true,
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'bundle-1',
+              repoId: 'repo-1',
+              name: 'First Bundle',
+              version: '1.0.0',
+              downloadUrl: 'https://example.org/first/bundle.px',
+              sha256: sha,
+              allowedHosts: ['first.example.org'],
+              jpProxyPolicy: 'never',
+              status: 'pending_approval',
+              installed: false,
+            },
+            {
+              id: 'bundle-2',
+              repoId: 'repo-2',
+              name: 'Second Bundle',
+              version: '2.0.0',
+              downloadUrl: 'https://example.org/second/bundle.px',
+              sha256: sha,
+              allowedHosts: ['second.example.org'],
+              jpProxyPolicy: 'never',
+              status: 'approved',
+              installed: true,
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions/repos/repo-1' && init?.method === 'DELETE') {
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<ExtensionsView />);
+
+    expect(await screen.findByText('First Bundle')).toBeInTheDocument();
+    expect(screen.getByText('Second Bundle')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Remove repository First Repo' }));
+
+    await waitFor(() => {
+      expect(screen.queryByText('First Bundle')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText('First Repo')).not.toBeInTheDocument();
+    expect(screen.getByText('Second Bundle')).toBeInTheDocument();
+    expect(screen.getByText('Second Repo')).toBeInTheDocument();
+  });
+});
