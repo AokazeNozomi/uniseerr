@@ -1343,6 +1343,122 @@ void main() {
         expect(lastHostHeader, 'example.com:${server.port}');
       },
     );
+
+    test('SecretRedactor redacts x-runner-token, bounds ephemeral secrets, and unregisters', () {
+      final redactor = SecretRedactor();
+      expect(
+        redactor.redactString('X-Runner-Token: runner-secret-value\nok'),
+        'X-Runner-Token: [REDACTED]\nok',
+      );
+      expect(
+        redactor.redactString('{"x-runner-token":"runner-json-secret"}'),
+        '{"x-runner-token":"[REDACTED]"}',
+      );
+
+      redactor.registerEphemeral('ephemeral-first-secret');
+      for (var index = 0; index < 512; index++) {
+        final padded = index.toString().padLeft(4, '0');
+        redactor.registerEphemeral('ephemeral-token-$padded');
+      }
+      // Oldest ephemeral secret is evicted once the 512-entry cap is exceeded.
+      expect(
+        redactor.redactString('ephemeral-first-secret'),
+        'ephemeral-first-secret',
+      );
+      expect(redactor.redactString('ephemeral-token-0511'), '[REDACTED]');
+      redactor.unregister('ephemeral-token-0511');
+      expect(
+        redactor.redactString('ephemeral-token-0511'),
+        'ephemeral-token-0511',
+      );
+    });
+
+    test('securityHeadersMiddleware preserves stricter CSP and explicit cache-control when opted in', () async {
+      final handler = const shelf.Pipeline()
+          .addMiddleware(
+            securityHeadersMiddleware(
+              preserveStricterCsp: true,
+              preserveExplicitCacheControl: true,
+            ),
+          )
+          .addHandler(
+            (_) => shelf.Response.ok(
+              'ok',
+              headers: const <String, String>{
+                'content-security-policy':
+                    "sandbox; default-src 'none'; img-src 'self'",
+                'cache-control': 'private, max-age=3600',
+              },
+            ),
+          );
+      final response = await handler(
+        shelf.Request('GET', Uri.parse('https://app.example.com/api/cover')),
+      );
+      expect(
+        response.headers['content-security-policy'],
+        "sandbox; default-src 'none'; img-src 'self'",
+      );
+      expect(response.headers['cache-control'], 'private, max-age=3600');
+    });
+
+    test('createSpaFallbackHandler blocks encoded, mixed-case, and malformed reserved prefixes', () async {
+      final tempDir = Directory.systemTemp.createTempSync('uniseerr_spa_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+      File('${tempDir.path}/index.html').writeAsStringSync('<html>SPA</html>');
+
+      final handler = createSpaFallbackHandler(staticDirectory: tempDir.path);
+      for (final path in <String>[
+        '/%73wagger-ui/index.html',
+        '/%2573wagger-ui/index.html',
+        '/API/v1/health',
+        '/api-docs',
+        '/%ZZ/bad',
+      ]) {
+        final response = await handler(
+          shelf.Request('GET', Uri.parse('https://app.example.com$path')),
+        );
+        expect(response.statusCode, 404, reason: 'Should block $path');
+      }
+      for (final allowedPath in <String>[
+        '/library',
+        '/library/100%25-complete',
+      ]) {
+        final spaResponse = await handler(
+          shelf.Request(
+            'GET',
+            Uri.parse('https://app.example.com$allowedPath'),
+          ),
+        );
+        expect(
+          spaResponse.statusCode,
+          200,
+          reason: 'Should allow $allowedPath',
+        );
+        expect(await spaResponse.readAsString(), '<html>SPA</html>');
+      }
+    });
+
+    test('sameOriginCsrfMiddleware rejects chunked DELETE without JSON content-type', () async {
+      final handler = const shelf.Pipeline()
+          .addMiddleware(
+            sameOriginCsrfMiddleware(
+              proxyPolicy: TrustedProxyPolicy.parse(null),
+              publicBaseUrl: 'https://app.example.com',
+            ),
+          )
+          .addHandler((_) => shelf.Response.ok('deleted'));
+      final response = await handler(
+        shelf.Request(
+          'DELETE',
+          Uri.parse('https://app.example.com/api/v1/item'),
+          headers: const <String, String>{
+            'origin': 'https://app.example.com',
+            'transfer-encoding': 'chunked',
+          },
+        ),
+      );
+      expect(response.statusCode, 415);
+    });
   });
 }
 

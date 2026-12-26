@@ -237,6 +237,54 @@ void main() {
     );
 
     test(
+      'atomicPromoteDirectory rejects symlinks inside staged directory',
+      () async {
+        final staged = Directory(path.join(tempDirectory.path, 'staged_link'))
+          ..createSync(recursive: true);
+        final outside = File(path.join(tempDirectory.path, 'outside.txt'))
+          ..writeAsStringSync('outside');
+        final link = Link(path.join(staged.path, 'sneaky.txt'));
+        var supported = false;
+        try {
+          link.createSync(outside.path);
+          supported = true;
+        } on FileSystemException {
+          // Windows without symlink privilege may skip link creation.
+        }
+        if (supported) {
+          final target = Directory(path.join(tempDirectory.path, 'promoted'));
+          await expectLater(
+            atomicPromoteDirectory(staged, target),
+            throwsA(isA<ForbiddenError>()),
+          );
+          expect(target.existsSync(), isFalse);
+        }
+      },
+    );
+
+    test(
+      'extractZipArchive creates intermediate directories for nested entries',
+      () async {
+        final archive = Archive()
+          ..addFile(
+            ArchiveFile(
+              'vol1/ch1/001.png',
+              4,
+              Uint8List.fromList(<int>[1, 2, 3, 4]),
+            ),
+          );
+        final zipFile = File(path.join(tempDirectory.path, 'nested.zip'))
+          ..writeAsBytesSync(ZipEncoder().encode(archive));
+        final target = Directory(path.join(tempDirectory.path, 'nested_out'));
+        await const ArchiveExtractor().extractZipArchive(zipFile, target);
+        expect(
+          File(path.join(target.path, 'vol1', 'ch1', '001.png')).existsSync(),
+          isTrue,
+        );
+      },
+    );
+
+    test(
       'atomicPromoteDirectory promotes new and replaces existing directory',
       () async {
         final stagedOne = Directory(path.join(tempDirectory.path, 'staged_one'))

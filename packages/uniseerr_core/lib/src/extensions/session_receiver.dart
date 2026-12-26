@@ -11,29 +11,38 @@ final class SessionReceiver {
 
   final ProviderCookieStore store;
   static final _random = Random.secure();
+  static const Duration _ticketLifetime = Duration(minutes: 3);
   ({String value, DateTime expires})? _ticket;
+  DateTime _lastUsed = DateTime.now();
   int _generation = 0;
 
   int get generation => _generation;
-  bool get hasExpiredTicket {
+  DateTime get lastUsed => _lastUsed;
+
+  bool isEvictable(DateTime now) {
     final ticket = _ticket;
-    return ticket != null && !ticket.expires.isAfter(DateTime.now());
+    if (ticket != null) {
+      return !ticket.expires.isAfter(now);
+    }
+    return now.difference(_lastUsed) >= _ticketLifetime;
   }
 
   void _invalidate() {
     _ticket = null;
+    _lastUsed = DateTime.now();
     _generation++;
   }
 
   Future<Map<String, Object?>> status() async {
     final cookies = await store.load();
     final now = DateTime.now();
+    _lastUsed = now;
     if (_ticket != null && !_ticket!.expires.isAfter(now)) {
       _ticket = null;
     }
     final ticket = _ticket ??= (
       value: base64Url.encode(List.generate(24, (_) => _random.nextInt(256))),
-      expires: now.add(const Duration(minutes: 3)),
+      expires: now.add(_ticketLifetime),
     );
     return {
       'saved': cookies.isNotEmpty,
@@ -46,13 +55,15 @@ final class SessionReceiver {
 
   void check(Object? revision) {
     final ticket = _ticket;
+    final now = DateTime.now();
     if (ticket == null ||
         ticket.value != revision ||
-        !ticket.expires.isAfter(DateTime.now())) {
+        !ticket.expires.isAfter(now)) {
       throw const ConflictError(
         'Session changed. Check the receiver and retry.',
       );
     }
+    _lastUsed = now;
   }
 
   Future<void> replace(Object? revision, List<ProviderCookie> cookies) async {

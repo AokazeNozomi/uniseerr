@@ -192,9 +192,15 @@ void _run((SendPort, Duration) init) {
   commands.listen((Object? message) {
     if (message == null) {
       commands.close();
+      for (final state in calls.values) {
+        state.$2.dispose();
+      }
+      calls.clear();
       for (final engine in engines.values) {
         engine.dispose();
       }
+      engines.clear();
+      inactive.clear();
       return;
     }
     if (message is int) {

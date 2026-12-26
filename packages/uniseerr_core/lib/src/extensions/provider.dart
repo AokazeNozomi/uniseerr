@@ -29,7 +29,9 @@ final class ProviderExtension {
   static Future<Directory> directory() async {
     if (_directoryOverride case final Directory override) return override;
     final configured = Platform.environment['PROVIDER_DIRECTORY'];
-    if (configured != null) return Directory(configured);
+    if (configured != null && configured.trim().isNotEmpty) {
+      return Directory(configured.trim());
+    }
     final uri = await Isolate.resolvePackageUri(
       Uri.parse('package:uniseerr_core/providers/'),
     );
@@ -154,6 +156,10 @@ final class ProviderExtension {
   }
 
   static final _pool = ProviderPool();
+
+  /// Closes the shared JavaScript provider isolate pool (useful in tests and
+  /// graceful shutdown).
+  static void closePool() => _pool.close();
 
   /// A new realm isolates each call, including overlapping requests to the same store.
   Future<Map<String, Object?>> invoke(

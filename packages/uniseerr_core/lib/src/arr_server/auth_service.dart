@@ -109,9 +109,11 @@ final class AuthService {
     }
     _rateLimiter.check(_resolveClientIp(request));
     final trimmedUsername = username.trim();
-    if (trimmedUsername.isEmpty || trimmedUsername.length > 64) {
+    if (trimmedUsername.isEmpty ||
+        trimmedUsername.length > 64 ||
+        _containsControlCharacters(trimmedUsername)) {
       throw const ValidationError(
-        'Username must be between 1 and 64 characters.',
+        'Username must be between 1 and 64 printable characters.',
       );
     }
     if (password.length < minimumPasswordLength) {

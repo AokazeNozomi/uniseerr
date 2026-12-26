@@ -268,3 +268,28 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             client.purchases = interrupted
             with self.assertRaisesRegex(ProviderError, "^upstream$"):
                 await dlsite.account("purchases", {}, {"cookies": session}, AsyncMock())
+
+    def test_export_session_prefers_exact_host_cookie_over_parent_domain(self):
+        from http.cookiejar import Cookie, CookieJar
+
+        def make_cookie(name, value, domain, path="/"):
+            return Cookie(
+                version=0, name=name, value=value, port=None, port_specified=False,
+                domain=domain, domain_specified=True, domain_initial_dot=domain.startswith("."),
+                path=path, path_specified=True, secure=True, expires=None, discard=True,
+                comment=None, comment_url=None, rest={}, rfc2109=False,
+            )
+
+        jar = CookieJar()
+        jar.set_cookie(make_cookie("sid", "exact-value", dlsite.PLAY_HOST))
+        jar.set_cookie(make_cookie("sid", "parent-value", ".dlsite.com"))
+        exported = dlsite.export_session(jar)
+        self.assertEqual(len(exported), 1)
+        self.assertEqual(exported[0]["value"], "exact-value")
+
+        jar2 = CookieJar()
+        jar2.set_cookie(make_cookie("sid", "parent-first", ".dlsite.com"))
+        jar2.set_cookie(make_cookie("sid", "exact-second", dlsite.PLAY_HOST))
+        exported2 = dlsite.export_session(jar2)
+        self.assertEqual(len(exported2), 1)
+        self.assertEqual(exported2[0]["value"], "exact-second")

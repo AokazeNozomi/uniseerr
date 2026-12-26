@@ -34,17 +34,37 @@ function* provider(op, input) {
   let path;
   switch (op) {
     case "discover":
-      path = "/discover/" + type;
+      if (type !== "movie" && type !== "tv") {
+        throw Error("Invalid media type");
+      }
+      path = "/discover/" + encodeURIComponent(type);
       break;
     case "trending":
-      path = "/trending/" + type + "/" + input.timeWindow;
+      if (type !== "movie" && type !== "tv" && type !== "all") {
+        throw Error("Invalid media type");
+      }
+      if (input.timeWindow !== "day" && input.timeWindow !== "week") {
+        throw Error("Invalid time window");
+      }
+      path =
+        "/trending/" +
+        encodeURIComponent(type) +
+        "/" +
+        encodeURIComponent(input.timeWindow);
       break;
     case "search":
       path = "/search/multi";
-      query.query = input.query;
+      query.query = String(input.query ?? "");
       break;
     case "detail":
-      path = "/" + type + "/" + input.id;
+      if (type !== "movie" && type !== "tv") {
+        throw Error("Invalid media type");
+      }
+      path =
+        "/" +
+        encodeURIComponent(type) +
+        "/" +
+        encodeURIComponent(String(input.id ?? ""));
       query.append_to_response = "external_ids,credits";
       break;
     default:
@@ -53,7 +73,8 @@ function* provider(op, input) {
   const response = yield { path: "/3" + path, query, credential: "api_key" };
   const data = JSON.parse(response.body);
   const items = [];
-  for (const row of op === "detail" ? [data] : data.results || []) {
+  const rows = op === "detail" ? [data] : Array.isArray(data?.results) ? data.results : [];
+  for (const row of rows) {
     if (!Number.isInteger(row?.id)) continue;
     const mediaType = row.media_type ?? (type === "all" ? "movie" : type);
     if (!["movie", "tv"].includes(mediaType)) continue;

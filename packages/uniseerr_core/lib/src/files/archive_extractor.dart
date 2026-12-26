@@ -418,14 +418,18 @@ class ArchiveExtractor {
     final maxFiles = quotas.maxFiles;
     final maxUncompressedBytes = quotas.maxUncompressedBytes;
 
-    await Isolate.run(
-      () => _extractZipArchiveSync(
-        archivePath: archivePath,
-        targetDirectoryPath: targetPath,
-        maxFiles: maxFiles,
-        maxUncompressedBytes: maxUncompressedBytes,
-      ),
-    );
+    try {
+      await Isolate.run(
+        () => _extractZipArchiveSync(
+          archivePath: archivePath,
+          targetDirectoryPath: targetPath,
+          maxFiles: maxFiles,
+          maxUncompressedBytes: maxUncompressedBytes,
+        ),
+      ).timeout(quotas.extractTimeout);
+    } on TimeoutException {
+      throw const UpstreamError('ZIP archive extraction timed out.');
+    }
   }
 
   /// Extracts an external archive (`.7z`, `.rar`, `.tar*`, etc.).
@@ -872,8 +876,8 @@ void _extractZipArchiveSync({
           entry.name.endsWith(r'\');
       if (isDirectory) {
         final directory = Directory(destinationPath);
+        _recordDirectoryHierarchy(directory, targetDirectory, directoryPaths);
         directory.createSync(recursive: true);
-        directoryPaths.add(directory.path);
         continue;
       }
 
@@ -891,8 +895,12 @@ void _extractZipArchiveSync({
 
       final destinationFile = File(destinationPath);
       if (!destinationFile.parent.existsSync()) {
+        _recordDirectoryHierarchy(
+          destinationFile.parent,
+          targetDirectory,
+          directoryPaths,
+        );
         destinationFile.parent.createSync(recursive: true);
-        directoryPaths.add(destinationFile.parent.path);
       }
 
       final innerOutput = OutputFileStream(destinationFile.path);
@@ -972,7 +980,17 @@ void _verifyExtractedTreeSync({
     }
 
     final resolved = path.normalize(entity.resolveSymbolicLinksSync());
-    if (resolved != canonicalRoot && !resolved.startsWith(rootPrefix)) {
+    final comparableRoot = Platform.isWindows
+        ? canonicalRoot.toLowerCase()
+        : canonicalRoot;
+    final comparablePrefix = Platform.isWindows
+        ? rootPrefix.toLowerCase()
+        : rootPrefix;
+    final comparableResolved = Platform.isWindows
+        ? resolved.toLowerCase()
+        : resolved;
+    if (comparableResolved != comparableRoot &&
+        !comparableResolved.startsWith(comparablePrefix)) {
       throw ForbiddenError(
         'Extracted entry escapes target directory: ${path.basename(entity.path)}',
       );
@@ -1026,7 +1044,12 @@ void _rejectHardlinksInBatches(List<String> filePaths) {
           batchSucceeded = true;
           for (var index = 0; index < chunk.length; index++) {
             final linkCount = int.tryParse(lines[index].trim());
-            if (linkCount != null && linkCount > 1) {
+            if (linkCount == null) {
+              throw ForbiddenError(
+                'Unable to verify link count for extracted entry: ${path.basename(chunk[index])}',
+              );
+            }
+            if (linkCount > 1) {
               _deleteEntityQuietly(File(chunk[index]));
               throw ForbiddenError(
                 'Blocked extracted hardlink: ${path.basename(chunk[index])}',
@@ -1042,7 +1065,12 @@ void _rejectHardlinksInBatches(List<String> filePaths) {
     if (!batchSucceeded) {
       for (final filePath in chunk) {
         final linkCount = _readPosixLinkCount(filePath);
-        if (linkCount != null && linkCount > 1) {
+        if (linkCount == null) {
+          throw ForbiddenError(
+            'Unable to verify link count for extracted entry: ${path.basename(filePath)}',
+          );
+        }
+        if (linkCount > 1) {
           _deleteEntityQuietly(File(filePath));
           throw ForbiddenError(
             'Blocked extracted hardlink: ${path.basename(filePath)}',
@@ -1065,6 +1093,26 @@ int? _readPosixLinkCount(String filePath) {
     return int.tryParse((result.stdout as String).trim());
   } on ProcessException {
     return null;
+  }
+}
+
+void _recordDirectoryHierarchy(
+  Directory directory,
+  Directory root,
+  Set<String> recorded,
+) {
+  final rootNormalized = path.normalize(root.absolute.path);
+  var current = directory;
+  while (true) {
+    final normalized = path.normalize(current.absolute.path);
+    if (!recorded.add(current.path) || normalized == rootNormalized) {
+      break;
+    }
+    final parent = current.parent;
+    if (parent.path == current.path) {
+      break;
+    }
+    current = parent;
   }
 }
 

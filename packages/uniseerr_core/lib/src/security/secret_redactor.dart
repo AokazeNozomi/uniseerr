@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 /// Redacts registered secret values and sensitive HTTP headers from strings
 /// and nested JSON-like structures.
 class SecretRedactor {
@@ -9,6 +11,7 @@ class SecretRedactor {
 
   static const String replacement = '[REDACTED]';
   static const int minimumSecretLength = 4;
+  static const int defaultMaxEphemeralSecrets = 512;
 
   static const Set<String> _sensitiveHeaderNames = <String>{
     'authorization',
@@ -16,24 +19,60 @@ class SecretRedactor {
     'cookie',
     'set-cookie',
     'x-api-key',
+    'x-runner-token',
   };
 
   static final RegExp _sensitiveHeaderPattern = RegExp(
-    r'''(?:(["'])((?:proxy-)?authorization|cookie|set-cookie|x-api-key)\1(\s*:\s*)(["'])(?:\\.|(?!\4)[^\\\r\n])*\4)|(?:(?:^|(?<=[\s{,;]))((?:proxy-)?authorization|cookie|set-cookie|x-api-key)(\s*:\s*)[^\r\n]+)''',
+    r'''(?:(["'])((?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-runner-token)\1(\s*:\s*)(["'])(?:\\.|(?!\4)[^\\\r\n])*\4)|(?:(?:^|(?<=[\s{,;]))((?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-runner-token)(\s*:\s*)[^\r\n]+)''',
     caseSensitive: false,
     multiLine: true,
   );
 
   final Set<String> _secrets = <String>{};
+  final LinkedHashSet<String> _ephemeralSecrets = LinkedHashSet<String>();
   List<String>? _sortedSecrets;
 
-  /// Registers a literal secret string. Strings shorter than 4 characters are
-  /// ignored to avoid over-redacting unrelated content.
+  /// Registers a permanent literal secret string. Strings shorter than 4
+  /// characters are ignored to avoid over-redacting unrelated content.
   void register(String? secret) {
     if (secret == null || secret.length < minimumSecretLength) {
       return;
     }
+    _ephemeralSecrets.remove(secret);
     if (_secrets.add(secret)) {
+      _sortedSecrets = null;
+    }
+  }
+
+  /// Registers a short-lived rotating secret (such as an OIDC token or session
+  /// cookie) in a bounded FIFO cache so long-running processes do not leak
+  /// unbounded memory.
+  void registerEphemeral(
+    String? secret, {
+    int maxEntries = defaultMaxEphemeralSecrets,
+  }) {
+    if (secret == null ||
+        secret.length < minimumSecretLength ||
+        _secrets.contains(secret)) {
+      return;
+    }
+    _ephemeralSecrets.remove(secret);
+    _ephemeralSecrets.add(secret);
+    while (_ephemeralSecrets.length > maxEntries) {
+      _ephemeralSecrets.remove(_ephemeralSecrets.first);
+    }
+    _sortedSecrets = null;
+  }
+
+  /// Removes a previously registered secret (for example, when an API key is
+  /// revoked).
+  void unregister(String? secret) {
+    if (secret == null || secret.isEmpty) {
+      return;
+    }
+    final removedPermanent = _secrets.remove(secret);
+    final removedEphemeral = _ephemeralSecrets.remove(secret);
+    if (removedPermanent || removedEphemeral) {
       _sortedSecrets = null;
     }
   }
@@ -79,8 +118,10 @@ class SecretRedactor {
       }
       return '${match.group(5)}${match.group(6)}$replacement';
     });
-    final secrets = _sortedSecrets ??= (_secrets.toList()
-      ..sort((left, right) => right.length.compareTo(left.length)));
+    final secrets = _sortedSecrets ??= (<String>{
+      ..._secrets,
+      ..._ephemeralSecrets,
+    }.toList()..sort((left, right) => right.length.compareTo(left.length)));
     for (final secret in secrets) {
       if (result.contains(secret)) {
         result = result.replaceAll(secret, replacement);

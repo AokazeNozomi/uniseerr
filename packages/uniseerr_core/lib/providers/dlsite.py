@@ -199,16 +199,26 @@ async def play_client(permit: Permit, *, login: bool = False,
 
 def export_session(jar: CookieJar, host: str = PLAY_HOST) -> list[Message]:
     # Restrict even parent-domain cookies to the Play host on restoration.
-    result = []
+    # Deduplicate (name, path), preferring host-exact cookies over parent domain.
+    deduped: dict[tuple[str, str], tuple[bool, Message]] = {}
     for cookie in jar:
         domain = cookie.domain.lstrip(".").lower()
-        if domain != host and not (domain == "dlsite.com" and cookie.domain_specified):
+        exact = domain == host
+        if not exact and not (domain == "dlsite.com" and cookie.domain_specified):
             continue
         if cookie.is_expired() or not cookie.value:
             continue
-        result.append(dict(name=cookie.name, value=cookie.value, domain=host,
-                           path=cookie.path, secure=True, httpOnly=True,
-                           expiresAt=cookie.expires))
+        key = (cookie.name, cookie.path)
+        existing = deduped.get(key)
+        if existing is not None and existing[0] and not exact:
+            continue
+        deduped[key] = (
+            exact,
+            dict(name=cookie.name, value=cookie.value, domain=host,
+                 path=cookie.path, secure=True, httpOnly=True,
+                 expiresAt=cookie.expires),
+        )
+    result = [entry for _, entry in deduped.values()]
     if (not result and host == PLAY_HOST) or len(result) > 100:
         raise ProviderError("session")
     return result

@@ -165,4 +165,17 @@ void main() {
     expect(await first.store.load(), isEmpty);
     expect(await directory.list().toList(), isEmpty);
   });
+
+  test('isEvictable tracks ticket expiration and idle lifetime', () async {
+    final start = DateTime.now();
+    expect(first.isEvictable(start), isFalse);
+    expect(first.isEvictable(start.add(const Duration(minutes: 4))), isTrue);
+
+    await first.status();
+    expect(first.isEvictable(DateTime.now()), isFalse);
+    expect(
+      first.isEvictable(DateTime.now().add(const Duration(minutes: 4))),
+      isTrue,
+    );
+  });
 }

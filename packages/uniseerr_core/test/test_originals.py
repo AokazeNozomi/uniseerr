@@ -316,3 +316,31 @@ class OriginalTests(unittest.IsolatedAsyncioTestCase):
                     async with originals.response_for("https://www.dlsite.com/",None,permit,dlsite,50):
                         self.fail("Unexpected file response")
             self.assertEqual(permit.await_count, count)
+
+    async def test_retry_after_http_date_non_positive_limit_and_bad_content_length(self):
+        from email.utils import formatdate
+
+        future_date = formatdate(time.time() + 5, usegmt=True)
+        past_date = formatdate(time.time() - 60, usegmt=True)
+        self.assertTrue(1 <= originals._parse_retry_after(future_date) <= 15)
+        self.assertEqual(originals._parse_retry_after(past_date), 1)
+        self.assertEqual(originals._parse_retry_after("soon"), 0)
+
+        with self.assertRaisesRegex(ProviderError, "limit"):
+            async with originals.response_for(
+                "https://www.dlsite.com/", None, AsyncMock(), dlsite, 0
+            ):
+                self.fail("Zero limit must be rejected")
+
+        header = b"PK\x03\x04" + bytes(8)
+        bad_length = Body([header], length="not-a-number")
+        bad_length.headers["content-type"] = "application/zip"
+        bad_length.url = "https://www.dlsite.com/file.zip"
+
+        async def permit(names):
+            return {"selected": names}
+
+        with TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ProviderError, "invalid"):
+                await originals.stream_archive(bad_length, Path(directory), 1, permit, 1024)
+            self.assertEqual(list(Path(directory).iterdir()), [])

@@ -23,6 +23,7 @@ dependencies:
       ref: bc735f4cd264fe50aaef79eba79fe8069c8122dd
   shelf: ^1.4.2
   shelf_router: ^1.1.4
+  shelf_static: ^1.1.3
   sqlite3: ^2.7.5
   yaml: ^3.1.3
 

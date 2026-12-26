@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -216,6 +217,11 @@ class PublicHttpClient extends http.BaseClient {
 
   /// Shared address validation for Dart and native provider connections.
   Future<InternetAddress> resolvePublicAddress(Uri url) async {
+    return (await resolvePublicAddresses(url)).first;
+  }
+
+  /// Resolves and validates every public address for [url].
+  Future<List<InternetAddress>> resolvePublicAddresses(Uri url) async {
     final host = url.host;
     if (host.isEmpty) {
       throw const ForbiddenError('Request URL is missing a host.');
@@ -241,7 +247,22 @@ class PublicHttpClient extends http.BaseClient {
       }
     }
 
-    return unwrapIpv4MappedAddress(resolved.first);
+    return resolved.map(unwrapIpv4MappedAddress).toList(growable: false);
+  }
+
+  static final Object _deadlineZoneKey = Object();
+  static const int maxBufferedRequestBodyBytes = 32 * 1024 * 1024;
+
+  Duration _remainingTimeout() {
+    final deadline = Zone.current[_deadlineZoneKey] as DateTime?;
+    if (deadline == null) {
+      return timeout;
+    }
+    final remaining = deadline.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      throw const UpstreamError('Outbound request timed out.');
+    }
+    return remaining;
   }
 
   Future<ConnectionTask<Socket>> _createPinnedConnection(
@@ -249,42 +270,62 @@ class PublicHttpClient extends http.BaseClient {
     String? proxyHost,
     int? proxyPort,
   ) async {
-    final pinnedAddress = await resolvePublicAddress(url);
+    final candidates = await resolvePublicAddresses(url);
     final port = url.hasPort ? url.port : (url.scheme == 'https' ? 443 : 80);
 
     var cancelled = false;
     Socket? activeSocket;
 
     Future<Socket> connect() async {
-      final rawSocket = await _socketConnector(
-        pinnedAddress,
-        port,
-        timeout: timeout,
-      );
-      if (cancelled) {
-        rawSocket.destroy();
-        throw const SocketException('Connection cancelled.');
-      }
-      activeSocket = rawSocket;
-      if (url.scheme.toLowerCase() == 'https') {
-        final SecureSocket secureSocket;
-        try {
-          secureSocket = await SecureSocket.secure(
-            rawSocket,
-            host: url.host,
-          ).timeout(timeout);
-        } catch (_) {
-          rawSocket.destroy();
-          rethrow;
-        }
+      Object? lastError;
+      for (final address in candidates) {
         if (cancelled) {
-          secureSocket.destroy();
           throw const SocketException('Connection cancelled.');
         }
-        activeSocket = secureSocket;
-        return secureSocket;
+        final connectTimeout = _remainingTimeout();
+        final Socket rawSocket;
+        try {
+          rawSocket = await _socketConnector(
+            address,
+            port,
+            timeout: connectTimeout,
+          );
+        } on SocketException catch (error) {
+          lastError = error;
+          continue;
+        } on TimeoutException catch (error) {
+          lastError = error;
+          continue;
+        }
+        if (cancelled) {
+          rawSocket.destroy();
+          throw const SocketException('Connection cancelled.');
+        }
+        activeSocket = rawSocket;
+        if (url.scheme.toLowerCase() == 'https') {
+          final SecureSocket secureSocket;
+          try {
+            secureSocket = await SecureSocket.secure(
+              rawSocket,
+              host: url.host,
+            ).timeout(_remainingTimeout());
+          } catch (_) {
+            rawSocket.destroy();
+            rethrow;
+          }
+          if (cancelled) {
+            secureSocket.destroy();
+            throw const SocketException('Connection cancelled.');
+          }
+          activeSocket = secureSocket;
+          return secureSocket;
+        }
+        return rawSocket;
       }
-      return rawSocket;
+      if (lastError != null) {
+        throw lastError;
+      }
+      throw const SocketException('Unable to connect to any resolved address.');
     }
 
     return ConnectionTask.fromSocket(connect(), () {
@@ -312,6 +353,17 @@ class PublicHttpClient extends http.BaseClient {
     }
 
     final deadline = DateTime.now().add(timeout);
+    return runZoned(
+      () => _sendWithDeadline(request, initialUri, deadline),
+      zoneValues: <Object, Object>{_deadlineZoneKey: deadline},
+    );
+  }
+
+  Future<http.StreamedResponse> _sendWithDeadline(
+    http.BaseRequest request,
+    Uri initialUri,
+    DateTime deadline,
+  ) async {
     final effectiveMaxRedirects = math.max(
       0,
       math.min(maxRedirects, request.maxRedirects),
@@ -329,11 +381,11 @@ class PublicHttpClient extends http.BaseClient {
       }
 
       final HttpClientRequest ioRequest;
+      final openFuture = _httpClient.openUrl(currentMethod, currentUri);
       try {
-        ioRequest = await _httpClient
-            .openUrl(currentMethod, currentUri)
-            .timeout(remaining);
+        ioRequest = await openFuture.timeout(remaining);
       } on TimeoutException {
+        unawaited(openFuture.then(_abortRequest, onError: (Object _) {}));
         throw const UpstreamError('Outbound request timed out.');
       }
       try {
@@ -456,12 +508,26 @@ class PublicHttpClient extends http.BaseClient {
     http.BaseRequest request,
     DateTime deadline,
   ) async {
+    final declaredLength = request.contentLength;
+    if (declaredLength != null &&
+        declaredLength > maxBufferedRequestBodyBytes) {
+      throw const ValidationError('Outbound request body exceeds size limit.');
+    }
     final remaining = deadline.difference(DateTime.now());
     if (remaining <= Duration.zero) {
       throw const UpstreamError('Outbound request timed out.');
     }
+    final builder = BytesBuilder(copy: false);
     try {
-      final bytes = await request.finalize().toBytes().timeout(remaining);
+      await for (final chunk in request.finalize().timeout(remaining)) {
+        if (builder.length + chunk.length > maxBufferedRequestBodyBytes) {
+          throw const ValidationError(
+            'Outbound request body exceeds size limit.',
+          );
+        }
+        builder.add(chunk);
+      }
+      final bytes = builder.takeBytes();
       return bytes.isEmpty ? null : bytes;
     } on TimeoutException {
       throw const UpstreamError('Outbound request timed out.');
@@ -525,11 +591,11 @@ class NoRedirectHttpClient extends http.BaseClient {
     }
 
     final HttpClientRequest ioRequest;
+    final openFuture = _httpClient.openUrl(request.method, request.url);
     try {
-      ioRequest = await _httpClient
-          .openUrl(request.method, request.url)
-          .timeout(remaining);
+      ioRequest = await openFuture.timeout(remaining);
     } on TimeoutException {
+      unawaited(openFuture.then(_abortRequest, onError: (Object _) {}));
       throw const UpstreamError('Upstream request timed out.');
     }
     try {

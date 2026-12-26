@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:logging/logging.dart';
+import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:shelf_static/shelf_static.dart';
 
 import '../errors/domain_errors.dart';
 import 'proxy_trust.dart';
@@ -80,25 +82,140 @@ bool _isJsonMediaType(String? contentTypeHeader) {
 shelf.Middleware securityHeadersMiddleware({
   String? contentSecurityPolicy,
   bool Function(Uri uri)? isNoStorePath,
+  bool preserveStricterCsp = false,
+  bool preserveExplicitCacheControl = false,
 }) {
   final policy = contentSecurityPolicy ?? defaultContentSecurityPolicy;
   return (shelf.Handler innerHandler) {
     return (shelf.Request request) async {
       final response = await innerHandler(request);
+      final existingCsp = response.headers['content-security-policy'];
+      final lowerExistingCsp = existingCsp?.toLowerCase() ?? '';
+      final keepInnerCsp =
+          preserveStricterCsp &&
+          existingCsp != null &&
+          (lowerExistingCsp.contains('sandbox') ||
+              lowerExistingCsp.contains("default-src 'none'"));
       final headers = <String, Object>{
         'x-frame-options': 'DENY',
         'x-content-type-options': 'nosniff',
         'referrer-policy': 'no-referrer',
-        'content-security-policy': policy,
+        'content-security-policy': keepInnerCsp ? existingCsp : policy,
       };
+      final existingCacheControl = response.headers['cache-control'];
+      final keepInnerCacheControl =
+          preserveExplicitCacheControl &&
+          existingCacheControl != null &&
+          existingCacheControl.trim().isNotEmpty;
       final shouldNoStore =
           _defaultIsNoStorePath(_normalizedPath(request)) ||
           (isNoStorePath?.call(request.requestedUri) ?? false);
-      if (shouldNoStore) {
+      if (shouldNoStore && !keepInnerCacheControl) {
         headers['cache-control'] = 'no-store';
       }
       return response.change(headers: headers);
     };
+  };
+}
+
+/// Returns `true` when [uri] targets any reserved backend prefix (including
+/// percent-encoded or mixed-case variants), failing closed on malformed escapes.
+bool matchesReservedPathPrefix(Uri uri, Set<String> reservedPrefixes) {
+  bool matchesPrefix(String candidate) {
+    final normalized = candidate.toLowerCase().replaceFirst(RegExp(r'^/+'), '');
+    for (final prefix in reservedPrefixes) {
+      final lowerPrefix = prefix.toLowerCase();
+      if (normalized == lowerPrefix || normalized.startsWith('$lowerPrefix/')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  final rawPath = uri.path;
+  if (matchesPrefix(rawPath)) {
+    return true;
+  }
+  try {
+    final decodedPath = Uri.decodeComponent(rawPath);
+    if (matchesPrefix(decodedPath)) {
+      return true;
+    }
+    final strippedRaw = rawPath.replaceFirst(RegExp(r'^/+'), '');
+    final slashIndex = strippedRaw.indexOf('/');
+    final firstRawSegment = slashIndex >= 0
+        ? strippedRaw.substring(0, slashIndex)
+        : strippedRaw;
+    if (firstRawSegment.isNotEmpty) {
+      final firstDecodedOnce = Uri.decodeComponent(firstRawSegment);
+      if (matchesPrefix(firstDecodedOnce)) {
+        return true;
+      }
+      if (firstDecodedOnce.contains('%')) {
+        final firstDecodedTwice = Uri.decodeComponent(firstDecodedOnce);
+        if (matchesPrefix(firstDecodedTwice) ||
+            RegExp(r'%(?![0-9A-Fa-f]{2})').hasMatch(firstDecodedTwice)) {
+          return true;
+        }
+      }
+    }
+    final firstSegment = uri.pathSegments
+        .where((segment) => segment.isNotEmpty)
+        .firstOrNull
+        ?.toLowerCase();
+    if (firstSegment != null && matchesPrefix(firstSegment)) {
+      return true;
+    }
+  } on FormatException {
+    return true;
+  } on ArgumentError {
+    return true;
+  }
+  return false;
+}
+
+/// Creates a SPA static fallback handler that refuses to serve files or
+/// `index.html` for reserved backend path prefixes (percent-decoded and
+/// case-insensitive).
+shelf.Handler createSpaFallbackHandler({
+  required String? staticDirectory,
+  Set<String> reservedPrefixes = const <String>{
+    'api',
+    'api-docs',
+    'swagger-ui',
+  },
+}) {
+  final hasStaticDirectory =
+      staticDirectory != null &&
+      staticDirectory.trim().isNotEmpty &&
+      Directory(staticDirectory).existsSync();
+  final staticHandler = hasStaticDirectory
+      ? createStaticHandler(staticDirectory, defaultDocument: 'index.html')
+      : null;
+  final indexFile = hasStaticDirectory
+      ? File(path.join(staticDirectory, 'index.html'))
+      : null;
+
+  return (shelf.Request request) async {
+    if (matchesReservedPathPrefix(request.requestedUri, reservedPrefixes)) {
+      return const NotFoundError('Route not found.').toShelfResponse();
+    }
+    if (staticHandler == null || indexFile == null) {
+      return const NotFoundError('Route not found.').toShelfResponse();
+    }
+    final response = await staticHandler(request);
+    if (response.statusCode != 404 ||
+        request.method != 'GET' ||
+        !await indexFile.exists()) {
+      return response;
+    }
+    final html = await indexFile.readAsString();
+    return shelf.Response.ok(
+      html,
+      headers: const <String, String>{
+        'content-type': 'text/html; charset=utf-8',
+      },
+    );
   };
 }
 
@@ -187,7 +304,9 @@ shelf.Middleware sameOriginCsrfMiddleware({
       }
 
       final shouldRequireJson = requireJsonContentType?.call(path) ?? true;
-      final hasBody = (request.contentLength ?? 0) > 0;
+      final hasBody =
+          (request.contentLength ?? 0) > 0 ||
+          (request.headers['transfer-encoding']?.trim().isNotEmpty ?? false);
       if (shouldRequireJson &&
           (_bodyRequiredJsonMethods.contains(method) || hasBody) &&
           !_isJsonMediaType(request.headers['content-type'])) {

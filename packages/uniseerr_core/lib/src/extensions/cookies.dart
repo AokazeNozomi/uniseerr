@@ -566,7 +566,7 @@ class ProviderCookieStore {
     Iterable<ProviderCookie> cookies,
   ) {
     for (final cookie in cookies) {
-      redactor.register(cookie.value);
+      redactor.registerEphemeral(cookie.value);
     }
   }
 

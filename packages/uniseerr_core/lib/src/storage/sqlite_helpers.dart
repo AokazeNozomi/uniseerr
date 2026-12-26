@@ -133,13 +133,13 @@ class SqliteDatabaseManager {
     required bool isMemory,
     required int busyTimeoutMilliseconds,
   }) {
+    database
+      ..execute('PRAGMA busy_timeout = $busyTimeoutMilliseconds;')
+      ..execute('PRAGMA foreign_keys = ON;');
     if (!isMemory) {
       database.execute('PRAGMA journal_mode = WAL;');
     }
-    database
-      ..execute('PRAGMA foreign_keys = ON;')
-      ..execute('PRAGMA busy_timeout = $busyTimeoutMilliseconds;')
-      ..execute('PRAGMA synchronous = NORMAL;');
+    database.execute('PRAGMA synchronous = NORMAL;');
   }
 
   static void _restrictPosixPermissions(String filePath) {

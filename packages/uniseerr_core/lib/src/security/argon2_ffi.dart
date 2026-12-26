@@ -249,7 +249,7 @@ bool _verifyInIsolate({
     if (status == _argon2VerifyMismatch) {
       return false;
     }
-    return false;
+    throw StateError('libargon2 argon2id_verify failed with code $status.');
   } finally {
     for (var index = 0; index < passwordBytes.length; index++) {
       passwordPointer[index] = 0;

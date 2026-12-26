@@ -316,6 +316,7 @@ Future<Directory> atomicPromoteDirectory(
   Directory stagedDirectory,
   Directory finalDirectory,
 ) async {
+  _rejectSymlinksInTree(stagedDirectory);
   final parent = finalDirectory.parent;
   await parent.create(recursive: true);
   applyContainerPermissions(parent.path, isDirectory: true);
@@ -436,6 +437,25 @@ bool _isWithinRoot(String canonicalRoot, String candidate) {
 String _normalizeForComparison(String rawPath) {
   final normalized = path.normalize(rawPath);
   return Platform.isWindows ? normalized.toLowerCase() : normalized;
+}
+
+void _rejectSymlinksInTree(Directory root) {
+  if (FileSystemEntity.typeSync(root.path, followLinks: false) ==
+      FileSystemEntityType.link) {
+    throw const ForbiddenError('Refusing to promote symlink.');
+  }
+  if (!root.existsSync()) {
+    return;
+  }
+  for (final entity in root.listSync(recursive: true, followLinks: false)) {
+    final entityType = FileSystemEntity.typeSync(
+      entity.path,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.link) {
+      throw const ForbiddenError('Refusing to promote symlink.');
+    }
+  }
 }
 
 void _applyTreePermissions(Directory root) {

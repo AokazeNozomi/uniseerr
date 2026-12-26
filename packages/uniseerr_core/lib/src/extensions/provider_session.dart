@@ -95,7 +95,14 @@ final class ProviderSession {
     final existing = _receivers[key];
     if (existing != null) return existing;
     if (_receivers.length >= 4096) {
-      _receivers.removeWhere((_, entry) => entry.hasExpiredTicket);
+      final now = DateTime.now();
+      _receivers.removeWhere((_, entry) => entry.isEvictable(now));
+      if (_receivers.length >= 4096) {
+        final oldest = _receivers.entries.reduce(
+          (a, b) => a.value.lastUsed.isBefore(b.value.lastUsed) ? a : b,
+        );
+        _receivers.remove(oldest.key);
+      }
       if (_receivers.length >= 4096) {
         throw const ServiceUnavailableError('Too many session checks.');
       }
@@ -307,7 +314,7 @@ final class ProviderSession {
         // A disconnect or a replacement may have finished while the worker
         // was reading multiple pages. Never return the previous library.
         final current = (await target!.load())
-            .where((c) => c.domain == domain)
+            .where((c) => c.domain == domain || c.domain.endsWith('.$domain'))
             .toList();
         if (current.length != cookies.length ||
             !Iterable<int>.generate(cookies.length).every((index) {
@@ -362,41 +369,53 @@ final class ProviderSession {
                   .whereType<String>(),
             )
             .toSet();
-        final paths = <String>[];
-        for (final item in files) {
-          if (item is! Map<String, Object?>) {
-            throw const UpstreamError('Invalid file entry.');
-          }
-          if (selected != null && !selected.contains(item['path'])) {
-            continue;
-          }
-          final relative = ArchiveExtractor.validateEntryPath(
-            item['path']! as String,
-          );
-          final file = File(resolvePathWithinRoot(destination, relative));
-          if (paths.contains(file.path)) {
-            throw const ValidationError('Duplicate destination.');
-          }
-          await destination.create(recursive: true);
-          var parent = file.parent;
-          while (!path.equals(
-            parent.absolute.path,
-            destination.absolute.path,
-          )) {
-            if (parent.parent.path == parent.path ||
-                await FileSystemEntity.isLink(parent.path)) {
-              throw const ForbiddenError('Unsafe download path.');
+        final paths = <String>{};
+        final createdFiles = <File>[];
+        try {
+          for (final item in files) {
+            if (item is! Map<String, Object?>) {
+              throw const UpstreamError('Invalid file entry.');
             }
-            parent = parent.parent;
+            if (selected != null && !selected.contains(item['path'])) {
+              continue;
+            }
+            final relative = ArchiveExtractor.validateEntryPath(
+              item['path']! as String,
+            );
+            final file = File(resolvePathWithinRoot(destination, relative));
+            if (!paths.add(file.path)) {
+              throw const ValidationError('Duplicate destination.');
+            }
+            await destination.create(recursive: true);
+            var parent = file.parent;
+            while (!path.equals(
+              parent.absolute.path,
+              destination.absolute.path,
+            )) {
+              if (parent.parent.path == parent.path ||
+                  await FileSystemEntity.isLink(parent.path)) {
+                throw const ForbiddenError('Unsafe download path.');
+              }
+              parent = parent.parent;
+            }
+            if (await FileSystemEntity.isLink(destination.path)) {
+              throw const ForbiddenError('Unsafe download root.');
+            }
+            final url = item['url']! as String;
+            await transport.download(url, file);
+            createdFiles.add(file);
           }
-          if (await FileSystemEntity.isLink(destination.path)) {
-            throw const ForbiddenError('Unsafe download root.');
+        } catch (_) {
+          for (final created in createdFiles) {
+            try {
+              if (await created.exists()) await created.delete();
+            } on FileSystemException {
+              // Best-effort cleanup of earlier files on mid-loop failure.
+            }
           }
-          final url = item['url']! as String;
-          await transport.download(url, file);
-          paths.add(file.path);
+          rethrow;
         }
-        return {'paths': paths};
+        return {'paths': paths.toList(growable: false)};
       }
       return result;
     } finally {
@@ -706,8 +725,12 @@ class _Transport {
         form = null;
         referer = null;
       }
-      if (body != null && next.origin != url.origin) {
-        throw const ForbiddenError('Cross-origin POST denied.');
+      if (body != null) {
+        if ([301, 302, 303].contains(response.statusCode)) {
+          body = null;
+        } else if (next.origin != url.origin) {
+          throw const ForbiddenError('Cross-origin POST denied.');
+        }
       }
       url = next;
     }
@@ -745,6 +768,17 @@ class _Transport {
         throw const UpstreamError('Provider echoed session data.');
       }
     }
+    for (final header in signed.values) {
+      for (final segment in header.split(';')) {
+        final separator = segment.indexOf('=');
+        if (separator > 0) {
+          final value = segment.substring(separator + 1).trim();
+          if (value.length >= 4 && text.contains(value)) {
+            throw const UpstreamError('Provider echoed session data.');
+          }
+        }
+      }
+    }
     return {
       'status': response.statusCode,
       'body': text,
@@ -773,8 +807,16 @@ class _Transport {
       );
       await sink.close();
     } catch (_) {
-      await sink.close();
-      if (await file.exists()) await file.delete();
+      try {
+        await sink.close();
+      } catch (_) {
+        // Best-effort close before removing partial download.
+      }
+      try {
+        if (await file.exists()) await file.delete();
+      } on FileSystemException {
+        // Best-effort cleanup of partial download.
+      }
       rethrow;
     }
   }

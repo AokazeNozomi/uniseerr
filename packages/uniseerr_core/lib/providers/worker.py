@@ -102,7 +102,18 @@ async def main() -> None:
             replies.pop(key, None)
 
     while line := await asyncio.to_thread(sys.stdin.buffer.readline, 32 * 1024 * 1024):
-        message = json.loads(line)
+        if len(line) >= 32 * 1024 * 1024 and not line.endswith(b"\n"):
+            # Discard the remainder of the oversized line without crashing other tasks.
+            while extra := await asyncio.to_thread(sys.stdin.buffer.readline, 65536):
+                if extra.endswith(b"\n"):
+                    break
+            continue
+        try:
+            message = json.loads(line)
+            if not isinstance(message, dict) or type(message.get("id")) is not int:
+                continue
+        except (ValueError, TypeError):
+            continue
         key = message["id"]
         if "plan" in message:
             tasks[key] = asyncio.create_task(run(key, message["provider"], message["plan"], message.pop("private", None)))

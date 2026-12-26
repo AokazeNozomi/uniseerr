@@ -130,7 +130,7 @@ final class AuthRepository {
   int pruneExpiredSessions({DateTime? now}) {
     final reference = (now ?? DateTime.now()).toUtc().toIso8601String();
     _manager.database.execute(
-      'DELETE FROM admin_sessions WHERE expires_at <= ?;',
+      'DELETE FROM admin_sessions WHERE julianday(expires_at) <= julianday(?);',
       <Object?>[reference],
     );
     return _manager.database.updatedRows;

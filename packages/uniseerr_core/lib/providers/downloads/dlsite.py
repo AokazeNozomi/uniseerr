@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+from email.utils import parsedate_to_datetime
 import json
 from pathlib import Path
 import re
@@ -60,12 +61,27 @@ def delivery_grant(response: Any, source: str, target: str) -> dict[str, str] | 
     return {"jwt": token.value}
 
 
+def _parse_retry_after(raw: str | None) -> int:
+    if raw is None or not raw.strip():
+        return 1
+    stripped = raw.strip()
+    if stripped.isdigit():
+        return int(stripped)
+    try:
+        target = parsedate_to_datetime(stripped)
+    except (TypeError, ValueError):
+        return 0
+    return int(max(1.0, target.timestamp() - time.time()))
+
+
 @asynccontextmanager
 async def response_for(url: str, jar: Any, permit: Any, account: Any,
                        limit: int, hop: int = 0, retry: bool = True,
                        grant: dict[str, str] | None = None) -> AsyncIterator[Any]:
     if hop > 5:
         raise ProviderError("redirect")
+    if limit <= 0:
+        raise ProviderError("limit")
     base = origin(url)
     host = urlsplit(base).hostname
     pin = account.resolve_pin(host, await permit(url=base), base)
@@ -98,7 +114,7 @@ async def response_for(url: str, jar: Any, permit: Any, account: Any,
                         grant = delivery_grant(response, source, url)
                     jar = None
             elif status in (502, 503, 504) and retry:
-                delay = int(response.headers.get("retry-after", "1"))
+                delay = _parse_retry_after(response.headers.get("retry-after"))
                 if not 1 <= delay <= 15:
                     raise ProviderError("upstream")
             elif status == 429:
@@ -205,7 +221,14 @@ async def stream_archive(response: Any, root: Path, index: int, permit: Any,
         if handle is None or name is None:
             raise ProviderError("invalid")
         length = response.headers.get("content-length")
-        if total < 8 or (length is not None and total != int(length)):
+        if length is not None:
+            try:
+                expected_length = int(length.strip())
+            except ValueError:
+                raise ProviderError("invalid") from None
+            if total != expected_length:
+                raise ProviderError("invalid")
+        if total < 8:
             raise ProviderError("invalid")
         return name, total
     except BaseException:
