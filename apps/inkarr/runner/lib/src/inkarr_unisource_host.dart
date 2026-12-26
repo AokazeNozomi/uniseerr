@@ -274,9 +274,9 @@ final class GatedTachiLoader extends UnisourceLoader {
     Uint8List bytes,
     SettingsSnapshot settings, {
     CancellationToken? cancel,
-  }) {
+  }) async {
     _ensureEnabled();
-    jvmScanner.assertSafe(bytes);
+    await jvmScanner.assertSafeAsync(bytes);
     return inner.openArtifact(entry, bytes, settings, cancel: cancel);
   }
 }

@@ -467,7 +467,10 @@ class ArchiveExtractor {
         : await _findExecutable(<String>['7zz', '7z']);
 
     await targetDirectory.create(recursive: true);
-    applyContainerPermissions(targetDirectory.path, isDirectory: true);
+    await applyContainerPermissionsAsync(
+      targetDirectory.path,
+      isDirectory: true,
+    );
 
     final List<String> extractCommand;
     if (bsdtar != null && (isTar || isRar || sevenZip == null)) {

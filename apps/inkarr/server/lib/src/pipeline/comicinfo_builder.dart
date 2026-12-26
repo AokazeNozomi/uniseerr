@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -298,7 +299,7 @@ Future<File> injectComicInfoIntoCbz(
   int maxFiles = defaultMaxCbzFiles,
   int maxUncompressedBytes = defaultMaxCbzUncompressedBytes,
 }) async {
-  _rejectSymlinkPath(cbzFile);
+  await _rejectSymlinkPathAsync(cbzFile);
   if (!await cbzFile.exists()) {
     throw NotFoundError('CBZ file "${cbzFile.path}" was not found.');
   }
@@ -306,25 +307,66 @@ Future<File> injectComicInfoIntoCbz(
   final xmlBytes = utf8.encode(ComicInfoBuilder.buildXml(metadata));
   final parent = cbzFile.parent;
   await parent.create(recursive: true);
-  applyContainerPermissions(parent.path, isDirectory: true);
+  await applyContainerPermissionsAsync(parent.path, isDirectory: true);
 
   final tempName = '.${path.basename(cbzFile.path)}.${_randomHexToken()}.tmp';
   final tempFile = File(path.join(parent.path, tempName));
   var tempCreated = false;
+  try {
+    await tempFile.create(exclusive: true);
+    tempCreated = true;
+    final cbzPath = cbzFile.path;
+    final tempPath = tempFile.path;
+    await Isolate.run(
+      () => _injectComicInfoInIsolate(
+        cbzPath: cbzPath,
+        tempPath: tempPath,
+        xmlBytes: xmlBytes,
+        maxFiles: maxFiles,
+        maxUncompressedBytes: maxUncompressedBytes,
+      ),
+    );
+    await applyContainerPermissionsAsync(
+      tempFile.path,
+      mode: containerFileMode,
+    );
+    final promoted = await tempFile.rename(cbzFile.path);
+    return promoted;
+  } catch (error) {
+    if (tempCreated && await tempFile.exists()) {
+      try {
+        await tempFile.delete();
+      } on FileSystemException {
+        // Best-effort cleanup of temp file.
+      }
+    }
+    if (error is DomainError) {
+      rethrow;
+    }
+    if (error is ArchiveException) {
+      throw ValidationError('Invalid CBZ archive: ${error.message}');
+    }
+    rethrow;
+  }
+}
+
+void _injectComicInfoInIsolate({
+  required String cbzPath,
+  required String tempPath,
+  required List<int> xmlBytes,
+  required int maxFiles,
+  required int maxUncompressedBytes,
+}) {
   InputFileStream? inputStream;
   OutputFileStream? outputStream;
-
   try {
-    inputStream = InputFileStream(cbzFile.path);
+    inputStream = InputFileStream(cbzPath);
     _preflightZipEntries(
       inputStream,
       maxFiles: maxFiles,
       maxUncompressedBytes: maxUncompressedBytes,
     );
-
-    await tempFile.create(exclusive: true);
-    tempCreated = true;
-    outputStream = OutputFileStream(tempFile.path);
+    outputStream = OutputFileStream(tempPath);
     final encoder = ZipEncoder(streamed: true);
     encoder.startEncode(outputStream);
 
@@ -366,57 +408,36 @@ Future<File> injectComicInfoIntoCbz(
       ..compression = CompressionType.deflate;
     encoder.add(comicInfoEntry);
     encoder.endEncode();
-
-    await outputStream.close();
-    outputStream = null;
-    await inputStream.close();
-    inputStream = null;
-
-    applyContainerPermissions(tempFile.path, mode: containerFileMode);
-    final promoted = await tempFile.rename(cbzFile.path);
-    applyContainerPermissions(promoted.path, mode: containerFileMode);
-    return promoted;
-  } catch (error) {
-    if (outputStream != null) {
-      try {
-        await outputStream.close();
-      } on Object {
-        // Best-effort close before deleting staging file.
-      }
-    }
-    if (inputStream != null) {
-      try {
-        await inputStream.close();
-      } on Object {
-        // Best-effort close.
-      }
-    }
-    if (tempCreated && await tempFile.exists()) {
-      try {
-        await tempFile.delete();
-      } on FileSystemException {
-        // Best-effort cleanup of temp file.
-      }
-    }
-    if (error is DomainError) {
-      rethrow;
-    }
-    if (error is ArchiveException) {
-      throw ValidationError('Invalid CBZ archive: ${error.message}');
-    }
-    rethrow;
+  } finally {
+    outputStream?.closeSync();
+    inputStream?.closeSync();
   }
 }
 
 /// Counts entries and optionally reads bounded `ComicInfo.xml` from [cbzFile]
-/// using streaming central-directory inspection.
+/// using streaming central-directory inspection inside a worker isolate.
 Future<CbzInspectionSummary> inspectCbzFile(
   File cbzFile, {
   int maxFiles = defaultMaxCbzFiles,
   int maxUncompressedBytes = defaultMaxCbzUncompressedBytes,
 }) async {
-  _rejectSymlinkPath(cbzFile);
-  final inputStream = InputFileStream(cbzFile.path);
+  await _rejectSymlinkPathAsync(cbzFile);
+  final cbzPath = cbzFile.path;
+  return Isolate.run(
+    () => _inspectCbzInIsolate(
+      cbzPath: cbzPath,
+      maxFiles: maxFiles,
+      maxUncompressedBytes: maxUncompressedBytes,
+    ),
+  );
+}
+
+CbzInspectionSummary _inspectCbzInIsolate({
+  required String cbzPath,
+  required int maxFiles,
+  required int maxUncompressedBytes,
+}) {
+  final inputStream = InputFileStream(cbzPath);
   try {
     final preflight = _preflightZipEntries(
       inputStream,
@@ -464,7 +485,7 @@ Future<CbzInspectionSummary> inspectCbzFile(
   } on ArchiveException catch (error) {
     throw ValidationError('Invalid CBZ archive: ${error.message}');
   } finally {
-    await inputStream.close();
+    inputStream.closeSync();
   }
 }
 
@@ -620,10 +641,10 @@ String _validateStrictZipEntryPath(String rawPath) {
   return candidate;
 }
 
-void _rejectSymlinkPath(File file) {
-  if (FileSystemEntity.typeSync(file.parent.path, followLinks: false) ==
+Future<void> _rejectSymlinkPathAsync(File file) async {
+  if (await FileSystemEntity.type(file.parent.path, followLinks: false) ==
           FileSystemEntityType.link ||
-      FileSystemEntity.typeSync(file.path, followLinks: false) ==
+      await FileSystemEntity.type(file.path, followLinks: false) ==
           FileSystemEntityType.link) {
     throw const ForbiddenError('Refusing to read or write symlinked CBZ path.');
   }

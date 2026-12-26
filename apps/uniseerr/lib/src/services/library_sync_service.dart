@@ -123,29 +123,33 @@ class LibrarySyncService {
   }
 
   Future<Map<String, Object?>> _runSyncAll() async {
+    final enabledInstances = database.listInstances(enabled: true);
+    final instanceResults = await Future.wait(
+      enabledInstances.map((instance) async {
+        try {
+          final count = await _syncInstance(instance);
+          return <String, Object?>{
+            'instanceId': instance.id,
+            'instanceName': instance.name,
+            'kind': instance.kind.wireValue,
+            'ok': true,
+            'synced': count,
+          };
+        } on Object catch (error) {
+          return <String, Object?>{
+            'instanceId': instance.id,
+            'instanceName': instance.name,
+            'kind': instance.kind.wireValue,
+            'ok': false,
+            'synced': 0,
+            'message': redactor.redactString(error.toString()),
+          };
+        }
+      }),
+    );
     var totalSynced = 0;
-    final instanceResults = <Map<String, Object?>>[];
-    for (final instance in database.listInstances(enabled: true)) {
-      try {
-        final count = await _syncInstance(instance);
-        totalSynced += count;
-        instanceResults.add(<String, Object?>{
-          'instanceId': instance.id,
-          'instanceName': instance.name,
-          'kind': instance.kind.wireValue,
-          'ok': true,
-          'synced': count,
-        });
-      } on Object catch (error) {
-        instanceResults.add(<String, Object?>{
-          'instanceId': instance.id,
-          'instanceName': instance.name,
-          'kind': instance.kind.wireValue,
-          'ok': false,
-          'synced': 0,
-          'message': redactor.redactString(error.toString()),
-        });
-      }
+    for (final result in instanceResults) {
+      totalSynced += result['synced'] as int? ?? 0;
     }
     return <String, Object?>{
       'synced': totalSynced,

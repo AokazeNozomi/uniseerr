@@ -74,7 +74,7 @@ final class ArtifactStageStore {
     );
     final destinationFile = File(destinationPath);
     final alreadyExists =
-        FileSystemEntity.typeSync(destinationPath, followLinks: false) ==
+        await FileSystemEntity.type(destinationPath, followLinks: false) ==
         FileSystemEntityType.file;
     if (!alreadyExists) {
       final currentIds = await listStagedIds();
@@ -131,7 +131,7 @@ final class ArtifactStageStore {
       recursive: false,
       followLinks: false,
     )) {
-      final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
+      final type = await FileSystemEntity.type(entity.path, followLinks: false);
       if (type != FileSystemEntityType.file) {
         continue;
       }

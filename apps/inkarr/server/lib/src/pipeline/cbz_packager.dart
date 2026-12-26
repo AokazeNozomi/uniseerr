@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:archive/archive.dart';
@@ -127,7 +128,7 @@ final class CbzPackager {
       recursive: true,
       followLinks: false,
     )) {
-      final entityType = FileSystemEntity.typeSync(
+      final entityType = await FileSystemEntity.type(
         entity.path,
         followLinks: false,
       );
@@ -193,11 +194,17 @@ final class CbzPackager {
     final targetFile = _computeTargetCbzFile(request);
     final parentDir = targetFile.parent;
     await parentDir.create(recursive: true);
-    applyContainerPermissions(parentDir.path, isDirectory: true);
+    await applyContainerPermissionsAsync(parentDir.path, isDirectory: true);
     if (request.isOneshot) {
-      applyContainerPermissions(doujinshiDirectory.path, isDirectory: true);
+      await applyContainerPermissionsAsync(
+        doujinshiDirectory.path,
+        isDirectory: true,
+      );
     } else {
-      applyContainerPermissions(mangaDirectory.path, isDirectory: true);
+      await applyContainerPermissionsAsync(
+        mangaDirectory.path,
+        isDirectory: true,
+      );
     }
 
     final metadata = ComicInfoMetadata(
@@ -226,42 +233,52 @@ final class CbzPackager {
         '.${path.basename(targetFile.path)}.${_randomHexToken()}.tmp';
     final tempFile = File(path.join(parentDir.path, tempName));
     var tempCreated = false;
-    OutputFileStream? outputStream;
     final width = max(4, discoveredPages.length.toString().length);
+    final entries = <({String entryName, String sourcePath})>[
+      for (var index = 0; index < discoveredPages.length; index++)
+        (
+          entryName:
+              '${(index + 1).toString().padLeft(width, '0')}${discoveredPages[index].extension}',
+          sourcePath: discoveredPages[index].file.path,
+        ),
+    ];
 
     try {
       await tempFile.create(exclusive: true);
       tempCreated = true;
-      outputStream = OutputFileStream(tempFile.path);
-      final encoder = ZipEncoder(streamed: true)..startEncode(outputStream);
-
-      for (var index = 0; index < discoveredPages.length; index++) {
-        final page = discoveredPages[index];
-        final entryName =
-            '${(index + 1).toString().padLeft(width, '0')}${page.extension}';
-        final inputStream = InputFileStream(page.file.path);
+      final tempPath = tempFile.path;
+      await Isolate.run(() {
+        final outputStream = OutputFileStream(tempPath);
         try {
-          final archiveFile = ArchiveFile.stream(entryName, inputStream)
-            ..compression = CompressionType.none;
-          encoder.add(archiveFile);
+          final encoder = ZipEncoder(streamed: true)..startEncode(outputStream);
+          for (final item in entries) {
+            final inputStream = InputFileStream(item.sourcePath);
+            try {
+              final archiveFile = ArchiveFile.stream(
+                item.entryName,
+                inputStream,
+              )..compression = CompressionType.none;
+              encoder.add(archiveFile);
+            } finally {
+              inputStream.closeSync();
+            }
+          }
+          final comicInfoFile = ArchiveFile.string(comicInfoEntryName, xmlBytes)
+            ..compression = CompressionType.deflate;
+          encoder
+            ..add(comicInfoFile)
+            ..endEncode();
         } finally {
-          await inputStream.close();
+          outputStream.closeSync();
         }
-      }
+      });
 
-      final comicInfoFile = ArchiveFile.string(comicInfoEntryName, xmlBytes)
-        ..compression = CompressionType.deflate;
-      encoder
-        ..add(comicInfoFile)
-        ..endEncode();
-
-      await outputStream.close();
-      outputStream = null;
-
-      applyContainerPermissions(tempFile.path, mode: containerFileMode);
+      await applyContainerPermissionsAsync(
+        tempFile.path,
+        mode: containerFileMode,
+      );
       request.beforePublish?.call();
       final promoted = await tempFile.rename(targetFile.path);
-      applyContainerPermissions(promoted.path, mode: containerFileMode);
 
       final rootDir = request.isOneshot ? doujinshiDirectory : mangaDirectory;
       final relativePrefix = request.isOneshot ? 'doujinshi' : 'manga';
@@ -283,7 +300,7 @@ final class CbzPackager {
           recursive: false,
           followLinks: false,
         )) {
-          final type = FileSystemEntity.typeSync(
+          final type = await FileSystemEntity.type(
             entity.path,
             followLinks: false,
           );
@@ -355,13 +372,6 @@ final class CbzPackager {
         warnings: warnings,
       );
     } catch (_) {
-      if (outputStream != null) {
-        try {
-          await outputStream.close();
-        } on Object {
-          // Best-effort close.
-        }
-      }
       if (tempCreated && await tempFile.exists()) {
         try {
           await tempFile.delete();
@@ -412,7 +422,10 @@ final class CbzPackager {
       );
     }
     final resolved = resolvePathWithinRoot(root, innerPath);
-    final entityType = FileSystemEntity.typeSync(resolved, followLinks: false);
+    final entityType = await FileSystemEntity.type(
+      resolved,
+      followLinks: false,
+    );
     if (entityType == FileSystemEntityType.link) {
       throw const ForbiddenError('Refusing to operate on symlinked work path.');
     }
@@ -424,7 +437,7 @@ final class CbzPackager {
       await for (final entity in Directory(
         resolved,
       ).list(recursive: false, followLinks: false)) {
-        if (FileSystemEntity.typeSync(entity.path, followLinks: false) ==
+        if (await FileSystemEntity.type(entity.path, followLinks: false) ==
                 FileSystemEntityType.file &&
             entity.path.toLowerCase().endsWith('.cbz')) {
           files.add(File(entity.path));
@@ -452,7 +465,7 @@ final class CbzPackager {
       recursive: true,
       followLinks: false,
     )) {
-      final entityType = FileSystemEntity.typeSync(
+      final entityType = await FileSystemEntity.type(
         entity.path,
         followLinks: false,
       );

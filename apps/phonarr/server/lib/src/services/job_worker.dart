@@ -570,7 +570,10 @@ final class JobWorker {
     required FulfillmentRequestPayload request,
     required String localPath,
   }) async {
-    final entityType = FileSystemEntity.typeSync(localPath, followLinks: false);
+    final entityType = await FileSystemEntity.type(
+      localPath,
+      followLinks: false,
+    );
     if (entityType == FileSystemEntityType.link) {
       throw _TerminalJobError(
         'Refusing to import symlinked download path "$localPath".',
@@ -627,7 +630,7 @@ final class JobWorker {
       recursive: true,
       followLinks: false,
     )) {
-      final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
+      final type = await FileSystemEntity.type(entity.path, followLinks: false);
       if (type != FileSystemEntityType.file) {
         continue;
       }
@@ -966,7 +969,7 @@ final class JobWorker {
         recursive: true,
         followLinks: false,
       )) {
-        final entityType = FileSystemEntity.typeSync(
+        final entityType = await FileSystemEntity.type(
           entity.path,
           followLinks: false,
         );

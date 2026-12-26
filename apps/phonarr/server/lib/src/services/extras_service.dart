@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -79,18 +80,20 @@ final class ExtrasService {
 
   /// Lists all non-symlink files inside `<workDir>/_extras/`.
   Future<List<ExtraFileEntry>> listExtras(String externalId) async {
-    final extrasDir = _resolveExtrasDirectory(externalId);
+    final extrasDir = await _resolveExtrasDirectory(externalId);
     if (!await extrasDir.exists()) {
       return const <ExtraFileEntry>[];
     }
-    final canonicalRoot = path.normalize(extrasDir.resolveSymbolicLinksSync());
+    final canonicalRoot = path.normalize(
+      await extrasDir.resolveSymbolicLinks(),
+    );
     final canonicalRootDir = Directory(canonicalRoot);
     final entries = <ExtraFileEntry>[];
     await for (final entity in canonicalRootDir.list(
       recursive: true,
       followLinks: false,
     )) {
-      final entityType = FileSystemEntity.typeSync(
+      final entityType = await FileSystemEntity.type(
         entity.path,
         followLinks: false,
       );
@@ -133,12 +136,12 @@ final class ExtrasService {
     String externalId,
     String relativeExtraPath,
   ) async {
-    final extrasDir = _resolveExtrasDirectory(externalId);
+    final extrasDir = await _resolveExtrasDirectory(externalId);
     if (!await extrasDir.exists()) {
       throw const NotFoundError('No extras directory exists for this work.');
     }
     final resolvedPath = resolvePathWithinRoot(extrasDir, relativeExtraPath);
-    final entityType = FileSystemEntity.typeSync(
+    final entityType = await FileSystemEntity.type(
       resolvedPath,
       followLinks: false,
     );
@@ -180,7 +183,7 @@ final class ExtrasService {
   /// Builds a `.cbz` archive containing only magic-byte-verified raster images
   /// from `<workDir>/_extras/`.
   Future<Uint8List> buildExtrasCbzBytes(String externalId) async {
-    final extrasDir = _resolveExtrasDirectory(externalId);
+    final extrasDir = await _resolveExtrasDirectory(externalId);
     if (!await extrasDir.exists()) {
       throw const NotFoundError('No extras directory exists for this work.');
     }
@@ -194,11 +197,11 @@ final class ExtrasService {
       );
     }
 
-    final archive = Archive();
+    final archiveEntries = <({String relativePath, Uint8List bytes})>[];
     var totalBytes = 0;
     for (final entry in imageEntries) {
       final resolved = resolvePathWithinRoot(extrasDir, entry.relativePath);
-      if (FileSystemEntity.typeSync(resolved, followLinks: false) !=
+      if (await FileSystemEntity.type(resolved, followLinks: false) !=
           FileSystemEntityType.file) {
         continue;
       }
@@ -225,14 +228,20 @@ final class ExtrasService {
         continue;
       }
       totalBytes += bytes.length;
-      archive.addFile(ArchiveFile.bytes(entry.relativePath, bytes));
+      archiveEntries.add((relativePath: entry.relativePath, bytes: bytes));
     }
-    if (archive.isEmpty) {
+    if (archiveEntries.isEmpty) {
       throw const NotFoundError(
         'No raster image extras are available to export as CBZ.',
       );
     }
-    return ZipEncoder().encodeBytes(archive);
+    return Isolate.run(() {
+      final archive = Archive();
+      for (final item in archiveEntries) {
+        archive.addFile(ArchiveFile.bytes(item.relativePath, item.bytes));
+      }
+      return ZipEncoder().encodeBytes(archive);
+    });
   }
 
   /// Atomically writes the exported `.cbz` archive with `0664` permissions into
@@ -244,7 +253,10 @@ final class ExtrasService {
     }
     final cbzBytes = await buildExtrasCbzBytes(externalId);
     await doujinshiDirectory.create(recursive: true);
-    applyContainerPermissions(doujinshiDirectory.path, isDirectory: true);
+    await applyContainerPermissionsAsync(
+      doujinshiDirectory.path,
+      isDirectory: true,
+    );
 
     final prefix = work.workCode != null && work.workCode!.isNotEmpty
         ? '[${work.workCode!}] '
@@ -259,20 +271,20 @@ final class ExtrasService {
     return atomicWriteFile(destination, cbzBytes, posixMode: containerFileMode);
   }
 
-  Directory _resolveExtrasDirectory(String externalId) {
+  Future<Directory> _resolveExtrasDirectory(String externalId) async {
     final work = database.works.findByExternalId(externalId);
     if (work == null) {
       throw NotFoundError('Library work "$externalId" was not found.');
     }
     final workPath = resolvePathWithinRoot(asmrDirectory, work.relativePath);
-    if (FileSystemEntity.typeSync(workPath, followLinks: false) ==
+    if (await FileSystemEntity.type(workPath, followLinks: false) ==
         FileSystemEntityType.link) {
       throw const ForbiddenError(
         'Access to symlink work directory is forbidden.',
       );
     }
     final extrasPath = resolvePathWithinRoot(Directory(workPath), '_extras');
-    if (FileSystemEntity.typeSync(extrasPath, followLinks: false) ==
+    if (await FileSystemEntity.type(extrasPath, followLinks: false) ==
         FileSystemEntityType.link) {
       throw const ForbiddenError(
         'Access to symlink extras directory is forbidden.',

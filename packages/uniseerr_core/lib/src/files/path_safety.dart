@@ -236,6 +236,73 @@ void applyBatchContainerPermissions(
   }
 }
 
+/// Applies container-compatible POSIX permissions asynchronously using `chmod`.
+///
+/// Defaults to `0775` for directories and `0664` for files. Throws
+/// [FileSystemException] on non-zero `chmod` exit or invocation failure when
+/// [failOnError] is `true` or [mode] is [privateFileMode] (`0600`). No-op on
+/// Windows.
+Future<void> applyContainerPermissionsAsync(
+  String targetPath, {
+  bool isDirectory = false,
+  int? mode,
+  bool failOnError = false,
+}) {
+  final effectiveMode =
+      mode ?? (isDirectory ? containerDirectoryMode : containerFileMode);
+  return applyBatchContainerPermissionsAsync(
+    <String>[targetPath],
+    mode: effectiveMode,
+    failOnError: failOnError,
+  );
+}
+
+/// Applies [mode] to [targetPaths] asynchronously in bounded `chmod` batches
+/// on POSIX.
+///
+/// Throws [FileSystemException] on failure when [failOnError] is `true` or
+/// [mode] is [privateFileMode] (`0600`). No-op on Windows.
+Future<void> applyBatchContainerPermissionsAsync(
+  List<String> targetPaths, {
+  required int mode,
+  bool failOnError = false,
+}) async {
+  if (Platform.isWindows || targetPaths.isEmpty) {
+    return;
+  }
+  final mustFailOnError = failOnError || mode == privateFileMode;
+  final octalMode = mode.toRadixString(8).padLeft(4, '0');
+  for (var start = 0; start < targetPaths.length; start += _chmodBatchSize) {
+    final end = start + _chmodBatchSize < targetPaths.length
+        ? start + _chmodBatchSize
+        : targetPaths.length;
+    final chunk = targetPaths.sublist(start, end);
+    try {
+      final result = await Process.run('chmod', <String>[
+        octalMode,
+        '--',
+        ...chunk,
+      ]);
+      if (result.exitCode != 0 && mustFailOnError) {
+        final details = '${result.stderr}'.trim();
+        throw FileSystemException(
+          details.isEmpty
+              ? 'chmod $octalMode failed with exit code ${result.exitCode}.'
+              : 'chmod $octalMode failed: $details',
+          chunk.length == 1 ? chunk.first : null,
+        );
+      }
+    } on ProcessException catch (error) {
+      if (mustFailOnError) {
+        throw FileSystemException(
+          'Failed to execute chmod $octalMode: ${error.message}',
+          chunk.length == 1 ? chunk.first : null,
+        );
+      }
+    }
+  }
+}
+
 /// Writes [bytes] atomically to [destination] via an exclusively created
 /// sibling temporary file.
 ///
@@ -249,9 +316,9 @@ Future<File> atomicWriteFile(
   int posixMode = containerFileMode,
 }) async {
   final parent = destination.parent;
-  if (FileSystemEntity.typeSync(parent.path, followLinks: false) ==
+  if (await FileSystemEntity.type(parent.path, followLinks: false) ==
           FileSystemEntityType.link ||
-      FileSystemEntity.typeSync(destination.path, followLinks: false) ==
+      await FileSystemEntity.type(destination.path, followLinks: false) ==
           FileSystemEntityType.link) {
     throw _uniformForbiddenPathError;
   }
@@ -259,7 +326,7 @@ Future<File> atomicWriteFile(
   final isPrivate = posixMode == privateFileMode;
   await parent.create(recursive: true);
   if (!isPrivate) {
-    applyContainerPermissions(parent.path, isDirectory: true);
+    await applyContainerPermissionsAsync(parent.path, isDirectory: true);
   }
 
   final temporaryName =
@@ -270,7 +337,7 @@ Future<File> atomicWriteFile(
     await temporaryFile.create(exclusive: true);
     temporaryCreated = true;
     if (isPrivate) {
-      applyContainerPermissions(
+      await applyContainerPermissionsAsync(
         temporaryFile.path,
         mode: privateFileMode,
         failOnError: true,
@@ -286,10 +353,10 @@ Future<File> atomicWriteFile(
     }
 
     if (!isPrivate) {
-      applyContainerPermissions(temporaryFile.path, mode: posixMode);
+      await applyContainerPermissionsAsync(temporaryFile.path, mode: posixMode);
     }
     final promoted = await temporaryFile.rename(destination.path);
-    applyContainerPermissions(
+    await applyContainerPermissionsAsync(
       promoted.path,
       mode: posixMode,
       failOnError: isPrivate,
@@ -316,11 +383,11 @@ Future<Directory> atomicPromoteDirectory(
   Directory stagedDirectory,
   Directory finalDirectory,
 ) async {
-  _rejectSymlinksInTree(stagedDirectory);
+  await _rejectSymlinksInTree(stagedDirectory);
   final parent = finalDirectory.parent;
   await parent.create(recursive: true);
-  applyContainerPermissions(parent.path, isDirectory: true);
-  _applyTreePermissions(stagedDirectory);
+  await applyContainerPermissionsAsync(parent.path, isDirectory: true);
+  await _applyTreePermissions(stagedDirectory);
 
   final token = _randomToken();
   final baseName = path.basename(finalDirectory.path);
@@ -330,7 +397,7 @@ Future<Directory> atomicPromoteDirectory(
   if (!await finalDirectory.exists()) {
     try {
       final promoted = await stagedDirectory.rename(finalDirectory.path);
-      applyContainerPermissions(promoted.path, isDirectory: true);
+      await applyContainerPermissionsAsync(promoted.path, isDirectory: true);
       return promoted;
     } on FileSystemException catch (error) {
       if (!_isCrossDeviceError(error)) {
@@ -341,9 +408,9 @@ Future<Directory> atomicPromoteDirectory(
     final sibling = Directory(path.join(parent.path, '.$baseName.new.$token'));
     try {
       await _copyDirectoryRecursive(stagedDirectory, sibling);
-      _applyTreePermissions(sibling);
+      await _applyTreePermissions(sibling);
       final promoted = await sibling.rename(finalDirectory.path);
-      applyContainerPermissions(promoted.path, isDirectory: true);
+      await applyContainerPermissionsAsync(promoted.path, isDirectory: true);
       await _deleteDirectoryQuietly(stagedDirectory);
       return promoted;
     } catch (_) {
@@ -373,7 +440,7 @@ Future<Directory> atomicPromoteDirectory(
       await _copyDirectoryRecursive(stagedDirectory, candidateSibling);
     }
 
-    _applyTreePermissions(replacementDirectory);
+    await _applyTreePermissions(replacementDirectory);
     await finalDirectory.rename(backupDirectory.path);
     try {
       await replacementDirectory.rename(finalDirectory.path);
@@ -439,16 +506,16 @@ String _normalizeForComparison(String rawPath) {
   return Platform.isWindows ? normalized.toLowerCase() : normalized;
 }
 
-void _rejectSymlinksInTree(Directory root) {
-  if (FileSystemEntity.typeSync(root.path, followLinks: false) ==
+Future<void> _rejectSymlinksInTree(Directory root) async {
+  if (await FileSystemEntity.type(root.path, followLinks: false) ==
       FileSystemEntityType.link) {
     throw const ForbiddenError('Refusing to promote symlink.');
   }
-  if (!root.existsSync()) {
+  if (!await root.exists()) {
     return;
   }
-  for (final entity in root.listSync(recursive: true, followLinks: false)) {
-    final entityType = FileSystemEntity.typeSync(
+  await for (final entity in root.list(recursive: true, followLinks: false)) {
+    final entityType = await FileSystemEntity.type(
       entity.path,
       followLinks: false,
     );
@@ -458,14 +525,14 @@ void _rejectSymlinksInTree(Directory root) {
   }
 }
 
-void _applyTreePermissions(Directory root) {
-  if (Platform.isWindows || !root.existsSync()) {
+Future<void> _applyTreePermissions(Directory root) async {
+  if (Platform.isWindows || !await root.exists()) {
     return;
   }
   final directoryPaths = <String>[root.path];
   final filePaths = <String>[];
-  for (final entity in root.listSync(recursive: true, followLinks: false)) {
-    final entityType = FileSystemEntity.typeSync(
+  await for (final entity in root.list(recursive: true, followLinks: false)) {
+    final entityType = await FileSystemEntity.type(
       entity.path,
       followLinks: false,
     );
@@ -475,8 +542,11 @@ void _applyTreePermissions(Directory root) {
       filePaths.add(entity.path);
     }
   }
-  applyBatchContainerPermissions(directoryPaths, mode: containerDirectoryMode);
-  applyBatchContainerPermissions(filePaths, mode: containerFileMode);
+  await applyBatchContainerPermissionsAsync(
+    directoryPaths,
+    mode: containerDirectoryMode,
+  );
+  await applyBatchContainerPermissionsAsync(filePaths, mode: containerFileMode);
 }
 
 Future<void> _copyDirectoryRecursive(
@@ -489,7 +559,7 @@ Future<void> _copyDirectoryRecursive(
     followLinks: false,
   )) {
     final name = path.basename(entity.path);
-    final entityType = FileSystemEntity.typeSync(
+    final entityType = await FileSystemEntity.type(
       entity.path,
       followLinks: false,
     );

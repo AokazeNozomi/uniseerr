@@ -1,3 +1,4 @@
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -140,10 +141,33 @@ final class JvmArtifactStaticScanner {
     return List<JvmStaticScanFinding>.unmodifiable(findings);
   }
 
+  /// Scans [bytes] in a worker isolate so large archives never block the event loop.
+  Future<List<JvmStaticScanFinding>> scanZipBytesAsync(Uint8List bytes) {
+    final maxEntries = this.maxEntries;
+    final maxUncompressedBytes = this.maxUncompressedBytes;
+    return Isolate.run(
+      () => JvmArtifactStaticScanner(
+        maxEntries: maxEntries,
+        maxUncompressedBytes: maxUncompressedBytes,
+      ).scanZipBytes(bytes),
+    );
+  }
+
   /// Preflights and scans [bytes], throwing [ForbiddenError] if any forbidden
   /// JVM/DEX API token is detected.
   void assertSafe(Uint8List bytes) {
     final findings = scanZipBytes(bytes);
+    if (findings.isNotEmpty) {
+      final first = findings.first;
+      throw ForbiddenError(
+        'JVM artifact blocked by static deny-list: ${first.token} in ${first.entryPath}.',
+      );
+    }
+  }
+
+  /// Asynchronous variant of [assertSafe] executing scanning in a worker isolate.
+  Future<void> assertSafeAsync(Uint8List bytes) async {
+    final findings = await scanZipBytesAsync(bytes);
     if (findings.isNotEmpty) {
       final first = findings.first;
       throw ForbiddenError(

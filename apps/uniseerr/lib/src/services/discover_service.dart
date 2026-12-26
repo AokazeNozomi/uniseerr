@@ -401,19 +401,21 @@ class DiscoverService {
         );
       }
     }
-    final releases = <Map<String, Object?>>[];
-    for (final kind in targetKinds) {
-      for (final instance in database.listInstances(
-        kind: kind,
-        enabled: true,
-      )) {
-        if (!AdultPolicy.canView(
-          isAdult: instance.isAdult,
-          serverAllowAdult: serverAllowAdult,
-          userAllowAdult: userAllowAdult,
-        )) {
-          continue;
-        }
+    final eligibleInstances = <ServiceInstanceRecord>[
+      for (final kind in targetKinds)
+        for (final instance in database.listInstances(
+          kind: kind,
+          enabled: true,
+        ))
+          if (AdultPolicy.canView(
+            isAdult: instance.isAdult,
+            serverAllowAdult: serverAllowAdult,
+            userAllowAdult: userAllowAdult,
+          ))
+            instance,
+    ];
+    final batches = await Future.wait(
+      eligibleInstances.map((instance) async {
         final client = integrationService.createFulfillmentClient(instance);
         try {
           final candidates = await client.searchReleases(
@@ -421,30 +423,32 @@ class DiscoverService {
             providerId: providerId,
             externalId: externalId,
           );
-          for (final candidate in candidates) {
-            releases.add(<String, Object?>{
-              'id': '${instance.id}:${candidate.indexerId}:${candidate.guid}',
-              'guid': candidate.guid,
-              'indexerId': candidate.indexerId,
-              if (candidate.indexerName != null)
-                'indexer': candidate.indexerName,
-              'title': candidate.title,
-              'sizeLabel': _formatBytes(candidate.sizeBytes),
-              'sizeBytes': candidate.sizeBytes,
-              'format': candidate.protocol,
-              'instanceId': instance.id,
-              'instanceName': instance.name,
-              if (candidate.seeders != null) 'seeders': candidate.seeders,
-            });
-          }
+          return <Map<String, Object?>>[
+            for (final candidate in candidates)
+              <String, Object?>{
+                'id': '${instance.id}:${candidate.indexerId}:${candidate.guid}',
+                'guid': candidate.guid,
+                'indexerId': candidate.indexerId,
+                if (candidate.indexerName != null)
+                  'indexer': candidate.indexerName,
+                'title': candidate.title,
+                'sizeLabel': _formatBytes(candidate.sizeBytes),
+                'sizeBytes': candidate.sizeBytes,
+                'format': candidate.protocol,
+                'instanceId': instance.id,
+                'instanceName': instance.name,
+                if (candidate.seeders != null) 'seeders': candidate.seeders,
+              },
+          ];
         } on Object {
           // One unreachable fulfillment instance must not fail sibling results.
+          return const <Map<String, Object?>>[];
         } finally {
           client.close();
         }
-      }
-    }
-    return releases;
+      }),
+    );
+    return <Map<String, Object?>>[for (final batch in batches) ...batch];
   }
 
   Future<List<Map<String, Object?>>> _fetchDiscoverRails({
@@ -452,119 +456,134 @@ class DiscoverService {
     required bool allowAdult,
     required int page,
   }) async {
-    final rails = <Map<String, Object?>>[];
     final includeAll = normalizedFilter == 'all';
     final selectedType = includeAll
         ? null
         : MediaType.tryParse(normalizedFilter);
+    final tasks = <Future<Map<String, Object?>?>>[];
 
     if (tmdbClient != null) {
       if (includeAll || selectedType == MediaType.movie) {
-        try {
-          final movies = await tmdbClient!.discoverMovies(
-            page: page,
-            allowAdult: allowAdult,
-          );
-          rails.add(<String, Object?>{
-            'id': 'tmdb-movies',
-            'title': 'Trending Movies',
-            'mediaType': MediaType.movie.wireValue,
-            'items': movies,
-          });
-        } on Object {
-          // Skip unavailable upstream rail.
-        }
+        tasks.add(() async {
+          try {
+            final movies = await tmdbClient!.discoverMovies(
+              page: page,
+              allowAdult: allowAdult,
+            );
+            return <String, Object?>{
+              'id': 'tmdb-movies',
+              'title': 'Trending Movies',
+              'mediaType': MediaType.movie.wireValue,
+              'items': movies,
+            };
+          } on Object {
+            return null;
+          }
+        }());
       }
       if (includeAll || selectedType == MediaType.tv) {
-        try {
-          final shows = await tmdbClient!.discoverTv(
-            page: page,
-            allowAdult: allowAdult,
-          );
-          rails.add(<String, Object?>{
-            'id': 'tmdb-tv',
-            'title': 'Trending TV Shows',
-            'mediaType': MediaType.tv.wireValue,
-            'items': shows,
-          });
-        } on Object {
-          // Skip unavailable upstream rail.
-        }
+        tasks.add(() async {
+          try {
+            final shows = await tmdbClient!.discoverTv(
+              page: page,
+              allowAdult: allowAdult,
+            );
+            return <String, Object?>{
+              'id': 'tmdb-tv',
+              'title': 'Trending TV Shows',
+              'mediaType': MediaType.tv.wireValue,
+              'items': shows,
+            };
+          } on Object {
+            return null;
+          }
+        }());
       }
     }
 
     if (anilistClient != null && config.anilistEnabled) {
       if (includeAll || selectedType == MediaType.anime) {
-        try {
-          final anime = await anilistClient!.discover(
-            mediaType: MediaType.anime,
-            page: page,
-            allowAdult: allowAdult,
-          );
-          rails.add(<String, Object?>{
-            'id': 'anilist-anime',
-            'title': 'Popular Anime',
-            'mediaType': MediaType.anime.wireValue,
-            'items': anime,
-          });
-        } on Object {
-          // Skip unavailable upstream rail.
-        }
+        tasks.add(() async {
+          try {
+            final anime = await anilistClient!.discover(
+              mediaType: MediaType.anime,
+              page: page,
+              allowAdult: allowAdult,
+            );
+            return <String, Object?>{
+              'id': 'anilist-anime',
+              'title': 'Popular Anime',
+              'mediaType': MediaType.anime.wireValue,
+              'items': anime,
+            };
+          } on Object {
+            return null;
+          }
+        }());
       }
       if (includeAll || selectedType == MediaType.manga) {
-        try {
-          final manga = await anilistClient!.discover(
-            mediaType: MediaType.manga,
-            page: page,
-            allowAdult: allowAdult,
-          );
-          rails.add(<String, Object?>{
-            'id': 'anilist-manga',
-            'title': 'Popular Manga',
-            'mediaType': MediaType.manga.wireValue,
-            'items': manga,
-          });
-        } on Object {
-          // Skip unavailable upstream rail.
-        }
+        tasks.add(() async {
+          try {
+            final manga = await anilistClient!.discover(
+              mediaType: MediaType.manga,
+              page: page,
+              allowAdult: allowAdult,
+            );
+            return <String, Object?>{
+              'id': 'anilist-manga',
+              'title': 'Popular Manga',
+              'mediaType': MediaType.manga.wireValue,
+              'items': manga,
+            };
+          } on Object {
+            return null;
+          }
+        }());
       }
     }
 
     if (includeAll || selectedType == MediaType.manga) {
-      final inkarrItems = await _browseFulfillmentKind(
-        ServiceInstanceKind.inkarr,
-        MediaType.manga,
-        page: page,
-        allowAdult: allowAdult,
-      );
-      if (inkarrItems.isNotEmpty) {
-        rails.add(<String, Object?>{
+      tasks.add(() async {
+        final inkarrItems = await _browseFulfillmentKind(
+          ServiceInstanceKind.inkarr,
+          MediaType.manga,
+          page: page,
+          allowAdult: allowAdult,
+        );
+        if (inkarrItems.isEmpty) {
+          return null;
+        }
+        return <String, Object?>{
           'id': 'inkarr-manga',
           'title': 'Inkarr Comics & Manga',
           'mediaType': MediaType.manga.wireValue,
           'items': inkarrItems,
-        });
-      }
+        };
+      }());
     }
 
     if (includeAll || selectedType == MediaType.audio) {
-      final phonarrItems = await _browseFulfillmentKind(
-        ServiceInstanceKind.phonarr,
-        MediaType.audio,
-        page: page,
-        allowAdult: allowAdult,
-      );
-      if (phonarrItems.isNotEmpty) {
-        rails.add(<String, Object?>{
+      tasks.add(() async {
+        final phonarrItems = await _browseFulfillmentKind(
+          ServiceInstanceKind.phonarr,
+          MediaType.audio,
+          page: page,
+          allowAdult: allowAdult,
+        );
+        if (phonarrItems.isEmpty) {
+          return null;
+        }
+        return <String, Object?>{
           'id': 'phonarr-audio',
           'title': 'Phonarr Audio & Voiceworks',
           'mediaType': MediaType.audio.wireValue,
           'items': phonarrItems,
-        });
-      }
+        };
+      }());
     }
 
-    return rails;
+    final resolved = await Future.wait(tasks);
+    return <Map<String, Object?>>[for (final rail in resolved) ?rail];
   }
 
   Future<List<CatalogItem>> _fetchSearchItems({
@@ -574,7 +593,6 @@ class DiscoverService {
     required bool allowAdult,
     required int page,
   }) async {
-    final results = <CatalogItem>[];
     final includeAll = normalizedType == 'all';
     final selectedType = includeAll ? null : MediaType.tryParse(normalizedType);
     final filterByProvider = providerId != null && providerId.isNotEmpty;
@@ -583,61 +601,65 @@ class DiscoverService {
     final allowFulfillment =
         !filterByProvider || (providerId != 'tmdb' && providerId != 'anilist');
 
+    final tasks = <Future<List<CatalogItem>>>[];
+
     if (allowTmdb &&
         tmdbClient != null &&
         (includeAll ||
             selectedType == MediaType.movie ||
             selectedType == MediaType.tv)) {
-      try {
-        final tmdbResults = await tmdbClient!.searchMulti(
-          query: query,
-          page: page,
-          allowAdult: allowAdult,
-        );
-        for (final item in tmdbResults) {
-          if (selectedType == null || item.id.mediaType == selectedType) {
-            results.add(item);
-          }
+      tasks.add(() async {
+        try {
+          final tmdbResults = await tmdbClient!.searchMulti(
+            query: query,
+            page: page,
+            allowAdult: allowAdult,
+          );
+          return <CatalogItem>[
+            for (final item in tmdbResults)
+              if (selectedType == null || item.id.mediaType == selectedType)
+                item,
+          ];
+        } on Object {
+          return const <CatalogItem>[];
         }
-      } on Object {
-        // Ignore individual upstream search failure.
-      }
+      }());
     }
 
     if (allowAnilist && anilistClient != null && config.anilistEnabled) {
       if (includeAll || selectedType == MediaType.anime) {
-        try {
-          results.addAll(
-            await anilistClient!.search(
+        tasks.add(() async {
+          try {
+            return await anilistClient!.search(
               mediaType: MediaType.anime,
               query: query,
               page: page,
               allowAdult: allowAdult,
-            ),
-          );
-        } on Object {
-          // Ignore individual upstream search failure.
-        }
+            );
+          } on Object {
+            return const <CatalogItem>[];
+          }
+        }());
       }
       if (includeAll || selectedType == MediaType.manga) {
-        try {
-          results.addAll(
-            await anilistClient!.search(
+        tasks.add(() async {
+          try {
+            return await anilistClient!.search(
               mediaType: MediaType.manga,
               query: query,
               page: page,
               allowAdult: allowAdult,
-            ),
-          );
-        } on Object {
-          // Ignore individual upstream search failure.
-        }
+            );
+          } on Object {
+            return const <CatalogItem>[];
+          }
+        }());
       }
     }
 
     if (allowFulfillment && (includeAll || selectedType == MediaType.manga)) {
-      results.addAll(
-        await _searchFulfillmentKind(
+      tasks.add(
+        _searchFulfillmentKind(
           ServiceInstanceKind.inkarr,
           MediaType.manga,
           providerId: providerId,
@@ -649,8 +671,8 @@ class DiscoverService {
     }
 
     if (allowFulfillment && (includeAll || selectedType == MediaType.audio)) {
-      results.addAll(
-        await _searchFulfillmentKind(
+      tasks.add(
+        _searchFulfillmentKind(
           ServiceInstanceKind.phonarr,
           MediaType.audio,
           providerId: providerId,
@@ -660,6 +682,9 @@ class DiscoverService {
         ),
       );
     }
+
+    final batches = await Future.wait(tasks);
+    final results = <CatalogItem>[for (final batch in batches) ...batch];
 
     if (!filterByProvider) {
       return results;
@@ -749,62 +774,66 @@ class DiscoverService {
     int limit = 24,
     required bool allowAdult,
   }) async {
-    final results = <CatalogItem>[];
-    for (final instance in database.listInstances(kind: kind, enabled: true)) {
-      if (instance.isAdult && !allowAdult) {
-        continue;
-      }
-      final client = integrationService.createFulfillmentClient(instance);
-      try {
-        final items = await client.browseCatalog(
-          providerId: providerId,
-          page: page,
-          limit: limit,
-        );
-        for (final item in items) {
-          final canonicalId = CanonicalMediaId(
-            mediaType: mediaType,
-            providerId: item.providerId.toLowerCase(),
-            externalId: item.externalId,
+    final eligible = database
+        .listInstances(kind: kind, enabled: true)
+        .where((instance) => !instance.isAdult || allowAdult);
+    final batches = await Future.wait(
+      eligible.map((instance) async {
+        final client = integrationService.createFulfillmentClient(instance);
+        try {
+          final items = await client.browseCatalog(
+            providerId: providerId,
+            page: page,
+            limit: limit,
           );
-          final isAdult =
-              instance.isAdult ||
-              AdultPolicy.isAdultRating(item.contentRating) ||
-              _isLocallyAdult(canonicalId);
-          if (isAdult && !allowAdult) {
-            continue;
+          final mapped = <CatalogItem>[];
+          for (final item in items) {
+            final canonicalId = CanonicalMediaId(
+              mediaType: mediaType,
+              providerId: item.providerId.toLowerCase(),
+              externalId: item.externalId,
+            );
+            final isAdult =
+                instance.isAdult ||
+                AdultPolicy.isAdultRating(item.contentRating) ||
+                _isLocallyAdult(canonicalId);
+            if (isAdult && !allowAdult) {
+              continue;
+            }
+            final coverUrl = item.coverRef != null
+                ? coverStore.registerCover(
+                    mediaId: canonicalId,
+                    isAdult: isAdult,
+                    instanceId: instance.id,
+                    fulfillmentCoverRef: item.coverRef,
+                  )
+                : null;
+            mapped.add(
+              CatalogItem(
+                id: canonicalId,
+                title: item.title,
+                subtitle: item.subtitle,
+                creators: item.creators,
+                tags: item.tags,
+                language: item.language,
+                contentRating: ContentRating.parseOrUnknown(item.contentRating),
+                isAdult: isAdult,
+                coverRef: coverUrl,
+                canonicalUrl: item.canonicalUrl,
+                metrics: item.metrics,
+              ),
+            );
           }
-          final coverUrl = item.coverRef != null
-              ? coverStore.registerCover(
-                  mediaId: canonicalId,
-                  isAdult: isAdult,
-                  instanceId: instance.id,
-                  fulfillmentCoverRef: item.coverRef,
-                )
-              : null;
-          results.add(
-            CatalogItem(
-              id: canonicalId,
-              title: item.title,
-              subtitle: item.subtitle,
-              creators: item.creators,
-              tags: item.tags,
-              language: item.language,
-              contentRating: ContentRating.parseOrUnknown(item.contentRating),
-              isAdult: isAdult,
-              coverRef: coverUrl,
-              canonicalUrl: item.canonicalUrl,
-              metrics: item.metrics,
-            ),
-          );
+          return mapped;
+        } on Object {
+          // Ignore unreachable instance.
+          return const <CatalogItem>[];
+        } finally {
+          client.close();
         }
-      } on Object {
-        // Ignore unreachable instance.
-      } finally {
-        client.close();
-      }
-    }
-    return results;
+      }),
+    );
+    return <CatalogItem>[for (final batch in batches) ...batch];
   }
 
   Future<List<CatalogItem>> _searchFulfillmentKind(
@@ -815,62 +844,66 @@ class DiscoverService {
     required int page,
     required bool allowAdult,
   }) async {
-    final results = <CatalogItem>[];
-    for (final instance in database.listInstances(kind: kind, enabled: true)) {
-      if (instance.isAdult && !allowAdult) {
-        continue;
-      }
-      final client = integrationService.createFulfillmentClient(instance);
-      try {
-        final items = await client.searchCatalog(
-          query: query,
-          providerId: providerId,
-          page: page,
-        );
-        for (final item in items) {
-          final canonicalId = CanonicalMediaId(
-            mediaType: mediaType,
-            providerId: item.providerId.toLowerCase(),
-            externalId: item.externalId,
+    final eligible = database
+        .listInstances(kind: kind, enabled: true)
+        .where((instance) => !instance.isAdult || allowAdult);
+    final batches = await Future.wait(
+      eligible.map((instance) async {
+        final client = integrationService.createFulfillmentClient(instance);
+        try {
+          final items = await client.searchCatalog(
+            query: query,
+            providerId: providerId,
+            page: page,
           );
-          final isAdult =
-              instance.isAdult ||
-              AdultPolicy.isAdultRating(item.contentRating) ||
-              _isLocallyAdult(canonicalId);
-          if (isAdult && !allowAdult) {
-            continue;
+          final mapped = <CatalogItem>[];
+          for (final item in items) {
+            final canonicalId = CanonicalMediaId(
+              mediaType: mediaType,
+              providerId: item.providerId.toLowerCase(),
+              externalId: item.externalId,
+            );
+            final isAdult =
+                instance.isAdult ||
+                AdultPolicy.isAdultRating(item.contentRating) ||
+                _isLocallyAdult(canonicalId);
+            if (isAdult && !allowAdult) {
+              continue;
+            }
+            final coverUrl = item.coverRef != null
+                ? coverStore.registerCover(
+                    mediaId: canonicalId,
+                    isAdult: isAdult,
+                    instanceId: instance.id,
+                    fulfillmentCoverRef: item.coverRef,
+                  )
+                : null;
+            mapped.add(
+              CatalogItem(
+                id: canonicalId,
+                title: item.title,
+                subtitle: item.subtitle,
+                creators: item.creators,
+                tags: item.tags,
+                language: item.language,
+                contentRating: ContentRating.parseOrUnknown(item.contentRating),
+                isAdult: isAdult,
+                coverRef: coverUrl,
+                canonicalUrl: item.canonicalUrl,
+                metrics: item.metrics,
+              ),
+            );
           }
-          final coverUrl = item.coverRef != null
-              ? coverStore.registerCover(
-                  mediaId: canonicalId,
-                  isAdult: isAdult,
-                  instanceId: instance.id,
-                  fulfillmentCoverRef: item.coverRef,
-                )
-              : null;
-          results.add(
-            CatalogItem(
-              id: canonicalId,
-              title: item.title,
-              subtitle: item.subtitle,
-              creators: item.creators,
-              tags: item.tags,
-              language: item.language,
-              contentRating: ContentRating.parseOrUnknown(item.contentRating),
-              isAdult: isAdult,
-              coverRef: coverUrl,
-              canonicalUrl: item.canonicalUrl,
-              metrics: item.metrics,
-            ),
-          );
+          return mapped;
+        } on Object {
+          // Ignore unreachable instance.
+          return const <CatalogItem>[];
+        } finally {
+          client.close();
         }
-      } on Object {
-        // Ignore unreachable instance.
-      } finally {
-        client.close();
-      }
-    }
-    return results;
+      }),
+    );
+    return <CatalogItem>[for (final batch in batches) ...batch];
   }
 
   Future<CatalogDetail?> _fetchFulfillmentDetail({

@@ -52,6 +52,7 @@ class UniseerrApp {
     this.tmdbClient,
     this.anilistClient,
     this.oidcClient,
+    this._ownedHttpClients = const <http.Client>[],
     required this.ownsDatabase,
   });
 
@@ -72,6 +73,7 @@ class UniseerrApp {
   final TmdbClient? tmdbClient;
   final AniListClient? anilistClient;
   final OidcClient? oidcClient;
+  final List<http.Client> _ownedHttpClients;
   final bool ownsDatabase;
 
   /// Builds a fully wired [UniseerrApp] with strict security middleware,
@@ -111,6 +113,46 @@ class UniseerrApp {
       ..register(storedAdultWebhook)
       ..register(storedWebhookSecret);
 
+    final ownedHttpClients = <http.Client>[];
+    final needsPooledPublic =
+        publicCoverHttpClient == null ||
+        providerHttpClient == null ||
+        notificationHttpClient == null ||
+        (oidcClient == null &&
+            config.authMode == AuthMode.oidc &&
+            config.oidcConfigured);
+    final pooledPublicHttpClient = needsPooledPublic
+        ? PublicHttpClient(httpsOnly: true)
+        : null;
+    if (pooledPublicHttpClient != null) {
+      ownedHttpClients.add(pooledPublicHttpClient);
+    }
+
+    final needsPooledCatalog =
+        (tmdbClient == null &&
+            config.tmdbApiKey != null &&
+            config.tmdbApiKey!.isNotEmpty) ||
+        (anilistClient == null && config.anilistEnabled);
+    final pooledCatalogHttpClient = needsPooledCatalog
+        ? PublicHttpClient(
+            httpsOnly: true,
+            allowedHosts: const <String>{
+              'api.themoviedb.org',
+              'graphql.anilist.co',
+            },
+            maxRedirects: 0,
+          )
+        : null;
+    if (pooledCatalogHttpClient != null) {
+      ownedHttpClients.add(pooledCatalogHttpClient);
+    }
+
+    final resolvedInternalHttpClient =
+        internalHttpClient ?? NoRedirectHttpClient();
+    if (internalHttpClient == null) {
+      ownedHttpClients.add(resolvedInternalHttpClient);
+    }
+
     final resolvedOidcClient =
         oidcClient ??
         (config.authMode == AuthMode.oidc && config.oidcConfigured
@@ -118,6 +160,7 @@ class UniseerrApp {
                 issuerUrl: config.oidcIssuerUrl!,
                 clientId: config.oidcClientId!,
                 clientSecret: config.oidcClientSecret,
+                httpClient: pooledPublicHttpClient,
                 redactor: resolvedRedactor,
                 clock: clock,
               )
@@ -126,13 +169,20 @@ class UniseerrApp {
     final resolvedTmdbClient =
         tmdbClient ??
         (config.tmdbApiKey != null && config.tmdbApiKey!.isNotEmpty
-            ? TmdbClient(apiKey: config.tmdbApiKey!, redactor: resolvedRedactor)
+            ? TmdbClient(
+                apiKey: config.tmdbApiKey!,
+                httpClient: pooledCatalogHttpClient,
+                redactor: resolvedRedactor,
+              )
             : null);
 
     final resolvedAniListClient =
         anilistClient ??
         (config.anilistEnabled
-            ? AniListClient(redactor: resolvedRedactor)
+            ? AniListClient(
+                httpClient: pooledCatalogHttpClient,
+                redactor: resolvedRedactor,
+              )
             : null);
 
     final authService = AuthService(
@@ -150,7 +200,7 @@ class UniseerrApp {
     final integrationService = IntegrationService(
       database: resolvedDatabase,
       redactor: resolvedRedactor,
-      httpClient: internalHttpClient,
+      httpClient: resolvedInternalHttpClient,
       clock: clock,
     );
 
@@ -158,8 +208,8 @@ class UniseerrApp {
       configDir: config.configDir,
       database: resolvedDatabase,
       integrationService: integrationService,
-      publicHttpClient: publicCoverHttpClient,
-      internalHttpClient: internalHttpClient,
+      publicHttpClient: publicCoverHttpClient ?? pooledPublicHttpClient,
+      internalHttpClient: resolvedInternalHttpClient,
       redactor: resolvedRedactor,
     );
 
@@ -168,7 +218,7 @@ class UniseerrApp {
       database: resolvedDatabase,
       integrationService: integrationService,
       coverStore: coverStore,
-      providerHttpClient: providerHttpClient,
+      providerHttpClient: providerHttpClient ?? pooledPublicHttpClient,
       redactor: resolvedRedactor,
       clock: clock,
     );
@@ -187,8 +237,8 @@ class UniseerrApp {
       config: config,
       integrationService: integrationService,
       coverStore: coverStore,
-      httpClient: internalHttpClient,
-      notificationHttpClient: notificationHttpClient,
+      httpClient: resolvedInternalHttpClient,
+      notificationHttpClient: notificationHttpClient ?? pooledPublicHttpClient,
       redactor: resolvedRedactor,
       clock: clock,
     );
@@ -197,7 +247,7 @@ class UniseerrApp {
       database: resolvedDatabase,
       integrationService: integrationService,
       coverStore: coverStore,
-      httpClient: internalHttpClient,
+      httpClient: resolvedInternalHttpClient,
       redactor: resolvedRedactor,
       clock: clock,
     );
@@ -312,6 +362,7 @@ class UniseerrApp {
       tmdbClient: tmdbClient == null ? resolvedTmdbClient : null,
       anilistClient: anilistClient == null ? resolvedAniListClient : null,
       oidcClient: oidcClient == null ? resolvedOidcClient : null,
+      ownedHttpClients: ownedHttpClients,
       ownsDatabase: ownsDatabase,
     );
   }
@@ -323,6 +374,9 @@ class UniseerrApp {
     tmdbClient?.close();
     anilistClient?.close();
     oidcClient?.close();
+    for (final client in _ownedHttpClients) {
+      client.close();
+    }
     if (ownsDatabase) {
       database.close();
     }

@@ -107,7 +107,7 @@ final class ArtifactStageStore {
       throw const ForbiddenError('Artifact SHA-256 verification failed.');
     }
 
-    _validateArtifactPayload(ecosystem, bytes);
+    await _validateArtifactPayload(ecosystem, bytes);
 
     final stagedId = deriveStagedArtifactId(
       ecosystem,
@@ -119,7 +119,7 @@ final class ArtifactStageStore {
     final destinationFile = _resolveFile(stagedId, _artifactSuffix);
     final metadataFile = _resolveFile(stagedId, _metadataSuffix);
     final alreadyExists =
-        FileSystemEntity.typeSync(destinationFile.path, followLinks: false) ==
+        await FileSystemEntity.type(destinationFile.path, followLinks: false) ==
         FileSystemEntityType.file;
     if (!alreadyExists) {
       final currentIds = await listStagedIds();
@@ -228,7 +228,7 @@ final class ArtifactStageStore {
         'Tachi/Mihon JVM extensions are disabled (ALLOW_JVM_EXTENSIONS=false).',
       );
     }
-    _validateArtifactPayload(ecosystem, bytes);
+    await _validateArtifactPayload(ecosystem, bytes);
 
     return StagedArtifact(
       stagedId: safeId,
@@ -267,7 +267,7 @@ final class ArtifactStageStore {
       recursive: false,
       followLinks: false,
     )) {
-      final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
+      final type = await FileSystemEntity.type(entity.path, followLinks: false);
       if (type != FileSystemEntityType.file) {
         continue;
       }
@@ -284,9 +284,12 @@ final class ArtifactStageStore {
     return List<String>.unmodifiable(ids);
   }
 
-  void _validateArtifactPayload(String ecosystem, Uint8List bytes) {
+  Future<void> _validateArtifactPayload(
+    String ecosystem,
+    Uint8List bytes,
+  ) async {
     if (ecosystem == 'tachi') {
-      jvmScanner.assertSafe(bytes);
+      await jvmScanner.assertSafeAsync(bytes);
       return;
     }
     if (ecosystem == 'aidoku' || looksLikeZipArchive(bytes)) {

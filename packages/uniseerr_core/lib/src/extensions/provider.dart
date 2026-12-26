@@ -23,6 +23,14 @@ final class ProviderExtension {
   @visibleForTesting
   static void setDirectoryOverride(Directory? directory) {
     _directoryOverride = directory;
+    clearCache();
+  }
+
+  /// Clears cached extension listings and manifests.
+  @visibleForTesting
+  static void clearCache() {
+    _installedByDirectory.clear();
+    _manifestsByDirectory.clear();
     _descriptors.clear();
   }
 
@@ -82,30 +90,70 @@ final class ProviderExtension {
     return ProviderExtension._(id, await file.readAsString());
   }
 
+  static final _installedByDirectory =
+      <String, Future<List<ProviderExtension>>>{};
+  static final _manifestsByDirectory =
+      <String, Future<Map<String, Map<String, Object?>>>>{};
+
   static Future<List<ProviderExtension>> installed() async {
-    final result = <ProviderExtension>[];
-    await for (final file in (await directory()).list(followLinks: false)) {
-      final name = file.uri.pathSegments.last;
-      if (file is File && name.endsWith('.provider.json')) {
-        result.add(
-          await load(name.substring(0, name.length - '.provider.json'.length)),
-        );
-      } else if (file is File && name.endsWith('.js')) {
-        result.add(await load(name.substring(0, name.length - 3)));
+    final root = await directory();
+    final key = root.path;
+    final cached = _installedByDirectory[key];
+    if (cached != null) return List<ProviderExtension>.of(await cached);
+    final future = () async {
+      final result = <ProviderExtension>[];
+      await for (final file in root.list(followLinks: false)) {
+        final name = file.uri.pathSegments.last;
+        if (file is File && name.endsWith('.provider.json')) {
+          result.add(
+            await load(
+              name.substring(0, name.length - '.provider.json'.length),
+            ),
+          );
+        } else if (file is File && name.endsWith('.js')) {
+          result.add(await load(name.substring(0, name.length - 3)));
+        }
       }
+      return result;
+    }();
+    _installedByDirectory[key] = future;
+    try {
+      return List<ProviderExtension>.of(await future);
+    } catch (_) {
+      if (identical(_installedByDirectory[key], future)) {
+        unawaited(_installedByDirectory.remove(key));
+      }
+      rethrow;
     }
-    return result;
   }
 
   static Future<Map<String, Map<String, Object?>>> manifests() async {
-    final extensions = await installed()
-      ..sort((a, b) => a.id.compareTo(b.id));
-    final entries = await Future.wait(
-      extensions.map(
-        (extension) async => MapEntry(extension.id, await extension.describe()),
-      ),
-    );
-    return Map.fromEntries(entries);
+    final root = await directory();
+    final key = root.path;
+    final cached = _manifestsByDirectory[key];
+    if (cached != null) {
+      return Map<String, Map<String, Object?>>.of(await cached);
+    }
+    final future = () async {
+      final extensions = await installed()
+        ..sort((a, b) => a.id.compareTo(b.id));
+      final entries = await Future.wait(
+        extensions.map(
+          (extension) async =>
+              MapEntry(extension.id, await extension.describe()),
+        ),
+      );
+      return Map<String, Map<String, Object?>>.fromEntries(entries);
+    }();
+    _manifestsByDirectory[key] = future;
+    try {
+      return Map<String, Map<String, Object?>>.of(await future);
+    } catch (_) {
+      if (identical(_manifestsByDirectory[key], future)) {
+        unawaited(_manifestsByDirectory.remove(key));
+      }
+      rethrow;
+    }
   }
 
   static Future<Map<String, Map<String, Object?>>> stores() async {

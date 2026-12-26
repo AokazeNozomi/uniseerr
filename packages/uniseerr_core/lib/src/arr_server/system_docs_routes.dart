@@ -96,6 +96,8 @@ void registerArrSystemDocsRoutes({
     );
   });
 
+  String? cachedOpenApiYaml;
+
   registry.addProtected('GET', '/api-docs/openapi.yaml', (
     shelf.Request request,
   ) async {
@@ -109,12 +111,16 @@ void registerArrSystemDocsRoutes({
         },
       );
     }
-    final candidatePath = openApiSpecPath ?? 'docs/api/openapi.yaml';
-    final specFile = File(candidatePath);
-    if (!await specFile.exists()) {
-      throw const NotFoundError('OpenAPI specification file was not found.');
+    var content = cachedOpenApiYaml;
+    if (content == null) {
+      final candidatePath = openApiSpecPath ?? 'docs/api/openapi.yaml';
+      final specFile = File(candidatePath);
+      if (!await specFile.exists()) {
+        throw const NotFoundError('OpenAPI specification file was not found.');
+      }
+      content = await specFile.readAsString();
+      cachedOpenApiYaml = content;
     }
-    final content = await specFile.readAsString();
     return shelf.Response.ok(
       content,
       headers: const <String, String>{

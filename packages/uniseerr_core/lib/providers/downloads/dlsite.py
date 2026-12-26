@@ -135,7 +135,7 @@ async def page(response: Any) -> BeautifulSoup:
         if len(body) + len(chunk) > MAX_PAGE:
             raise ProviderError("limit")
         body.extend(chunk)
-    return BeautifulSoup(bytes(body), "html.parser")
+    return await asyncio.to_thread(BeautifulSoup, bytes(body), "html.parser")
 
 
 LOSSLESS_MARKER = re.compile(r"(?<![a-z0-9])(?:wav|flac|lossless)(?![a-z0-9])", re.I)
@@ -179,6 +179,10 @@ def archive_links(html: BeautifulSoup, url: str, code: str) -> list[str]:
     return [chosen[i] for i in sorted(chosen)]
 
 
+def _open_exclusive_binary(target: Path) -> Any:
+    return target.open("xb")
+
+
 async def stream_archive(response: Any, root: Path, index: int, permit: Any,
                          remaining: int, *, target: Path | None = None) -> tuple[str, int] | None:
     total = 0
@@ -212,12 +216,12 @@ async def stream_archive(response: Any, root: Path, index: int, permit: Any,
                         raise ProviderError("invalid")
                     name = output.name
                 try:
-                    handle = output.open("xb")
+                    handle = await asyncio.to_thread(_open_exclusive_binary, output)
                 except OSError:
                     raise ProviderError("invalid") from None
-                handle.write(header)
+                await asyncio.to_thread(handle.write, header)
             else:
-                handle.write(chunk)
+                await asyncio.to_thread(handle.write, chunk)
         if handle is None or name is None:
             raise ProviderError("invalid")
         length = response.headers.get("content-length")
@@ -233,14 +237,14 @@ async def stream_archive(response: Any, root: Path, index: int, permit: Any,
         return name, total
     except BaseException:
         if handle is not None:
-            handle.close()
+            await asyncio.to_thread(handle.close)
             handle = None
             if output is not None:
-                output.unlink(missing_ok=True)
+                await asyncio.to_thread(output.unlink, missing_ok=True)
         raise
     finally:
         if handle is not None:
-            handle.close()
+            await asyncio.to_thread(handle.close)
 
 
 async def save(response: Any, target: Path, remaining: int) -> int:

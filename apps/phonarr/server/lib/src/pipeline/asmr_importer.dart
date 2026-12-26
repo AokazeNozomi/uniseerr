@@ -116,7 +116,7 @@ final class AsmrImporter {
   Future<AsmrImportResult> importWork(AsmrImportRequest request) async {
     final warnings = <String>[];
     await asmrDirectory.create(recursive: true);
-    applyContainerPermissions(asmrDirectory.path, isDirectory: true);
+    await applyContainerPermissionsAsync(asmrDirectory.path, isDirectory: true);
 
     final stagingRoot = Directory(path.join(asmrDirectory.path, '.staging'));
     await stagingRoot.create(recursive: true);
@@ -200,7 +200,7 @@ final class AsmrImporter {
         );
         final shouldTranscodeWav = extension == '.wav' && transcodeWavToFlac;
         final targetExtension = shouldTranscodeWav ? '.flac' : extension;
-        final targetName = _allocateUniqueName(
+        final targetName = await _allocateUniqueName(
           stagingDir,
           '$safeStem$targetExtension',
         );
@@ -210,7 +210,6 @@ final class AsmrImporter {
           await audioProcessor.transcodeWavToFlac(sourceFile, targetFile);
         } else {
           await sourceFile.copy(targetFile.path);
-          applyContainerPermissions(targetFile.path);
         }
 
         if (targetExtension == '.flac' ||
@@ -256,13 +255,12 @@ final class AsmrImporter {
           final sourceFile = File(
             resolvePathWithinRoot(request.sourceDirectory, relativeScript),
           );
-          final safeName = _allocateUniqueName(
+          final safeName = await _allocateUniqueName(
             scriptsDir,
             sanitizeFilename(path.posix.basename(relativeScript)),
           );
           final destination = File(path.join(scriptsDir.path, safeName));
           await sourceFile.copy(destination.path);
-          applyContainerPermissions(destination.path);
           promotedScriptNames.add(safeName);
         }
       }
@@ -274,13 +272,12 @@ final class AsmrImporter {
           final sourceFile = File(
             resolvePathWithinRoot(request.sourceDirectory, relativeExtra),
           );
-          final safeName = _allocateUniqueName(
+          final safeName = await _allocateUniqueName(
             extrasDir,
             sanitizeFilename(path.posix.basename(relativeExtra)),
           );
           final destination = File(path.join(extrasDir.path, safeName));
           await sourceFile.copy(destination.path);
-          applyContainerPermissions(destination.path);
         }
       }
 
@@ -367,7 +364,7 @@ final class AsmrImporter {
       recursive: false,
       followLinks: false,
     )) {
-      if (FileSystemEntity.typeSync(entity.path, followLinks: false) !=
+      if (await FileSystemEntity.type(entity.path, followLinks: false) !=
           FileSystemEntityType.directory) {
         continue;
       }
@@ -381,7 +378,7 @@ final class AsmrImporter {
         recursive: false,
         followLinks: false,
       )) {
-        if (FileSystemEntity.typeSync(child.path, followLinks: false) !=
+        if (await FileSystemEntity.type(child.path, followLinks: false) !=
             FileSystemEntityType.file) {
           continue;
         }
@@ -394,17 +391,17 @@ final class AsmrImporter {
       final extrasDir = Directory(path.join(workDir.path, '_extras'));
       final hasScripts =
           await scriptsDir.exists() &&
-          FileSystemEntity.typeSync(scriptsDir.path, followLinks: false) ==
+          await FileSystemEntity.type(scriptsDir.path, followLinks: false) ==
               FileSystemEntityType.directory;
       var extrasCount = 0;
       if (await extrasDir.exists() &&
-          FileSystemEntity.typeSync(extrasDir.path, followLinks: false) ==
+          await FileSystemEntity.type(extrasDir.path, followLinks: false) ==
               FileSystemEntityType.directory) {
         await for (final extra in extrasDir.list(
           recursive: true,
           followLinks: false,
         )) {
-          if (FileSystemEntity.typeSync(extra.path, followLinks: false) ==
+          if (await FileSystemEntity.type(extra.path, followLinks: false) ==
               FileSystemEntityType.file) {
             extrasCount += 1;
           }
@@ -446,14 +443,14 @@ final class AsmrImporter {
     if (!await root.exists()) {
       throw NotFoundError('Source directory does not exist: ${root.path}');
     }
-    final canonicalRoot = path.normalize(root.resolveSymbolicLinksSync());
+    final canonicalRoot = path.normalize(await root.resolveSymbolicLinks());
     final canonicalRootDir = Directory(canonicalRoot);
     final files = <String>[];
     await for (final entity in canonicalRootDir.list(
       recursive: true,
       followLinks: false,
     )) {
-      final entityType = FileSystemEntity.typeSync(
+      final entityType = await FileSystemEntity.type(
         entity.path,
         followLinks: false,
       );
@@ -489,9 +486,12 @@ final class AsmrImporter {
     );
   }
 
-  static String _allocateUniqueName(Directory parent, String desiredName) {
+  static Future<String> _allocateUniqueName(
+    Directory parent,
+    String desiredName,
+  ) async {
     final candidate = File(path.join(parent.path, desiredName));
-    if (!candidate.existsSync()) {
+    if (!await candidate.exists()) {
       return desiredName;
     }
     final extension = path.extension(desiredName);
@@ -499,7 +499,7 @@ final class AsmrImporter {
     var suffix = 2;
     while (true) {
       final next = '${stem}_$suffix$extension';
-      if (!File(path.join(parent.path, next)).existsSync()) {
+      if (!await File(path.join(parent.path, next)).exists()) {
         return next;
       }
       suffix += 1;

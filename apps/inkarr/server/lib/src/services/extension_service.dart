@@ -124,7 +124,7 @@ final class ExtensionService {
         .toList(growable: false);
     for (final extension in extensions) {
       await _unstageExtensionArtifacts(extension);
-      _deleteArtifactFileQuietly(extension.artifactPath);
+      await _deleteArtifactFileQuietly(extension.artifactPath);
     }
     database.extensions.deleteRepository(repoId);
   }
@@ -186,7 +186,7 @@ final class ExtensionService {
           (saved.status == ExtensionStatus.digestChanged ||
               (prior.artifactPath != null && saved.artifactPath == null))) {
         await _unstageExtensionArtifacts(prior);
-        _deleteArtifactFileQuietly(prior.artifactPath);
+        await _deleteArtifactFileQuietly(prior.artifactPath);
       }
       updated.add(saved);
     }
@@ -262,7 +262,7 @@ final class ExtensionService {
         previousArtifactPath.isNotEmpty &&
         path.normalize(previousArtifactPath) !=
             path.normalize(targetFile.path)) {
-      _deleteArtifactFileQuietly(previousArtifactPath);
+      await _deleteArtifactFileQuietly(previousArtifactPath);
     }
     return _requireExtension(extensionId);
   }
@@ -477,7 +477,7 @@ final class ExtensionService {
         'Extension "${extension.id}" artifact is not installed yet.',
       );
     }
-    final entityType = FileSystemEntity.typeSync(
+    final entityType = await FileSystemEntity.type(
       artifactPath,
       followLinks: false,
     );
@@ -493,9 +493,9 @@ final class ExtensionService {
         'Extension "${extension.id}" artifact file is missing on disk.',
       );
     }
-    final canonicalRoot = _canonicalizeRoot(extensionsDirectory);
+    final canonicalRoot = await _canonicalizeRoot(extensionsDirectory);
     final canonicalArtifactPath = path.normalize(
-      artifactFile.resolveSymbolicLinksSync(),
+      await artifactFile.resolveSymbolicLinks(),
     );
     final relativeArtifactPath = path.relative(
       canonicalArtifactPath,
@@ -569,29 +569,29 @@ final class ExtensionService {
     }
   }
 
-  void _deleteArtifactFileQuietly(String? artifactPath) {
+  Future<void> _deleteArtifactFileQuietly(String? artifactPath) async {
     if (artifactPath == null || artifactPath.isEmpty) {
       return;
     }
     try {
-      final entityType = FileSystemEntity.typeSync(
+      final entityType = await FileSystemEntity.type(
         artifactPath,
         followLinks: false,
       );
       if (entityType != FileSystemEntityType.file) {
         return;
       }
-      final canonicalRoot = _canonicalizeRoot(extensionsDirectory);
+      final canonicalRoot = await _canonicalizeRoot(extensionsDirectory);
       final file = File(artifactPath);
       final canonicalArtifactPath = path.normalize(
-        file.resolveSymbolicLinksSync(),
+        await file.resolveSymbolicLinks(),
       );
       final relativePath = path.relative(
         canonicalArtifactPath,
         from: path.normalize(canonicalRoot.path),
       );
       final resolved = resolvePathWithinRoot(canonicalRoot, relativePath);
-      File(resolved).deleteSync();
+      await File(resolved).delete();
     } on DomainError {
       // Refuse to delete anything outside extensionsDirectory.
     } on FileSystemException {
@@ -599,9 +599,9 @@ final class ExtensionService {
     }
   }
 
-  static Directory _canonicalizeRoot(Directory directory) {
-    if (directory.existsSync()) {
-      return Directory(directory.resolveSymbolicLinksSync());
+  static Future<Directory> _canonicalizeRoot(Directory directory) async {
+    if (await directory.exists()) {
+      return Directory(await directory.resolveSymbolicLinks());
     }
     return directory.absolute;
   }

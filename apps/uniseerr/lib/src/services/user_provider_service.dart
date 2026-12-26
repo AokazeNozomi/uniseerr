@@ -422,34 +422,35 @@ class UserProviderService {
         'updatedAt': _clock().toUtc().toIso8601String(),
       };
 
-      final syncResults = <Map<String, Object?>>[];
-      for (final instance in _enabledProviderTargets(allowAdult: allowAdult)) {
-        final client = integrationService.createFulfillmentClient(instance);
-        try {
-          await client.syncProviderSession(
-            providerId: providerId,
-            userId: userId,
-            sessionPayload: sessionPayload,
-          );
-          syncResults.add(<String, Object?>{
-            'instanceId': instance.id,
-            'instanceName': instance.name,
-            'kind': instance.kind.wireValue,
-            'synced': true,
-            'syncedAt': _clock().toUtc().toIso8601String(),
-          });
-        } on Object catch (error) {
-          syncResults.add(<String, Object?>{
-            'instanceId': instance.id,
-            'instanceName': instance.name,
-            'kind': instance.kind.wireValue,
-            'synced': false,
-            'message': redactor.redactString(error.toString()),
-          });
-        } finally {
-          client.close();
-        }
-      }
+      final syncResults = await Future.wait(
+        _enabledProviderTargets(allowAdult: allowAdult).map((instance) async {
+          final client = integrationService.createFulfillmentClient(instance);
+          try {
+            await client.syncProviderSession(
+              providerId: providerId,
+              userId: userId,
+              sessionPayload: sessionPayload,
+            );
+            return <String, Object?>{
+              'instanceId': instance.id,
+              'instanceName': instance.name,
+              'kind': instance.kind.wireValue,
+              'synced': true,
+              'syncedAt': _clock().toUtc().toIso8601String(),
+            };
+          } on Object catch (error) {
+            return <String, Object?>{
+              'instanceId': instance.id,
+              'instanceName': instance.name,
+              'kind': instance.kind.wireValue,
+              'synced': false,
+              'message': redactor.redactString(error.toString()),
+            };
+          } finally {
+            client.close();
+          }
+        }),
+      );
 
       _lastSyncResults[(userId, providerId)] =
           List<Map<String, Object?>>.unmodifiable(syncResults);
@@ -485,34 +486,35 @@ class UserProviderService {
         return <Map<String, Object?>>[];
       }
 
-      final results = <Map<String, Object?>>[];
-      for (final instance in _enabledProviderTargets()) {
-        final client = integrationService.createFulfillmentClient(instance);
-        try {
-          await client.clearProviderSession(
-            providerId: providerId,
-            userId: userId,
-          );
-          results.add(<String, Object?>{
-            'instanceId': instance.id,
-            'instanceName': instance.name,
-            'kind': instance.kind.wireValue,
-            'synced': true,
-            'syncedAt': _clock().toUtc().toIso8601String(),
-            'message': 'Session revoked',
-          });
-        } on Object catch (error) {
-          results.add(<String, Object?>{
-            'instanceId': instance.id,
-            'instanceName': instance.name,
-            'kind': instance.kind.wireValue,
-            'synced': false,
-            'message': redactor.redactString(error.toString()),
-          });
-        } finally {
-          client.close();
-        }
-      }
+      final results = await Future.wait(
+        _enabledProviderTargets().map((instance) async {
+          final client = integrationService.createFulfillmentClient(instance);
+          try {
+            await client.clearProviderSession(
+              providerId: providerId,
+              userId: userId,
+            );
+            return <String, Object?>{
+              'instanceId': instance.id,
+              'instanceName': instance.name,
+              'kind': instance.kind.wireValue,
+              'synced': true,
+              'syncedAt': _clock().toUtc().toIso8601String(),
+              'message': 'Session revoked',
+            };
+          } on Object catch (error) {
+            return <String, Object?>{
+              'instanceId': instance.id,
+              'instanceName': instance.name,
+              'kind': instance.kind.wireValue,
+              'synced': false,
+              'message': redactor.redactString(error.toString()),
+            };
+          } finally {
+            client.close();
+          }
+        }),
+      );
 
       _lastSyncResults.remove((userId, providerId));
       return results;

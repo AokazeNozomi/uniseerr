@@ -64,11 +64,14 @@ final class AudioProcessor {
 
   /// Transcodes a WAV file to FLAC level 8 atomically via a sibling temp file.
   Future<void> transcodeWavToFlac(File wavFile, File flacFile) async {
-    _rejectSymlink(wavFile.path);
-    _rejectSymlink(flacFile.path);
+    await _rejectSymlinkAsync(wavFile.path);
+    await _rejectSymlinkAsync(flacFile.path);
     final inputSpec = _formatFfmpegInput(wavFile);
     await flacFile.parent.create(recursive: true);
-    applyContainerPermissions(flacFile.parent.path, isDirectory: true);
+    await applyContainerPermissionsAsync(
+      flacFile.parent.path,
+      isDirectory: true,
+    );
 
     final temporaryFile = _siblingTempFile(flacFile, '.flac');
     final outputPath = _validatedAbsolutePath(temporaryFile);
@@ -108,7 +111,7 @@ final class AudioProcessor {
   /// - `.mp3`: atomic temp-file `ffmpeg` copy with `-id3v2_version 3`
   /// - `.m4a` / `.ogg` / `.opus`: atomic temp-file `ffmpeg` copy
   Future<void> tagAudioFile(File audioFile, AudioTrackMetadata metadata) async {
-    _rejectSymlink(audioFile.path);
+    await _rejectSymlinkAsync(audioFile.path);
     final extension = path.extension(audioFile.path).toLowerCase();
     if (extension == '.flac') {
       final temporaryFile = _siblingTempFile(audioFile, '.flac');
@@ -206,8 +209,8 @@ final class AudioProcessor {
     File sourceFile,
     File targetFolderJpg,
   ) async {
-    _rejectSymlink(sourceFile.path);
-    _rejectSymlink(targetFolderJpg.path);
+    await _rejectSymlinkAsync(sourceFile.path);
+    await _rejectSymlinkAsync(targetFolderJpg.path);
     final inputSpec = _formatFfmpegInput(sourceFile);
     final stat = await sourceFile.stat();
     if (stat.type != FileSystemEntityType.file) {
@@ -226,7 +229,10 @@ final class AudioProcessor {
       );
     }
     await targetFolderJpg.parent.create(recursive: true);
-    applyContainerPermissions(targetFolderJpg.parent.path, isDirectory: true);
+    await applyContainerPermissionsAsync(
+      targetFolderJpg.parent.path,
+      isDirectory: true,
+    );
 
     final temporaryFile = _siblingTempFile(targetFolderJpg, '.jpg');
     final outputPath = _validatedAbsolutePath(temporaryFile);
@@ -400,11 +406,11 @@ final class AudioProcessor {
     return flags;
   }
 
-  static void _rejectSymlink(String entityPath) {
+  static Future<void> _rejectSymlinkAsync(String entityPath) async {
     if (entityPath.contains('\x00')) {
       throw const ValidationError('File path contains a NUL byte.');
     }
-    if (FileSystemEntity.typeSync(entityPath, followLinks: false) ==
+    if (await FileSystemEntity.type(entityPath, followLinks: false) ==
         FileSystemEntityType.link) {
       throw const ForbiddenError('Refusing to process symlink path.');
     }
@@ -423,12 +429,11 @@ final class AudioProcessor {
     File temporaryFile,
     File destination,
   ) async {
-    applyContainerPermissions(temporaryFile.path);
+    await applyContainerPermissionsAsync(temporaryFile.path);
     if (Platform.isWindows && await destination.exists()) {
       await destination.delete();
     }
-    final promoted = await temporaryFile.rename(destination.path);
-    applyContainerPermissions(promoted.path);
+    await temporaryFile.rename(destination.path);
   }
 
   static Future<void> _deleteQuietly(File file) async {
