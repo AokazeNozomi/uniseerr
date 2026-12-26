@@ -17,6 +17,10 @@ const String defaultContentSecurityPolicy =
     "img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; "
     "base-uri 'self'";
 
+/// Strict sandboxed Content Security Policy for proxied binary assets such as
+/// covers and extras.
+const String sandboxAssetContentSecurityPolicy = "default-src 'none'; sandbox";
+
 const Set<String> _mutatingHttpMethods = <String>{
   'POST',
   'PUT',

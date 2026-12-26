@@ -1,8 +1,9 @@
+import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
 import '../errors/domain_errors.dart';
-import '../extensions/provider.dart';
 import '../security/secret_redactor.dart';
 import '../security/service_http_client.dart';
 
@@ -55,28 +56,17 @@ class QbittorrentClient {
   /// Authenticates against `/api/v2/auth/login` and stores the session cookie
   /// in memory.
   Future<void> login() async {
-    final extension = await ProviderExtension.load('qbittorrent');
-    String? header;
-    final result = await extension.invoke(
-      'login',
-      {},
-      request: (plan) async {
-        final request = http.Request('POST', _buildUri(plan['path']! as String))
-          ..headers['content-type'] = 'application/x-www-form-urlencoded'
-          ..bodyFields = {'username': _username, 'password': _password};
-        final response = await _sendRaw(request);
-        if (response.statusCode != 200) {
-          throw const UnauthorizedError('Authentication failed.');
-        }
-        header = response.headers['set-cookie'];
-        return {'body': response.body};
-      },
-    );
-    if (result['ok'] != true) {
+    final request = http.Request('POST', _buildUri('/api/v2/auth/login'))
+      ..headers['content-type'] = 'application/x-www-form-urlencoded'
+      ..bodyFields = <String, String>{
+        'username': _username,
+        'password': _password,
+      };
+    final response = await _sendRaw(request);
+    if (response.statusCode != 200 || response.body.trim() != 'Ok.') {
       throw const UnauthorizedError('Authentication failed.');
     }
-    final setCookie = header;
-    final cookiePair = _extractSidCookie(setCookie);
+    final cookiePair = _extractSidCookie(response.headers['set-cookie']);
     if (cookiePair != null) {
       _sessionCookie = cookiePair;
       _serviceClient.redactor.register(cookiePair);
@@ -89,60 +79,77 @@ class QbittorrentClient {
     }
   }
 
-  Future<Map<String, Object?>> _invoke(
-    String op,
-    Map<String, Object?> input,
-  ) async {
-    final extension = await ProviderExtension.load('qbittorrent');
-    return extension.invoke(
-      op,
-      input,
-      request: (plan) async {
-        final form = (plan['form'] as Map<String, Object?>?)
-            ?.cast<String, String>();
-        final query = (plan['query'] as Map<String, Object?>?)
-            ?.cast<String, String>();
-        final response = await _sendAuthenticated(
-          form == null ? 'GET' : 'POST',
-          plan['path']! as String,
-          queryParameters: query,
-          formFields: form,
-        );
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw _mapError(response.statusCode, response.body);
-        }
-        return {'body': response.body};
-      },
-    );
-  }
-
   Future<bool> testConnection() async {
     await login();
-    return (await _invoke('test', {}))['ok'] == true;
+    final response = await _sendAuthenticated('GET', '/api/v2/app/version');
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _serviceClient.mapHttpError(response.statusCode, response.body);
+    }
+    return response.body.trim().isNotEmpty;
   }
 
   Future<void> addTorrentUrl({
     required String url,
     required String category,
   }) async {
-    await _invoke('add', {'url': url, 'category': category});
+    final response = await _sendAuthenticated(
+      'POST',
+      '/api/v2/torrents/add',
+      formFields: <String, String>{'urls': url, 'category': category},
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _serviceClient.mapHttpError(response.statusCode, response.body);
+    }
+    if (response.body.trim() == 'Fails.') {
+      throw const UpstreamError('qBittorrent rejected torrent.');
+    }
   }
 
   Future<List<QbittorrentItem>> listTorrents({String? category}) async {
-    final data = await _invoke('list', {'category': category});
-    return [
-      for (final row
-          in (data['items']! as List<Object?>).cast<Map<String, Object?>>())
+    final response = await _sendAuthenticated(
+      'GET',
+      '/api/v2/torrents/info',
+      queryParameters: category != null && category.isNotEmpty
+          ? <String, String>{'category': category}
+          : null,
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _serviceClient.mapHttpError(response.statusCode, response.body);
+    }
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(response.body);
+    } on FormatException {
+      throw const UpstreamError('qBittorrent returned invalid JSON.');
+    }
+    if (decoded is! List) {
+      throw const UpstreamError('Expected JSON array from qBittorrent.');
+    }
+    final items = <QbittorrentItem>[];
+    for (final row in decoded) {
+      if (row is! Map) {
+        continue;
+      }
+      final hash = row['hash'];
+      if (hash is! String) {
+        continue;
+      }
+      final rawProgress = row['progress'];
+      final progress =
+          (rawProgress is num ? rawProgress.toDouble() : 0.0) * 100;
+      items.add(
         QbittorrentItem(
-          hash: row['hash']! as String,
-          name: row['name']! as String,
-          state: row['state']! as String,
-          category: row['category']! as String,
-          progressPercent: (row['progress']! as num).toDouble(),
-          contentPath: row['contentPath']! as String,
-          savePath: row['savePath']! as String,
+          hash: hash,
+          name: (row['name'] as String?) ?? '',
+          state: (row['state'] as String?) ?? 'unknown',
+          category: (row['category'] as String?) ?? '',
+          progressPercent: progress.clamp(0.0, 100.0).toDouble(),
+          contentPath: (row['content_path'] as String?) ?? '',
+          savePath: (row['save_path'] as String?) ?? '',
         ),
-    ];
+      );
+    }
+    return items;
   }
 
   /// Releases underlying HTTP client resources if owned by this instance.
@@ -207,16 +214,6 @@ class QbittorrentClient {
 
   Future<http.Response> _sendRaw(http.BaseRequest request) =>
       _serviceClient.send(request);
-
-  DomainError _mapError(int statusCode, String rawBody) {
-    final message = _serviceClient.formatHttpErrorMessage(statusCode, rawBody);
-    return switch (statusCode) {
-      401 => UnauthorizedError(message),
-      403 => ForbiddenError(message),
-      404 => NotFoundError(message),
-      _ => UpstreamError(message),
-    };
-  }
 
   static String? _extractSidCookie(String? setCookieHeader) {
     if (setCookieHeader == null || setCookieHeader.isEmpty) {

@@ -9,7 +9,7 @@ import 'package:uniseerr/src/services/portal_serializers.dart';
 import 'package:uniseerr/src/services/request_service.dart';
 import 'package:uniseerr/src/storage/uniseerr_database.dart';
 import 'package:uniseerr/src/storage/uniseerr_models.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_core/uniseerr_core.dart' hide detectRasterImage;
 
 void main() {
   group('Domain models and policies', () {

@@ -13,6 +13,7 @@ Future<void> copyProviders(Directory output, String app) async {
     throw ArgumentError('Provider output must be empty.');
   }
   final root = await ProviderExtension.directory();
+  var copiedPythonProvider = false;
   for (final extension in await ProviderExtension.installed()) {
     final manifest = await extension.invoke('manifest', {});
     if (!(manifest['apps']! as List<Object?>).contains(app)) continue;
@@ -20,6 +21,7 @@ Future<void> copyProviders(Directory output, String app) async {
     await File.fromUri(root.uri.resolve(name))
         .copy(output.uri.resolve(name).toFilePath());
     if (extension.isPython) {
+      copiedPythonProvider = true;
       final account = app == 'uniseerr'
           ? manifest['portalAccount'] as Map<String, Object?>?
           : manifest['receiverAccount'] as Map<String, Object?>?;
@@ -47,10 +49,6 @@ Future<void> copyProviders(Directory output, String app) async {
       if (account != null) descriptor.remove('accountUnavailable');
       await File.fromUri(output.uri.resolve('${extension.id}.provider.json'))
           .writeAsString(jsonEncode(descriptor));
-      for (final file in ['worker.py', 'provider_errors.py']) {
-        await File.fromUri(root.uri.resolve(file))
-            .copy(output.uri.resolve(file).toFilePath());
-      }
     }
     final download = File.fromUri(root.uri.resolve('downloads/$name'));
     if (app != 'uniseerr' && await download.exists()) {
@@ -58,6 +56,12 @@ Future<void> copyProviders(Directory output, String app) async {
         output.uri.resolve('downloads/'),
       ).create();
       await download.copy(directory.uri.resolve(name).toFilePath());
+    }
+  }
+  if (copiedPythonProvider) {
+    for (final file in const <String>['worker.py', 'provider_errors.py']) {
+      await File.fromUri(root.uri.resolve(file))
+          .copy(output.uri.resolve(file).toFilePath());
     }
   }
 }

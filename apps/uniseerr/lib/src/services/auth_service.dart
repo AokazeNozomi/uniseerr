@@ -20,12 +20,14 @@ final class AuthContext {
   const AuthContext({
     required this.user,
     required this.authMethod,
+    required this.serverAllowAdult,
     required this.effectiveAllowAdult,
     this.sessionTokenHash,
   });
 
   final UserRecord user;
   final String authMethod;
+  final bool serverAllowAdult;
   final bool effectiveAllowAdult;
   final String? sessionTokenHash;
 
@@ -177,10 +179,18 @@ class AuthService {
       database.deleteSession(tokenHash);
       return null;
     }
+    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
+      database,
+      config,
+    );
     return AuthContext(
       user: user,
       authMethod: 'session',
-      effectiveAllowAdult: computeEffectiveAllowAdult(user),
+      serverAllowAdult: serverAllowAdult,
+      effectiveAllowAdult: AdultPolicy.effectiveAllowAdult(
+        serverAllowAdult: serverAllowAdult,
+        userAllowAdult: user.allowAdult,
+      ),
       sessionTokenHash: tokenHash,
     );
   }
@@ -581,10 +591,18 @@ class AuthService {
       throw const UnauthorizedError('API key account is inactive.');
     }
     database.touchApiKeyLastUsed(record.id, now: _clock());
+    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
+      database,
+      config,
+    );
     return AuthContext(
       user: user,
       authMethod: 'api_key',
-      effectiveAllowAdult: computeEffectiveAllowAdult(user),
+      serverAllowAdult: serverAllowAdult,
+      effectiveAllowAdult: AdultPolicy.effectiveAllowAdult(
+        serverAllowAdult: serverAllowAdult,
+        userAllowAdult: user.allowAdult,
+      ),
     );
   }
 
@@ -650,10 +668,18 @@ class AuthService {
       }
     }
 
+    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
+      database,
+      config,
+    );
     return AuthContext(
       user: user,
       authMethod: 'external',
-      effectiveAllowAdult: computeEffectiveAllowAdult(user),
+      serverAllowAdult: serverAllowAdult,
+      effectiveAllowAdult: AdultPolicy.effectiveAllowAdult(
+        serverAllowAdult: serverAllowAdult,
+        userAllowAdult: user.allowAdult,
+      ),
     );
   }
 

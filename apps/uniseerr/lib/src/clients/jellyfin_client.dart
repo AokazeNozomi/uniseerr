@@ -2,9 +2,6 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'internal_http_client.dart';
-import 'service_extension.dart';
-
 /// Media item returned by Jellyfin `/Items` for read-only ownership sync.
 @immutable
 final class JellyfinItem {
@@ -34,7 +31,7 @@ class JellyfinClient {
     http.Client? httpClient,
     SecretRedactor? redactor,
     Duration timeout = const Duration(seconds: 30),
-  }) : _client = InternalHttpClient(
+  }) : _client = ServiceHttpClient(
          baseUrl: baseUrl,
          serviceName: 'Jellyfin',
          httpClient: httpClient,
@@ -42,13 +39,13 @@ class JellyfinClient {
          timeout: timeout,
        ),
        _publicBaseUri = publicUrl != null && publicUrl.trim().isNotEmpty
-           ? InternalHttpClient.normalizeBaseUri(publicUrl)
-           : InternalHttpClient.normalizeBaseUri(baseUrl) {
+           ? ServiceHttpClient.normalizeServiceBaseUri(publicUrl)
+           : ServiceHttpClient.normalizeServiceBaseUri(baseUrl) {
     _client.redactor.register(_apiKey);
   }
 
   final String _apiKey;
-  final InternalHttpClient _client;
+  final ServiceHttpClient _client;
   final Uri _publicBaseUri;
 
   Map<String, String> get _headers => <String, String>{
@@ -57,7 +54,11 @@ class JellyfinClient {
 
   /// Verifies API connectivity and authentication via `/System/Info`.
   Future<Map<String, Object?>> getSystemInfo() async {
-    final decoded = await _client.invoke('jellyfin', 'status', _headers);
+    final decoded = await _client.sendJson(
+      'GET',
+      '/System/Info',
+      headers: _headers,
+    );
     if (decoded is Map<String, Object?>) {
       return decoded;
     }
@@ -73,23 +74,49 @@ class JellyfinClient {
     int startIndex = 0,
     int limit = 500,
   }) async {
-    final rows = await _client.invoke('jellyfin', 'library', _headers, {
-      'types': includeItemTypes,
-      'start': startIndex,
-      'limit': limit,
-    });
-    return [
-      for (final row in (rows! as List<Object?>).cast<Map<String, Object?>>())
+    final decoded = await _client.sendJson(
+      'GET',
+      '/Items',
+      headers: _headers,
+      queryParameters: <String, Object?>{
+        'Recursive': 'true',
+        'Fields': 'ProviderIds',
+        'IncludeItemTypes': includeItemTypes.join(','),
+        'StartIndex': startIndex,
+        'Limit': limit,
+      },
+    );
+    if (decoded is! Map || decoded['Items'] is! List) {
+      throw const UpstreamError('Expected Items array from Jellyfin.');
+    }
+    final items = <JellyfinItem>[];
+    for (final row in decoded['Items'] as List) {
+      if (row is! Map || row['Id'] is! String) {
+        continue;
+      }
+      final id = row['Id'] as String;
+      final rawProviderIds = row['ProviderIds'];
+      final providerIds = <String, String>{};
+      if (rawProviderIds is Map) {
+        for (final entry in rawProviderIds.entries) {
+          if (entry.key is String && entry.value is String) {
+            providerIds[(entry.key as String).toLowerCase()] =
+                (entry.value as String).trim();
+          }
+        }
+      }
+      items.add(
         JellyfinItem(
-          id: row['id']! as String,
-          name: row['name']! as String,
-          type: row['type']! as String,
-          productionYear: row['year'] as int?,
-          providerIds: (row['ids']! as Map<String, Object?>)
-              .cast<String, String>(),
-          playbackUrl: buildDetailsUrl(row['id']! as String),
+          id: id,
+          name: (row['Name'] as String?) ?? '',
+          type: (row['Type'] as String?) ?? '',
+          productionYear: row['ProductionYear'] as int?,
+          providerIds: providerIds,
+          playbackUrl: buildDetailsUrl(id),
         ),
-    ];
+      );
+    }
+    return items;
   }
 
   /// Builds a Jellyfin web UI deep link (`/web/index.html#!/details?id=...`).

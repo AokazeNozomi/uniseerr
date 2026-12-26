@@ -1,6 +1,5 @@
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../clients/internal_http_client.dart';
 import '../config/uniseerr_config.dart';
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
@@ -177,7 +176,7 @@ final class PortalSerializers {
   /// (`400`).
   static Uri parseBaseUri(String rawUrl) {
     try {
-      return InternalHttpClient.normalizeBaseUri(rawUrl);
+      return ServiceHttpClient.normalizeServiceBaseUri(rawUrl);
     } on ArgumentError catch (error) {
       throw ValidationError(
         error.message?.toString() ?? 'Invalid service base URL.',

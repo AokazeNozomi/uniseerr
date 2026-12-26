@@ -39,7 +39,7 @@ final class RunnerRpcClient {
 
   final String? _token;
   final SecretRedactor _redactor;
-  final InternalHttpClient? _serviceClient;
+  final ServiceHttpClient? _serviceClient;
 
   /// Returns `true` when both `RUNNER_URL` and `RUNNER_TOKEN` are configured.
   bool get isConfigured =>
@@ -170,7 +170,7 @@ final class RunnerRpcClient {
 
   void close() => _serviceClient?.close();
 
-  InternalHttpClient _requireClient() {
+  ServiceHttpClient _requireClient() {
     final client = _serviceClient;
     if (client == null || _token == null || _token.isEmpty) {
       throw const ServiceUnavailableError(
@@ -238,7 +238,7 @@ final class RunnerRpcClient {
   }
 
   DomainError _mapError(
-    InternalHttpClient client,
+    ServiceHttpClient client,
     int statusCode,
     String rawBody,
   ) {
@@ -254,7 +254,7 @@ final class RunnerRpcClient {
     };
   }
 
-  static InternalHttpClient? _buildServiceClient({
+  static ServiceHttpClient? _buildServiceClient({
     required String? baseUrl,
     required http.Client? httpClient,
     required SecretRedactor? redactor,
@@ -264,7 +264,7 @@ final class RunnerRpcClient {
     if (baseUrl == null || baseUrl.trim().isEmpty) {
       return null;
     }
-    return InternalHttpClient(
+    return ServiceHttpClient(
       baseUrl: baseUrl,
       serviceName: 'phonarr-runner',
       httpClient: httpClient,

@@ -48,17 +48,101 @@ class RemotePathMapper {
   RemotePathMapper({
     required List<RemotePathMapping> mappings,
     required this.allowedLocalRoot,
+    this.allowInternalSymlinks = false,
   }) : mappings = List<RemotePathMapping>.unmodifiable(mappings);
 
   final List<RemotePathMapping> mappings;
   final Directory allowedLocalRoot;
+  final bool allowInternalSymlinks;
+
+  /// Resolves an unmapped [candidatePath] (absolute inside [root], or relative)
+  /// strictly inside [root], rejecting symlink segments when
+  /// [allowInternalSymlinks] is `false`.
+  static String resolveLocalPath({
+    required Directory root,
+    required String candidatePath,
+    bool allowInternalSymlinks = false,
+  }) {
+    _validateNoControlOrNull(candidatePath);
+    final relative = toRelativeWithinRootIfAbsolute(root, candidatePath);
+    if (!allowInternalSymlinks) {
+      rejectSymlinkSegments(root, relative);
+    }
+    return resolvePathWithinRoot(root, relative);
+  }
+
+  /// Converts an absolute [candidatePath] within [root] into a relative path,
+  /// throwing [ForbiddenError] if it escapes [root].
+  static String toRelativeWithinRootIfAbsolute(
+    Directory root,
+    String candidatePath,
+  ) {
+    final trimmed = candidatePath.trim();
+    if (!path.isAbsolute(trimmed)) {
+      return trimmed;
+    }
+    final normalizedRoot = path.normalize(root.absolute.path);
+    final normalizedCandidate = path.normalize(trimmed);
+    final compareRoot = Platform.isWindows
+        ? normalizedRoot.toLowerCase()
+        : normalizedRoot;
+    final compareCandidate = Platform.isWindows
+        ? normalizedCandidate.toLowerCase()
+        : normalizedCandidate;
+    final rootPrefix = compareRoot.endsWith(path.separator)
+        ? compareRoot
+        : '$compareRoot${path.separator}';
+    if (compareCandidate == compareRoot) {
+      return '.';
+    }
+    if (!compareCandidate.startsWith(rootPrefix)) {
+      throw ForbiddenError(
+        'Completed download path "$candidatePath" is outside data directory.',
+      );
+    }
+    return path.relative(normalizedCandidate, from: normalizedRoot);
+  }
+
+  /// Throws [ForbiddenError] if any existing path segment of [relativePath]
+  /// beneath [root] is a symbolic link.
+  static void rejectSymlinkSegments(Directory root, String relativePath) {
+    if (relativePath.contains('\x00') || path.isAbsolute(relativePath)) {
+      return;
+    }
+    final normalized = relativePath.replaceAll(r'\', '/').trim();
+    if (normalized.isEmpty ||
+        normalized.startsWith('/') ||
+        RegExp(r'^[A-Za-z]:').hasMatch(normalized)) {
+      return;
+    }
+    final segments = normalized
+        .split('/')
+        .where((segment) => segment.isNotEmpty && segment != '.')
+        .toList();
+    if (segments.contains('..')) {
+      return;
+    }
+    var current = path.normalize(root.absolute.path);
+    for (final segment in segments) {
+      current = path.join(current, segment);
+      final type = FileSystemEntity.typeSync(current, followLinks: false);
+      if (type == FileSystemEntityType.link) {
+        throw ForbiddenError(
+          'Refusing to import symlinked download path "$current".',
+        );
+      }
+      if (type == FileSystemEntityType.notFound) {
+        return;
+      }
+    }
+  }
 
   /// Translates [remotePath] reported by [host] into a verified local path
   /// inside [allowedLocalRoot].
   ///
   /// Throws [ForbiddenError] if the path contains traversal, null bytes,
   /// control characters, escapes [allowedLocalRoot], or traverses a symlink
-  /// outside [allowedLocalRoot].
+  /// (when [allowInternalSymlinks] is `false` or outside [allowedLocalRoot]).
   String mapPath({required String host, required String remotePath}) {
     _validateNoControlOrNull(remotePath);
     final normalizedHost = host.trim().toLowerCase();
@@ -113,6 +197,9 @@ class RemotePathMapper {
               ? matchedRemainder
               : '$candidateLocalBase/$matchedRemainder');
 
+    if (!allowInternalSymlinks) {
+      rejectSymlinkSegments(allowedLocalRoot, combinedRelative);
+    }
     return resolvePathWithinRoot(allowedLocalRoot, combinedRelative);
   }
 

@@ -1,4 +1,5 @@
 import 'package:meta/meta.dart';
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 const List<String> _reservedInternalDomains = <String>[
@@ -198,37 +199,6 @@ final class ExtensionRepository {
   };
 }
 
-/// Sentinel substituted in serialized API responses for non-empty secret-like
-/// per-extension setting values.
-const String redactedSettingSentinel = '[REDACTED]';
-
-/// Returns `true` when [key] matches a credential, token, or cookie naming
-/// pattern (`secret`, `password`, `apikey`, `api_key`, `token`, `cookie`).
-bool isSecretLikeSettingKey(String key) {
-  final lower = key.toLowerCase();
-  return lower.contains('secret') ||
-      lower.contains('password') ||
-      lower.contains('apikey') ||
-      lower.contains('api_key') ||
-      lower.contains('token') ||
-      lower.contains('cookie');
-}
-
-Map<String, Object?> _redactSecretSettings(Map<String, Object?> settings) {
-  if (settings.isEmpty) {
-    return settings;
-  }
-  return <String, Object?>{
-    for (final entry in settings.entries)
-      entry.key:
-          isSecretLikeSettingKey(entry.key) &&
-              entry.value != null &&
-              (entry.value is! String || (entry.value as String).isNotEmpty)
-          ? redactedSettingSentinel
-          : entry.value,
-  };
-}
-
 /// Discovered or installed extension governed by the SHA-256 TrustGate.
 @immutable
 final class InstalledExtension {
@@ -287,7 +257,7 @@ final class InstalledExtension {
     'languages': languages,
     'contentRating': contentRating,
     if (apiFamily != null) 'apiFamily': apiFamily,
-    'settings': _redactSecretSettings(settings),
+    'settings': redactSecretSettings(settings),
     'installed': artifactPath != null && artifactPath!.isNotEmpty,
     'updatedAt': updatedAt,
   };
@@ -434,102 +404,6 @@ final class MangaWorkRecord {
     if (komgaSeriesId != null) 'komgaSeriesId': komgaSeriesId,
     if (hydratedSource != null) 'hydratedSource': hydratedSource,
     if (hydratedExternalId != null) 'hydratedExternalId': hydratedExternalId,
-    'updatedAt': updatedAt,
-  };
-}
-
-/// Persisted Fulfillment Protocol v1 request record.
-@immutable
-final class FulfillmentRequestRecord {
-  const FulfillmentRequestRecord({
-    required this.remoteRequestId,
-    this.uniseerrRequestId,
-    required this.providerId,
-    required this.externalId,
-    required this.title,
-    required this.requestedBy,
-    this.requestedByUserId,
-    required this.status,
-    required this.progressPercent,
-    required this.stage,
-    this.message,
-    this.error,
-    this.libraryExternalId,
-    this.downloadClient,
-    this.downloadId,
-    required this.isAdult,
-    required this.createdAt,
-    required this.updatedAt,
-  });
-
-  final String remoteRequestId;
-  final int? uniseerrRequestId;
-  final String providerId;
-  final String externalId;
-  final String title;
-  final String requestedBy;
-  final int? requestedByUserId;
-  final String status;
-  final double progressPercent;
-  final String stage;
-  final String? message;
-  final String? error;
-  final String? libraryExternalId;
-  final String? downloadClient;
-  final String? downloadId;
-  final bool isAdult;
-  final String createdAt;
-  final String updatedAt;
-
-  FulfillmentJobStatus toJobStatus() => FulfillmentJobStatus(
-    remoteRequestId: remoteRequestId,
-    status: status,
-    progressPercent: progressPercent,
-    stage: stage,
-    message: message,
-    error: error,
-    libraryExternalId: libraryExternalId,
-    updatedAt: updatedAt,
-  );
-}
-
-/// Persistent background job queue row.
-@immutable
-final class JobRecord {
-  const JobRecord({
-    required this.id,
-    required this.jobType,
-    required this.payload,
-    required this.status,
-    required this.attempts,
-    required this.maxAttempts,
-    required this.nextRunAt,
-    this.lastError,
-    required this.createdAt,
-    required this.updatedAt,
-  });
-
-  final int id;
-  final String jobType;
-  final Map<String, Object?> payload;
-  final String status;
-  final int attempts;
-  final int maxAttempts;
-  final DateTime nextRunAt;
-  final String? lastError;
-  final String createdAt;
-  final String updatedAt;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-    'id': id,
-    'jobType': jobType,
-    'payload': payload,
-    'status': status,
-    'attempts': attempts,
-    'maxAttempts': maxAttempts,
-    'nextRunAt': nextRunAt.toUtc().toIso8601String(),
-    if (lastError != null) 'lastError': lastError,
-    'createdAt': createdAt,
     'updatedAt': updatedAt,
   };
 }

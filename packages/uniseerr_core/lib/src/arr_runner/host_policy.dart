@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 
-import 'package:uniseerr_core/uniseerr_core.dart';
+import '../errors/domain_errors.dart';
+import '../security/public_http_client.dart';
+import '../security/url_policy.dart';
 
 final RegExp _hostLabelPattern = RegExp(
   r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
@@ -17,11 +20,40 @@ const List<String> _reservedInternalDomains = <String>[
   'home.arpa',
 ];
 
+/// Returns `true` when [value] contains any ASCII control character.
+bool containsControlCharacters(String value) {
+  for (var index = 0; index < value.length; index++) {
+    final codeUnit = value.codeUnitAt(index);
+    if (codeUnit < 0x20 || codeUnit == 0x7F) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Returns `true` when [domain] is single-label or matches a reserved internal
+/// domain (`localhost`, `.local`, `.internal`, `.home.arpa`).
+bool isReservedOrSingleLabelDomain(String domain) {
+  final normalized = domain.endsWith('.')
+      ? domain.substring(0, domain.length - 1).toLowerCase()
+      : domain.toLowerCase();
+  if (normalized.isEmpty) {
+    return true;
+  }
+  for (final reserved in _reservedInternalDomains) {
+    if (normalized == reserved || normalized.endsWith('.$reserved')) {
+      return true;
+    }
+  }
+  return !normalized.contains('.');
+}
+
 /// Validates and normalizes an extension or media request host allowlist.
 ///
 /// Rejects empty lists, blank entries, bare `*` wildcards, malformed wildcard
-/// patterns, trailing/leading dots, control characters, whitespace, and path
-/// separators. Preserves exact hosts and `*.example.com` subdomain patterns.
+/// patterns, trailing/leading dots, control characters, whitespace, path
+/// separators, single-label names, reserved internal domains, and non-public
+/// IP literals. Preserves exact hosts and `*.example.com` subdomain patterns.
 List<String> normalizeAllowedHosts(List<String> rawHosts) {
   if (rawHosts.isEmpty) {
     throw const ValidationError('allowedHosts must not be empty.');
@@ -43,7 +75,7 @@ String _normalizeAllowedHostEntry(String rawEntry) {
   if (entry.isEmpty || _whitespacePattern.hasMatch(entry)) {
     throw ValidationError('Invalid allowedHosts entry: "$rawEntry".');
   }
-  if (_containsControlCharacters(entry) ||
+  if (containsControlCharacters(entry) ||
       entry.contains('/') ||
       entry.contains(r'\') ||
       entry.contains('@') ||
@@ -99,7 +131,7 @@ bool hostAllowed(String host, List<String> allowedHosts) {
 
   var normalizedHost = host.trim().toLowerCase();
   if (normalizedHost.isEmpty ||
-      _containsControlCharacters(normalizedHost) ||
+      containsControlCharacters(normalizedHost) ||
       _whitespacePattern.hasMatch(normalizedHost)) {
     return false;
   }
@@ -157,14 +189,9 @@ bool hostAllowed(String host, List<String> allowedHosts) {
   return false;
 }
 
-/// Validates [rawUrl] against both public HTTP(S) policy and [allowedHosts].
-Uri validateAllowedPublicHttpUrl(
-  String rawUrl, {
-  required List<String> allowedHosts,
-}) {
-  if (allowedHosts.isEmpty) {
-    throw const ForbiddenError('Outbound request blocked: empty allowedHosts.');
-  }
+/// Validates [rawUrl] against public HTTP(S) policy, rejecting single-label
+/// hostnames, reserved internal domains, and non-public IP literals.
+Uri validatePublicHttpUrlWithDomainPolicy(String rawUrl) {
   final parsed = validatePublicHttpUrl(rawUrl);
   if (parsed == null) {
     throw const ForbiddenError(
@@ -172,11 +199,24 @@ Uri validateAllowedPublicHttpUrl(
     );
   }
   if (parseIpAddress(parsed.host) == null &&
-      _isReservedOrSingleLabelDomain(parsed.host)) {
+      !_isValidDomainName(parsed.host.toLowerCase())) {
     throw ForbiddenError(
       'Host "${parsed.host}" is blocked by internal domain policy.',
     );
   }
+  return parsed;
+}
+
+/// Validates [rawUrl] against both public HTTP(S) domain policy and
+/// [allowedHosts].
+Uri validateAllowedPublicHttpUrl(
+  String rawUrl, {
+  required List<String> allowedHosts,
+}) {
+  if (allowedHosts.isEmpty) {
+    throw const ForbiddenError('Outbound request blocked: empty allowedHosts.');
+  }
+  final parsed = validatePublicHttpUrlWithDomainPolicy(rawUrl);
   if (!hostAllowed(parsed.host, allowedHosts)) {
     throw ForbiddenError(
       'Host "${parsed.host}" is not permitted by allowedHosts.',
@@ -185,7 +225,65 @@ Uri validateAllowedPublicHttpUrl(
   return parsed;
 }
 
-/// Validates an identifier used for staged artifacts or extension manifests.
+/// Resolves [host] via DNS (or parses an IP literal) and fails closed if any
+/// resulting address is non-public or if [host] is single-label or reserved.
+///
+/// Returns the verified list of resolved [InternetAddress] instances.
+Future<List<InternetAddress>> assertPublicHostResolution(
+  String host, {
+  DnsLookup? dnsLookup,
+  Duration timeout = const Duration(seconds: 10),
+  String label = 'Outbound host',
+}) async {
+  var normalized = host.trim();
+  if (normalized.isEmpty ||
+      containsControlCharacters(normalized) ||
+      _whitespacePattern.hasMatch(normalized)) {
+    throw ForbiddenError('$label "$host" is invalid.');
+  }
+  if (normalized.startsWith('[') && normalized.endsWith(']')) {
+    normalized = normalized.substring(1, normalized.length - 1);
+  }
+  final literalAddress = parseIpAddress(normalized);
+  if (literalAddress != null) {
+    if (!isPublicIpAddress(literalAddress)) {
+      throw ForbiddenError('$label "$host" is blocked: non-public IP address.');
+    }
+    return <InternetAddress>[unwrapIpv4MappedAddress(literalAddress)];
+  }
+  if (isReservedOrSingleLabelDomain(normalized)) {
+    throw ForbiddenError(
+      '$label "$host" is blocked by internal domain policy.',
+    );
+  }
+
+  final resolver = dnsLookup ?? InternetAddress.lookup;
+  final List<InternetAddress> addresses;
+  try {
+    addresses = await resolver(normalized).timeout(timeout);
+  } on TimeoutException {
+    throw const UpstreamError('Outbound DNS lookup timed out.');
+  } on SocketException catch (error) {
+    throw ForbiddenError(
+      'DNS resolution failed for "$normalized": ${error.message}',
+    );
+  }
+  if (addresses.isEmpty) {
+    throw ForbiddenError('DNS resolution returned no addresses for "$host".');
+  }
+  final unwrapped = <InternetAddress>[];
+  for (final address in addresses) {
+    if (!isPublicIpAddress(address)) {
+      throw ForbiddenError(
+        '$label "$host" resolved to a non-public IP address.',
+      );
+    }
+    unwrapped.add(unwrapIpv4MappedAddress(address));
+  }
+  return unwrapped;
+}
+
+/// Validates an identifier used for staged artifacts or extension metadata.
 String validateSafeIdentifier(String rawId, {required String fieldName}) {
   final value = rawId.trim();
   if (!_safeIdentifierPattern.hasMatch(value) || value.contains('..')) {
@@ -194,7 +292,7 @@ String validateSafeIdentifier(String rawId, {required String fieldName}) {
   return value;
 }
 
-/// Validates a relative path emitted by an archive entry or file-tree plan.
+/// Validates a relative path inside an archive or staged tree.
 ///
 /// Rejects empty paths, null bytes, control characters, backslashes, leading
 /// `/`, Windows drive prefixes, `..` traversal segments, `.` segments, and
@@ -203,7 +301,7 @@ String validateStrictRelativePath(
   String rawPath, {
   bool allowTrailingSlash = false,
 }) {
-  if (rawPath.isEmpty || _containsControlCharacters(rawPath)) {
+  if (rawPath.isEmpty || containsControlCharacters(rawPath)) {
     throw ForbiddenError('Invalid relative path: "$rawPath".');
   }
   if (rawPath.contains(r'\')) {
@@ -241,22 +339,19 @@ String validateStrictFilename(String rawFilename) {
   return validated;
 }
 
-/// Validates an optional outbound HTTP proxy URI configured by the operator.
-///
-/// Rejects `https://` proxy URIs because `dart:io` `HttpClient.findProxy`
-/// speaks plain HTTP to the proxy hop without wrapping TLS.
+/// Validates an optional outbound HTTP(S) proxy URI configured via
+/// `JP_PROXY_URL`. Rejects non-HTTP(S) schemes, control characters,
+/// single-label/reserved internal hostnames, and non-public IP literals.
 Uri validateProxyUri(String rawProxyUrl) {
   final parsed = Uri.tryParse(rawProxyUrl.trim());
   if (parsed == null || !parsed.hasScheme || parsed.host.isEmpty) {
-    throw const ValidationError('JP_PROXY_URL must be a valid HTTP URL.');
+    throw const ValidationError('JP_PROXY_URL must be a valid HTTP(S) URL.');
   }
   final scheme = parsed.scheme.toLowerCase();
-  if (scheme != 'http') {
-    throw const ValidationError(
-      'JP_PROXY_URL must use http scheme (TLS proxy hops are not supported).',
-    );
+  if (scheme != 'http' && scheme != 'https') {
+    throw const ValidationError('JP_PROXY_URL must use http or https scheme.');
   }
-  if (_containsControlCharacters(rawProxyUrl)) {
+  if (containsControlCharacters(rawProxyUrl)) {
     throw const ValidationError(
       'JP_PROXY_URL must not contain control characters.',
     );
@@ -280,23 +375,6 @@ Uri validateProxyUri(String rawProxyUrl) {
   return parsed;
 }
 
-bool _isReservedOrSingleLabelDomain(String domain) {
-  final normalized = domain.endsWith('.')
-      ? domain.substring(0, domain.length - 1).toLowerCase()
-      : domain.toLowerCase();
-  if (normalized.isEmpty) {
-    return true;
-  }
-  for (final reserved in _reservedInternalDomains) {
-    if (normalized == reserved || normalized.endsWith('.$reserved')) {
-      return true;
-    }
-  }
-  return !normalized.contains('.');
-}
-
-/// Validates that a DNS name is syntactically valid, multi-label, and not a
-/// reserved internal domain.
 bool _isValidDomainName(String domain) {
   if (domain.length > 253 ||
       domain.startsWith('.') ||
@@ -311,17 +389,7 @@ bool _isValidDomainName(String domain) {
   if (!labels.every(_hostLabelPattern.hasMatch)) {
     return false;
   }
-  return !_isReservedOrSingleLabelDomain(domain);
-}
-
-bool _containsControlCharacters(String value) {
-  for (var index = 0; index < value.length; index++) {
-    final codeUnit = value.codeUnitAt(index);
-    if (codeUnit < 0x20 || codeUnit == 0x7F) {
-      return true;
-    }
-  }
-  return false;
+  return !isReservedOrSingleLabelDomain(domain);
 }
 
 /// Returns whether a POSIX [stMode] identifies a symbolic link.
@@ -333,7 +401,7 @@ bool isUnsupportedUnixFileMode(int stMode) {
   return fileType != 0 && fileType != 0x8000 && fileType != 0x4000;
 }
 
-/// Parses a `host:port` target from a validated proxy [Uri].
+/// Formats a `host:port` authority from a validated proxy [Uri].
 String formatProxyAuthority(Uri proxyUri) {
   final port = proxyUri.hasPort
       ? proxyUri.port
@@ -344,7 +412,7 @@ String formatProxyAuthority(Uri proxyUri) {
   return '$host:$port';
 }
 
-/// Converts a dynamic JS-decoded map into a `Map<String, Object?>` recursively,
+/// Converts a decoded JSON map into a `Map<String, Object?>` recursively,
 /// rejecting non-string keys.
 Map<String, Object?> requireStringKeyMap(Object? raw, String fieldName) {
   if (raw is! Map) {
@@ -366,10 +434,6 @@ Object? _normalizeJsonValue(Object? value, String path) {
     return value;
   }
   if (value is double) {
-    // QuickJS-ng decodes JSON numbers and values outside 32-bit int range as
-    // float64. Convert exact IEEE-754 safe integers back to Dart int so
-    // downstream integer schema checks accept valid values like unitCount and
-    // multi-GiB sizeBytes.
     if (value.isFinite &&
         value.truncateToDouble() == value &&
         value >= -9007199254740991.0 &&
@@ -409,12 +473,12 @@ Map<String, String> sanitizeHttpHeaders(
     }
     final trimmedKey = key.trim();
     if (trimmedKey.isEmpty ||
-        _containsControlCharacters(trimmedKey) ||
+        containsControlCharacters(trimmedKey) ||
         _whitespacePattern.hasMatch(trimmedKey) ||
         trimmedKey.contains(':')) {
       throw ValidationError('Invalid HTTP header name: "$trimmedKey".');
     }
-    if (_containsControlCharacters(value)) {
+    if (containsControlCharacters(value)) {
       throw ValidationError(
         'Invalid control character in HTTP header "$trimmedKey".',
       );
@@ -427,10 +491,10 @@ Map<String, String> sanitizeHttpHeaders(
 /// Returns the canonical lowercase origin or `null` when invalid.
 String? canonicalOrigin(Uri uri) => normalizeOrigin(uri.toString());
 
-/// Returns whether [address] is a literal IP address string.
+/// Returns whether [host] is a literal IP address string.
 bool isIpLiteral(String host) => parseIpAddress(host) != null;
 
-/// Helper to check whether a POSIX `HttpStatus` is a redirect.
+/// Returns whether [statusCode] is an HTTP redirect status.
 bool isHttpRedirectStatus(int statusCode) =>
     statusCode == HttpStatus.movedPermanently ||
     statusCode == HttpStatus.found ||

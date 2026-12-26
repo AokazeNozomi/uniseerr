@@ -1,4 +1,5 @@
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
 import '../services/auth_service.dart';
@@ -6,9 +7,6 @@ import '../services/cover_store.dart';
 import '../services/discover_service.dart';
 import '../services/portal_serializers.dart';
 import 'route_registry.dart';
-
-/// Strict sandbox CSP applied to proxied cover image bytes.
-const String sandboxAssetContentSecurityPolicy = "default-src 'none'; sandbox";
 
 /// Registers discovery, omnisearch, provider browse, item detail, release
 /// search, and adult-isolated opaque cover proxy routes.
@@ -20,15 +18,11 @@ void registerDiscoverRoutes(
 }) {
   routes.get('/api/v1/discover', (shelf.Request request) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final query = request.url.queryParameters;
     final page = _parsePage(query['page']);
     final result = await discoverService.discover(
       filter: query['mediaType'] ?? 'all',
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
       page: page,
     );
@@ -44,10 +38,6 @@ void registerDiscoverRoutes(
       String externalId,
     ) async {
       final auth = authService.requireAuth(request);
-      final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-        authService.database,
-        authService.config,
-      );
       final parsedType = PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
       );
@@ -59,7 +49,7 @@ void registerDiscoverRoutes(
         mediaType: parsedType,
         providerId: cleanProvider,
         externalId: cleanExternal,
-        serverAllowAdult: serverAllowAdult,
+        serverAllowAdult: auth.serverAllowAdult,
         userAllowAdult: auth.user.allowAdult,
       );
       return jsonResponse(<String, Object?>{'releases': releases});
@@ -73,10 +63,6 @@ void registerDiscoverRoutes(
     String externalId,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final mediaId = CanonicalMediaId(
       mediaType: PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
@@ -86,7 +72,7 @@ void registerDiscoverRoutes(
     );
     final detail = await discoverService.getItemDetail(
       mediaId: mediaId,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return jsonResponse(detail);
@@ -94,16 +80,12 @@ void registerDiscoverRoutes(
 
   routes.get('/api/v1/search', (shelf.Request request) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final query = request.url.queryParameters;
     final result = await discoverService.search(
       providerId: query['providerId'],
       query: query['query'] ?? '',
       mediaTypeFilter: query['mediaType'],
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
       page: _parsePage(query['page']),
     );
@@ -112,10 +94,6 @@ void registerDiscoverRoutes(
 
   routes.get('/api/v1/catalog/browse', (shelf.Request request) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final query = request.url.queryParameters;
     final limit = int.tryParse(query['limit'] ?? '24') ?? 24;
     final result = await discoverService.browseCatalog(
@@ -124,7 +102,7 @@ void registerDiscoverRoutes(
       query: query['query'],
       page: _parsePage(query['page']),
       limit: limit.clamp(1, 100),
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return jsonResponse(result);
@@ -137,10 +115,6 @@ void registerDiscoverRoutes(
     String externalId,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final mediaId = CanonicalMediaId(
       mediaType: PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
@@ -150,7 +124,7 @@ void registerDiscoverRoutes(
     );
     final detail = await discoverService.getItemDetail(
       mediaId: mediaId,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return jsonResponse(detail);
@@ -158,10 +132,6 @@ void registerDiscoverRoutes(
 
   routes.get('/api/v1/releases/search', (shelf.Request request) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final query = request.url.queryParameters;
     final rawMediaType = query['mediaType']?.trim();
     final mediaType = rawMediaType != null && rawMediaType.isNotEmpty
@@ -172,7 +142,7 @@ void registerDiscoverRoutes(
       mediaType: mediaType,
       providerId: query['providerId'],
       externalId: query['externalId'],
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return jsonResponse(<String, Object?>{
@@ -186,13 +156,9 @@ void registerDiscoverRoutes(
     String token,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final cover = await coverStore.fetchByToken(
       token: token,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return shelf.Response.ok(
@@ -213,10 +179,6 @@ void registerDiscoverRoutes(
     String externalId,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final mediaId = CanonicalMediaId(
       mediaType: PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
@@ -226,7 +188,7 @@ void registerDiscoverRoutes(
     );
     final cover = await coverStore.fetchByCanonicalId(
       mediaId: mediaId,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return shelf.Response.ok(

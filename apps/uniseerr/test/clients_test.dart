@@ -7,7 +7,6 @@ import 'package:http/testing.dart';
 import 'package:pointycastle/export.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr/src/clients/anilist_client.dart';
-import 'package:uniseerr/src/clients/internal_http_client.dart';
 import 'package:uniseerr/src/clients/jellyfin_client.dart';
 import 'package:uniseerr/src/clients/komga_client.dart';
 import 'package:uniseerr/src/clients/notification_client.dart';
@@ -117,28 +116,31 @@ String _signEs256Jwt({
 }
 
 void main() {
-  group('InternalHttpClient', () {
+  group('ServiceHttpClient', () {
     test('rejects malformed base URLs and redacts secrets on error', () {
       expect(
-        () =>
-            InternalHttpClient.normalizeBaseUri('http://user:pass@radarr:7878'),
+        () => ServiceHttpClient.normalizeServiceBaseUri(
+          'http://user:pass@radarr:7878',
+        ),
         throwsArgumentError,
       );
       expect(
-        () => InternalHttpClient.normalizeBaseUri(r'http://radarr\evil:7878'),
+        () => ServiceHttpClient.normalizeServiceBaseUri(
+          r'http://radarr\evil:7878',
+        ),
         throwsArgumentError,
       );
       expect(
-        () => InternalHttpClient.normalizeBaseUri('http://radarr:99999'),
+        () => ServiceHttpClient.normalizeServiceBaseUri('http://radarr:99999'),
         throwsArgumentError,
       );
       expect(
-        () => InternalHttpClient.normalizeBaseUri('ftp://radarr:7878'),
+        () => ServiceHttpClient.normalizeServiceBaseUri('ftp://radarr:7878'),
         throwsArgumentError,
       );
 
       final redactor = SecretRedactor(<String>['super-secret-token']);
-      final client = InternalHttpClient(
+      final client = ServiceHttpClient(
         baseUrl: 'http://radarr:7878/sub',
         serviceName: 'Radarr',
         redactor: redactor,
@@ -163,11 +165,11 @@ void main() {
     });
 
     test('forwards maxResponseBytes to default NoRedirectHttpClient', () {
-      final defaultClient = InternalHttpClient(
+      final defaultClient = ServiceHttpClient(
         baseUrl: 'http://radarr:7878',
         serviceName: 'Radarr',
       );
-      final customClient = InternalHttpClient(
+      final customClient = ServiceHttpClient(
         baseUrl: 'http://radarr:7878',
         serviceName: 'Radarr',
         maxResponseBytes: 4096,
@@ -176,14 +178,14 @@ void main() {
         expect(defaultClient.httpClient, isA<NoRedirectHttpClient>());
         expect(
           (defaultClient.httpClient as NoRedirectHttpClient).maxResponseBytes,
-          InternalHttpClient.defaultMaxResponseBytes,
+          ServiceHttpClient.defaultMaxResponseBytes,
         );
         expect(
           (customClient.httpClient as NoRedirectHttpClient).maxResponseBytes,
           4096,
         );
         expect(
-          () => InternalHttpClient(
+          () => ServiceHttpClient(
             baseUrl: 'http://radarr:7878',
             serviceName: 'Radarr',
             maxResponseBytes: 0,

@@ -5,8 +5,7 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../pipeline/asmr_importer.dart';
-import '../pipeline/extras_service.dart';
-import '../services/cover_cache_service.dart';
+import '../services/extras_service.dart';
 import '../services/fulfillment_service.dart';
 import '../storage/phonarr_database.dart';
 

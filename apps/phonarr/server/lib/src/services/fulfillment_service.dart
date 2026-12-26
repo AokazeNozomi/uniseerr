@@ -8,13 +8,11 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import '../clients/jellyfin_notifier.dart';
 import '../clients/keigosub_client.dart';
 import '../clients/runner_rpc_client.dart';
-
 import '../pipeline/asmr_importer.dart';
-import '../pipeline/extras_service.dart';
 import '../storage/phonarr_database.dart';
 import '../storage/phonarr_models.dart';
-import 'cover_cache_service.dart';
 import 'extension_service.dart';
+import 'extras_service.dart';
 
 /// Core Fulfillment Protocol v1 orchestrator for catalog, releases, requests,
 /// library items, and post-promotion library actions.
@@ -67,8 +65,7 @@ final class FulfillmentService {
       if (stores.values.any((store) => store['accountUnavailable'] == null))
         'provider_session',
       'extras_cbz',
-      if (prowlarrClient != null && installed.containsKey('prowlarr'))
-        'releases',
+      if (prowlarrClient != null) 'releases',
       if (keigoSubClient.isConfigured) 'subtitles',
       if (keigoSubClient.isConfigured) 'lrc_modes',
       if (approvedExtensions.isNotEmpty) 'extensions',

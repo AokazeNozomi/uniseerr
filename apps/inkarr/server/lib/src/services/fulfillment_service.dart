@@ -6,13 +6,11 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import '../clients/anilist_client.dart';
 import '../clients/komga_notifier.dart';
 import '../clients/runner_rpc_client.dart';
-
 import '../pipeline/cbz_packager.dart';
-import '../pipeline/metadata_hydrator.dart';
 import '../storage/inkarr_database.dart';
 import '../storage/inkarr_models.dart';
-import 'cover_cache_service.dart';
 import 'extension_service.dart';
+import 'metadata_hydrator.dart';
 
 /// Core Fulfillment Protocol v1 orchestrator for manga, comics, and doujinshi
 /// catalog discovery, Prowlarr release search, requests, library browsing, and
@@ -66,8 +64,7 @@ final class FulfillmentService {
       if (stores.values.any((store) => store['accountUnavailable'] == null))
         'provider_session',
       if (anilistEnabled && installed.containsKey('anilist')) 'hydrate',
-      if (prowlarrClient != null && installed.containsKey('prowlarr'))
-        'releases',
+      if (prowlarrClient != null) 'releases',
       if (approvedExtensions.isNotEmpty) 'extensions',
     ];
     final providers = <FulfillmentProviderInfo>[

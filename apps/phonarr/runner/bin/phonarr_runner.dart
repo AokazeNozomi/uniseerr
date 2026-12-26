@@ -72,7 +72,10 @@ Future<void> main() async {
     httpExecutor: httpExecutor,
     redactor: redactor,
   );
-  final mediaFetcher = RunnerMediaFetcher(httpExecutor: httpExecutor);
+  final mediaFetcher = RunnerMediaFetcher(
+    httpExecutor: httpExecutor,
+    maxAllowedBytes: RunnerRpcServer.defaultMaxMediaFetchBytes,
+  );
   final rpcServer = RunnerRpcServer(
     runnerToken: runnerToken,
     stageStore: stageStore,

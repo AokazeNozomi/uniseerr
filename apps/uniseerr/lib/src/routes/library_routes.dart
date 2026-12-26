@@ -5,7 +5,6 @@ import '../domain/media_identity.dart';
 import '../services/auth_service.dart';
 import '../services/library_sync_service.dart';
 import '../services/portal_serializers.dart';
-import 'discover_routes.dart';
 import 'route_registry.dart';
 
 /// Registers unified library sync, capability-gated fulfillment actions, and
@@ -17,13 +16,9 @@ void registerLibraryRoutes(
 }) {
   routes.get('/api/v1/library', (shelf.Request request) {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final query = request.url.queryParameters;
     final items = librarySyncService.listLibrary(
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
       mediaType: MediaType.tryParse(query['mediaType']),
       instanceId: query['instanceId'],
@@ -47,10 +42,6 @@ void registerLibraryRoutes(
       String action,
     ) async {
       final auth = authService.requireAuth(request);
-      final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-        authService.database,
-        authService.config,
-      );
       final parameters = await readJsonObject(request);
       final mediaId = CanonicalMediaId(
         mediaType: PortalSerializers.parseMediaType(
@@ -63,7 +54,7 @@ void registerLibraryRoutes(
         mediaId: mediaId,
         action: decodePathParam(action, 'action'),
         parameters: parameters,
-        serverAllowAdult: serverAllowAdult,
+        serverAllowAdult: auth.serverAllowAdult,
         userAllowAdult: auth.user.allowAdult,
       );
       return jsonResponse(result);
@@ -79,10 +70,6 @@ void registerLibraryRoutes(
       String externalId,
     ) async {
       final auth = authService.requireAuth(request);
-      final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-        authService.database,
-        authService.config,
-      );
       final assetId =
           request.url.queryParameters['id'] ??
           request.url.queryParameters['asset'] ??
@@ -100,7 +87,7 @@ void registerLibraryRoutes(
       final asset = await librarySyncService.fetchExtraFile(
         mediaId: mediaId,
         assetId: assetId,
-        serverAllowAdult: serverAllowAdult,
+        serverAllowAdult: auth.serverAllowAdult,
         userAllowAdult: auth.user.allowAdult,
       );
       return _extraFileResponse(asset);
@@ -114,10 +101,6 @@ void registerLibraryRoutes(
     String externalId,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final mediaId = CanonicalMediaId(
       mediaType: PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
@@ -127,7 +110,7 @@ void registerLibraryRoutes(
     );
     final items = await librarySyncService.listExtras(
       mediaId: mediaId,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return jsonResponse(<String, Object?>{'items': items});
@@ -177,10 +160,6 @@ void registerLibraryRoutes(
     String itemKey,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final assetId =
         request.url.queryParameters['id'] ??
         request.url.queryParameters['asset'] ??
@@ -192,7 +171,7 @@ void registerLibraryRoutes(
     final asset = await librarySyncService.fetchExtraFile(
       mediaId: mediaId,
       assetId: assetId,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return _extraFileResponse(asset);
@@ -203,14 +182,10 @@ void registerLibraryRoutes(
     String itemKey,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final mediaId = LibrarySyncService.parseCompositeKey(itemKey);
     final items = await librarySyncService.listExtras(
       mediaId: mediaId,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
     );
     return jsonResponse(<String, Object?>{'items': items});
@@ -225,17 +200,13 @@ Future<shelf.Response> _handleCompositeAction(
   required LibrarySyncService librarySyncService,
 }) async {
   final auth = authService.requireAuth(request);
-  final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-    authService.database,
-    authService.config,
-  );
   final parameters = await readJsonObject(request);
   final mediaId = LibrarySyncService.parseCompositeKey(itemKey);
   final result = await librarySyncService.runAction(
     mediaId: mediaId,
     action: action,
     parameters: parameters,
-    serverAllowAdult: serverAllowAdult,
+    serverAllowAdult: auth.serverAllowAdult,
     userAllowAdult: auth.user.allowAdult,
   );
   return jsonResponse(result);

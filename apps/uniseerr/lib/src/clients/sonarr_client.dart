@@ -2,9 +2,7 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'internal_http_client.dart';
 import 'radarr_client.dart';
-import 'service_extension.dart';
 
 /// Series record returned by Sonarr v3 or Whisparr v3 `/api/v3/series`.
 @immutable
@@ -66,7 +64,7 @@ class SonarrClient {
     http.Client? httpClient,
     SecretRedactor? redactor,
     Duration timeout = const Duration(seconds: 30),
-  }) : _client = InternalHttpClient(
+  }) : _client = ServiceHttpClient(
          baseUrl: baseUrl,
          serviceName: serviceName,
          httpClient: httpClient,
@@ -78,31 +76,47 @@ class SonarrClient {
 
   final String _apiKey;
   final String serviceName;
-  final InternalHttpClient _client;
+  final ServiceHttpClient _client;
 
   Map<String, String> get _headers => <String, String>{'X-Api-Key': _apiKey};
 
   Future<ArrSystemStatus> getSystemStatus() async {
-    final decoded = await _client.invoke('sonarr', 'status', _headers);
+    final decoded = await _client.sendJson(
+      'GET',
+      '/api/v3/system/status',
+      headers: _headers,
+    );
     return ArrSystemStatus.fromJson(_requireMap(decoded));
   }
 
   Future<List<SonarrSeries>> getSeries() async {
-    final decoded = await _client.invoke('sonarr', 'library', _headers);
+    final decoded = await _client.sendJson(
+      'GET',
+      '/api/v3/series',
+      headers: _headers,
+    );
     return _requireMapList(decoded)
         .map(SonarrSeries.fromJson)
         .toList(growable: false);
   }
 
   Future<List<ArrRootFolder>> getRootFolders() async {
-    final decoded = await _client.invoke('sonarr', 'roots', _headers);
+    final decoded = await _client.sendJson(
+      'GET',
+      '/api/v3/rootfolder',
+      headers: _headers,
+    );
     return _requireMapList(decoded)
         .map(ArrRootFolder.fromJson)
         .toList(growable: false);
   }
 
   Future<List<ArrQualityProfile>> getQualityProfiles() async {
-    final decoded = await _client.invoke('sonarr', 'profiles', _headers);
+    final decoded = await _client.sendJson(
+      'GET',
+      '/api/v3/qualityprofile',
+      headers: _headers,
+    );
     return _requireMapList(decoded)
         .map(ArrQualityProfile.fromJson)
         .toList(growable: false);
@@ -119,11 +133,11 @@ class SonarrClient {
     bool searchForMissingEpisodes = true,
     List<int> tags = const <int>[],
   }) async {
-    final decoded = await _client.invoke(
-      'sonarr',
-      'add',
-      _headers,
-      <String, Object?>{
+    final decoded = await _client.sendJson(
+      'POST',
+      '/api/v3/series',
+      headers: _headers,
+      body: <String, Object?>{
         'tvdbId': tvdbId,
         'title': title,
         'rootFolderPath': rootFolderPath,
@@ -132,7 +146,9 @@ class SonarrClient {
         'monitored': monitored,
         'seasonFolder': seasonFolder,
         'tags': tags,
-        'searchForMissingEpisodes': searchForMissingEpisodes,
+        'addOptions': <String, Object?>{
+          'searchForMissingEpisodes': searchForMissingEpisodes,
+        },
       },
     );
     return SonarrSeries.fromJson(_requireMap(decoded));

@@ -5,7 +5,6 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../pipeline/cbz_packager.dart';
-import '../services/cover_cache_service.dart';
 import '../services/fulfillment_service.dart';
 import '../storage/inkarr_database.dart';
 

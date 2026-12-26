@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -13,12 +14,11 @@ import 'clients/runner_rpc_client.dart';
 import 'config/phonarr_config.dart';
 import 'pipeline/asmr_importer.dart';
 import 'pipeline/audio_processor.dart';
-import 'pipeline/extras_service.dart';
 import 'routes/extension_settings_routes.dart';
 import 'routes/fulfillment_routes.dart';
 import 'routes/system_docs_routes.dart';
-import 'services/cover_cache_service.dart';
 import 'services/extension_service.dart';
+import 'services/extras_service.dart';
 import 'services/fulfillment_service.dart';
 import 'services/job_worker.dart';
 import 'storage/phonarr_database.dart';
@@ -184,7 +184,8 @@ final class PhonarrApp {
 
     final coverCacheService = CoverCacheService(
       coversDirectory: coversDirectory,
-      runnerClient: runnerClient,
+      fetchRunnerMedia: (request) async =>
+          base64Decode((await runnerClient.fetchMedia(request)).base64Bytes),
       publicHttpClient: coverHttpClient,
     );
 

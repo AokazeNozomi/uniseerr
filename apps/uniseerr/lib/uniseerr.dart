@@ -1,6 +1,5 @@
 export 'src/app.dart';
 export 'src/clients/anilist_client.dart';
-export 'src/clients/internal_http_client.dart';
 export 'src/clients/jellyfin_client.dart';
 export 'src/clients/komga_client.dart';
 export 'src/clients/notification_client.dart';

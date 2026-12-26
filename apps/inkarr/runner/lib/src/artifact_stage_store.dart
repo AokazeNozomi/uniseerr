@@ -5,12 +5,10 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_runner.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'host_policy.dart';
 import 'jvm_artifact_static_scanner.dart';
-
-final RegExp _sha256HexPattern = RegExp(r'^[0-9a-fA-F]{64}$');
 
 /// Verified artifact loaded from [ArtifactStageStore].
 @immutable
@@ -93,19 +91,17 @@ final class ArtifactStageStore {
       request.artifactId,
       fieldName: 'artifactId',
     );
-    final expectedSha256 = request.expectedSha256.trim().toLowerCase();
-    if (!_sha256HexPattern.hasMatch(expectedSha256)) {
-      throw const ValidationError(
-        'expectedSha256 must be a 64-character hexadecimal SHA-256 digest.',
-      );
-    }
+    final expectedSha256 = validateExpectedSha256Hex(request.expectedSha256);
     if (ecosystem == 'tachi' && !allowJvmExtensions) {
       throw const ForbiddenError(
         'Tachi/Mihon JVM extensions are disabled (ALLOW_JVM_EXTENSIONS=false).',
       );
     }
 
-    final bytes = _decodeBoundedBase64(request.base64Bytes);
+    final bytes = decodeBoundedBase64Artifact(
+      request.base64Bytes,
+      maxArtifactBytes: maxArtifactBytes,
+    );
     final actualSha256 = sha256.convert(bytes).toString().toLowerCase();
     if (!constantTimeEqualsString(actualSha256, expectedSha256)) {
       throw const ForbiddenError('Artifact SHA-256 verification failed.');
@@ -113,7 +109,11 @@ final class ArtifactStageStore {
 
     _validateArtifactPayload(ecosystem, bytes);
 
-    final stagedId = _deriveStagedId(ecosystem, artifactId, actualSha256);
+    final stagedId = deriveStagedArtifactId(
+      ecosystem,
+      artifactId,
+      actualSha256,
+    );
     await stageDirectory.create(recursive: true);
 
     final destinationFile = _resolveFile(stagedId, _artifactSuffix);
@@ -255,24 +255,7 @@ final class ArtifactStageStore {
   }
 
   /// Removes stale entries inside [stageDirectory] without following symlinks.
-  Future<int> purgeAll() async {
-    if (!await stageDirectory.exists()) {
-      return 0;
-    }
-    var removed = 0;
-    await for (final entity in stageDirectory.list(
-      recursive: false,
-      followLinks: false,
-    )) {
-      try {
-        await entity.delete(recursive: true);
-        removed += 1;
-      } on FileSystemException {
-        // Best-effort startup cleanup.
-      }
-    }
-    return removed;
-  }
+  Future<int> purgeAll() => purgeStageDirectory(stageDirectory);
 
   /// Lists all currently staged artifact identifiers in sorted order.
   Future<List<String>> listStagedIds() async {
@@ -316,34 +299,6 @@ final class ArtifactStageStore {
     }
   }
 
-  Uint8List _decodeBoundedBase64(String rawBase64) {
-    final compact = rawBase64.trim();
-    if (compact.isEmpty) {
-      throw const ValidationError('Artifact base64Bytes must not be empty.');
-    }
-    final maxBase64Length = ((maxArtifactBytes + 2) ~/ 3) * 4 + 16;
-    if (compact.length > maxBase64Length) {
-      throw ValidationError(
-        'Artifact exceeds maximum allowed size of $maxArtifactBytes bytes.',
-      );
-    }
-    final Uint8List decoded;
-    try {
-      decoded = base64Decode(compact);
-    } on FormatException {
-      throw const ValidationError('Artifact base64Bytes is not valid base64.');
-    }
-    if (decoded.isEmpty) {
-      throw const ValidationError('Artifact payload is empty.');
-    }
-    if (decoded.length > maxArtifactBytes) {
-      throw ValidationError(
-        'Artifact exceeds maximum allowed size of $maxArtifactBytes bytes.',
-      );
-    }
-    return decoded;
-  }
-
   File _resolveFile(String stagedId, String suffix) {
     final safeId = validateSafeIdentifier(stagedId, fieldName: 'stagedId');
     final resolvedPath = resolvePathWithinRoot(
@@ -351,20 +306,5 @@ final class ArtifactStageStore {
       '$safeId$suffix',
     );
     return File(resolvedPath);
-  }
-
-  String _deriveStagedId(
-    String ecosystem,
-    String artifactId,
-    String sha256HexDigest,
-  ) {
-    final digestPrefix = sha256HexDigest.substring(0, 12);
-    final maxPrefixLength = 128 - digestPrefix.length - 1;
-    final rawPrefix = '${ecosystem}_$artifactId';
-    final safePrefix = rawPrefix.length <= maxPrefixLength
-        ? rawPrefix
-        : rawPrefix.substring(0, maxPrefixLength);
-    final candidate = '${safePrefix}_$digestPrefix';
-    return validateSafeIdentifier(candidate, fieldName: 'stagedId');
   }
 }

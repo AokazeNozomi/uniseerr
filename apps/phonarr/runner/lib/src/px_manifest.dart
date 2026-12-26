@@ -1,7 +1,6 @@
 import 'package:meta/meta.dart';
+import 'package:uniseerr_core/arr_runner.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
-
-import 'host_policy.dart';
 
 /// Immutable, validated manifest read from `Payload/source.json` inside a `.px`
 /// extension package.

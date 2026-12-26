@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:isolate';
@@ -9,6 +8,7 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 
 import '../errors/domain_errors.dart';
+import 'concurrency_gate.dart';
 
 /// Asynchronous password hashing and verification contract.
 abstract interface class PasswordHasher {
@@ -71,52 +71,6 @@ const List<String> _defaultLibraryCandidates = <String>[
 
 const int _argon2Ok = 0;
 const int _argon2VerifyMismatch = -35;
-
-/// Bounded async concurrency gate preventing login floods from exhausting
-/// memory or CPU.
-class _ConcurrencyLimiter {
-  _ConcurrencyLimiter(this._maxConcurrency) {
-    if (_maxConcurrency <= 0) {
-      throw ArgumentError.value(
-        _maxConcurrency,
-        'maxConcurrency',
-        'Must be > 0.',
-      );
-    }
-  }
-
-  final int _maxConcurrency;
-  int _active = 0;
-  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
-
-  Future<T> run<T>(Future<T> Function() action) async {
-    await _acquire();
-    try {
-      return await action();
-    } finally {
-      _release();
-    }
-  }
-
-  Future<void> _acquire() {
-    if (_active < _maxConcurrency) {
-      _active += 1;
-      return Future<void>.value();
-    }
-    final completer = Completer<void>();
-    _waiters.addLast(completer);
-    return completer.future;
-  }
-
-  void _release() {
-    if (_waiters.isNotEmpty) {
-      final next = _waiters.removeFirst();
-      next.complete();
-    } else {
-      _active -= 1;
-    }
-  }
-}
 
 ffi.DynamicLibrary _openArgon2Library(String? libraryPath) {
   final candidates = libraryPath != null && libraryPath.isNotEmpty
@@ -305,7 +259,7 @@ class Argon2FfiHasher implements PasswordHasher {
         'Must be > 0.',
       );
     }
-    _limiter = _ConcurrencyLimiter(maxConcurrency);
+    _limiter = ConcurrencyGate(maxConcurrency);
     _dummyHash = buildDummyHash(
       timeCost: timeCost,
       memoryCostKib: memoryCostKib,
@@ -332,7 +286,7 @@ class Argon2FfiHasher implements PasswordHasher {
   final int maxPasswordBytes;
   final String? libraryPath;
 
-  late final _ConcurrencyLimiter _limiter;
+  late final ConcurrencyGate _limiter;
   late final String _dummyHash;
 
   /// Returns a safely oversized native buffer length for an encoded PHC string.

@@ -2,9 +2,8 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_core/uniseerr_core.dart' hide detectRasterImage;
 
-import '../clients/internal_http_client.dart';
 import '../clients/jellyfin_client.dart';
 import '../clients/komga_client.dart';
 import '../clients/radarr_client.dart';
@@ -211,7 +210,7 @@ class LibrarySyncService {
       userAllowAdult: userAllowAdult,
     );
     final instance = _requireFulfillmentInstance(item);
-    final client = InternalHttpClient(
+    final client = ServiceHttpClient(
       baseUrl: instance.baseUrl,
       serviceName: instance.name,
       httpClient: httpClient,
@@ -280,7 +279,7 @@ class LibrarySyncService {
       userAllowAdult: userAllowAdult,
     );
     final instance = _requireFulfillmentInstance(item);
-    final client = InternalHttpClient(
+    final client = ServiceHttpClient(
       baseUrl: instance.baseUrl,
       serviceName: instance.name,
       httpClient: httpClient,

@@ -50,7 +50,10 @@ void main() {
           );
         }),
       );
-      final fetcher = RunnerMediaFetcher(httpExecutor: executor);
+      final fetcher = RunnerMediaFetcher(
+        httpExecutor: executor,
+        maxAllowedBytes: RunnerRpcServer.defaultMaxMediaFetchBytes,
+      );
 
       final response = await fetcher.fetch(
         const RunnerFetchMediaRequest(
@@ -92,7 +95,10 @@ void main() {
             );
           }),
         );
-        final fetcher = RunnerMediaFetcher(httpExecutor: executor);
+        final fetcher = RunnerMediaFetcher(
+          httpExecutor: executor,
+          maxAllowedBytes: RunnerRpcServer.defaultMaxMediaFetchBytes,
+        );
 
         await expectLater(
           fetcher.fetch(
@@ -116,7 +122,10 @@ void main() {
     () async {
       final executor = OutboundHttpExecutor();
       addTearDown(executor.close);
-      final fetcher = RunnerMediaFetcher(httpExecutor: executor);
+      final fetcher = RunnerMediaFetcher(
+        httpExecutor: executor,
+        maxAllowedBytes: RunnerRpcServer.defaultMaxMediaFetchBytes,
+      );
 
       await expectLater(
         fetcher.fetch(
@@ -164,14 +173,15 @@ void main() {
 
       expect(
         RunnerMediaFetcher.defaultMaxAllowedBytes,
-        equals(256 * 1024 * 1024),
+        equals(64 * 1024 * 1024),
       );
+      expect(fetcher.maxAllowedBytes, equals(256 * 1024 * 1024));
       await expectLater(
         fetcher.fetch(
-          const RunnerFetchMediaRequest(
+          RunnerFetchMediaRequest(
             url: 'https://img.cdn.example.com/cover.png',
-            allowedHosts: <String>['*.cdn.example.com'],
-            maxBytes: RunnerMediaFetcher.defaultMaxAllowedBytes + 1,
+            allowedHosts: const <String>['*.cdn.example.com'],
+            maxBytes: fetcher.maxAllowedBytes + 1,
           ),
         ),
         throwsA(isA<ValidationError>()),

@@ -3,7 +3,6 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
-import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Debounced Komga library scan notifier supporting `X-API-Key` or HTTP Basic
@@ -24,7 +23,7 @@ final class KomgaNotifier {
        _logger = logger ?? Logger('inkarr.komga'),
        _serviceClient = baseUrl == null || baseUrl.trim().isEmpty
            ? null
-           : InternalHttpClient(
+           : ServiceHttpClient(
                baseUrl: baseUrl,
                serviceName: 'Komga',
                httpClient: httpClient,
@@ -47,7 +46,7 @@ final class KomgaNotifier {
   final String? libraryId;
   final Duration debounceDuration;
   final Logger _logger;
-  final InternalHttpClient? _serviceClient;
+  final ServiceHttpClient? _serviceClient;
 
   Timer? _debounceTimer;
   bool _pendingScan = false;

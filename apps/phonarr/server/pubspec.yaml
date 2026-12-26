@@ -14,18 +14,11 @@ dependencies:
   http: ^1.4.0
   logging: ^1.3.0
   meta: ^1.12.0
-  mime: ^2.0.0
   path: ^1.9.0
   shelf: ^1.4.2
   shelf_router: ^1.1.4
-  shelf_static: ^1.1.3
   sqlite3: ^2.7.5
   uniseerr_core: ^0.1.2
-  unisource_api:
-    git:
-      url: https://github.com/AokazeNozomi/unisource.git
-      path: packages/unisource_api
-      ref: bc735f4cd264fe50aaef79eba79fe8069c8122dd
 
 dev_dependencies:
   lints: ^6.0.0

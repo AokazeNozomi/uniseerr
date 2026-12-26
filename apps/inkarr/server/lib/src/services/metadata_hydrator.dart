@@ -5,11 +5,11 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import '../clients/anilist_client.dart';
 import '../clients/komga_notifier.dart';
 import '../clients/runner_rpc_client.dart';
-import '../services/extension_service.dart';
+import '../pipeline/cbz_packager.dart';
+import '../pipeline/comicinfo_builder.dart';
 import '../storage/inkarr_database.dart';
 import '../storage/inkarr_models.dart';
-import 'cbz_packager.dart';
-import 'comicinfo_builder.dart';
+import 'extension_service.dart';
 
 /// Result returned after hydrating a promoted work's metadata and re-injecting
 /// `ComicInfo.xml`.

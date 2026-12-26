@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
-import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Debounced Jellyfin library refresh notifier using `X-Emby-Token`.
@@ -20,7 +19,7 @@ final class JellyfinNotifier {
        _logger = logger ?? Logger('phonarr.jellyfin'),
        _serviceClient = baseUrl == null || baseUrl.trim().isEmpty
            ? null
-           : InternalHttpClient(
+           : ServiceHttpClient(
                baseUrl: baseUrl,
                serviceName: 'Jellyfin',
                httpClient: httpClient,
@@ -34,7 +33,7 @@ final class JellyfinNotifier {
   final String? libraryId;
   final Duration debounceDuration;
   final Logger _logger;
-  final InternalHttpClient? _serviceClient;
+  final ServiceHttpClient? _serviceClient;
 
   Timer? _debounceTimer;
   bool _pendingRefresh = false;

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 
 import '../errors/domain_errors.dart';
@@ -9,21 +11,31 @@ final RegExp _digitsOnly = RegExp(r'^\d+$');
 final RegExp _whitespacePattern = RegExp(r'\s');
 
 /// Shared HTTP transport helper for trusted internal service clients
-/// (Fulfillment, Prowlarr, SABnzbd, and qBittorrent).
+/// (Fulfillment, Radarr, Sonarr, Whisparr, Scryer, Jellyfin, Komga, Shoko,
+/// Prowlarr, SABnzbd, qBittorrent, runners, KeigoSub, and webhook targets).
 ///
 /// Validates `baseUrl` strictly (rejecting control characters, backslashes,
 /// whitespace, userinfo, invalid ports, and non-HTTP(S) schemes), defaults to
 /// [NoRedirectHttpClient], redacts secrets in error messages, and handles
 /// client ownership cleanly.
 class ServiceHttpClient {
+  /// Default maximum response body size forwarded to [NoRedirectHttpClient].
+  static const int defaultMaxResponseBytes = 10 * 1024 * 1024;
+
   ServiceHttpClient({
     required String baseUrl,
     required this.serviceName,
     http.Client? httpClient,
     SecretRedactor? redactor,
     Duration timeout = const Duration(seconds: 30),
+    int maxResponseBytes = defaultMaxResponseBytes,
   }) : baseUri = normalizeServiceBaseUri(baseUrl),
-       httpClient = httpClient ?? NoRedirectHttpClient(timeout: timeout),
+       httpClient =
+           httpClient ??
+           NoRedirectHttpClient(
+             timeout: timeout,
+             maxResponseBytes: maxResponseBytes,
+           ),
        _ownsClient = httpClient == null,
        redactor = redactor ?? SecretRedactor();
 
@@ -85,22 +97,22 @@ class ServiceHttpClient {
   }
 
   /// Resolves [apiPath] relative to [baseUri]'s path prefix with optional
-  /// [queryParameters].
-  Uri buildUri(String apiPath, {Map<String, Object>? queryParameters}) {
+  /// [queryParameters] (null values and empty lists are omitted).
+  Uri buildUri(String apiPath, {Map<String, Object?>? queryParameters}) {
     final basePath = baseUri.path.endsWith('/')
         ? baseUri.path.substring(0, baseUri.path.length - 1)
         : baseUri.path;
+    final normalizedSuffix = apiPath.startsWith('/') ? apiPath : '/$apiPath';
+    final filteredQuery = _filterQueryParameters(queryParameters);
     return baseUri.replace(
-      path: '$basePath$apiPath',
-      queryParameters: queryParameters == null || queryParameters.isEmpty
-          ? null
-          : queryParameters,
+      path: '$basePath$normalizedSuffix',
+      queryParameters: filteredQuery,
     );
   }
 
   /// Joins [baseUri]'s path segments with raw, unencoded [segments] so each
   /// segment is percent-encoded exactly once (including `:` as `%3A`), with
-  /// optional [queryParameters] (null values are omitted).
+  /// optional [queryParameters] (null values and empty lists are omitted).
   ///
   /// Rejects empty, `.`, `..`, or control-character segments to prevent
   /// dot-segment path traversal on authenticated service requests.
@@ -123,17 +135,43 @@ class ServiceHttpClient {
     final encodedPath = normalizedSegments.isEmpty
         ? '/'
         : '/${normalizedSegments.map(Uri.encodeComponent).join('/')}';
-    Map<String, Object>? filteredQuery;
-    if (queryParameters != null && queryParameters.isNotEmpty) {
-      final nonNullEntries = <String, Object>{
-        for (final entry in queryParameters.entries)
-          if (entry.value != null) entry.key: entry.value!,
-      };
-      if (nonNullEntries.isNotEmpty) {
-        filteredQuery = nonNullEntries;
+    return baseUri.replace(
+      path: encodedPath,
+      queryParameters: _filterQueryParameters(queryParameters),
+    );
+  }
+
+  /// Builds a deep-link URL using [publicBaseUri] and raw path [segments].
+  static String buildPublicDeepLink({
+    required Uri publicBaseUri,
+    required List<String> segments,
+    Map<String, String>? queryParameters,
+    String? fragment,
+  }) {
+    for (final segment in segments) {
+      if (segment.isEmpty ||
+          segment == '.' ||
+          segment == '..' ||
+          _containsControlCharacters(segment)) {
+        throw const ValidationError('Invalid deep-link path segment.');
       }
     }
-    return baseUri.replace(path: encodedPath, queryParameters: filteredQuery);
+    final allSegments = <String>[
+      ...publicBaseUri.pathSegments.where((segment) => segment.isNotEmpty),
+      ...segments,
+    ];
+    final encodedPath = allSegments.isEmpty
+        ? '/'
+        : '/${allSegments.map(Uri.encodeComponent).join('/')}';
+    return publicBaseUri
+        .replace(
+          path: encodedPath,
+          queryParameters: queryParameters == null || queryParameters.isEmpty
+              ? null
+              : queryParameters,
+          fragment: fragment,
+        )
+        .toString();
   }
 
   /// Sends [request] and maps transport failures into redacted [UpstreamError]
@@ -152,6 +190,40 @@ class ServiceHttpClient {
     }
   }
 
+  /// Sends a JSON HTTP request and decodes the response body.
+  Future<Object?> sendJson(
+    String method,
+    String apiPath, {
+    Map<String, String> headers = const <String, String>{},
+    Map<String, Object?>? queryParameters,
+    Object? body,
+  }) async {
+    final request = http.Request(
+      method,
+      buildUri(apiPath, queryParameters: queryParameters),
+    );
+    request.headers.addAll(<String, String>{
+      'accept': 'application/json',
+      ...headers,
+    });
+    if (body != null) {
+      request.headers['content-type'] = 'application/json; charset=utf-8';
+      request.body = jsonEncode(body);
+    }
+    final response = await send(request);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw mapHttpError(response.statusCode, response.body);
+    }
+    if (response.body.trim().isEmpty) {
+      return const <String, Object?>{};
+    }
+    try {
+      return jsonDecode(response.body);
+    } on FormatException {
+      throw UpstreamError('$serviceName returned invalid JSON.');
+    }
+  }
+
   /// Builds a redacted HTTP error summary for [statusCode] and [rawBody].
   String formatHttpErrorMessage(int statusCode, String rawBody) {
     final safeBody = redactor.redactString(rawBody).trim();
@@ -160,11 +232,53 @@ class ServiceHttpClient {
         : 'HTTP $statusCode from $serviceName: $safeBody';
   }
 
+  /// Maps an HTTP error status code to a typed [DomainError].
+  DomainError mapHttpError(int statusCode, String rawBody) {
+    final summary = formatHttpErrorMessage(statusCode, rawBody);
+    return switch (statusCode) {
+      400 => ValidationError(summary),
+      401 => UnauthorizedError(summary),
+      403 => ForbiddenError(summary),
+      404 => NotFoundError(summary),
+      409 => ConflictError(summary),
+      429 => RateLimitError(summary),
+      503 => ServiceUnavailableError(summary),
+      _ => UpstreamError(summary),
+    };
+  }
+
   /// Closes [httpClient] only when owned by this wrapper.
   void close() {
     if (_ownsClient) {
       httpClient.close();
     }
+  }
+
+  static Map<String, Object>? _filterQueryParameters(
+    Map<String, Object?>? queryParameters,
+  ) {
+    if (queryParameters == null || queryParameters.isEmpty) {
+      return null;
+    }
+    final filtered = <String, Object>{};
+    for (final entry in queryParameters.entries) {
+      final value = entry.value;
+      if (value == null) {
+        continue;
+      }
+      if (value is Iterable) {
+        final items = value
+            .where((item) => item != null)
+            .map((item) => '$item')
+            .toList(growable: false);
+        if (items.isNotEmpty) {
+          filtered[entry.key] = items;
+        }
+      } else {
+        filtered[entry.key] = '$value';
+      }
+    }
+    return filtered.isEmpty ? null : filtered;
   }
 
   static bool _containsControlCharacters(String value) {

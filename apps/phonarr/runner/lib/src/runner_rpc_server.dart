@@ -6,12 +6,11 @@ import 'package:logging/logging.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
+import 'package:uniseerr_core/arr_runner.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'artifact_stage_store.dart';
-import 'host_policy.dart';
 import 'px_extension_runtime.dart';
-import 'runner_media_fetcher.dart';
 
 /// Authenticated HTTP server exposing Runner RPC v1 over `shelf`.
 final class RunnerRpcServer {
@@ -38,6 +37,7 @@ final class RunnerRpcServer {
   static const String tokenHeaderName = 'x-runner-token';
   static const int maxStageRequestBodyBytes = 16 * 1024 * 1024;
   static const int maxDefaultRequestBodyBytes = 1024 * 1024;
+  static const int defaultMaxMediaFetchBytes = 256 * 1024 * 1024;
 
   final String _runnerToken;
   final ArtifactStageStore stageStore;

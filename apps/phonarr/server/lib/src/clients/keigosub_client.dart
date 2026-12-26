@@ -2,7 +2,6 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Response returned by KeigoSub when submitting a subtitle generation job.
@@ -72,7 +71,7 @@ final class KeigoSubClient {
   }) : _apiKey = apiKey,
        _serviceClient = baseUrl == null || baseUrl.trim().isEmpty
            ? null
-           : InternalHttpClient(
+           : ServiceHttpClient(
                baseUrl: baseUrl,
                serviceName: 'KeigoSub',
                httpClient: httpClient,
@@ -83,7 +82,7 @@ final class KeigoSubClient {
   }
 
   final String? _apiKey;
-  final InternalHttpClient? _serviceClient;
+  final ServiceHttpClient? _serviceClient;
 
   /// Returns `true` when `KEIGOSUB_URL` is configured.
   bool get isConfigured => _serviceClient != null;

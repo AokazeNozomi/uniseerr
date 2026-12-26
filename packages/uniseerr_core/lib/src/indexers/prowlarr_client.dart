@@ -3,10 +3,14 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../errors/domain_errors.dart';
-import '../extensions/provider.dart';
 import '../fulfillment/fulfillment_models.dart';
 import '../security/secret_redactor.dart';
 import '../security/service_http_client.dart';
+
+final RegExp _usenetProtocolPattern = RegExp(
+  r'^(?:usenet|nzb)$',
+  caseSensitive: false,
+);
 
 /// Client for searching and grabbing releases through Prowlarr's v1 API.
 ///
@@ -32,84 +36,126 @@ class ProwlarrClient {
   final String _apiKey;
   final ServiceHttpClient _serviceClient;
 
-  Future<Map<String, Object?>> _invoke(
-    String operation,
-    Map<String, Object?> input,
-  ) async {
-    final extension = await ProviderExtension.load('prowlarr');
-    return extension.invoke(
-      operation,
-      input,
-      request: (plan) async {
-        final query = <String, Object>{};
-        for (final entry
-            in (plan['query'] as Map<String, Object?>? ?? {}).entries) {
-          final value = entry.value;
-          if (value is List) {
-            if (value.isNotEmpty) query[entry.key] = value.cast<String>();
-          } else if (value is String) {
-            query[entry.key] = value;
-          }
-        }
-        final request = http.Request(
-          plan['body'] == null ? 'GET' : 'POST',
-          _serviceClient.buildUri(
-            plan['path']! as String,
-            queryParameters: query,
-          ),
-        )..headers.addAll({'x-api-key': _apiKey, 'accept': 'application/json'});
-        if (plan['body'] != null) {
-          request.headers['content-type'] = 'application/json; charset=utf-8';
-          request.body = jsonEncode(plan['body']);
-        }
-        final response = await _serviceClient.send(request);
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw _mapError(response.statusCode, response.body);
-        }
-        return {'status': response.statusCode, 'body': response.body};
-      },
+  Map<String, String> get _headers => <String, String>{
+    'x-api-key': _apiKey,
+    'accept': 'application/json',
+  };
+
+  Future<bool> testConnection() async {
+    final response = await _serviceClient.send(
+      http.Request('GET', _serviceClient.buildUri('/api/v1/system/status'))
+        ..headers.addAll(_headers),
     );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _serviceClient.mapHttpError(response.statusCode, response.body);
+    }
+    return response.statusCode == 200;
   }
 
-  Future<bool> testConnection() async =>
-      (await _invoke('test', {}))['ok'] == true;
   Future<List<FulfillmentReleaseCandidate>> search({
     required String query,
-    List<int> categories = const [],
-    List<int> indexerIds = const [],
+    List<int> categories = const <int>[],
+    List<int> indexerIds = const <int>[],
     int limit = 100,
     bool preferUsenet = true,
   }) async {
-    final result = await _invoke('search', {
-      'query': query,
-      'categories': categories,
-      'indexerIds': indexerIds,
-      'limit': limit,
-      'preferUsenet': preferUsenet,
+    final uri = _serviceClient.buildUri(
+      '/api/v1/search',
+      queryParameters: <String, Object?>{
+        'type': 'search',
+        'query': query,
+        'limit': '$limit',
+        if (categories.isNotEmpty)
+          'categories': categories.map((id) => '$id').toList(growable: false),
+        if (indexerIds.isNotEmpty)
+          'indexerIds': indexerIds.map((id) => '$id').toList(growable: false),
+      },
+    );
+    final response = await _serviceClient.send(
+      http.Request('GET', uri)..headers.addAll(_headers),
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _serviceClient.mapHttpError(response.statusCode, response.body);
+    }
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(response.body);
+    } on FormatException {
+      throw const UpstreamError('Prowlarr returned invalid JSON.');
+    }
+    if (decoded is! List) {
+      throw const UpstreamError('Expected JSON array from Prowlarr.');
+    }
+    final items = <FulfillmentReleaseCandidate>[];
+    for (final row in decoded) {
+      if (row is! Map) {
+        continue;
+      }
+      final guid = row['guid'];
+      final indexerId = row['indexerId'];
+      final title = row['title'];
+      if (guid is! String || indexerId is! num || title is! String) {
+        continue;
+      }
+      final rawSize = row['size'];
+      final sizeBytes = rawSize is num ? rawSize.truncate() : 0;
+      final protocol = row['protocol'] is String
+          ? row['protocol'] as String
+          : 'unknown';
+      items.add(
+        FulfillmentReleaseCandidate(
+          guid: guid,
+          indexerId: indexerId.truncate(),
+          indexerName: row['indexer'] as String?,
+          title: title,
+          sizeBytes: sizeBytes,
+          protocol: protocol,
+          seeders: (row['seeders'] as num?)?.toInt(),
+          ageDays: (row['age'] as num?)?.truncate(),
+          downloadUrl: row['downloadUrl'] as String?,
+          infoUrl: row['infoUrl'] as String?,
+        ),
+      );
+    }
+
+    int protocolRank(FulfillmentReleaseCandidate candidate) =>
+        preferUsenet && _usenetProtocolPattern.hasMatch(candidate.protocol)
+        ? 1
+        : 0;
+    items.sort((left, right) {
+      final rankComparison = protocolRank(right).compareTo(protocolRank(left));
+      if (rankComparison != 0) {
+        return rankComparison;
+      }
+      final seedersComparison = (right.seeders ?? 0).compareTo(
+        left.seeders ?? 0,
+      );
+      if (seedersComparison != 0) {
+        return seedersComparison;
+      }
+      return right.sizeBytes.compareTo(left.sizeBytes);
     });
-    return (result['items']! as List<Object?>)
-        .cast<Map<String, Object?>>()
-        .map(FulfillmentReleaseCandidate.fromJson)
-        .toList();
+    return items;
   }
 
   Future<void> grabRelease({
     required String guid,
     required int indexerId,
   }) async {
-    await _invoke('grab', {'guid': guid, 'indexerId': indexerId});
+    final request = http.Request(
+      'POST',
+      _serviceClient.buildUri('/api/v1/search'),
+    )..headers.addAll(_headers);
+    request.headers['content-type'] = 'application/json; charset=utf-8';
+    request.body = jsonEncode(<String, Object?>{
+      'guid': guid,
+      'indexerId': indexerId,
+    });
+    final response = await _serviceClient.send(request);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _serviceClient.mapHttpError(response.statusCode, response.body);
+    }
   }
 
   void close() => _serviceClient.close();
-
-  DomainError _mapError(int statusCode, String rawBody) {
-    final message = _serviceClient.formatHttpErrorMessage(statusCode, rawBody);
-    return switch (statusCode) {
-      401 => UnauthorizedError(message),
-      403 => ForbiddenError(message),
-      404 => NotFoundError(message),
-      429 => RateLimitError(message),
-      _ => UpstreamError(message),
-    };
-  }
 }

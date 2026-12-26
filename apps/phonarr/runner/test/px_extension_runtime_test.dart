@@ -436,7 +436,7 @@ function getDownloadPlan(externalId) {
     });
 
     final withProxy = OutboundHttpExecutor(
-      jpProxyUri: Uri.parse('http://jp-proxy.internal:8118'),
+      jpProxyUri: Uri.parse('http://jp-proxy.example.com:8118'),
       directClient: directClient,
       proxyClient: proxyClient,
       dnsLookup: (_) async => <InternetAddress>[
@@ -530,7 +530,7 @@ function getDownloadPlan(externalId) {
     final direct451Client = MockClient((_) async => http.Response('', 451));
 
     final emptyDnsExecutor = OutboundHttpExecutor(
-      jpProxyUri: Uri.parse('http://jp-proxy.internal:8118'),
+      jpProxyUri: Uri.parse('http://jp-proxy.example.com:8118'),
       directClient: direct451Client,
       proxyClient: proxyClient,
       dnsLookup: (_) async => const <InternetAddress>[],
@@ -556,7 +556,7 @@ function getDownloadPlan(externalId) {
     );
 
     final failingDnsExecutor = OutboundHttpExecutor(
-      jpProxyUri: Uri.parse('http://jp-proxy.internal:8118'),
+      jpProxyUri: Uri.parse('http://jp-proxy.example.com:8118'),
       directClient: direct451Client,
       proxyClient: proxyClient,
       dnsLookup: (_) async => throw const SocketException('NXDOMAIN'),
@@ -573,7 +573,7 @@ function getDownloadPlan(externalId) {
     );
 
     final mixedIpExecutor = OutboundHttpExecutor(
-      jpProxyUri: Uri.parse('http://jp-proxy.internal:8118'),
+      jpProxyUri: Uri.parse('http://jp-proxy.example.com:8118'),
       directClient: direct451Client,
       proxyClient: proxyClient,
       dnsLookup: (_) async => <InternetAddress>[
@@ -604,7 +604,7 @@ function getDownloadPlan(externalId) {
       );
     });
     final rebindExecutor = OutboundHttpExecutor(
-      jpProxyUri: Uri.parse('http://jp-proxy.internal:8118'),
+      jpProxyUri: Uri.parse('http://jp-proxy.example.com:8118'),
       proxyClient: redirectProxyClient,
       dnsLookup: (String host) async {
         if (host == 'rebind.cdn.example.com') {
@@ -625,12 +625,15 @@ function getDownloadPlan(externalId) {
     );
     expect(proxyHits, equals(1));
 
-    var lookupCalls = 0;
+    var targetLookupCalls = 0;
     final literalIpExecutor = OutboundHttpExecutor(
-      jpProxyUri: Uri.parse('http://jp-proxy.internal:8118'),
+      jpProxyUri: Uri.parse('http://jp-proxy.example.com:8118'),
       proxyClient: MockClient((_) async => http.Response('ok', 200)),
-      dnsLookup: (_) async {
-        lookupCalls += 1;
+      dnsLookup: (String host) async {
+        if (host == 'jp-proxy.example.com') {
+          return <InternetAddress>[InternetAddress('93.184.216.34')];
+        }
+        targetLookupCalls += 1;
         throw const SocketException('should not be called');
       },
     );
@@ -642,7 +645,7 @@ function getDownloadPlan(externalId) {
       maxBytes: 4096,
     );
     expect(literalResult.statusCode, equals(200));
-    expect(lookupCalls, equals(0));
+    expect(targetLookupCalls, equals(0));
   });
 
   test('supports @phonarr/sdk fetch(url, init), frozen response, json/text, and options entrypoints', () async {
@@ -1205,10 +1208,12 @@ async function search(query) {
     });
 
     final executor = OutboundHttpExecutor(
-      jpProxyUri: Uri.parse('http://127.0.0.1:${proxyServer.port}'),
+      jpProxyUri: Uri.parse('http://proxy.example.com:${proxyServer.port}'),
       dnsLookup: (_) async => <InternetAddress>[
         InternetAddress('93.184.216.34'),
       ],
+      socketConnector: (_, port, {timeout}) =>
+          Socket.connect(InternetAddress.loopbackIPv4, port, timeout: timeout),
     );
     addTearDown(executor.close);
     final proxyJar = ExtensionCookieJar();
@@ -1267,7 +1272,7 @@ async function search(query) {
     );
 
     expect(
-      () => validateProxyUri('https://proxy.example.com:8888'),
+      () => validateProxyUri('ftp://proxy.example.com:8888'),
       throwsA(isA<ValidationError>()),
     );
     expect(
@@ -1275,8 +1280,16 @@ async function search(query) {
       throwsA(isA<ForbiddenError>()),
     );
     expect(
+      () => validateProxyUri('http://proxy.internal:8888'),
+      throwsA(isA<ForbiddenError>()),
+    );
+    expect(
       validateProxyUri('http://proxy.example.com:8888').host,
       equals('proxy.example.com'),
+    );
+    expect(
+      validateProxyUri('https://proxy.example.com:8888').scheme,
+      equals('https'),
     );
   });
 

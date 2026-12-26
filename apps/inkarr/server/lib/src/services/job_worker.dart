@@ -10,13 +10,11 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/komga_notifier.dart';
 import '../clients/runner_rpc_client.dart';
-
 import '../pipeline/cbz_packager.dart';
-
-import '../pipeline/metadata_hydrator.dart';
 import '../storage/inkarr_database.dart';
 import '../storage/inkarr_models.dart';
 import 'extension_service.dart';
+import 'metadata_hydrator.dart';
 
 final class _TerminalJobError implements Exception {
   const _TerminalJobError(this.message);
@@ -1169,174 +1167,12 @@ final class JobWorker {
   String mapRemoteStoragePath(String host, String remotePath) {
     final mapper = remotePathMapper;
     if (mapper == null) {
-      final candidate = _toRelativeWithinRootIfAbsolute(
-        dataDirectory,
-        remotePath,
+      return RemotePathMapper.resolveLocalPath(
+        root: dataDirectory,
+        candidatePath: remotePath,
       );
-      _rejectSymlinkSegments(dataDirectory, candidate);
-      return resolvePathWithinRoot(dataDirectory, candidate);
-    }
-    final unresolvedRelativePath = _resolveUnresolvedMappedRelativePath(
-      mapper: mapper,
-      host: host,
-      remotePath: remotePath,
-    );
-    if (unresolvedRelativePath != null) {
-      _rejectSymlinkSegments(mapper.allowedLocalRoot, unresolvedRelativePath);
     }
     return mapper.mapPath(host: host, remotePath: remotePath);
-  }
-
-  static String? _resolveUnresolvedMappedRelativePath({
-    required RemotePathMapper mapper,
-    required String host,
-    required String remotePath,
-  }) {
-    if (_hasControlOrNull(remotePath)) {
-      return null;
-    }
-    final normalizedHost = host.trim().toLowerCase();
-    final normalizedRemote = remotePath.trim().replaceAll(r'\', '/');
-    if (normalizedRemote.split('/').contains('..')) {
-      return null;
-    }
-
-    RemotePathMapping? bestMatch;
-    var bestPrefixLength = -1;
-    var matchedRemainder = '';
-
-    for (final mapping in mapper.mappings) {
-      if (mapping.host.trim().toLowerCase() != normalizedHost) {
-        continue;
-      }
-      final normalizedPrefix = _stripTrailingSlash(
-        mapping.remotePrefix.trim().replaceAll(r'\', '/'),
-      );
-      if (normalizedPrefix.isEmpty) {
-        continue;
-      }
-      final remainder = _extractPrefixRemainder(
-        normalizedRemote,
-        normalizedPrefix,
-      );
-      if (remainder != null && normalizedPrefix.length > bestPrefixLength) {
-        bestMatch = mapping;
-        bestPrefixLength = normalizedPrefix.length;
-        matchedRemainder = remainder;
-      }
-    }
-
-    if (bestMatch == null || _hasControlOrNull(bestMatch.localPrefix)) {
-      return null;
-    }
-    final normalizedLocal = _stripTrailingSlash(
-      bestMatch.localPrefix.trim().replaceAll(r'\', '/'),
-    );
-    if (normalizedLocal.split('/').contains('..')) {
-      return null;
-    }
-
-    final normalizedRootForward = _stripTrailingSlash(
-      path
-          .normalize(mapper.allowedLocalRoot.absolute.path)
-          .replaceAll(r'\', '/'),
-    );
-    final compareLocal = Platform.isWindows
-        ? normalizedLocal.toLowerCase()
-        : normalizedLocal;
-    final compareRoot = Platform.isWindows
-        ? normalizedRootForward.toLowerCase()
-        : normalizedRootForward;
-
-    final String candidateLocalBase;
-    if (compareLocal == compareRoot) {
-      candidateLocalBase = '';
-    } else if (compareLocal.startsWith('$compareRoot/')) {
-      candidateLocalBase = normalizedLocal.substring(
-        normalizedRootForward.length + 1,
-      );
-    } else if (path.isAbsolute(bestMatch.localPrefix) ||
-        normalizedLocal.startsWith('/') ||
-        RegExp(r'^[A-Za-z]:').hasMatch(normalizedLocal)) {
-      return null;
-    } else {
-      candidateLocalBase = normalizedLocal;
-    }
-
-    return matchedRemainder.isEmpty
-        ? candidateLocalBase
-        : (candidateLocalBase.isEmpty
-              ? matchedRemainder
-              : '$candidateLocalBase/$matchedRemainder');
-  }
-
-  static String? _extractPrefixRemainder(
-    String normalizedPath,
-    String normalizedPrefix,
-  ) {
-    final comparePath = Platform.isWindows
-        ? normalizedPath.toLowerCase()
-        : normalizedPath;
-    final comparePrefix = Platform.isWindows
-        ? normalizedPrefix.toLowerCase()
-        : normalizedPrefix;
-    if (comparePath == comparePrefix) {
-      return '';
-    }
-    if (comparePath.startsWith('$comparePrefix/')) {
-      return normalizedPath.substring(normalizedPrefix.length + 1);
-    }
-    return null;
-  }
-
-  static String _stripTrailingSlash(String value) {
-    var result = value;
-    while (result.length > 1 && result.endsWith('/')) {
-      result = result.substring(0, result.length - 1);
-    }
-    return result;
-  }
-
-  static bool _hasControlOrNull(String value) {
-    for (var index = 0; index < value.length; index++) {
-      final codeUnit = value.codeUnitAt(index);
-      if (codeUnit == 0 || codeUnit < 0x20 || codeUnit == 0x7F) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  void _rejectSymlinkSegments(Directory root, String relativePath) {
-    if (relativePath.contains('\x00') || path.isAbsolute(relativePath)) {
-      return;
-    }
-    final normalized = relativePath.replaceAll(r'\', '/').trim();
-    if (normalized.isEmpty ||
-        normalized.startsWith('/') ||
-        RegExp(r'^[A-Za-z]:').hasMatch(normalized)) {
-      return;
-    }
-    final segments = normalized
-        .split('/')
-        .where((segment) => segment.isNotEmpty && segment != '.')
-        .toList();
-    if (segments.contains('..')) {
-      return;
-    }
-    var current = path.normalize(root.absolute.path);
-    for (final segment in segments) {
-      current = path.join(current, segment);
-      final type = FileSystemEntity.typeSync(current, followLinks: false);
-      if (type == FileSystemEntityType.link) {
-        throw _TerminalJobError(
-          'Refusing to import symlinked download path "$current".',
-        );
-      }
-      if (type == FileSystemEntityType.notFound) {
-        return;
-      }
-    }
   }
 
   Future<void> _updateAndNotify({
@@ -1486,36 +1322,6 @@ final class JobWorker {
     return isMultiChapter
         ? '${(chapterIndex + 1).toString().padLeft(4, '0')} - $baseTitle'
         : baseTitle;
-  }
-
-  static String _toRelativeWithinRootIfAbsolute(
-    Directory root,
-    String candidatePath,
-  ) {
-    final trimmed = candidatePath.trim();
-    if (!path.isAbsolute(trimmed)) {
-      return trimmed;
-    }
-    final normalizedRoot = path.normalize(root.absolute.path);
-    final normalizedCandidate = path.normalize(trimmed);
-    final compareRoot = Platform.isWindows
-        ? normalizedRoot.toLowerCase()
-        : normalizedRoot;
-    final compareCandidate = Platform.isWindows
-        ? normalizedCandidate.toLowerCase()
-        : normalizedCandidate;
-    final rootPrefix = compareRoot.endsWith(path.separator)
-        ? compareRoot
-        : '$compareRoot${path.separator}';
-    if (compareCandidate == compareRoot) {
-      return '.';
-    }
-    if (!compareCandidate.startsWith(rootPrefix)) {
-      throw _TerminalJobError(
-        'Completed download path "$candidatePath" is outside data directory.',
-      );
-    }
-    return path.relative(normalizedCandidate, from: normalizedRoot);
   }
 
   Duration _computeBackoff(int attempts) {

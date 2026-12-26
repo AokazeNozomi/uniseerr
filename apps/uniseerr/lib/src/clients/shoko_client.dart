@@ -2,9 +2,6 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'internal_http_client.dart';
-import 'service_extension.dart';
-
 /// Series summary returned by Shoko Server v3 `/api/v3/Series`.
 @immutable
 final class ShokoSeries {
@@ -40,7 +37,7 @@ class ShokoClient {
     http.Client? httpClient,
     SecretRedactor? redactor,
     Duration timeout = const Duration(seconds: 30),
-  }) : _client = InternalHttpClient(
+  }) : _client = ServiceHttpClient(
          baseUrl: baseUrl,
          serviceName: 'Shoko',
          httpClient: httpClient,
@@ -48,20 +45,24 @@ class ShokoClient {
          timeout: timeout,
        ),
        _publicBaseUri = publicUrl != null && publicUrl.trim().isNotEmpty
-           ? InternalHttpClient.normalizeBaseUri(publicUrl)
-           : InternalHttpClient.normalizeBaseUri(baseUrl) {
+           ? ServiceHttpClient.normalizeServiceBaseUri(publicUrl)
+           : ServiceHttpClient.normalizeServiceBaseUri(baseUrl) {
     _client.redactor.register(_apiKey);
   }
 
   final String _apiKey;
-  final InternalHttpClient _client;
+  final ServiceHttpClient _client;
   final Uri _publicBaseUri;
 
   Map<String, String> get _headers => <String, String>{'apikey': _apiKey};
 
   /// Verifies API connectivity and authentication via `/api/v3/User/Current`.
   Future<Map<String, Object?>> getCurrentUser() async {
-    final decoded = await _client.invoke('shoko', 'status', _headers);
+    final decoded = await _client.sendJson(
+      'GET',
+      '/api/v3/User/Current',
+      headers: _headers,
+    );
     if (decoded is Map<String, Object?>) {
       return decoded;
     }
@@ -77,27 +78,58 @@ class ShokoClient {
     int pageSize = 100,
   }) async {
     final clampedPageSize = pageSize.clamp(1, 100);
-    final rows = await _client.invoke('shoko', 'library', _headers, {
-      'page': page,
-      'pageSize': clampedPageSize,
-    });
-    return [
-      for (final row in (rows! as List<Object?>).cast<Map<String, Object?>>())
+    final decoded = await _client.sendJson(
+      'GET',
+      '/api/v3/Series',
+      headers: _headers,
+      queryParameters: <String, Object?>{
+        'page': page,
+        'pageSize': clampedPageSize,
+        'includeMissing': 'false',
+      },
+    );
+    if (decoded is! Map || decoded['List'] is! List) {
+      throw const UpstreamError('Expected List array from Shoko.');
+    }
+    final items = <ShokoSeries>[];
+    for (final row in decoded['List'] as List) {
+      if (row is! Map) {
+        continue;
+      }
+      final ids = row['IDs'];
+      if (ids is! Map || ids['ID'] is! int) {
+        continue;
+      }
+      final id = ids['ID'] as int;
+      final tmdb = ids['TMDB'] is Map ? ids['TMDB'] as Map : null;
+      items.add(
         ShokoSeries(
-          id: row['id']! as int,
-          name: row['name']! as String,
-          anidbId: row['anidbId'] as int?,
-          tvdbIds: (row['tvdb']! as List<Object?>).cast<int>(),
-          tmdbMovieIds: (row['movies']! as List<Object?>).cast<int>(),
-          tmdbShowIds: (row['shows']! as List<Object?>).cast<int>(),
-          size: row['size']! as int,
-          playbackUrl: buildSeriesUrl(row['id']! as int),
+          id: id,
+          name: (row['Name'] as String?) ?? '',
+          anidbId: ids['AniDB'] as int?,
+          tvdbIds: _intList(ids['TvDB']),
+          tmdbMovieIds: _intList(tmdb?['Movie']),
+          tmdbShowIds: _intList(tmdb?['Show']),
+          size: (row['Size'] as int?) ?? 0,
+          playbackUrl: buildSeriesUrl(id),
         ),
+      );
+    }
+    return items;
+  }
+
+  static List<int> _intList(Object? value) {
+    if (value is! List) {
+      return const <int>[];
+    }
+    return <int>[
+      for (final item in value)
+        if (item is int) item,
     ];
   }
 
   /// Builds a Shoko WebUI deep link (`/webui/collection/series/<seriesId>`).
-  String buildSeriesUrl(int seriesId) => InternalHttpClient.buildPublicDeepLink(
+  String buildSeriesUrl(int seriesId) => ServiceHttpClient.buildPublicDeepLink(
     publicBaseUri: _publicBaseUri,
     segments: <String>['webui', 'collection', 'series', '$seriesId'],
   );

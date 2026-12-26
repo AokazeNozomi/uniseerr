@@ -4,7 +4,6 @@ import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
 import '../../uniseerr_core.dart';
-import 'internal_http_client.dart';
 
 /// Sends timestamped HMAC-SHA256 signed Fulfillment Protocol v1 webhooks.
 final class WebhookDispatcher {
@@ -21,7 +20,7 @@ final class WebhookDispatcher {
        _clock = clock ?? DateTime.now,
        _serviceClient = webhookUrl == null || webhookUrl.trim().isEmpty
            ? null
-           : InternalHttpClient(
+           : ServiceHttpClient(
                baseUrl: webhookUrl,
                serviceName: 'webhook target',
                httpClient: httpClient,
@@ -35,7 +34,7 @@ final class WebhookDispatcher {
   final String instanceId;
   final Logger _logger;
   final DateTime Function() _clock;
-  final InternalHttpClient? _serviceClient;
+  final ServiceHttpClient? _serviceClient;
 
   /// Returns `true` when both `WEBHOOK_URL` and `WEBHOOK_SECRET` are set.
   bool get isConfigured =>

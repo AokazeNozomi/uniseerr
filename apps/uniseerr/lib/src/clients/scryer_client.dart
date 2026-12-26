@@ -2,9 +2,6 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'internal_http_client.dart';
-import 'service_extension.dart';
-
 /// Title record returned by Scryer GraphQL `titles` query.
 @immutable
 final class ScryerTitle {
@@ -70,7 +67,7 @@ class ScryerClient {
     http.Client? httpClient,
     SecretRedactor? redactor,
     Duration timeout = const Duration(seconds: 30),
-  }) : _client = InternalHttpClient(
+  }) : _client = ServiceHttpClient(
          baseUrl: baseUrl,
          serviceName: 'Scryer',
          httpClient: httpClient,
@@ -80,20 +77,68 @@ class ScryerClient {
     _client.redactor.register(_apiKey);
   }
 
+  static const String _titlesQuery = '''
+      query Titles(\$facet: MediaFacet) {
+        titles(facet: \$facet) {
+          id
+          name
+          facet
+          monitored
+          tvdbId
+          tmdbId
+          imdbId
+          anilistId
+          malId
+          year
+        }
+      }
+''';
+
+  static const String _addTitleMutation = '''
+      mutation AddTitle(\$input: AddTitleInput!) {
+        addTitle(input: \$input) {
+          title {
+            id
+            name
+          }
+        }
+      }
+''';
+
+  static const String _addTitleAndQueueMutation = '''
+      mutation AddTitleAndQueueDownload(\$input: AddTitleInput!) {
+        addTitleAndQueueDownload(input: \$input) {
+          title {
+            id
+            name
+          }
+          downloadJobId
+        }
+      }
+''';
+
   final String _apiKey;
-  final InternalHttpClient _client;
+  final ServiceHttpClient _client;
 
   Map<String, String> get _headers => <String, String>{
     'Authorization': 'Bearer $_apiKey',
   };
 
   /// Checks `GET /health` on the Scryer server.
-  Future<bool> getHealth() async =>
-      await _client.invoke('scryer', 'health', _headers) == true;
+  Future<bool> getHealth() async {
+    final response = await _client.send(
+      http.Request('GET', _client.buildUri('/health'))
+        ..headers.addAll(_headers),
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _client.mapHttpError(response.statusCode, response.body);
+    }
+    return true;
+  }
 
   /// Queries existing library titles for ownership sync.
   Future<List<ScryerTitle>> getTitles({String? facet}) async {
-    final data = await _postGraphQl('titles', <String, Object?>{
+    final data = await _postGraphQl(_titlesQuery, <String, Object?>{
       if (facet != null && facet.trim().isNotEmpty)
         'facet': facet.trim().toLowerCase(),
     });
@@ -120,7 +165,7 @@ class ScryerClient {
     bool monitored = true,
     List<String> tags = const <String>[],
   }) async {
-    final data = await _postGraphQl('addTitle', <String, Object?>{
+    final data = await _postGraphQl(_addTitleMutation, <String, Object?>{
       'input': _buildAddTitleInput(
         name: name,
         facet: facet,
@@ -158,7 +203,7 @@ class ScryerClient {
     List<String> tags = const <String>[],
   }) async {
     final data = await _postGraphQl(
-      'addTitleAndQueueDownload',
+      _addTitleAndQueueMutation,
       <String, Object?>{
         'input': _buildAddTitleInput(
           name: name,
@@ -216,7 +261,27 @@ class ScryerClient {
     String query,
     Map<String, Object?> variables,
   ) async {
-    final value = await _client.invoke('scryer', query, _headers, variables);
-    return value! as Map<String, Object?>;
+    final decoded = await _client.sendJson(
+      'POST',
+      '/graphql',
+      headers: _headers,
+      body: <String, Object?>{'query': query, 'variables': variables},
+    );
+    if (decoded is! Map) {
+      throw const UpstreamError('Expected JSON object from Scryer.');
+    }
+    final errors = decoded['errors'];
+    if (errors is List && errors.isNotEmpty) {
+      final first = errors.first;
+      final message = first is Map && first['message'] is String
+          ? first['message'] as String
+          : 'GraphQL error';
+      throw UpstreamError(_client.redactor.redactString(message));
+    }
+    final data = decoded['data'];
+    if (data is! Map) {
+      throw const UpstreamError('Missing GraphQL data from Scryer.');
+    }
+    return Map<String, Object?>.from(data);
   }
 }

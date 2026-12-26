@@ -123,14 +123,10 @@ void registerAccountRoutes(
     String providerId,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final items = await providerService.listPurchasedWorks(
       userId: auth.user.id,
       providerId: providerId,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
       query: request.url.queryParameters['query'],
     );

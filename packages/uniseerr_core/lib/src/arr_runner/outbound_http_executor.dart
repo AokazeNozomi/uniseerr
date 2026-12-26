@@ -4,8 +4,11 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
 
+import '../errors/domain_errors.dart';
+import '../fulfillment/runner_rpc_models.dart';
+import '../security/public_http_client.dart';
+import '../security/secret_redactor.dart';
 import 'host_policy.dart';
 
 const Set<String> _crossOriginSensitiveHeaders = <String>{
@@ -38,19 +41,6 @@ final class OutboundHttpResult {
   final Uint8List bodyBytes;
 }
 
-/// Resolves a hostname to IP addresses for outbound proxy SSRF checks.
-typedef DnsLookup = Future<List<InternetAddress>> Function(String host);
-
-bool _containsControlCharacters(String value) {
-  for (var index = 0; index < value.length; index++) {
-    final codeUnit = value.codeUnitAt(index);
-    if (codeUnit < 0x20 || codeUnit == 0x7F) {
-      return true;
-    }
-  }
-  return false;
-}
-
 @immutable
 final class _StoredCookie {
   const _StoredCookie({
@@ -74,8 +64,6 @@ final class ExtensionCookieJar {
       <String, Map<String, _StoredCookie>>{};
 
   /// Returns a `Cookie` header value for [host], or `null` when empty.
-  ///
-  /// Cookies flagged `Secure` are only included when [isHttps] is `true`.
   String? headerForHost(String host, {bool isHttps = false, DateTime? now}) {
     final normalizedHost = host.trim().toLowerCase();
     final cookies = _cookiesByHost[normalizedHost];
@@ -115,12 +103,12 @@ final class ExtensionCookieJar {
     DateTime? now,
   }) {
     final normalizedHost = host.trim().toLowerCase();
-    if (normalizedHost.isEmpty || _containsControlCharacters(normalizedHost)) {
+    if (normalizedHost.isEmpty || containsControlCharacters(normalizedHost)) {
       return;
     }
     final effectiveNow = (now ?? DateTime.now()).toUtc();
     for (final rawHeader in setCookieValues) {
-      if (_containsControlCharacters(rawHeader)) {
+      if (containsControlCharacters(rawHeader)) {
         continue;
       }
       final segments = rawHeader.split(';');
@@ -136,8 +124,8 @@ final class ExtensionCookieJar {
           name.contains(' ') ||
           name.contains('\t') ||
           name.contains(';') ||
-          _containsControlCharacters(name) ||
-          _containsControlCharacters(value) ||
+          containsControlCharacters(name) ||
+          containsControlCharacters(value) ||
           lowerName == 'expires' ||
           lowerName == 'max-age' ||
           lowerName == 'domain' ||
@@ -225,7 +213,8 @@ final class ExtensionCookieJar {
 
 /// Executes outbound HTTP requests with strict `allowedHosts` validation,
 /// DNS-pinned public egress, manual redirect re-validation, cross-origin
-/// header stripping, optional Japanese proxy routing, and streaming byte caps.
+/// header stripping, optional Japanese proxy routing with DNS checks on both
+/// proxy hops and targets, and streaming byte caps.
 final class OutboundHttpExecutor {
   OutboundHttpExecutor({
     this.jpProxyUri,
@@ -234,18 +223,28 @@ final class OutboundHttpExecutor {
     http.Client? directClient,
     http.Client? proxyClient,
     DnsLookup? dnsLookup,
+    SocketConnector? socketConnector,
     SecretRedactor? redactor,
   }) : _ownsDirectClient = directClient == null,
        _ownsProxyClient = proxyClient == null,
+       _dnsLookup = dnsLookup ?? InternetAddress.lookup,
        _directClient =
            directClient ??
            PublicHttpClient(
              maxRedirects: 0,
              timeout: timeout,
              maxResponseBytes: defaultDirectClientCeilingBytes,
+             dnsLookup: dnsLookup,
+             socketConnector: socketConnector,
            ),
-       _proxyClient = proxyClient ?? _buildProxyClient(jpProxyUri, timeout),
-       _dnsLookup = dnsLookup ?? InternetAddress.lookup {
+       _proxyClient =
+           proxyClient ??
+           _buildProxyClient(
+             jpProxyUri,
+             timeout,
+             dnsLookup ?? InternetAddress.lookup,
+             socketConnector,
+           ) {
     if (maxRedirects < 0) {
       throw ArgumentError.value(maxRedirects, 'maxRedirects', 'Must be >= 0.');
     }
@@ -269,11 +268,21 @@ final class OutboundHttpExecutor {
   final DnsLookup _dnsLookup;
   bool _closed = false;
 
-  static http.Client? _buildProxyClient(Uri? proxyUri, Duration timeout) {
+  static http.Client? _buildProxyClient(
+    Uri? proxyUri,
+    Duration timeout,
+    DnsLookup dnsLookup,
+    SocketConnector? socketConnector,
+  ) {
     if (proxyUri == null) {
       return null;
     }
-    return _ConfiguredProxyHttpClient(proxyUri: proxyUri, timeout: timeout);
+    return _ConfiguredProxyHttpClient(
+      proxyUri: proxyUri,
+      timeout: timeout,
+      dnsLookup: dnsLookup,
+      socketConnector: socketConnector,
+    );
   }
 
   /// Executes an outbound request under [allowedHosts] and [jpProxyPolicy].
@@ -436,7 +445,7 @@ final class OutboundHttpExecutor {
             'JP proxy routing is required by policy "always", but JP_PROXY_URL is not configured.',
           );
         }
-        await _assertPublicProxyTarget(uri, remainingBudget());
+        await _assertPublicProxyHops(uri, remainingBudget);
         return _sendSingleHop(
           client: proxyClient,
           uri: uri,
@@ -460,7 +469,7 @@ final class OutboundHttpExecutor {
                 directResult.statusCode ==
                     HttpStatus.unavailableForLegalReasons) &&
             _proxyClient != null) {
-          await _assertPublicProxyTarget(uri, remainingBudget());
+          await _assertPublicProxyHops(uri, remainingBudget);
           return _sendSingleHop(
             client: _proxyClient,
             uri: uri,
@@ -475,32 +484,25 @@ final class OutboundHttpExecutor {
     }
   }
 
-  Future<void> _assertPublicProxyTarget(Uri uri, Duration remaining) async {
-    if (isIpLiteral(uri.host)) {
-      return;
-    }
-    final List<InternetAddress> addresses;
-    try {
-      addresses = await _dnsLookup(uri.host).timeout(remaining);
-    } on TimeoutException {
-      throw const UpstreamError('Outbound DNS lookup timed out.');
-    } on SocketException catch (error) {
-      throw ForbiddenError(
-        'DNS resolution failed for "${uri.host}": ${error.message}',
+  Future<void> _assertPublicProxyHops(
+    Uri targetUri,
+    Duration Function() remainingBudget,
+  ) async {
+    final proxyUri = jpProxyUri;
+    if (proxyUri != null) {
+      await assertPublicHostResolution(
+        proxyUri.host,
+        dnsLookup: _dnsLookup,
+        timeout: remainingBudget(),
+        label: 'JP_PROXY_URL host',
       );
     }
-    if (addresses.isEmpty) {
-      throw ForbiddenError(
-        'DNS resolution returned no addresses for "${uri.host}".',
-      );
-    }
-    for (final address in addresses) {
-      if (!isPublicIpAddress(address)) {
-        throw ForbiddenError(
-          'Host "${uri.host}" resolved to a non-public IP address.',
-        );
-      }
-    }
+    await assertPublicHostResolution(
+      targetUri.host,
+      dnsLookup: _dnsLookup,
+      timeout: remainingBudget(),
+      label: 'Outbound target host',
+    );
   }
 
   Future<_HopResponse> _sendSingleHop({
@@ -690,17 +692,27 @@ final class _MultiHeaderStreamedResponse extends http.StreamedResponse {
 }
 
 /// Non-redirecting HTTP client routing traffic through an operator-configured
-/// HTTP(S) proxy with optional basic proxy authentication.
+/// HTTP(S) proxy with DNS pinning on the proxy hop itself.
 final class _ConfiguredProxyHttpClient extends http.BaseClient {
-  _ConfiguredProxyHttpClient({required Uri proxyUri, required this.timeout})
-    : _httpClient = HttpClient() {
+  _ConfiguredProxyHttpClient({
+    required Uri proxyUri,
+    required this.timeout,
+    required this._dnsLookup,
+    SocketConnector? socketConnector,
+  }) : _proxyUri = proxyUri,
+       _socketConnector =
+           socketConnector ??
+           ((address, port, {timeout}) =>
+               Socket.connect(address, port, timeout: timeout)),
+       _httpClient = HttpClient() {
     final authority = formatProxyAuthority(proxyUri);
     _httpClient
       ..autoUncompress = true
       ..connectionTimeout = timeout
       ..idleTimeout = Duration.zero
-      ..userAgent = null
-      ..findProxy = (_) => 'PROXY $authority';
+      ..userAgent = null;
+    _httpClient.findProxy = (_) => 'PROXY $authority';
+    _httpClient.connectionFactory = _createPinnedProxyConnection;
 
     if (proxyUri.userInfo.isNotEmpty) {
       final separatorIndex = proxyUri.userInfo.indexOf(':');
@@ -722,9 +734,74 @@ final class _ConfiguredProxyHttpClient extends http.BaseClient {
     }
   }
 
+  final Uri _proxyUri;
   final Duration timeout;
+  final DnsLookup _dnsLookup;
+  final SocketConnector _socketConnector;
   final HttpClient _httpClient;
   bool _closed = false;
+
+  Future<ConnectionTask<Socket>> _createPinnedProxyConnection(
+    Uri url,
+    String? proxyHost,
+    int? proxyPort,
+  ) async {
+    final targetHost = (proxyHost != null && proxyHost.isNotEmpty)
+        ? proxyHost
+        : _proxyUri.host;
+    final defaultProxyPort = _proxyUri.hasPort
+        ? _proxyUri.port
+        : (_proxyUri.scheme.toLowerCase() == 'https' ? 443 : 80);
+    final targetPort = proxyPort ?? defaultProxyPort;
+
+    final resolved = await assertPublicHostResolution(
+      targetHost,
+      dnsLookup: _dnsLookup,
+      timeout: timeout,
+      label: 'JP_PROXY_URL host',
+    );
+    final pinnedAddress = resolved.first;
+
+    var cancelled = false;
+    Socket? activeSocket;
+
+    Future<Socket> connect() async {
+      final rawSocket = await _socketConnector(
+        pinnedAddress,
+        targetPort,
+        timeout: timeout,
+      );
+      if (cancelled) {
+        rawSocket.destroy();
+        throw const SocketException('Proxy connection cancelled.');
+      }
+      activeSocket = rawSocket;
+      if (_proxyUri.scheme.toLowerCase() == 'https') {
+        final SecureSocket secureSocket;
+        try {
+          secureSocket = await SecureSocket.secure(
+            rawSocket,
+            host: targetHost,
+          ).timeout(timeout);
+        } catch (_) {
+          rawSocket.destroy();
+          rethrow;
+        }
+        if (cancelled) {
+          secureSocket.destroy();
+          throw const SocketException('Proxy connection cancelled.');
+        }
+        activeSocket = secureSocket;
+        return secureSocket;
+      }
+      return rawSocket;
+    }
+
+    return ConnectionTask.fromSocket(connect(), () {
+      cancelled = true;
+      activeSocket?.destroy();
+    });
+  }
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {

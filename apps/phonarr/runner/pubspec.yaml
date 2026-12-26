@@ -23,11 +23,6 @@ dependencies:
   shelf: ^1.4.2
   shelf_router: ^1.1.4
   uniseerr_core: ^0.1.2
-  unisource_api:
-    git:
-      url: https://github.com/AokazeNozomi/unisource.git
-      path: packages/unisource_api
-      ref: bc735f4cd264fe50aaef79eba79fe8069c8122dd
 
 dev_dependencies:
   lints: ^6.0.0

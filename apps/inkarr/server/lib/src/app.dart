@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -12,14 +13,13 @@ import 'clients/komga_notifier.dart';
 import 'clients/runner_rpc_client.dart';
 import 'config/inkarr_config.dart';
 import 'pipeline/cbz_packager.dart';
-import 'pipeline/metadata_hydrator.dart';
 import 'routes/extension_settings_routes.dart';
 import 'routes/fulfillment_routes.dart';
 import 'routes/system_docs_routes.dart';
-import 'services/cover_cache_service.dart';
 import 'services/extension_service.dart';
 import 'services/fulfillment_service.dart';
 import 'services/job_worker.dart';
+import 'services/metadata_hydrator.dart';
 import 'storage/inkarr_database.dart';
 
 /// Assembled Inkarr core application wiring persistence, security middleware,
@@ -178,7 +178,8 @@ final class InkarrApp {
 
     final coverCacheService = CoverCacheService(
       coversDirectory: coversDirectory,
-      runnerClient: runnerClient,
+      fetchRunnerMedia: (request) async =>
+          base64Decode((await runnerClient.fetchMedia(request)).base64Bytes),
       publicHttpClient: coverHttpClient,
     );
 

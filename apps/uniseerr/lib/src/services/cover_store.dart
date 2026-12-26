@@ -7,9 +7,8 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
-import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_core/uniseerr_core.dart' hide detectRasterImage;
 
-import '../clients/internal_http_client.dart';
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
@@ -587,7 +586,7 @@ class CoverStore {
           'Cover URL does not match configured instance origin.',
         );
       }
-      final client = InternalHttpClient(
+      final client = ServiceHttpClient(
         baseUrl: instance.baseUrl,
         serviceName: instance.name,
         httpClient: _internalHttpClient,

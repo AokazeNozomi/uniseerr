@@ -1,24 +1,36 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/arr_server.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../clients/runner_rpc_client.dart';
+import '../errors/domain_errors.dart';
+import '../extensions/provider.dart';
+import '../files/image_magic.dart';
+import '../files/path_safety.dart';
+import '../fulfillment/runner_rpc_models.dart';
+import '../security/constant_time.dart';
+import '../security/public_http_client.dart';
+import '../security/url_policy.dart';
+import '../storage/ttl_cache.dart';
+
+/// Callback fetching media bytes through an isolated runner sidecar.
+typedef RunnerMediaFetchCallback = Future<Uint8List> Function(
+  RunnerFetchMediaRequest request,
+);
 
 @immutable
 final class _CoverSourceDescriptor {
   const _CoverSourceDescriptor({
     required this.url,
     required this.allowedHosts,
+    required this.jpProxyPolicy,
     required this.useRunner,
   });
 
   final String url;
   final List<String> allowedHosts;
+  final JpProxyPolicy jpProxyPolicy;
   final bool useRunner;
 }
 
@@ -39,7 +51,7 @@ final class CachedCoverImage {
 final class CoverCacheService {
   CoverCacheService({
     required this.coversDirectory,
-    required this.runnerClient,
+    required this.fetchRunnerMedia,
     http.Client? publicHttpClient,
     this.maxCoverBytes = 10 * 1024 * 1024,
   }) : _publicHttpClient =
@@ -61,7 +73,7 @@ final class CoverCacheService {
   ];
 
   final Directory coversDirectory;
-  final RunnerRpcClient runnerClient;
+  final RunnerMediaFetchCallback fetchRunnerMedia;
   final http.Client _publicHttpClient;
   final bool _ownsHttpClient;
   final int maxCoverBytes;
@@ -77,6 +89,7 @@ final class CoverCacheService {
     required String providerId,
     required String url,
     List<String> allowedHosts = const <String>[],
+    JpProxyPolicy jpProxyPolicy = JpProxyPolicy.never,
     bool useRunner = false,
   }) {
     final token = sha256Hex('$providerId|$url');
@@ -85,6 +98,7 @@ final class CoverCacheService {
       _CoverSourceDescriptor(
         url: url,
         allowedHosts: List<String>.unmodifiable(allowedHosts),
+        jpProxyPolicy: jpProxyPolicy,
         useRunner: useRunner,
       ),
     );
@@ -112,15 +126,15 @@ final class CoverCacheService {
 
     final Uint8List rawBytes;
     if (descriptor.useRunner) {
-      final response = await runnerClient.fetchMedia(
+      rawBytes = await fetchRunnerMedia(
         RunnerFetchMediaRequest(
           url: descriptor.url,
           allowedHosts: descriptor.allowedHosts,
           maxBytes: maxCoverBytes,
+          jpProxyPolicy: descriptor.jpProxyPolicy,
           requireRasterImage: true,
         ),
       );
-      rawBytes = base64Decode(response.base64Bytes);
     } else {
       final validatedUri = validatePublicHttpUrl(
         descriptor.url,

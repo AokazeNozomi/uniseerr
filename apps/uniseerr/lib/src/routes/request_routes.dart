@@ -13,17 +13,13 @@ void registerRequestRoutes(
 }) {
   routes.get('/api/v1/requests', (shelf.Request request) {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final rawStatus = request.url.queryParameters['status'];
     final statusFilter = rawStatus != null && rawStatus.trim().isNotEmpty
         ? PortalSerializers.parseRequestStatusFilter(rawStatus)
         : null;
     final items = requestService.listRequests(
       viewer: auth.user,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       status: statusFilter,
     );
     return jsonResponse(<String, Object?>{'items': items});
@@ -31,14 +27,10 @@ void registerRequestRoutes(
 
   routes.post('/api/v1/requests', (shelf.Request request) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final body = await readJsonObject(request);
     final created = await requestService.createRequest(
       requester: auth.user,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       payload: body,
     );
     return jsonResponse(created, statusCode: 201);
@@ -49,14 +41,10 @@ void registerRequestRoutes(
     String id,
   ) async {
     final auth = authService.requireAdmin(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final requestId = parsePositiveIntParam(id, 'id');
     final updated = await requestService.approveRequest(
       admin: auth.user,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       requestId: requestId,
     );
     return jsonResponse(updated);
@@ -67,14 +55,10 @@ void registerRequestRoutes(
     String id,
   ) async {
     final auth = authService.requireAdmin(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final requestId = parsePositiveIntParam(id, 'id');
     final updated = await requestService.declineRequest(
       admin: auth.user,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       requestId: requestId,
     );
     return jsonResponse(updated);
@@ -85,14 +69,10 @@ void registerRequestRoutes(
     String id,
   ) async {
     final auth = authService.requireAuth(request);
-    final serverAllowAdult = PortalSerializers.readServerAllowAdult(
-      authService.database,
-      authService.config,
-    );
     final requestId = parsePositiveIntParam(id, 'id');
     final updated = await requestService.cancelRequest(
       actor: auth.user,
-      serverAllowAdult: serverAllowAdult,
+      serverAllowAdult: auth.serverAllowAdult,
       requestId: requestId,
     );
     return jsonResponse(updated);
