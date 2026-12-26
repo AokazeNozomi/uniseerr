@@ -93,5 +93,52 @@ describe('RequestsPage', () => {
         init?.body === '{}',
       ),
     ).toBe(true);
+
+    await user.click(cancelButtons[0]);
+    expect(await screen.findByText('Request cancelled')).toBeInTheDocument();
+  });
+
+  it('shows an error state with retry when loading requests fails', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json({
+          initialized: true,
+          authMode: 'local',
+          authenticated: true,
+          oidcEnabled: false,
+          user: {
+            id: 'u1',
+            username: 'member',
+            role: 'user',
+            allowAdult: false,
+            autoApprove: false,
+            quotaLimit: 5,
+            enabled: true,
+          },
+          effectiveAllowAdult: false,
+        });
+      }
+      return Response.json(
+        { error: { code: 'upstream_error', message: 'Backend unreachable' } },
+        { status: 502 },
+      );
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <MemoryRouter>
+            <AuthGate>
+              <RequestsPage />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Backend unreachable');
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
   });
 });

@@ -165,7 +165,16 @@ class UserProviderService {
         return {'challenge': token};
       }
       if (descriptor['localSession'] == true) {
-        final entries = jsonDecode(session) as List<Object?>;
+        final Object? decoded;
+        try {
+          decoded = jsonDecode(session);
+        } on FormatException {
+          throw const ValidationError('Invalid provider session format.');
+        }
+        if (decoded is! List<Object?>) {
+          throw const ValidationError('Invalid provider session format.');
+        }
+        final entries = decoded;
         final scope = descriptor['downloadDomain'] as String?;
         final cookies = parseScopedSession(
           entries,
@@ -261,6 +270,7 @@ class UserProviderService {
       integrationService,
       userId,
       providerId,
+      clock: _clock,
     );
     return <String, Object?>{
       'saved': saved,
@@ -309,6 +319,7 @@ class UserProviderService {
       integrationService,
       userId,
       providerId,
+      clock: _clock,
     );
     await Future.wait(_allTargets().map(sync.revoke));
   }
@@ -335,6 +346,7 @@ class UserProviderService {
       integrationService,
       userId,
       providerId,
+      clock: _clock,
     );
     final targets = _enabledProviderTargets(allowAdult: allowAdult);
     final purchase = cookies
@@ -442,6 +454,7 @@ class UserProviderService {
       _lastSyncResults[(userId, providerId)] =
           List<Map<String, Object?>>.unmodifiable(syncResults);
       return <String, Object?>{
+        'saved': true,
         'connected': true,
         'cookieHint': '${cookies.length} provider cookies stored',
         'updatedAt': _clock().toUtc().toIso8601String(),

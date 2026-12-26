@@ -27,10 +27,16 @@ final class PortalSerializers {
   }
 
   /// Reads enabled media domains from `app_settings`.
+  ///
+  /// Returns all domains only when the setting has never been stored (`null`);
+  /// an explicitly empty stored value disables all domains.
   static List<MediaType> readEnabledDomains(UniseerrDatabase database) {
     final raw = database.getSetting('enabledDomains');
-    if (raw == null || raw.trim().isEmpty) {
+    if (raw == null) {
       return MediaType.values;
+    }
+    if (raw.trim().isEmpty) {
+      return const <MediaType>[];
     }
     final parsed = <MediaType>[];
     for (final segment in raw.split(',')) {
@@ -39,7 +45,7 @@ final class PortalSerializers {
         parsed.add(mediaType);
       }
     }
-    return parsed.isEmpty ? MediaType.values : parsed;
+    return parsed;
   }
 
   /// Reads the default weekly request quota from `app_settings`.

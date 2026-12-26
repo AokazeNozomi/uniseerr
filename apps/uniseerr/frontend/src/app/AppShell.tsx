@@ -46,8 +46,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   async function handleSignOut() {
     try {
       await apiFetch('/api/v1/auth/logout', { method: 'POST' });
-      await queryClient.invalidateQueries({ queryKey: ['auth-status'] });
       queryClient.clear();
+      await queryClient.invalidateQueries({ queryKey: ['auth-status'] });
     } catch (error) {
       pushToast(error instanceof Error ? error.message : 'Sign out failed', 'error');
     }

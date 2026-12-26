@@ -352,7 +352,7 @@ export function safeExternalUrl(url: string | undefined): string | null {
 }
 
 export function safeCoverUrl(item: Pick<MediaItem, 'coverUrl' | 'mediaType' | 'providerId' | 'externalId'>): string {
-  if (item.coverUrl && item.coverUrl.startsWith('/')) {
+  if (item.coverUrl && item.coverUrl.startsWith('/api/v1/covers/')) {
     return item.coverUrl;
   }
   return `/api/v1/covers/${encodeURIComponent(item.mediaType)}/${encodeURIComponent(item.providerId)}/${encodeURIComponent(item.externalId)}`;

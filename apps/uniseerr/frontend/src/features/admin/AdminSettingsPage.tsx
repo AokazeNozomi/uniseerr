@@ -67,8 +67,16 @@ export function AdminSettingsPage() {
       setAdultWebhookUrl('');
       setWebhookSecret('');
       pushToast('Settings saved', 'success');
-      await queryClient.invalidateQueries({ queryKey: ['admin-settings'] });
-      await queryClient.invalidateQueries({ queryKey: ['auth-status'] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin-settings'] }),
+        queryClient.invalidateQueries({ queryKey: ['auth-status'] }),
+        queryClient.invalidateQueries({ queryKey: ['discover'] }),
+        queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['library'] }),
+        queryClient.invalidateQueries({ queryKey: ['requests'] }),
+        queryClient.invalidateQueries({ queryKey: ['watch-rules'] }),
+        queryClient.invalidateQueries({ queryKey: ['provider-purchases'] }),
+      ]);
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Unable to save settings', 'error');
@@ -153,6 +161,25 @@ export function AdminSettingsPage() {
           <div className="flex items-center justify-center py-12 text-slate-400">
             <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
             Loading settings…
+          </div>
+        ) : settingsQuery.isError ? (
+          <div
+            role="alert"
+            className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
+          >
+            <ShieldAlert className="h-8 w-8 text-rose-400" />
+            <p className="text-sm text-rose-100">
+              {settingsQuery.error instanceof ApiError
+                ? settingsQuery.error.message
+                : 'Unable to load global settings.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => void settingsQuery.refetch()}
+              className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+            >
+              Retry
+            </button>
           </div>
         ) : (
           <form

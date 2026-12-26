@@ -132,6 +132,9 @@ export function AccountPage() {
       pushToast('API key revoked', 'success');
       await queryClient.invalidateQueries({ queryKey: ['personal-api-keys'] });
     },
+    onError: (error) => {
+      pushToast(error instanceof ApiError ? error.message : 'Failed to revoke API key', 'error');
+    },
   });
 
   const session = sessionQuery.data;

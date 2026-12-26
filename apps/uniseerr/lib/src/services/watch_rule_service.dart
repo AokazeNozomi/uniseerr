@@ -116,7 +116,7 @@ class WatchRuleService {
         : existing.enabled;
     final nextAutoPaused = payload['autoPaused'] is bool
         ? payload['autoPaused'] as bool
-        : existing.autoPaused;
+        : (nextEnabled && existing.autoPaused ? false : existing.autoPaused);
 
     if (nextIsAdult || existing.isAdult) {
       final owner = database.getUserById(existing.userId);
@@ -241,9 +241,17 @@ class WatchRuleService {
       }
     }
 
+    if (!rule.enabled || rule.autoPaused) {
+      throw const ConflictError(
+        'Watch rule is disabled or paused and cannot be executed.',
+      );
+    }
+
     final expectedProvider = rule.providerId.toLowerCase();
     final matches = <Map<String, Object?>>[];
+    var pagesScanned = 0;
     for (var page = 1; page <= rule.maxPages; page++) {
+      pagesScanned += 1;
       final result = await discoverService.search(
         query: rule.query,
         mediaTypeFilter: rule.mediaType.wireValue,
@@ -270,7 +278,7 @@ class WatchRuleService {
 
     return <String, Object?>{
       'ruleId': '$ruleId',
-      'pagesScanned': rule.maxPages,
+      'pagesScanned': pagesScanned,
       'matches': matches,
     };
   }

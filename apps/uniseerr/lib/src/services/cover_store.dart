@@ -135,6 +135,10 @@ class CoverStore {
 
   final Map<String, _CoverMetadata> _byToken = <String, _CoverMetadata>{};
   final Map<String, String> _tokenByCanonicalKey = <String, String>{};
+  final Map<String, Set<String>> _tokensByCanonicalKey =
+      <String, Set<String>>{};
+  final Map<String, Future<Uint8List>> _inFlightDownloads =
+      <String, Future<Uint8List>>{};
   Timer? _saveTimer;
   Future<void>? _activeSave;
   bool _indexDirty = false;
@@ -245,14 +249,17 @@ class CoverStore {
   /// Permanently marks every stored cover token matching [mediaId] as adult
   /// without disturbing LRU order.
   void ratchetCanonicalMediaAdult(CanonicalMediaId mediaId) {
-    final key = mediaId.key;
+    final tokens = _tokensByCanonicalKey[mediaId.key];
+    if (tokens == null || tokens.isEmpty) {
+      return;
+    }
     var changed = false;
-    for (final entry in _byToken.entries.toList(growable: false)) {
-      final metadata = entry.value;
-      if (metadata.canonicalKey != key || metadata.isAdult) {
+    for (final token in tokens) {
+      final metadata = _byToken[token];
+      if (metadata == null || metadata.isAdult) {
         continue;
       }
-      _byToken[entry.key] = metadata.withRatchetedAdult(true);
+      _byToken[token] = metadata.withRatchetedAdult(true);
       changed = true;
     }
     if (changed) {
@@ -304,20 +311,13 @@ class CoverStore {
   /// Returns `true` if any stored cover entry for [mediaId] is marked adult or
   /// belongs to an instance currently marked as adult.
   bool isMediaAdult(CanonicalMediaId mediaId) {
-    final key = mediaId.key;
-    final indexedToken = _tokenByCanonicalKey[key];
-    if (indexedToken != null) {
-      final indexedMetadata = _byToken[indexedToken];
-      if (indexedMetadata != null &&
-          _isMetadataDirectlyAdult(indexedMetadata)) {
-        return true;
-      }
+    final tokens = _tokensByCanonicalKey[mediaId.key];
+    if (tokens == null || tokens.isEmpty) {
+      return false;
     }
-    for (final metadata in _byToken.values) {
-      if (metadata.canonicalKey != key) {
-        continue;
-      }
-      if (_isMetadataDirectlyAdult(metadata)) {
+    for (final token in tokens) {
+      final metadata = _byToken[token];
+      if (metadata != null && _isMetadataDirectlyAdult(metadata)) {
         return true;
       }
     }
@@ -442,12 +442,28 @@ class CoverStore {
       await cachedFile.delete();
     }
 
-    final downloaded = await _downloadCoverBytes(metadata);
+    final existingDownload = _inFlightDownloads[normalized];
+    final Uint8List downloaded;
+    if (existingDownload != null) {
+      downloaded = await existingDownload;
+    } else {
+      final future = _downloadCoverBytes(metadata);
+      _inFlightDownloads[normalized] = future;
+      try {
+        downloaded = await future;
+      } finally {
+        if (identical(_inFlightDownloads[normalized], future)) {
+          unawaited(_inFlightDownloads.remove(normalized));
+        }
+      }
+    }
     final mimeType = detectRasterImage(downloaded);
     if (mimeType == null) {
       throw const UpstreamError('Upstream cover is not a valid raster image.');
     }
-    await _writeCachedBytes(normalized, downloaded);
+    if (existingDownload == null) {
+      await _writeCachedBytes(normalized, downloaded);
+    }
     final latestMetadata = _byToken[normalized] ?? activeMetadata;
     final latestMediaId =
         CanonicalMediaId.tryParse(latestMetadata.canonicalKey) ?? mediaId;
@@ -649,6 +665,9 @@ class CoverStore {
         : metadata;
     _byToken.remove(merged.token);
     _byToken[merged.token] = merged;
+    _tokensByCanonicalKey
+        .putIfAbsent(merged.canonicalKey, () => <String>{})
+        .add(merged.token);
     final previousForCanonical = _tokenByCanonicalKey[merged.canonicalKey];
     if (previousForCanonical == null ||
         _byToken[previousForCanonical]?.isAdult != true ||
@@ -658,10 +677,34 @@ class CoverStore {
     while (_byToken.length > maxTokens) {
       final oldestToken = _byToken.keys.first;
       final evicted = _byToken.remove(oldestToken);
-      if (evicted != null &&
-          _tokenByCanonicalKey[evicted.canonicalKey] == oldestToken) {
-        _tokenByCanonicalKey.remove(evicted.canonicalKey);
+      if (evicted != null) {
+        final keyTokens = _tokensByCanonicalKey[evicted.canonicalKey];
+        if (keyTokens != null) {
+          keyTokens.remove(oldestToken);
+          if (keyTokens.isEmpty) {
+            _tokensByCanonicalKey.remove(evicted.canonicalKey);
+          }
+        }
+        if (_tokenByCanonicalKey[evicted.canonicalKey] == oldestToken) {
+          if (keyTokens != null && keyTokens.isNotEmpty) {
+            _tokenByCanonicalKey[evicted.canonicalKey] = keyTokens.first;
+          } else {
+            _tokenByCanonicalKey.remove(evicted.canonicalKey);
+          }
+        }
+        unawaited(_deleteCachedFileQuietly(oldestToken));
       }
+    }
+  }
+
+  Future<void> _deleteCachedFileQuietly(String token) async {
+    try {
+      final file = _cacheFileForToken(token);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } on FileSystemException {
+      // Best-effort cleanup of evicted cache bytes.
     }
   }
 

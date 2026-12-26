@@ -5,6 +5,8 @@ import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:uniseerr/src/config/uniseerr_config.dart';
 import 'package:uniseerr/src/domain/media_identity.dart';
+import 'package:uniseerr/src/services/portal_serializers.dart';
+import 'package:uniseerr/src/services/request_service.dart';
 import 'package:uniseerr/src/storage/uniseerr_database.dart';
 import 'package:uniseerr/src/storage/uniseerr_models.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -911,6 +913,89 @@ void main() {
       final afterUpsert = database.getLibraryItem(mediaId)!;
       expect(afterUpsert.title, 'Updated Title From SFW Sync');
       expect(afterUpsert.isAdult, isTrue);
+    });
+
+    test('createMediaRequestWithQuota and approvePendingMediaRequest enforce atomic state transitions', () {
+      final now = DateTime.utc(2026, 12, 1);
+      final user = database.createUser(
+        username: 'quota-user',
+        displayName: 'Quota User',
+        role: UserRole.user,
+        quotaLimit: 1,
+        now: now,
+      );
+      const firstId = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '9001',
+      );
+      const secondId = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '9002',
+      );
+
+      final created = database.createMediaRequestWithQuota(
+        mediaId: firstId,
+        title: 'First Movie',
+        isAdult: false,
+        requestedByUserId: user.id,
+        enforceQuota: true,
+        quotaLimit: 1,
+        quotaWindowStartUtc: now.subtract(const Duration(days: 7)),
+        now: now,
+      );
+      expect(created.status, RequestStatus.pending);
+      expect(
+        () => database.createMediaRequestWithQuota(
+          mediaId: secondId,
+          title: 'Second Movie',
+          isAdult: false,
+          requestedByUserId: user.id,
+          enforceQuota: true,
+          quotaLimit: 1,
+          quotaWindowStartUtc: now.subtract(const Duration(days: 7)),
+          now: now,
+        ),
+        throwsA(isA<RateLimitError>()),
+      );
+
+      final approved = database.approvePendingMediaRequest(
+        created.id,
+        now: now,
+      );
+      expect(approved.status, RequestStatus.approved);
+      expect(
+        () => database.approvePendingMediaRequest(created.id, now: now),
+        throwsA(isA<ConflictError>()),
+      );
+
+      expect(
+        RequestService.acceptsFulfillmentUpdate(
+          approved,
+          RequestStatus.pending,
+          0,
+        ),
+        isFalse,
+      );
+      final submitted = database.updateMediaRequest(
+        created.id,
+        status: RequestStatus.submitted,
+        progressPercent: 20,
+        now: now,
+      );
+      expect(
+        RequestService.acceptsFulfillmentUpdate(
+          submitted,
+          RequestStatus.approved,
+          100,
+        ),
+        isFalse,
+      );
+
+      expect(PortalSerializers.readEnabledDomains(database), MediaType.values);
+      database.setSetting('enabledDomains', '');
+      expect(PortalSerializers.readEnabledDomains(database), isEmpty);
     });
   });
 }

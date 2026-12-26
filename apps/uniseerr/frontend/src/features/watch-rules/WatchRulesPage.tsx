@@ -156,7 +156,9 @@ export function WatchRulesPage() {
             min={1}
             max={20}
             value={maxPages}
-            onChange={(event) => setMaxPages(Math.max(1, Number(event.target.value) || 3))}
+            onChange={(event) =>
+              setMaxPages(Math.min(20, Math.max(1, Number(event.target.value) || 3)))
+            }
             className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
           />
         </div>
@@ -203,6 +205,25 @@ export function WatchRulesPage() {
         <div className="flex items-center justify-center py-12 text-slate-400">
           <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
           Loading watch rules…
+        </div>
+      ) : rulesQuery.isError ? (
+        <div
+          role="alert"
+          className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
+        >
+          <AlertTriangle className="h-8 w-8 text-rose-400" />
+          <p className="text-sm text-rose-100">
+            {rulesQuery.error instanceof ApiError
+              ? rulesQuery.error.message
+              : 'Unable to load watch rules.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void rulesQuery.refetch()}
+            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+          >
+            Retry
+          </button>
         </div>
       ) : rules.length === 0 ? (
         <EmptyState

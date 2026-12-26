@@ -56,9 +56,12 @@ void registerAdminRoutes(
         }
       }
       database.setSetting('enabledDomains', domains.join(','));
+      discoverService.invalidateCache();
     }
 
-    if (body['defaultQuota'] is int) {
+    if (body.containsKey('defaultQuota') && body['defaultQuota'] == null) {
+      database.deleteSetting('defaultQuota');
+    } else if (body['defaultQuota'] is int) {
       final quota = body['defaultQuota'] as int;
       if (quota < 0) {
         throw const ValidationError('defaultQuota must be non-negative.');
@@ -203,14 +206,17 @@ void registerAdminRoutes(
     final nextAllowAdult = body['allowAdult'] is bool
         ? body['allowAdult'] as bool
         : null;
+    final nextEmail = body.containsKey('email')
+        ? PortalSerializers.optionalString(body, 'email')
+        : null;
+    final clearEmail = body.containsKey('email') && nextEmail == null;
     final updated = authService.database.updateUser(
       userId,
       displayName: body.containsKey('displayName')
           ? PortalSerializers.optionalString(body, 'displayName')
           : null,
-      email: body.containsKey('email')
-          ? PortalSerializers.optionalString(body, 'email')
-          : null,
+      email: nextEmail,
+      clearEmail: clearEmail,
       role: nextRole,
       allowAdult: nextAllowAdult,
       autoApprove: body['autoApprove'] is bool

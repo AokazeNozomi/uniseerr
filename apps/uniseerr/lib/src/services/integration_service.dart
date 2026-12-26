@@ -342,11 +342,14 @@ class IntegrationService {
     }
 
     final safeMessage = redactor.redactString(message);
-    final updatedExtra = Map<String, Object?>.from(instance.extra)
-      ..['lastTestStatus'] = ok ? 'ok' : 'error'
-      ..['lastTestMessage'] = safeMessage
-      ..['lastTestedAt'] = _clock().toUtc().toIso8601String();
-    database.updateInstance(instanceId, extra: updatedExtra, now: _clock());
+    final latest = database.getInstanceById(instanceId);
+    if (latest != null) {
+      final updatedExtra = Map<String, Object?>.from(latest.extra)
+        ..['lastTestStatus'] = ok ? 'ok' : 'error'
+        ..['lastTestMessage'] = safeMessage
+        ..['lastTestedAt'] = _clock().toUtc().toIso8601String();
+      database.updateInstance(instanceId, extra: updatedExtra, now: _clock());
+    }
 
     return <String, Object?>{
       'ok': ok,
@@ -425,6 +428,17 @@ class IntegrationService {
       if (candidate == null || !candidate.enabled) {
         throw NotFoundError(
           'Service instance "$requestedInstanceId" was not found or is disabled.',
+        );
+      }
+      if (candidate.kind != kind) {
+        throw ValidationError(
+          'Service instance "$requestedInstanceId" is "${candidate.kind.wireValue}", expected "${kind.wireValue}".',
+        );
+      }
+      if (isAdult == false && candidate.isAdult) {
+        throw const ForbiddenError(
+          'Adult content is disabled for this account.',
+          code: 'adult_policy_denied',
         );
       }
       return candidate;

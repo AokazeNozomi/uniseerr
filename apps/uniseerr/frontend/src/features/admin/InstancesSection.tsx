@@ -104,12 +104,12 @@ export function InstancesSection() {
         } else if (editing.publicUrl) {
           payload.clearPublicUrl = true;
         }
-        if (originChanged && clearApiKey) {
+        if (clearApiKey) {
           payload.clearApiKey = true;
         } else if (apiKey.trim().length > 0) {
           payload.apiKey = apiKey.trim();
         }
-        if (originChanged && clearWebhookSecret) {
+        if (clearWebhookSecret) {
           payload.clearWebhookSecret = true;
         } else if (webhookSecret.trim().length > 0) {
           payload.webhookSecret = webhookSecret.trim();
@@ -145,7 +145,12 @@ export function InstancesSection() {
     onSuccess: async () => {
       pushToast(editing ? 'Instance updated' : 'Instance added', 'success');
       resetForm();
-      await queryClient.invalidateQueries({ queryKey: ['admin-instances'] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin-instances'] }),
+        queryClient.invalidateQueries({ queryKey: ['discover'] }),
+        queryClient.invalidateQueries({ queryKey: ['library'] }),
+        queryClient.invalidateQueries({ queryKey: ['requests'] }),
+      ]);
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Unable to save instance', 'error');
@@ -170,9 +175,20 @@ export function InstancesSection() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) =>
       apiFetch(`/api/v1/instances/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-    onSuccess: async () => {
+    onSuccess: async (_data, deletedId) => {
+      if (editing?.id === deletedId) {
+        resetForm();
+      }
       pushToast('Instance removed', 'success');
-      await queryClient.invalidateQueries({ queryKey: ['admin-instances'] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin-instances'] }),
+        queryClient.invalidateQueries({ queryKey: ['discover'] }),
+        queryClient.invalidateQueries({ queryKey: ['library'] }),
+        queryClient.invalidateQueries({ queryKey: ['requests'] }),
+      ]);
+    },
+    onError: (error) => {
+      pushToast(error instanceof ApiError ? error.message : 'Unable to remove instance', 'error');
     },
   });
 
@@ -329,11 +345,11 @@ export function InstancesSection() {
               aria-describedby={kind === 'scryer' ? 'scryer-key-help' : undefined}
               type="password"
               autoComplete="off"
-              disabled={originChanged && clearApiKey}
+              disabled={clearApiKey}
               value={apiKey}
               onChange={(event) => setApiKey(event.target.value)}
               placeholder={
-                originChanged && clearApiKey
+                clearApiKey
                   ? 'Will be cleared on save'
                   : editing?.apiKeySet && !originChanged
                     ? 'Stored — leave blank to keep'
@@ -341,6 +357,23 @@ export function InstancesSection() {
               }
               className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
             />
+            {editing?.apiKeySet && !originChanged ? (
+              <label className="mt-1.5 flex items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={clearApiKey}
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    setClearApiKey(checked);
+                    if (checked) {
+                      setApiKey('');
+                    }
+                  }}
+                  className="h-3.5 w-3.5 accent-amber-500"
+                />
+                Clear stored API key
+              </label>
+            ) : null}
             {kind === 'scryer' && (
               <p id="scryer-key-help" className="mt-1 text-xs text-slate-300">
                 Scryer requires an API key for library sync and requests. Test Connection only checks server health.
@@ -356,11 +389,11 @@ export function InstancesSection() {
               id="inst-webhook-secret"
               type="password"
               autoComplete="off"
-              disabled={originChanged && clearWebhookSecret}
+              disabled={clearWebhookSecret}
               value={webhookSecret}
               onChange={(event) => setWebhookSecret(event.target.value)}
               placeholder={
-                originChanged && clearWebhookSecret
+                clearWebhookSecret
                   ? 'Will be cleared on save'
                   : editing?.webhookSecretSet
                     ? 'Stored — leave blank to keep'
@@ -368,6 +401,23 @@ export function InstancesSection() {
               }
               className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
             />
+            {editing?.webhookSecretSet && !originChanged ? (
+              <label className="mt-1.5 flex items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={clearWebhookSecret}
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    setClearWebhookSecret(checked);
+                    if (checked) {
+                      setWebhookSecret('');
+                    }
+                  }}
+                  className="h-3.5 w-3.5 accent-amber-500"
+                />
+                Clear stored webhook secret
+              </label>
+            ) : null}
           </div>
         </div>
 

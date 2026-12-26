@@ -72,12 +72,17 @@ class DiscoverService {
       cache.set(cacheKey, rails);
     }
 
+    final enabledDomains = PortalSerializers.readEnabledDomains(database)
+        .toSet();
     final overlaidRails = <Map<String, Object?>>[];
     final flatItems = <Map<String, Object?>>[];
     for (final rail in rails) {
       final rawItems = rail['items'] as List<CatalogItem>;
       final visible = <Map<String, Object?>>[];
       for (final item in rawItems) {
+        if (!enabledDomains.contains(item.id.mediaType)) {
+          continue;
+        }
         final itemIsAdult = _isItemAdult(item);
         if (!AdultPolicy.canView(
           isAdult: itemIsAdult,
@@ -155,8 +160,13 @@ class DiscoverService {
       cache.set(cacheKey, items);
     }
 
+    final enabledDomains = PortalSerializers.readEnabledDomains(database)
+        .toSet();
     final visible = <Map<String, Object?>>[];
     for (final item in items) {
+      if (!enabledDomains.contains(item.id.mediaType)) {
+        continue;
+      }
       if (normalizedProvider != null &&
           normalizedProvider.isNotEmpty &&
           item.id.providerId.toLowerCase() != normalizedProvider) {
@@ -216,8 +226,13 @@ class DiscoverService {
       );
       cache.set(cacheKey, items);
     }
+    final enabledDomains = PortalSerializers.readEnabledDomains(database)
+        .toSet();
     final visible = <Map<String, Object?>>[];
     for (final item in items) {
+      if (!enabledDomains.contains(item.id.mediaType)) {
+        continue;
+      }
       final itemIsAdult = _isItemAdult(item);
       if (!AdultPolicy.canView(
         isAdult: itemIsAdult,
@@ -335,12 +350,22 @@ class DiscoverService {
     required bool serverAllowAdult,
     required bool userAllowAdult,
   }) async {
+    final enabledDomains = PortalSerializers.readEnabledDomains(database)
+        .toSet();
+    if (mediaType != null && !enabledDomains.contains(mediaType)) {
+      return const <Map<String, Object?>>[];
+    }
     final targetKinds = <ServiceInstanceKind>[
-      if (mediaType == null || mediaType == MediaType.manga)
+      if ((mediaType == null || mediaType == MediaType.manga) &&
+          enabledDomains.contains(MediaType.manga))
         ServiceInstanceKind.inkarr,
-      if (mediaType == null || mediaType == MediaType.audio)
+      if ((mediaType == null || mediaType == MediaType.audio) &&
+          enabledDomains.contains(MediaType.audio))
         ServiceInstanceKind.phonarr,
     ];
+    if (targetKinds.isEmpty) {
+      return const <Map<String, Object?>>[];
+    }
     final cleanProviderId = providerId?.trim().toLowerCase();
     final cleanExternalId = externalId?.trim();
     if (cleanProviderId != null &&
@@ -677,6 +702,22 @@ class DiscoverService {
         allowAdult: allowAdult,
       );
     }
+    if (mediaType == MediaType.movie && tmdbClient != null) {
+      return tmdbClient!.discoverMovies(page: page, allowAdult: allowAdult);
+    }
+    if (mediaType == MediaType.tv && tmdbClient != null) {
+      return tmdbClient!.discoverTv(page: page, allowAdult: allowAdult);
+    }
+    if (mediaType == MediaType.anime &&
+        anilistClient != null &&
+        config.anilistEnabled) {
+      return anilistClient!.discover(
+        mediaType: MediaType.anime,
+        page: page,
+        perPage: limit,
+        allowAdult: allowAdult,
+      );
+    }
     if (mediaType == MediaType.audio) {
       return _browseFulfillmentKind(
         ServiceInstanceKind.phonarr,
@@ -687,14 +728,17 @@ class DiscoverService {
         allowAdult: allowAdult,
       );
     }
-    return _browseFulfillmentKind(
-      ServiceInstanceKind.inkarr,
-      MediaType.manga,
-      providerId: providerId,
-      page: page,
-      limit: limit,
-      allowAdult: allowAdult,
-    );
+    if (mediaType == MediaType.manga) {
+      return _browseFulfillmentKind(
+        ServiceInstanceKind.inkarr,
+        MediaType.manga,
+        providerId: providerId,
+        page: page,
+        limit: limit,
+        allowAdult: allowAdult,
+      );
+    }
+    return const <CatalogItem>[];
   }
 
   Future<List<CatalogItem>> _browseFulfillmentKind(

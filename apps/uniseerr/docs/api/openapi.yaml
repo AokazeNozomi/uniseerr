@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: UniSeerr API
-  version: 1.0.0
+  version: 1.0.1
   description: >
     Pure-API unified multi-media discovery, request, library ownership, watch
     rule, and instance-bound fulfillment portal for Movies, TV, Anime,

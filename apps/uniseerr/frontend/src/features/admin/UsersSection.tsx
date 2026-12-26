@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2 } from 'lucide-react';
+import { Loader2, ShieldAlert } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { apiFetch, ApiError } from '../../core/api/client';
 import type { UserProfile, UserRole } from '../../core/api/types';
 import { useToast } from '../../core/ui/ToastProvider';
@@ -7,11 +8,24 @@ import { useToast } from '../../core/ui/ToastProvider';
 export function UsersSection() {
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
+  const [quotaDrafts, setQuotaDrafts] = useState<Record<string, string>>({});
 
   const usersQuery = useQuery({
     queryKey: ['admin-users'],
     queryFn: () => apiFetch<{ items: UserProfile[] }>('/api/v1/users'),
   });
+
+  useEffect(() => {
+    const items = usersQuery.data?.items;
+    if (!items) {
+      return;
+    }
+    const nextDrafts: Record<string, string> = {};
+    for (const user of items) {
+      nextDrafts[user.id] = String(user.quotaLimit);
+    }
+    setQuotaDrafts(nextDrafts);
+  }, [usersQuery.data]);
 
   const updateMutation = useMutation({
     mutationFn: ({ id, patch }: { id: string; patch: Partial<UserProfile> }) =>
@@ -19,9 +33,22 @@ export function UsersSection() {
         method: 'PATCH',
         body: JSON.stringify(patch),
       }),
-    onSuccess: async () => {
+    onSuccess: async (_data, variables) => {
       pushToast('User updated', 'success');
-      await queryClient.invalidateQueries({ queryKey: ['admin-users'] });
+      const invalidations: Promise<unknown>[] = [
+        queryClient.invalidateQueries({ queryKey: ['admin-users'] }),
+      ];
+      if ('allowAdult' in variables.patch) {
+        invalidations.push(
+          queryClient.invalidateQueries({ queryKey: ['auth-status'] }),
+          queryClient.invalidateQueries({ queryKey: ['discover'] }),
+          queryClient.invalidateQueries({ queryKey: ['search'] }),
+          queryClient.invalidateQueries({ queryKey: ['library'] }),
+          queryClient.invalidateQueries({ queryKey: ['requests'] }),
+          queryClient.invalidateQueries({ queryKey: ['watch-rules'] }),
+        );
+      }
+      await Promise.all(invalidations);
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Unable to update user', 'error');
@@ -33,6 +60,27 @@ export function UsersSection() {
       <div className="flex items-center justify-center py-10 text-slate-400">
         <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
         Loading users…
+      </div>
+    );
+  }
+
+  if (usersQuery.isError) {
+    return (
+      <div
+        role="alert"
+        className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
+      >
+        <ShieldAlert className="h-8 w-8 text-rose-400" />
+        <p className="text-sm text-rose-100">
+          {usersQuery.error instanceof ApiError ? usersQuery.error.message : 'Unable to load users.'}
+        </p>
+        <button
+          type="button"
+          onClick={() => void usersQuery.refetch()}
+          className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+        >
+          Retry
+        </button>
       </div>
     );
   }
@@ -109,9 +157,13 @@ export function UsersSection() {
                   type="number"
                   min={0}
                   aria-label={`Quota for ${user.username}`}
-                  defaultValue={user.quotaLimit}
+                  value={quotaDrafts[user.id] ?? String(user.quotaLimit)}
+                  onChange={(event) =>
+                    setQuotaDrafts((previous) => ({ ...previous, [user.id]: event.target.value }))
+                  }
                   onBlur={(event) => {
                     const value = Math.max(0, Number(event.target.value) || 0);
+                    setQuotaDrafts((previous) => ({ ...previous, [user.id]: String(value) }));
                     if (value !== user.quotaLimit) {
                       updateMutation.mutate({ id: user.id, patch: { quotaLimit: value } });
                     }

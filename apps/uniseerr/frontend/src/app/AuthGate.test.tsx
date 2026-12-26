@@ -201,8 +201,25 @@ describe('AuthGate', () => {
       { onRedirect },
     );
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('access_denied');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Sign-in was denied by the identity provider.',
+    );
     expect(onRedirect).not.toHaveBeenCalled();
+  });
+
+  it('ignores unknown arbitrary error query parameters', async () => {
+    window.history.replaceState({}, '', '/?error=Untrusted+phishing+text');
+    renderWithAuth({
+      initialized: true,
+      authMode: 'local',
+      authenticated: false,
+      oidcEnabled: false,
+      user: null,
+      effectiveAllowAdult: false,
+    });
+
+    await screen.findByRole('button', { name: 'Sign In' });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('hides Sign out button when authenticated in external mode', async () => {

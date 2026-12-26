@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   Droplets,
   ExternalLink,
   Images,
@@ -122,6 +123,25 @@ export function LibraryPage() {
           <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
           Loading library…
         </div>
+      ) : libraryQuery.isError ? (
+        <div
+          role="alert"
+          className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
+        >
+          <AlertTriangle className="h-8 w-8 text-rose-400" />
+          <p className="text-sm text-rose-100">
+            {libraryQuery.error instanceof ApiError
+              ? libraryQuery.error.message
+              : 'Unable to load library.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void libraryQuery.refetch()}
+            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+          >
+            Retry
+          </button>
+        </div>
       ) : items.length === 0 ? (
         <EmptyState
           icon={Library}
@@ -150,7 +170,10 @@ export function LibraryPage() {
                 <img
                   src={safeCoverUrl(item)}
                   alt={item.title}
-                  className="h-32 w-22 shrink-0 rounded-xl border border-slate-800 object-cover"
+                  onError={(event) => {
+                    event.currentTarget.style.visibility = 'hidden';
+                  }}
+                  className="h-32 w-22 shrink-0 rounded-xl border border-slate-800 bg-slate-900 object-cover"
                 />
 
                 <div className="flex min-w-0 flex-1 flex-col justify-between gap-3">

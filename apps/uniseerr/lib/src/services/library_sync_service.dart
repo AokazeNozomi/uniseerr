@@ -177,17 +177,18 @@ class LibrarySyncService {
         parameters,
       );
       if (action == 'lrc' && parameters['mode'] is String) {
-        final nextState = Map<String, Object?>.from(item.capabilitiesState)
+        final latest = database.getLibraryItem(item.id) ?? item;
+        final nextState = Map<String, Object?>.from(latest.capabilitiesState)
           ..['lrcMode'] = parameters['mode'];
         _upsertSyncedItem(
-          id: item.id,
-          canonicalIds: item.canonicalIds,
-          title: item.title,
-          subtitle: item.subtitle,
-          isAdult: item.isAdult,
-          instanceId: item.instanceId,
-          playbackUrl: item.playbackUrl,
-          coverRef: item.coverRef,
+          id: latest.id,
+          canonicalIds: latest.canonicalIds,
+          title: latest.title,
+          subtitle: latest.subtitle,
+          isAdult: latest.isAdult,
+          instanceId: latest.instanceId,
+          playbackUrl: latest.playbackUrl,
+          coverRef: latest.coverRef,
           capabilitiesState: nextState,
         );
       }
@@ -363,7 +364,7 @@ class LibrarySyncService {
           final movies = await client.getMovies();
           var count = 0;
           for (final movie in movies) {
-            if (!movie.hasFile) {
+            if (!movie.hasFile || movie.tmdbId <= 0) {
               continue;
             }
             _upsertSyncedItem(
@@ -402,7 +403,7 @@ class LibrarySyncService {
           final seriesList = await client.getSeries();
           var count = 0;
           for (final series in seriesList) {
-            if (!series.hasFiles) {
+            if (!series.hasFiles || series.tvdbId <= 0) {
               continue;
             }
             final isAnime = series.seriesType?.toLowerCase() == 'anime';
@@ -479,31 +480,42 @@ class LibrarySyncService {
           redactor: redactor,
         );
         try {
-          final items = await client.listItems();
-          for (final item in items) {
-            final mediaType = item.type.toLowerCase() == 'movie'
-                ? MediaType.movie
-                : MediaType.tv;
-            final tmdbId = item.providerIds['tmdb'];
-            final tvdbId = item.providerIds['tvdb'];
-            final providerId = tmdbId != null
-                ? 'tmdb'
-                : (tvdbId != null ? 'tvdb' : 'jellyfin');
-            final externalId = tmdbId ?? tvdbId ?? item.id;
-            _upsertSyncedItem(
-              id: CanonicalMediaId(
-                mediaType: mediaType,
-                providerId: providerId,
-                externalId: externalId,
-              ),
-              canonicalIds: item.providerIds,
-              title: item.name,
-              isAdult: instance.isAdult,
-              instanceId: instance.id,
-              playbackUrl: item.playbackUrl,
+          const pageSize = 500;
+          var count = 0;
+          for (var page = 0; page < 200; page += 1) {
+            final items = await client.listItems(
+              startIndex: page * pageSize,
+              limit: pageSize,
             );
+            for (final item in items) {
+              final mediaType = item.type.toLowerCase() == 'movie'
+                  ? MediaType.movie
+                  : MediaType.tv;
+              final tmdbId = item.providerIds['tmdb'];
+              final tvdbId = item.providerIds['tvdb'];
+              final providerId = tmdbId != null
+                  ? 'tmdb'
+                  : (tvdbId != null ? 'tvdb' : 'jellyfin');
+              final externalId = tmdbId ?? tvdbId ?? item.id;
+              _upsertSyncedItem(
+                id: CanonicalMediaId(
+                  mediaType: mediaType,
+                  providerId: providerId,
+                  externalId: externalId,
+                ),
+                canonicalIds: item.providerIds,
+                title: item.name,
+                isAdult: instance.isAdult,
+                instanceId: instance.id,
+                playbackUrl: item.playbackUrl,
+              );
+              count += 1;
+            }
+            if (items.length < pageSize) {
+              break;
+            }
           }
-          return items.length;
+          return count;
         } finally {
           client.close();
         }
@@ -702,9 +714,16 @@ class LibrarySyncService {
         return candidate;
       }
     }
-    final fallbackKind = item.mediaType == MediaType.audio
-        ? ServiceInstanceKind.phonarr
-        : ServiceInstanceKind.inkarr;
+    final ServiceInstanceKind fallbackKind;
+    if (item.mediaType == MediaType.audio) {
+      fallbackKind = ServiceInstanceKind.phonarr;
+    } else if (item.mediaType == MediaType.manga) {
+      fallbackKind = ServiceInstanceKind.inkarr;
+    } else {
+      throw const ValidationError(
+        'Fulfillment actions are only supported for manga and audio library items.',
+      );
+    }
     final fallback = integrationService.selectPreferredInstance(
       fallbackKind,
       isAdult: item.isAdult,

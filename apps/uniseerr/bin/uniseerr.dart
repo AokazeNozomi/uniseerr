@@ -77,7 +77,12 @@ Future<void> main() async {
     '(authMode=${config.authMode.wireValue}, allowAdult=${config.allowAdultContent})',
   );
 
+  var shuttingDown = false;
   Future<void> shutdown(ProcessSignal signal) async {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     logger.info('Received ${signal.name}, shutting down gracefully.');
     await server.close(force: false);
     app.close();

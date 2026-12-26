@@ -39,7 +39,8 @@ export function AuthGate({
 
   useEffect(() => {
     function handleUnauthorized() {
-      void queryClient.invalidateQueries({ queryKey: ['auth-status'] });
+      queryClient.clear();
+      void queryClient.refetchQueries({ queryKey: ['auth-status'] });
     }
     window.addEventListener('uniseerr:unauthorized', handleUnauthorized);
     return () => window.removeEventListener('uniseerr:unauthorized', handleUnauthorized);
@@ -93,11 +94,22 @@ export function AuthGate({
       onRedirect={onRedirect}
       onRetry={() => void statusQuery.refetch()}
       onAuthenticated={async () => {
-        await queryClient.invalidateQueries({ queryKey: ['auth-status'] });
+        queryClient.clear();
+        await queryClient.refetchQueries({ queryKey: ['auth-status'] });
       }}
     />
   );
 }
+
+const KNOWN_AUTH_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  access_denied: 'Sign-in was denied by the identity provider.',
+  invalid_request: 'The sign-in request was invalid.',
+  unauthorized_client: 'This client is not authorized with the identity provider.',
+  server_error: 'The identity provider encountered an error.',
+  temporarily_unavailable: 'The identity provider is temporarily unavailable.',
+  oidc_failed: 'Single sign-on could not be completed. Please try again.',
+  login_failed: 'Sign-in failed. Please try again.',
+};
 
 function AuthScreen({
   status,
@@ -117,12 +129,15 @@ function AuthScreen({
   const [submitting, setSubmitting] = useState(false);
   const autoRedirectedRef = useRef(false);
 
-  const urlAuthError =
+  const rawUrlAuthError =
     typeof window !== 'undefined'
-      ? new URLSearchParams(window.location.search).get('error')
+      ? new URLSearchParams(window.location.search).get('error')?.trim().toLowerCase() ?? null
       : null;
-  const authError =
-    errorMessage ?? (urlAuthError && urlAuthError.trim() ? urlAuthError.trim() : null);
+  const mappedUrlAuthError =
+    rawUrlAuthError && Object.prototype.hasOwnProperty.call(KNOWN_AUTH_ERROR_MESSAGES, rawUrlAuthError)
+      ? KNOWN_AUTH_ERROR_MESSAGES[rawUrlAuthError]
+      : null;
+  const authError = errorMessage ?? mappedUrlAuthError;
 
   const isExternal = status.authMode === 'external';
   const isOidc = status.authMode === 'oidc';

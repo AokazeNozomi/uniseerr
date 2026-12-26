@@ -15,13 +15,15 @@ final class VerifiedProviderSync {
     this.database,
     this.integrations,
     this.userId,
-    this.providerId,
-  );
+    this.providerId, {
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now;
 
   final UniseerrDatabase database;
   final IntegrationService integrations;
   final int userId;
   final String providerId;
+  final DateTime Function() _clock;
 
   String _key(ServiceInstanceRecord target) {
     final origin = sha256.convert(utf8.encode(target.baseUrl));
@@ -124,7 +126,7 @@ final class VerifiedProviderSync {
           'cookies': cookies.map((cookie) => cookie.toJson()).toList(),
         },
       );
-      final timestamp = DateTime.now().toUtc().toIso8601String();
+      final timestamp = _clock().toUtc().toIso8601String();
       database.setSetting(key, originals ? 'originals/$timestamp' : timestamp);
     } on Object {
       if (originals && rethrowBeforeSend && !sent) rethrow;

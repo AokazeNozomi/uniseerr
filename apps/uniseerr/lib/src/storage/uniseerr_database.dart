@@ -524,9 +524,10 @@ class UniseerrDatabase {
   }
 
   int deleteExpiredSessions({DateTime? now}) {
-    _database.execute('DELETE FROM sessions WHERE expires_at <= ?;', <Object?>[
-      _isoNow(now),
-    ]);
+    _database.execute(
+      'DELETE FROM sessions WHERE julianday(expires_at) <= julianday(?);',
+      <Object?>[_isoNow(now)],
+    );
     return _database.updatedRows;
   }
 
@@ -1109,6 +1110,130 @@ class UniseerrDatabase {
   // ---------------------------------------------------------------------------
   // Media Requests
   // ---------------------------------------------------------------------------
+
+  /// Atomically enforces [quotaLimit] (when [enforceQuota] is `true`),
+  /// inserts a new media request, and records its quota usage event inside one
+  /// `IMMEDIATE` transaction.
+  MediaRequestRecord createMediaRequestWithQuota({
+    required CanonicalMediaId mediaId,
+    required String title,
+    required bool isAdult,
+    required int requestedByUserId,
+    required bool enforceQuota,
+    required int quotaLimit,
+    required DateTime quotaWindowStartUtc,
+    RequestStatus status = RequestStatus.pending,
+    String? fulfillmentInstanceId,
+    String? remoteRequestId,
+    double progressPercent = 0,
+    String stage = 'queued',
+    String? message,
+    String? error,
+    Map<String, Object?>? releaseOverride,
+    Map<String, Object?> options = const <String, Object?>{},
+    DateTime? now,
+  }) {
+    final createdAt = (now ?? DateTime.now()).toUtc();
+    final timestamp = createdAt.toIso8601String();
+    return manager.runInImmediateTransaction((database) {
+      if (enforceQuota) {
+        final countRows = database.select(
+          '''
+          SELECT COUNT(*) AS count FROM quota_usage_events
+          WHERE user_id = ? AND created_at >= ?;
+          ''',
+          <Object?>[
+            requestedByUserId,
+            quotaWindowStartUtc.toUtc().toIso8601String(),
+          ],
+        );
+        final used = countRows.first['count'] as int;
+        if (used >= quotaLimit) {
+          throw const RateLimitError(
+            'Request quota exceeded for the current rolling window.',
+            code: 'quota_exceeded',
+          );
+        }
+      }
+      database.execute(
+        '''
+        INSERT INTO media_requests (
+          media_type, provider_id, external_id, title, is_adult,
+          requested_by_user_id, status, fulfillment_instance_id,
+          remote_request_id, progress_percent, stage, message, error,
+          release_override_json, options_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ''',
+        <Object?>[
+          mediaId.mediaType.wireValue,
+          mediaId.providerId,
+          mediaId.externalId,
+          _requireText(title, 'title'),
+          isAdult ? 1 : 0,
+          requestedByUserId,
+          status.wireValue,
+          _normalizeOptional(fulfillmentInstanceId),
+          _normalizeOptional(remoteRequestId),
+          progressPercent,
+          stage,
+          _normalizeOptional(message),
+          _normalizeOptional(error),
+          releaseOverride != null ? jsonEncode(releaseOverride) : null,
+          jsonEncode(options),
+          timestamp,
+          timestamp,
+        ],
+      );
+      final requestId = database.lastInsertRowId;
+      database.execute(
+        '''
+        INSERT INTO quota_usage_events (user_id, media_type, request_id, created_at)
+        VALUES (?, ?, ?, ?);
+        ''',
+        <Object?>[
+          requestedByUserId,
+          mediaId.mediaType.wireValue,
+          requestId,
+          timestamp,
+        ],
+      );
+      return _selectMediaRequestById(database, requestId)!;
+    });
+  }
+
+  /// Atomically transitions a `pending` request to `approved`, throwing
+  /// [ConflictError] if another caller already moved it out of `pending`.
+  MediaRequestRecord approvePendingMediaRequest(
+    int requestId, {
+    DateTime? now,
+  }) {
+    final timestamp = _isoNow(now);
+    return manager.runInImmediateTransaction((database) {
+      final existing = _selectMediaRequestById(database, requestId);
+      if (existing == null) {
+        throw NotFoundError('Media request $requestId was not found.');
+      }
+      if (existing.status != RequestStatus.pending) {
+        throw ConflictError(
+          'Only pending requests can be approved (current status: ${existing.status.wireValue}).',
+        );
+      }
+      database.execute(
+        '''
+        UPDATE media_requests
+        SET status = ?, stage = ?, updated_at = ?
+        WHERE id = ?;
+        ''',
+        <Object?>[
+          RequestStatus.approved.wireValue,
+          'approved',
+          timestamp,
+          requestId,
+        ],
+      );
+      return _selectMediaRequestById(database, requestId)!;
+    });
+  }
 
   MediaRequestRecord createMediaRequest({
     required CanonicalMediaId mediaId,

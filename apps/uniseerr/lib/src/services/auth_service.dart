@@ -207,11 +207,12 @@ class AuthService {
 
   /// Requires an authenticated interactive browser session (session cookie or
   /// trusted reverse-proxy header), rejecting machine API keys with `403`.
-  AuthContext requireInteractiveAuth(shelf.Request request) {
+  AuthContext requireInteractiveAuth(shelf.Request request, {String? message}) {
     final context = requireAuth(request);
     if (context.authMethod == 'api_key') {
-      throw const ForbiddenError(
-        'API key management requires an interactive browser session.',
+      throw ForbiddenError(
+        message ??
+            'API key management requires an interactive browser session.',
         code: 'interactive_auth_required',
       );
     }
@@ -527,7 +528,7 @@ class AuthService {
       keyHash: sha256Hex(rawKey),
       now: _clock(),
     );
-    redactor.register(rawKey);
+    redactor.registerEphemeral(rawKey);
     return <String, Object?>{
       ...PortalSerializers.personalApiKey(record),
       'key': rawKey,
@@ -734,6 +735,7 @@ class AuthService {
   IssuedSession _issueSession(UserRecord user, shelf.Request request) {
     final rawToken = _generateRandomToken(32);
     final now = _clock().toUtc();
+    database.deleteExpiredSessions(now: now);
     database.createSession(
       tokenHash: sha256Hex(rawToken),
       userId: user.id,

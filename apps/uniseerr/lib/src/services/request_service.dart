@@ -117,10 +117,17 @@ class RequestService {
       externalId: externalId,
     );
 
-    final requestedInstanceId = PortalSerializers.optionalString(
+    final releaseOverride = _parseReleaseOverride(payload);
+    final rawTargetInstanceId = PortalSerializers.optionalString(
       payload,
       'targetInstanceId',
     );
+    final overrideInstanceId = releaseOverride?['instanceId'];
+    final requestedInstanceId =
+        rawTargetInstanceId ??
+        (overrideInstanceId is String && overrideInstanceId.trim().isNotEmpty
+            ? overrideInstanceId.trim()
+            : null);
     ServiceInstanceRecord? targetInstance;
     if (requestedInstanceId != null) {
       targetInstance = database.getInstanceById(requestedInstanceId);
@@ -163,22 +170,6 @@ class RequestService {
       );
     }
 
-    if (requester.role != UserRole.admin) {
-      final effectiveQuota =
-          requester.quotaLimit ?? PortalSerializers.readDefaultQuota(database);
-      final windowStart = _clock().toUtc().subtract(
-        Duration(days: requester.quotaWindowDays),
-      );
-      final used = database.countQuotaEventsSince(requester.id, windowStart);
-      if (used >= effectiveQuota) {
-        throw const RateLimitError(
-          'Request quota exceeded for the current rolling window.',
-          code: 'quota_exceeded',
-        );
-      }
-    }
-
-    final releaseOverride = _parseReleaseOverride(payload);
     await _requireOriginalsGrantIfNeeded(
       mediaType: mediaType,
       providerId: providerId,
@@ -208,25 +199,27 @@ class RequestService {
     final initialStatus = shouldAutoApprove
         ? RequestStatus.approved
         : RequestStatus.pending;
+    final now = _clock();
+    final effectiveQuota =
+        requester.quotaLimit ?? PortalSerializers.readDefaultQuota(database);
+    final windowStart = now.toUtc().subtract(
+      Duration(days: requester.quotaWindowDays),
+    );
 
-    var record = database.createMediaRequest(
+    var record = database.createMediaRequestWithQuota(
       mediaId: mediaId,
       title: title,
       isAdult: isAdult,
       requestedByUserId: requester.id,
+      enforceQuota: requester.role != UserRole.admin,
+      quotaLimit: effectiveQuota,
+      quotaWindowStartUtc: windowStart,
       status: initialStatus,
       fulfillmentInstanceId: requestedInstanceId,
       stage: shouldAutoApprove ? 'approved' : 'pending_approval',
       releaseOverride: releaseOverride,
       options: options,
-      now: _clock(),
-    );
-
-    database.recordQuotaEvent(
-      userId: requester.id,
-      mediaType: mediaType,
-      requestId: record.id,
-      now: _clock(),
+      now: now,
     );
 
     if (shouldAutoApprove) {
@@ -312,12 +305,7 @@ class RequestService {
       targetInstance: resolvedTargetInstance,
       releaseOverride: ratcheted.releaseOverride,
     );
-    var updated = database.updateMediaRequest(
-      requestId,
-      status: RequestStatus.approved,
-      stage: 'approved',
-      now: _clock(),
-    );
+    var updated = database.approvePendingMediaRequest(requestId, now: _clock());
     final requester = ratcheted.requestedByUserId != null
         ? database.getUserById(ratcheted.requestedByUserId!)
         : null;
@@ -431,6 +419,21 @@ class RequestService {
           client.close();
         }
       }
+    }
+
+    final latest = database.getMediaRequestById(requestId);
+    if (latest == null) {
+      throw NotFoundError('Media request $requestId was not found.');
+    }
+    if (latest.status == RequestStatus.cancelled) {
+      return _serializeRequest(latest);
+    }
+    if (latest.status == RequestStatus.available ||
+        latest.status == RequestStatus.denied ||
+        latest.status == RequestStatus.failed) {
+      throw ConflictError(
+        'Cannot cancel request in terminal status "${PortalSerializers.requestStatusForClient(latest.status)}".',
+      );
     }
 
     final updated = database.updateMediaRequest(
@@ -732,6 +735,11 @@ class RequestService {
         rootFolderPath: rootFolder,
         qualityProfileId: profileId,
       );
+      final latest = database.getMediaRequestById(request.id);
+      if (latest == null ||
+          !acceptsFulfillmentUpdate(latest, RequestStatus.submitted, 10)) {
+        return latest ?? request;
+      }
       return database.updateMediaRequest(
         request.id,
         status: RequestStatus.submitted,
@@ -789,6 +797,11 @@ class RequestService {
         qualityProfileId: profileId,
         seriesType: request.mediaType == MediaType.anime ? 'anime' : 'standard',
       );
+      final latest = database.getMediaRequestById(request.id);
+      if (latest == null ||
+          !acceptsFulfillmentUpdate(latest, RequestStatus.submitted, 10)) {
+        return latest ?? request;
+      }
       return database.updateMediaRequest(
         request.id,
         status: RequestStatus.submitted,
@@ -832,6 +845,11 @@ class RequestService {
             : request.options['anilistId']?.toString(),
         rootFolderPath: instance.defaultRootFolder,
       );
+      final latest = database.getMediaRequestById(request.id);
+      if (latest == null ||
+          !acceptsFulfillmentUpdate(latest, RequestStatus.submitted, 15)) {
+        return latest ?? request;
+      }
       return database.updateMediaRequest(
         request.id,
         status: RequestStatus.submitted,
@@ -916,6 +934,16 @@ class RequestService {
       RequestStatus.failed,
       RequestStatus.available,
     }.contains(current.status)) {
+      return false;
+    }
+    if (next == RequestStatus.pending &&
+        current.status != RequestStatus.pending) {
+      return false;
+    }
+    if (next == RequestStatus.approved &&
+        (current.status == RequestStatus.submitted ||
+            current.status == RequestStatus.downloading ||
+            current.status == RequestStatus.processing)) {
       return false;
     }
     if (next == RequestStatus.submitted &&
@@ -1099,6 +1127,7 @@ class RequestService {
         final indexerId = int.tryParse(parts[1]);
         if (indexerId != null) {
           return <String, Object?>{
+            if (parts[0].trim().isNotEmpty) 'instanceId': parts[0].trim(),
             'indexerId': indexerId,
             'guid': parts.sublist(2).join(':'),
           };

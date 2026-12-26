@@ -1,5 +1,5 @@
 import { CheckCircle2, Info, XCircle } from 'lucide-react';
-import { createContext, useCallback, useContext, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
 type ToastTone = 'success' | 'error' | 'info';
 
@@ -21,13 +21,26 @@ let nextToastId = 1;
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastEntry[]>([]);
+  const timersRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timerId of timers) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const pushToast = useCallback((message: string, tone: ToastTone = 'info') => {
     const id = nextToastId++;
     setToasts((previous) => [...previous.slice(-3), { id, message, tone }]);
-    window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
+      timersRef.current.delete(timerId);
       setToasts((previous) => previous.filter((entry) => entry.id !== id));
     }, 4500);
+    timersRef.current.add(timerId);
   }, []);
 
   return (

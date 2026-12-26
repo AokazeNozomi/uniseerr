@@ -52,12 +52,16 @@ export function MediaDetailModal({
   );
 
   const releasesQuery = useQuery({
-    queryKey: ['media-releases', item?.mediaType, item?.providerId, item?.externalId],
+    queryKey: ['media-releases', item?.mediaType, item?.providerId, item?.externalId, detail?.title],
     enabled: shouldFetchReleases,
-    queryFn: () =>
-      apiFetch<{ releases: ReleaseOption[] }>(
-        `/api/v1/discover/${encodeURIComponent(item!.mediaType)}/${encodeURIComponent(item!.providerId)}/${encodeURIComponent(item!.externalId)}/releases`,
-      ),
+    queryFn: () => {
+      const searchSuffix = detail?.title
+        ? `?query=${encodeURIComponent(detail.title)}`
+        : '';
+      return apiFetch<{ releases: ReleaseOption[] }>(
+        `/api/v1/discover/${encodeURIComponent(item!.mediaType)}/${encodeURIComponent(item!.providerId)}/${encodeURIComponent(item!.externalId)}/releases${searchSuffix}`,
+      );
+    },
     retry: false,
   });
 
@@ -86,8 +90,12 @@ export function MediaDetailModal({
     },
     onSuccess: async () => {
       pushToast(`Requested "${detail?.title ?? 'item'}"`, 'success');
-      await queryClient.invalidateQueries({ queryKey: ['requests'] });
-      await queryClient.invalidateQueries({ queryKey: ['discover'] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['requests'] }),
+        queryClient.invalidateQueries({ queryKey: ['discover'] }),
+        queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['media-detail'] }),
+      ]);
       onClose();
     },
     onError: (error) => {

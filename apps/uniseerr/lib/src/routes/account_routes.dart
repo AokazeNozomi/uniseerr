@@ -39,7 +39,10 @@ void registerAccountRoutes(
     shelf.Request request,
     String providerId,
   ) async {
-    final auth = authService.requireInteractiveAuth(request);
+    final auth = authService.requireInteractiveAuth(
+      request,
+      message: 'Provider sign-in requires an interactive browser session.',
+    );
     final body = await readJsonObject(request, maxBytes: 16384);
     return jsonResponse(
       await providerService.signIn(
@@ -79,7 +82,11 @@ void registerAccountRoutes(
         ) &&
         (!body.containsKey('downloads') || body['downloads'] is bool);
     if (isSync || isDownloadToggle) {
-      authService.requireInteractiveAuth(request);
+      authService.requireInteractiveAuth(
+        request,
+        message:
+            'Provider session sync requires an interactive browser session.',
+      );
       return jsonResponse(
         await providerService.syncVerified(
           auth.user.id,

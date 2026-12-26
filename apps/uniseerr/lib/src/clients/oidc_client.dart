@@ -186,6 +186,9 @@ class OidcClient {
         for (final entry in json['code_challenge_methods_supported'] as List)
           if (entry is String && entry.isNotEmpty) entry,
     ];
+    if (methods.isNotEmpty && !methods.contains('S256')) {
+      throw const UpstreamError('OIDC provider does not support PKCE S256.');
+    }
     final tokenAuthMethods = <String>[
       if (json['token_endpoint_auth_methods_supported'] is List)
         for (final entry
@@ -308,11 +311,11 @@ class OidcClient {
     final idToken = _requireString(json, 'id_token', 'OIDC token');
     final tokenType = (json['token_type'] as String?) ?? 'Bearer';
     _redactor
-      ..register(accessToken)
-      ..register(idToken);
+      ..registerEphemeral(accessToken)
+      ..registerEphemeral(idToken);
     final rawRefresh = json['refresh_token'];
     if (rawRefresh is String) {
-      _redactor.register(rawRefresh);
+      _redactor.registerEphemeral(rawRefresh);
     }
     return OidcTokenResponse(
       accessToken: accessToken,
