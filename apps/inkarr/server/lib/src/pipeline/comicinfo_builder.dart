@@ -6,7 +6,7 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:xml/xml.dart';
 
 /// Maximum entry count allowed during CBZ preflight inspection.
@@ -71,7 +71,7 @@ final class ComicInfoBuilder {
   /// Builds a formatted UTF-8 XML document string with proper XML escaping and
   /// control-character stripping.
   static String buildXml(ComicInfoMetadata metadata) {
-    final builder = XmlBuilder();
+    final builder = XmlNodeBuilder();
     builder
       ..processing('xml', 'version="1.0" encoding="utf-8"')
       ..element(

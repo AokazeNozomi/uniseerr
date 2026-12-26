@@ -1,8 +1,8 @@
 import 'dart:io';
 
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/src/extensions/session_receiver.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/src/extensions/session_receiver.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 void main() {
   late Directory directory;

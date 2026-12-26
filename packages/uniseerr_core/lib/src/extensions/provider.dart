@@ -31,7 +31,7 @@ final class ProviderExtension {
     final configured = Platform.environment['PROVIDER_DIRECTORY'];
     if (configured != null) return Directory(configured);
     final uri = await Isolate.resolvePackageUri(
-      Uri.parse('package:uniseerr_foundation/providers/'),
+      Uri.parse('package:uniseerr_core/providers/'),
     );
     if (uri == null) {
       throw const NotFoundError('Provider directory unavailable.');

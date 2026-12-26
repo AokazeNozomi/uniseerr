@@ -2,9 +2,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:logging/logging.dart';
-import 'package:phonarr_core/phonarr_core.dart';
+import 'package:phonarr/phonarr.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 Future<void> main() async {
   Logger.root.level = Level.INFO;

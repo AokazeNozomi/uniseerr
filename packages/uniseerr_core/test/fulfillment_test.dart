@@ -4,10 +4,10 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/src/errors/domain_errors.dart';
-import 'package:uniseerr_foundation/src/fulfillment/fulfillment_client.dart';
-import 'package:uniseerr_foundation/src/fulfillment/fulfillment_models.dart';
-import 'package:uniseerr_foundation/src/fulfillment/runner_rpc_models.dart';
+import 'package:uniseerr_core/src/errors/domain_errors.dart';
+import 'package:uniseerr_core/src/fulfillment/fulfillment_client.dart';
+import 'package:uniseerr_core/src/fulfillment/fulfillment_models.dart';
+import 'package:uniseerr_core/src/fulfillment/runner_rpc_models.dart';
 
 void main() {
   group('FulfillmentModels round-trip', () {

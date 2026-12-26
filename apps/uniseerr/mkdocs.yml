@@ -3,7 +3,7 @@ site_description: Documentation and API overview for UniSeerr — pure-API multi
 site_url: https://aokazenozomi.github.io/uniseerr/
 repo_url: https://github.com/AokazeNozomi/uniseerr
 repo_name: AokazeNozomi/uniseerr
-edit_uri: edit/main/docs/
+edit_uri: edit/main/apps/uniseerr/docs/
 
 theme:
   name: material

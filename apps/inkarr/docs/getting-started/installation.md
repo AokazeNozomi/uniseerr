@@ -7,10 +7,10 @@ Inkarr publishes native multi-arch container images for `linux/amd64` and `linux
 
 ## Docker Compose (Recommended)
 
-Download [`compose.yaml`](https://raw.githubusercontent.com/AokazeNozomi/inkarr/main/compose.yaml), generate and export a `RUNNER_TOKEN`, and start both containers:
+Download [`compose.yaml`](https://raw.githubusercontent.com/AokazeNozomi/uniseerr/main/apps/inkarr/compose.yaml), generate and export a `RUNNER_TOKEN`, and start both containers:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/AokazeNozomi/inkarr/main/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/AokazeNozomi/uniseerr/main/apps/inkarr/compose.yaml
 export RUNNER_TOKEN="$(openssl rand -hex 32)"
 docker compose up -d
 ```

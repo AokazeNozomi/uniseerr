@@ -3,14 +3,11 @@
 FROM node:22-bookworm-slim AS frontend-builder
 ENV SCARF_ANALYTICS=false
 WORKDIR /src/frontend
-COPY frontend/package.json frontend/package-lock.json* ./
+COPY apps/phonarr/frontend/package.json apps/phonarr/frontend/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
-COPY frontend/ ./
+COPY apps/phonarr/frontend/ ./
 RUN npm run build
 
-# Optional BuildKit override for local pre-push uniseerr_core builds.
-# Regular builds retain the pinned dependency in pubspec.yaml.
-FROM scratch AS provider-source
 FROM dart:3.14-sdk AS dart-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential clang \
@@ -20,25 +17,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY pubspec.yaml pubspec.lock* analysis_options.yaml ./
-COPY packages/phonarr_core/pubspec.yaml packages/phonarr_core/pubspec.yaml
-COPY packages/phonarr_runner/pubspec.yaml packages/phonarr_runner/pubspec.yaml
-RUN --mount=type=bind,from=provider-source,target=/provider-source \
-    set -eu; \
-    if [ -f /provider-source/pubspec.yaml ]; then \
-      mkdir /foundation; \
-      cp -R /provider-source/pubspec.yaml /provider-source/lib /provider-source/bin /foundation/; \
-      printf 'dependency_overrides:\n  uniseerr_foundation:\n    path: /foundation\n' > pubspec_overrides.yaml; \
-    fi; \
-    dart pub get
-COPY packages/ packages/
-RUN dart run uniseerr_foundation:copy_providers /providers phonarr
-RUN dart build cli --target=packages/phonarr_core/bin/phonarr.dart --output=/out
+COPY pubspec.yaml pubspec.lock analysis_options.yaml ./
+COPY packages/uniseerr_core/pubspec.yaml packages/uniseerr_core/pubspec.yaml
+COPY apps/uniseerr/pubspec.yaml apps/uniseerr/pubspec.yaml
+COPY apps/inkarr/server/pubspec.yaml apps/inkarr/server/pubspec.yaml
+COPY apps/inkarr/runner/pubspec.yaml apps/inkarr/runner/pubspec.yaml
+COPY apps/phonarr/server/pubspec.yaml apps/phonarr/server/pubspec.yaml
+COPY apps/phonarr/runner/pubspec.yaml apps/phonarr/runner/pubspec.yaml
+RUN dart pub get
+COPY packages/uniseerr_core/ packages/uniseerr_core/
+COPY apps/phonarr/server/ apps/phonarr/server/
+RUN dart run uniseerr_core:copy_providers /providers phonarr
+RUN dart build cli --target=apps/phonarr/server/bin/phonarr.dart --output=/out
 
 FROM python:3.13-slim-trixie AS provider-python
 RUN python -m pip install --no-cache-dir --only-binary=:all: --target=/opt/provider-packages \
     dlsite-async==1.1.0 curl-cffi==0.17.1 beautifulsoup4==4.15.0 certifi==2026.11.20 \
-    cffi==2.1.1 cryptography==51.0.1 lxml==6.2.1 pycparser==3.12 soupsieve==4.1.6 typing-extensions==4.16.0
+    cffi==2.1.1 cryptography==51.0.1 lxml==6.2.1 pycparser==3.12 soupsieve==4.16.0 typing-extensions==4.16.0
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -62,7 +57,7 @@ ENV PROVIDER_DIRECTORY=/app/providers PROVIDER_PYTHON=/usr/bin/python3
 RUN /usr/bin/python3 -I -B -c "from dlsite_async import DlsiteAPI, PlayAPI"
 COPY --from=dart-builder --chown=1000:10000 /out/bundle/ /app/
 COPY --from=frontend-builder --chown=1000:10000 /src/frontend/dist/ /app/static/
-COPY --chown=1000:10000 docs/api/openapi.yaml /app/docs/api/openapi.yaml
+COPY --chown=1000:10000 apps/phonarr/docs/api/openapi.yaml /app/docs/api/openapi.yaml
 
 ENV STATIC_DIR=/app/static \
     PORT=8090 \

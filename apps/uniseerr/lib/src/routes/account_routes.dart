@@ -1,5 +1,5 @@
 import 'package:shelf/shelf.dart' as shelf;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../services/auth_service.dart';
 import '../services/portal_serializers.dart';

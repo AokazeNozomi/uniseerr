@@ -4,7 +4,7 @@ import 'dart:math';
 
 import 'package:meta/meta.dart';
 import 'package:shelf/shelf.dart' as shelf;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/oidc_client.dart';
 import '../config/uniseerr_config.dart';

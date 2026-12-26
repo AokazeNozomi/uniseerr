@@ -1,7 +1,7 @@
-name: uniseerr_foundation
+name: uniseerr_core
 description: Shared security, SSRF HTTP, Argon2id FFI, Fulfillment Protocol v1, ArchiveExtractor, Prowlarr/download client, and OpenAPI parity foundation for UniSeerr, Inkarr, and Phonarr.
 version: 0.1.2
-repository: https://github.com/AokazeNozomi/uniseerr_core
+repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 
 environment:
@@ -22,6 +22,7 @@ dependencies:
       path: packages/engines/quickjs
       ref: bc735f4cd264fe50aaef79eba79fe8069c8122dd
   shelf: ^1.4.2
+  shelf_router: ^1.1.4
   sqlite3: ^2.7.5
   yaml: ^3.1.3
 

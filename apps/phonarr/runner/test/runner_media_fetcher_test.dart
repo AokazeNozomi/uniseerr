@@ -5,7 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:phonarr_runner/phonarr_runner.dart';
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 void main() {
   test('accepts supported raster magic bytes and ignores bogus upstream Content-Type', () async {

@@ -1,7 +1,7 @@
 <h1 align="center">UniSeerr</h1>
 
 <p align="center">
-  <a href="https://github.com/AokazeNozomi/uniseerr/actions/workflows/release.yml"><img src="https://github.com/AokazeNozomi/uniseerr/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <a href="https://github.com/AokazeNozomi/uniseerr/actions/workflows/release-uniseerr.yml"><img src="https://github.com/AokazeNozomi/uniseerr/actions/workflows/release-uniseerr.yml/badge.svg" alt="Release" /></a>
   <a href="https://github.com/AokazeNozomi/uniseerr/actions/workflows/ci.yml"><img src="https://github.com/AokazeNozomi/uniseerr/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/AokazeNozomi/uniseerr/actions/workflows/docs.yml"><img src="https://github.com/AokazeNozomi/uniseerr/actions/workflows/docs.yml/badge.svg" alt="Docs" /></a>
   <a href="https://github.com/AokazeNozomi/uniseerr/pkgs/container/uniseerr"><img src="https://img.shields.io/badge/ghcr.io-uniseerr-4f46e5?logo=docker&logoColor=white" alt="GHCR Image" /></a>
@@ -33,7 +33,7 @@ With more features on the way! Check out the [documentation](https://aokazenozom
 Download [compose.yaml](./compose.yaml) and start UniSeerr:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/AokazeNozomi/uniseerr/main/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/AokazeNozomi/uniseerr/main/apps/uniseerr/compose.yaml
 docker compose up -d
 ```
 
@@ -61,7 +61,7 @@ Docker bundles Python 3.13, `dlsite-async==1.1.0` and `curl-cffi==0.17.1`. The D
 
 For local development, install the pinned packages in a virtual environment and set `PROVIDER_PYTHON` to its absolute Python executable path. Without this setting the app looks for Python on PATH. There is no JavaScript fallback for a missing Python runtime. Only install trusted distribution providers. Python runs with the application's filesystem permissions.
 
-Catalog and acquisition adapters are removable JavaScript and Python extensions distributed with `uniseerr_foundation`. Dart builds the vendored QuickJS-ng library with a native C toolchain. Built-in JavaScript providers share four lazy Dart worker isolates, with a separate runtime per active provider and a fresh context per call. Node is only needed for frontend tooling. Docker includes an app-specific, read-only set of scripts under `/app/providers`. Keep this directory separate from user-controlled configuration. Community extensions use the existing runner trust checks.
+Catalog and acquisition adapters are removable JavaScript and Python extensions distributed with `uniseerr_core`. Dart builds the vendored QuickJS-ng library with a native C toolchain. Built-in JavaScript providers share four lazy Dart worker isolates, with a separate runtime per active provider and a fresh context per call. Node is only needed for frontend tooling. Docker includes an app-specific, read-only set of scripts under `/app/providers`. Keep this directory separate from user-controlled configuration. Community extensions use the existing runner trust checks.
 
 Upgrade UniSeerr, Inkarr and Phonarr together. Public DLsite lookup accepts an exact work code. Sign in through UniSeerr and choose **Sync purchase access** for compatible receivers. Purchase sync is read-only and preserves existing download permissions. Choose **Allow downloads** on an individual receiver to authorize purchased originals, or **Switch to read-only** to revoke download access while keeping purchase lookup. Verification codes remain unavailable with the pinned `dlsite-async` release.
 

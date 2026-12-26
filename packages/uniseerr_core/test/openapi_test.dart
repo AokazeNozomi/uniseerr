@@ -1,5 +1,5 @@
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/src/openapi/route_coverage.dart';
+import 'package:uniseerr_core/src/openapi/route_coverage.dart';
 
 void main() {
   group('verifyOpenApiRouteCoverage', () {

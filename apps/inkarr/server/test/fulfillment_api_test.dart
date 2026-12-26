@@ -3,11 +3,11 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:inkarr_core/inkarr_core.dart';
+import 'package:inkarr/inkarr.dart';
 import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 final List<int> _jpegBytes = <int>[
   0xFF,
@@ -26,7 +26,7 @@ Future<void> main() async {
   );
   final packResult = await Process.run(Platform.resolvedExecutable, [
     'run',
-    'uniseerr_foundation:copy_providers',
+    'uniseerr_core:copy_providers',
     providersDir.path,
     'inkarr',
   ]);
@@ -122,14 +122,7 @@ Future<void> main() async {
 
     final db = InkarrDatabase.inMemory();
     final openApiPath = path.normalize(
-      path.join(
-        Directory.current.path,
-        '..',
-        '..',
-        'docs',
-        'api',
-        'openapi.yaml',
-      ),
+      path.join(Directory.current.path, '..', 'docs', 'api', 'openapi.yaml'),
     );
     final openApiYaml = await File(openApiPath).readAsString();
 

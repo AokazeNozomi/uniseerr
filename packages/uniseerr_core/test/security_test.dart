@@ -6,15 +6,15 @@ import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/src/errors/domain_errors.dart';
-import 'package:uniseerr_foundation/src/security/argon2_ffi.dart';
-import 'package:uniseerr_foundation/src/security/constant_time.dart';
-import 'package:uniseerr_foundation/src/security/proxy_trust.dart';
-import 'package:uniseerr_foundation/src/security/public_http_client.dart';
-import 'package:uniseerr_foundation/src/security/rate_limiter.dart';
-import 'package:uniseerr_foundation/src/security/secret_redactor.dart';
-import 'package:uniseerr_foundation/src/security/shelf_security_middleware.dart';
-import 'package:uniseerr_foundation/src/security/url_policy.dart';
+import 'package:uniseerr_core/src/errors/domain_errors.dart';
+import 'package:uniseerr_core/src/security/argon2_ffi.dart';
+import 'package:uniseerr_core/src/security/constant_time.dart';
+import 'package:uniseerr_core/src/security/proxy_trust.dart';
+import 'package:uniseerr_core/src/security/public_http_client.dart';
+import 'package:uniseerr_core/src/security/rate_limiter.dart';
+import 'package:uniseerr_core/src/security/secret_redactor.dart';
+import 'package:uniseerr_core/src/security/shelf_security_middleware.dart';
+import 'package:uniseerr_core/src/security/url_policy.dart';
 
 void main() {
   group('DomainError', () {

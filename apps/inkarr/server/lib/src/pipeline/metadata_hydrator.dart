@@ -1,6 +1,6 @@
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/anilist_client.dart';
 import '../clients/komga_notifier.dart';

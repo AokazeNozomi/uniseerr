@@ -1,5 +1,5 @@
 import 'package:http/http.dart' as http;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
 import 'catalog_provider.dart';

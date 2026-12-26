@@ -1,9 +1,9 @@
 site_name: Inkarr Docs
 site_description: Documentation for Inkarr — zero-scraper Manga, Comics, and Doujinshi *arr service with isolated multi-ecosystem extension sandboxing.
-site_url: https://aokazenozomi.github.io/inkarr/
-repo_url: https://github.com/AokazeNozomi/inkarr
-repo_name: AokazeNozomi/inkarr
-edit_uri: edit/main/docs/
+site_url: https://aokazenozomi.github.io/uniseerr/inkarr/
+repo_url: https://github.com/AokazeNozomi/uniseerr
+repo_name: AokazeNozomi/uniseerr
+edit_uri: edit/main/apps/inkarr/docs/
 
 theme:
   name: material

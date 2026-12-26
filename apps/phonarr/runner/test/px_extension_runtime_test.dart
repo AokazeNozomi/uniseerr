@@ -7,7 +7,7 @@ import 'package:http/testing.dart';
 import 'package:js_source_runtime/js_source_runtime.dart';
 import 'package:phonarr_runner/phonarr_runner.dart';
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'test_zip_builder.dart';
 

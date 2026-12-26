@@ -1,5 +1,5 @@
 import 'package:path/path.dart' as path;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Semantic classification of a file inside an ASMR/voicework release.
 enum ClassifiedFileKind { audio, script, extra, cover, ignored }

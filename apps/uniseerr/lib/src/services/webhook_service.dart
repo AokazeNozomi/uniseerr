@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/notification_client.dart';
 import '../domain/media_identity.dart';

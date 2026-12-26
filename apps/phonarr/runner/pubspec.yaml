@@ -1,7 +1,7 @@
 name: phonarr_runner
 description: Isolated egress-sandboxed QuickJS-ng runner sidecar for Aidoku-modeled Phonarr JS (.px) extensions.
 version: 0.1.1
-repository: https://github.com/AokazeNozomi/phonarr
+repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 
 environment:
@@ -22,11 +22,7 @@ dependencies:
   path: ^1.9.0
   shelf: ^1.4.2
   shelf_router: ^1.1.4
-  uniseerr_foundation:
-    git:
-      url: https://github.com/AokazeNozomi/uniseerr_core.git
-      path: packages/uniseerr_foundation
-      ref: 601473d561e1c84f1b3441a8f7a88bd59749572e
+  uniseerr_core: ^0.1.2
   unisource_api:
     git:
       url: https://github.com/AokazeNozomi/unisource.git

@@ -14,12 +14,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libwebkit2gtk-4.1-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY pubspec.yaml pubspec.lock* analysis_options.yaml ./
-COPY packages/inkarr_core/pubspec.yaml packages/inkarr_core/pubspec.yaml
-COPY packages/inkarr_runner/pubspec.yaml packages/inkarr_runner/pubspec.yaml
+COPY pubspec.yaml pubspec.lock analysis_options.yaml ./
+COPY packages/uniseerr_core/pubspec.yaml packages/uniseerr_core/pubspec.yaml
+COPY apps/uniseerr/pubspec.yaml apps/uniseerr/pubspec.yaml
+COPY apps/inkarr/server/pubspec.yaml apps/inkarr/server/pubspec.yaml
+COPY apps/inkarr/runner/pubspec.yaml apps/inkarr/runner/pubspec.yaml
+COPY apps/phonarr/server/pubspec.yaml apps/phonarr/server/pubspec.yaml
+COPY apps/phonarr/runner/pubspec.yaml apps/phonarr/runner/pubspec.yaml
 RUN dart pub get
-COPY packages/ packages/
-RUN dart build cli --target=packages/inkarr_runner/bin/inkarr_runner.dart --output=/out
+COPY packages/uniseerr_core/ packages/uniseerr_core/
+COPY apps/inkarr/runner/ apps/inkarr/runner/
+RUN dart build cli --target=apps/inkarr/runner/bin/inkarr_runner.dart --output=/out
 
 FROM debian:trixie-slim AS runtime
 ARG INSTALL_JVM=false

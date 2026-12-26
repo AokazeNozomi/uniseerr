@@ -18,7 +18,7 @@ import 'package:uniseerr/src/clients/shoko_client.dart';
 import 'package:uniseerr/src/clients/sonarr_client.dart';
 import 'package:uniseerr/src/clients/tmdb_client.dart';
 import 'package:uniseerr/src/domain/media_identity.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 FortunaRandom _deterministicRandom() {
   final seed = Uint8List.fromList(List<int>.generate(32, (index) => index + 1));

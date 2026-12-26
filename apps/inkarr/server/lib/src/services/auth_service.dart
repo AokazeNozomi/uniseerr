@@ -3,7 +3,7 @@ import 'dart:math';
 
 import 'package:meta/meta.dart';
 import 'package:shelf/shelf.dart' as shelf;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../config/inkarr_config.dart';
 import '../storage/inkarr_database.dart';

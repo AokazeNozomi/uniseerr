@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:inkarr_runner/inkarr_runner.dart';
 import 'package:logging/logging.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 Future<void> main() async {
   Logger.root.level = Level.INFO;

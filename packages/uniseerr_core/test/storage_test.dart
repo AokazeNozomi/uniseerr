@@ -2,8 +2,8 @@ import 'dart:io';
 
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/src/storage/sqlite_helpers.dart';
-import 'package:uniseerr_foundation/src/storage/ttl_cache.dart';
+import 'package:uniseerr_core/src/storage/sqlite_helpers.dart';
+import 'package:uniseerr_core/src/storage/ttl_cache.dart';
 
 void main() {
   group('SqliteDatabaseManager', () {

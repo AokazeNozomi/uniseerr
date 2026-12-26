@@ -8,7 +8,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr/src/services/verified_provider_sync.dart';
 import 'package:uniseerr/uniseerr.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 const _syntheticPortalAdapter = r'''
 from provider_errors import ProviderError

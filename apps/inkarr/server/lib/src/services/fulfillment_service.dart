@@ -1,6 +1,6 @@
 import 'dart:math';
 
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/anilist_client.dart';
 import '../clients/komga_notifier.dart';

@@ -5,7 +5,7 @@ import 'dart:math';
 
 import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/runner_rpc_client.dart';
 import '../clients/webhook_dispatcher.dart';

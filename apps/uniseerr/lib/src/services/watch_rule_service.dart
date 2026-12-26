@@ -1,4 +1,4 @@
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';

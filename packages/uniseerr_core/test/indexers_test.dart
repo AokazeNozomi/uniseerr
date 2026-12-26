@@ -5,11 +5,11 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/src/errors/domain_errors.dart';
-import 'package:uniseerr_foundation/src/indexers/prowlarr_client.dart';
-import 'package:uniseerr_foundation/src/indexers/qbittorrent_client.dart';
-import 'package:uniseerr_foundation/src/indexers/remote_path_mapper.dart';
-import 'package:uniseerr_foundation/src/indexers/sabnzbd_client.dart';
+import 'package:uniseerr_core/src/errors/domain_errors.dart';
+import 'package:uniseerr_core/src/indexers/prowlarr_client.dart';
+import 'package:uniseerr_core/src/indexers/qbittorrent_client.dart';
+import 'package:uniseerr_core/src/indexers/remote_path_mapper.dart';
+import 'package:uniseerr_core/src/indexers/sabnzbd_client.dart';
 
 void main() {
   group('ProwlarrClient', () {

@@ -4,7 +4,7 @@ import { api, ApiError } from '../api/client';
 import type { InkarrSettings } from '../api/types';
 import { Badge, ErrorBanner, NoticeBanner } from '../components/ui';
 
-const DOCS_URL = 'https://aokazenozomi.github.io/inkarr/';
+const DOCS_URL = 'https://aokazenozomi.github.io/uniseerr/inkarr/';
 
 export function SettingsView() {
   const [settings, setSettings] = useState<InkarrSettings | null>(null);

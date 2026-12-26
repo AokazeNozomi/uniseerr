@@ -1,9 +1,9 @@
 site_name: Phonarr Docs
 site_description: Documentation for Phonarr — zero-scraper Audio, Voiceworks, and ASMR *arr service with isolated extension sandboxing.
-site_url: https://aokazenozomi.github.io/phonarr/
-repo_url: https://github.com/AokazeNozomi/phonarr
-repo_name: AokazeNozomi/phonarr
-edit_uri: edit/main/docs/
+site_url: https://aokazenozomi.github.io/uniseerr/phonarr/
+repo_url: https://github.com/AokazeNozomi/uniseerr
+repo_name: AokazeNozomi/uniseerr
+edit_uri: edit/main/apps/phonarr/docs/
 
 theme:
   name: material

@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:shelf/shelf.dart' as shelf;
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../pipeline/asmr_importer.dart';
 import '../pipeline/extras_service.dart';

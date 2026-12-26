@@ -7,7 +7,7 @@ import 'package:uniseerr/src/config/uniseerr_config.dart';
 import 'package:uniseerr/src/domain/media_identity.dart';
 import 'package:uniseerr/src/storage/uniseerr_database.dart';
 import 'package:uniseerr/src/storage/uniseerr_models.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 void main() {
   group('Domain models and policies', () {

@@ -6,10 +6,10 @@ import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:inkarr_core/inkarr_core.dart';
+import 'package:inkarr/inkarr.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:xml/xml.dart';
 
 final Uint8List _jpegBytes = Uint8List.fromList(<int>[

@@ -1,4 +1,4 @@
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/internal_http_client.dart';
 import '../config/uniseerr_config.dart';

@@ -5,9 +5,9 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/src/errors/domain_errors.dart';
-import 'package:uniseerr_foundation/src/files/archive_extractor.dart';
-import 'package:uniseerr_foundation/src/files/path_safety.dart';
+import 'package:uniseerr_core/src/errors/domain_errors.dart';
+import 'package:uniseerr_core/src/files/archive_extractor.dart';
+import 'package:uniseerr_core/src/files/path_safety.dart';
 
 void main() {
   group('path_safety', () {

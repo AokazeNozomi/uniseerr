@@ -1,0 +1,14 @@
+name: uniseerr_workspace
+description: Monorepo workspace for UniSeerr, Inkarr, Phonarr, and shared uniseerr_core.
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+
+workspace:
+  - packages/uniseerr_core
+  - apps/uniseerr
+  - apps/inkarr/server
+  - apps/inkarr/runner
+  - apps/phonarr/server
+  - apps/phonarr/runner

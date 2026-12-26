@@ -4,7 +4,7 @@ import { api, ApiError } from '../api/client';
 import type { PhonarrSettings } from '../api/types';
 import { Badge, ErrorBanner, NoticeBanner } from '../components/ui';
 
-const DOCS_URL = 'https://aokazenozomi.github.io/phonarr/';
+const DOCS_URL = 'https://aokazenozomi.github.io/uniseerr/phonarr/';
 
 export function SettingsView() {
   const [settings, setSettings] = useState<PhonarrSettings | null>(null);

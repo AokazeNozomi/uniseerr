@@ -1,7 +1,7 @@
 name: inkarr_runner
 description: Isolated egress-sandboxed multi-ecosystem unisource runner sidecar (Aidoku WASM, Paperback QuickJS, Mangayomi JS, Tachi/Mihon JVM) for Inkarr.
 version: 0.1.0
-repository: https://github.com/AokazeNozomi/inkarr
+repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 
 environment:
@@ -17,11 +17,7 @@ dependencies:
   path: ^1.9.0
   shelf: ^1.4.2
   shelf_router: ^1.1.4
-  uniseerr_foundation:
-    git:
-      url: https://github.com/AokazeNozomi/uniseerr_core.git
-      path: packages/uniseerr_foundation
-      ref: 601473d561e1c84f1b3441a8f7a88bd59749572e
+  uniseerr_core: ^0.1.2
   unisource:
     git:
       url: https://github.com/AokazeNozomi/unisource.git

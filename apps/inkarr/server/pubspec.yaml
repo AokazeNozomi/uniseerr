@@ -1,7 +1,7 @@
-name: inkarr_core
+name: inkarr
 description: Core Inkarr server, CBZ and streaming ComicInfo.xml packaging, Prowlarr/download client ingestion, retail provider extensions, scoped AniList hydration, Komga refresh, and Fulfillment Protocol v1 API.
 version: 0.1.0
-repository: https://github.com/AokazeNozomi/inkarr
+repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 
 environment:
@@ -20,11 +20,7 @@ dependencies:
   shelf_router: ^1.1.4
   shelf_static: ^1.1.3
   sqlite3: ^2.7.5
-  uniseerr_foundation:
-    git:
-      url: https://github.com/AokazeNozomi/uniseerr_core.git
-      path: packages/uniseerr_foundation
-      ref: 601473d561e1c84f1b3441a8f7a88bd59749572e
+  uniseerr_core: ^0.1.2
   unisource_api:
     git:
       url: https://github.com/AokazeNozomi/unisource.git

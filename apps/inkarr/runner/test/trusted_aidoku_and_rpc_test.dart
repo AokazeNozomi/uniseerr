@@ -8,7 +8,7 @@ import 'package:http/testing.dart';
 import 'package:inkarr_runner/inkarr_runner.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:unisource/tachi.dart';
 import 'package:unisource/unisource.dart';
 

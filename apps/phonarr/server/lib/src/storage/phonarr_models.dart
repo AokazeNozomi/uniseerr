@@ -1,5 +1,5 @@
 import 'package:meta/meta.dart';
-import 'package:uniseerr_foundation/uniseerr_foundation.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 const List<String> _reservedInternalDomains = <String>[
   'localhost',
