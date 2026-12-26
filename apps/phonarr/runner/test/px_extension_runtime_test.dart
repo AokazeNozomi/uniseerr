@@ -1180,12 +1180,15 @@ async function search(query) {
     var requestCount = 0;
     final proxyServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => proxyServer.close(force: true));
+    final futureExpires = HttpDate.format(
+      DateTime.now().toUtc().add(const Duration(days: 7)),
+    );
     proxyServer.listen((HttpRequest request) async {
       requestCount += 1;
       if (requestCount == 1) {
         request.response.headers.add(
           HttpHeaders.setCookieHeader,
-          'session=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; Secure',
+          'session=abc; Expires=$futureExpires; Path=/; Secure',
         );
         request.response.headers.add(
           HttpHeaders.setCookieHeader,
@@ -1237,4 +1240,70 @@ async function search(query) {
     expect(secondResult.statusCode, equals(200));
     expect(secondRequestCookieHeader, equals('prefs=a,b=c'));
   });
+
+  test('ExtensionCookieJar honors Max-Age<=0 and past Expires and rejects https proxy URIs', () {
+    final now = DateTime.utc(2026, 12, 26, 4, 0, 0);
+    final jar = ExtensionCookieJar();
+    jar.recordSetCookies('audio.example.com', <String>[
+      'keep=1; Max-Age=60',
+      'delete_me=2; Max-Age=60',
+      'past=3; Expires=${HttpDate.format(now.subtract(const Duration(minutes: 5)))}',
+    ], now: now);
+    expect(
+      jar.headerForHost('audio.example.com', now: now),
+      equals('keep=1; delete_me=2'),
+    );
+
+    jar.recordSetCookies('audio.example.com', const <String>[
+      'delete_me=expired; Max-Age=0',
+    ], now: now);
+    expect(jar.headerForHost('audio.example.com', now: now), equals('keep=1'));
+    expect(
+      jar.headerForHost(
+        'audio.example.com',
+        now: now.add(const Duration(seconds: 61)),
+      ),
+      isNull,
+    );
+
+    expect(
+      () => validateProxyUri('https://proxy.example.com:8888'),
+      throwsA(isA<ValidationError>()),
+    );
+    expect(
+      () => validateProxyUri('http://127.0.0.1:8888'),
+      throwsA(isA<ForbiddenError>()),
+    );
+    expect(
+      validateProxyUri('http://proxy.example.com:8888').host,
+      equals('proxy.example.com'),
+    );
+  });
+
+  test(
+    'PxExtensionRuntime rejects settings nested deeper than 32 levels',
+    () async {
+      Map<String, Object?> nested = <String, Object?>{'leaf': 'ok'};
+      for (var depth = 0; depth < 35; depth++) {
+        nested = <String, Object?>{'child': nested};
+      }
+      final executor = OutboundHttpExecutor();
+      addTearDown(executor.close);
+      final runtime = PxExtensionRuntime(httpExecutor: executor);
+      final archive = const PxPackageLoader().loadBytes(
+        buildPxZip(
+          manifest: sampleManifest(id: 'depth-test'),
+          script: 'function browse() { return { items: [], hasMore: false }; }',
+        ),
+      );
+      await expectLater(
+        runtime.browse(
+          extensionKey: 'depth-test',
+          package: archive,
+          settings: nested,
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+    },
+  );
 }

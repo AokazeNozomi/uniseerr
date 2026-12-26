@@ -150,6 +150,7 @@ interface RawInstalledExtension {
   jpProxyPolicy?: string;
   contentRating?: string;
   languages?: string[];
+  apiFamily?: string;
   capabilities?: string[];
   settings?: Record<string, unknown>;
   installed?: boolean;
@@ -344,6 +345,8 @@ function mapExtension(raw: RawInstalledExtension): ExtensionBundle {
     installed: Boolean(raw.installed),
     enabled: raw.status === 'approved',
     contentRating: raw.contentRating ?? null,
+    languages: raw.languages ?? [],
+    apiFamily: raw.apiFamily ?? null,
     capabilities: raw.capabilities ?? [],
     updatedAt: raw.updatedAt ?? null,
   };
@@ -483,27 +486,29 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
     let code: string | undefined;
-    try {
-      const data = (await response.json()) as {
-        error?: string | { code?: string; message?: string };
-        message?: string;
-        detail?: string;
-      };
-      if (typeof data.error === 'string') {
-        message = data.error;
-      } else if (data.error && typeof data.error === 'object') {
-        if (typeof data.error.code === 'string') {
-          code = data.error.code;
+    const rawText = await response.text().catch(() => '');
+    if (rawText.trim()) {
+      try {
+        const data = JSON.parse(rawText) as {
+          error?: string | { code?: string; message?: string };
+          message?: string;
+          detail?: string;
+        };
+        if (typeof data.error === 'string') {
+          message = data.error;
+        } else if (data.error && typeof data.error === 'object') {
+          if (typeof data.error.code === 'string') {
+            code = data.error.code;
+          }
+          if (typeof data.error.message === 'string') {
+            message = data.error.message;
+          }
+        } else {
+          message = data.message ?? data.detail ?? message;
         }
-        if (typeof data.error.message === 'string') {
-          message = data.error.message;
-        }
-      } else {
-        message = data.message ?? data.detail ?? message;
+      } catch {
+        message = rawText.trim();
       }
-    } catch {
-      const text = await response.text().catch(() => '');
-      if (text.trim()) message = text.trim();
     }
     throw new ApiError(response.status, message, code);
   }
@@ -513,8 +518,6 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   }
   return (await response.json()) as T;
 }
-
-let cachedSystemSummary: RawSystemSummary = {};
 
 export const api = {
   async getAuthStatus(): Promise<AuthStatus> {
@@ -731,7 +734,6 @@ export const api = {
       requestJson<RawSystemSummary>('/api/v1/system/summary'),
       requestJson<RawSettingsResponse>('/api/v1/settings'),
     ]);
-    cachedSystemSummary = summary;
     return mapSettings(summary, settingsResponse.settings ?? {});
   },
 
@@ -740,6 +742,7 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ settings: serializeSettingsInput(input) }),
     });
-    return mapSettings(cachedSystemSummary, payload.settings ?? {});
+    const summary = await requestJson<RawSystemSummary>('/api/v1/system/summary');
+    return mapSettings(summary, payload.settings ?? {});
   },
 };

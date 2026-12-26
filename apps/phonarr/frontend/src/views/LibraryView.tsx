@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Download,
@@ -40,7 +40,20 @@ export function LibraryView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [busyWorkId, setBusyWorkId] = useState<string | null>(null);
+  const [busyWorkIds, setBusyWorkIds] = useState<Set<string>>(() => new Set());
+  const extrasRequestIdRef = useRef(0);
+
+  function setWorkBusy(workId: string, busy: boolean) {
+    setBusyWorkIds((current) => {
+      const next = new Set(current);
+      if (busy) {
+        next.add(workId);
+      } else {
+        next.delete(workId);
+      }
+      return next;
+    });
+  }
 
   const [selectedWork, setSelectedWork] = useState<LibraryWork | null>(null);
   const [extras, setExtras] = useState<WorkExtrasResponse | null>(null);
@@ -66,7 +79,7 @@ export function LibraryView() {
   }, [loadLibrary]);
 
   async function handleGenerateSubtitles(work: LibraryWork) {
-    setBusyWorkId(work.id);
+    setWorkBusy(work.id, true);
     setError(null);
     setNotice(null);
     try {
@@ -82,13 +95,13 @@ export function LibraryView() {
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to queue subtitle generation.');
     } finally {
-      setBusyWorkId(null);
+      setWorkBusy(work.id, false);
     }
   }
 
   async function handleToggleLrcMode(work: LibraryWork) {
     const nextMode: 'en-only' | 'bilingual' = work.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
-    setBusyWorkId(work.id);
+    setWorkBusy(work.id, true);
     setError(null);
     setNotice(null);
     try {
@@ -105,23 +118,38 @@ export function LibraryView() {
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to switch LRC mode.');
     } finally {
-      setBusyWorkId(null);
+      setWorkBusy(work.id, false);
     }
   }
 
   async function openExtrasModal(work: LibraryWork) {
+    const requestId = ++extrasRequestIdRef.current;
     setSelectedWork(work);
     setExtras(null);
     setExtrasError(null);
     setExtrasLoading(true);
     try {
       const data = await api.getWorkExtras(work.id);
-      setExtras(data);
+      if (extrasRequestIdRef.current === requestId) {
+        setExtras(data);
+      }
     } catch (caught) {
-      setExtrasError(caught instanceof ApiError ? caught.message : 'Failed to load extras.');
+      if (extrasRequestIdRef.current === requestId) {
+        setExtrasError(caught instanceof ApiError ? caught.message : 'Failed to load extras.');
+      }
     } finally {
-      setExtrasLoading(false);
+      if (extrasRequestIdRef.current === requestId) {
+        setExtrasLoading(false);
+      }
     }
+  }
+
+  function closeExtrasModal() {
+    extrasRequestIdRef.current += 1;
+    setSelectedWork(null);
+    setExtras(null);
+    setExtrasError(null);
+    setExtrasLoading(false);
   }
 
   async function handleSaveCbzToDoujinshi(work: LibraryWork) {
@@ -201,7 +229,7 @@ export function LibraryView() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {filteredWorks.map((work) => {
             const subBadge = keigoSubBadge(work.keigoSubStatus);
-            const busy = busyWorkId === work.id;
+            const busy = busyWorkIds.has(work.id);
             const nextLrcLabel = work.lrcMode === 'bilingual' ? 'Switch to EN LRC' : 'Switch to Bilingual LRC';
             const safeCover = isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
 
@@ -298,7 +326,7 @@ export function LibraryView() {
         <Modal
           title={`${selectedWork.title} — Extras`}
           subtitle={selectedWork.workCode ?? undefined}
-          onClose={() => setSelectedWork(null)}
+          onClose={closeExtrasModal}
           maxWidthClass="max-w-4xl"
         >
           <div className="space-y-4">

@@ -63,14 +63,17 @@ final class ArchiveClassifier {
     'readme',
     'license',
     'copying',
-    'credit',
     'changelog',
-    'info',
     '注意',
     'はじめにお読み',
     '利用規約',
     'クレジット',
   ];
+
+  static final RegExp _rejectedScriptTokenPattern = RegExp(
+    r'(?:^|[^a-z0-9])(?:info|credit|credits)(?:$|[^a-z0-9])',
+    caseSensitive: false,
+  );
 
   static const List<String> _scriptKeywords = <String>[
     'script',
@@ -144,9 +147,7 @@ final class ArchiveClassifier {
     }
 
     if (subtitleExtensions.contains(extension)) {
-      return _isRejectedScriptName(stem)
-          ? ClassifiedFileKind.ignored
-          : ClassifiedFileKind.script;
+      return ClassifiedFileKind.script;
     }
 
     if (extension == '.txt' || extension == '.pdf') {
@@ -161,7 +162,7 @@ final class ArchiveClassifier {
       if (hasScriptHint) {
         return ClassifiedFileKind.script;
       }
-      if (extension == '.txt' && directorySegments.isEmpty) {
+      if (extension == '.txt' && directorySegments.length <= 1) {
         return ClassifiedFileKind.script;
       }
       if (extension == '.pdf') {
@@ -257,7 +258,8 @@ final class ArchiveClassifier {
   }
 
   static bool _isRejectedScriptName(String lowerStem) {
-    return _rejectedScriptKeywords.any(lowerStem.contains);
+    return _rejectedScriptKeywords.any(lowerStem.contains) ||
+        _rejectedScriptTokenPattern.hasMatch(lowerStem);
   }
 
   static bool _containsAnyKeyword(String value, List<String> keywords) {

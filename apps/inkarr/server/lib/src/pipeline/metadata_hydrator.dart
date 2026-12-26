@@ -243,11 +243,47 @@ final class MetadataHydrator {
           work.providerId: work.externalId,
           ...work.canonicalIds,
         },
+        notes: _preserveNonCanonicalNotes(
+          existingInfo?.notes,
+          knownKeys: <String>{work.providerId, ...work.canonicalIds.keys},
+        ),
       );
       await injectComicInfoIntoCbz(cbzFile, metadata);
       updatedFileNames.add(path.basename(cbzFile.path));
     }
     return updatedFileNames;
+  }
+
+  static String? _preserveNonCanonicalNotes(
+    String? notes, {
+    required Set<String> knownKeys,
+  }) {
+    if (notes == null || notes.trim().isEmpty) {
+      return null;
+    }
+    final canonicalEntry = RegExp(r'^([A-Za-z][A-Za-z0-9._-]{1,39}):');
+    final lowerKeys = knownKeys.map((key) => key.trim().toLowerCase()).toSet();
+    final kept = <String>[];
+    for (final segment in notes.split(';')) {
+      final trimmed = segment.trim();
+      if (trimmed.isEmpty) {
+        continue;
+      }
+      final match = canonicalEntry.firstMatch(trimmed);
+      if (match != null) {
+        final key = match.group(1)!.toLowerCase();
+        final normalized = switch (key) {
+          'myanimelist' => 'mal',
+          'mangaupdates' => 'mu',
+          _ => key,
+        };
+        if (lowerKeys.contains(key) || lowerKeys.contains(normalized)) {
+          continue;
+        }
+      }
+      kept.add(trimmed);
+    }
+    return kept.isEmpty ? null : kept.join('; ');
   }
 
   static bool _isAdultRating(String rating) {

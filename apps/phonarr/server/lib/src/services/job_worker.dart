@@ -132,9 +132,27 @@ final class JobWorker {
     }
     _running = true;
     _stopping = false;
-    final recovered = database.jobs.recoverInterruptedJobs();
-    if (recovered > 0) {
-      _logger.info('Recovered $recovered interrupted job(s) from prior run.');
+    final recovery = database.jobs.recoverInterruptedJobsWithFailedRequests();
+    if (recovery.recoveredCount > 0) {
+      _logger.info(
+        'Recovered ${recovery.recoveredCount} interrupted job(s) from prior run.',
+      );
+    }
+    for (final failedRequest in recovery.failedRequests) {
+      unawaited(
+        webhookDispatcher.dispatch(
+          FulfillmentWebhookEvent(
+            instanceId: webhookDispatcher.instanceId,
+            remoteRequestId: failedRequest.remoteRequestId,
+            uniseerrRequestId: failedRequest.uniseerrRequestId,
+            status: failedRequest.status,
+            progressPercent: failedRequest.progressPercent,
+            stage: failedRequest.stage,
+            error: failedRequest.error,
+            isAdult: failedRequest.isAdult,
+          ),
+        ),
+      );
     }
     unawaited(cleanupAbandonedStaging());
     _timer = Timer.periodic(pollInterval, (_) {
@@ -153,29 +171,36 @@ final class JobWorker {
       return 0;
     }
     var removed = 0;
-    await for (final entity in downloadsRoot.list(followLinks: false)) {
-      final type = await FileSystemEntity.type(entity.path, followLinks: false);
-      if (type != FileSystemEntityType.directory) continue;
-      final baseName = path.basename(entity.path);
-      final remoteRequestId = baseName.endsWith('-extract')
-          ? baseName.substring(0, baseName.length - '-extract'.length)
-          : baseName;
-      final current = database.requests.findById(remoteRequestId);
-      final isActive =
-          current != null &&
-          const {
-            'queued',
-            'downloading',
-            'importing',
-            'processing',
-          }.contains(current.status);
-      if (isActive) continue;
-      try {
-        await entity.delete(recursive: true);
-        removed++;
-      } on FileSystemException {
-        // Best-effort cleanup of abandoned staging directory.
+    try {
+      await for (final entity in downloadsRoot.list(followLinks: false)) {
+        final type = await FileSystemEntity.type(
+          entity.path,
+          followLinks: false,
+        );
+        if (type != FileSystemEntityType.directory) continue;
+        final baseName = path.basename(entity.path);
+        final remoteRequestId = baseName.endsWith('-extract')
+            ? baseName.substring(0, baseName.length - '-extract'.length)
+            : baseName;
+        final current = database.requests.findById(remoteRequestId);
+        final isActive =
+            current != null &&
+            const {
+              'queued',
+              'downloading',
+              'importing',
+              'processing',
+            }.contains(current.status);
+        if (isActive) continue;
+        try {
+          await entity.delete(recursive: true);
+          removed++;
+        } on FileSystemException {
+          // Best-effort cleanup of abandoned staging directory.
+        }
       }
+    } on FileSystemException {
+      // Best-effort scan of staging directory.
     }
     return removed;
   }
@@ -229,13 +254,15 @@ final class JobWorker {
         final current = remoteRequestId is String
             ? database.requests.findById(remoteRequestId)
             : null;
-        final skipMarkCompleted =
-            remoteRequestId is String &&
-            (current == null ||
-                current.status == 'cancelled' ||
-                current.status == 'failed');
-        if (!skipMarkCompleted) {
-          database.jobs.markCompleted(job.id);
+        if (remoteRequestId is String && current?.status == 'cancelled') {
+          database.jobs.markCancelled(job.id);
+        } else {
+          final skipMarkCompleted =
+              remoteRequestId is String &&
+              (current == null || current.status == 'failed');
+          if (!skipMarkCompleted) {
+            database.jobs.markCompleted(job.id);
+          }
         }
       }
     } on Object catch (error) {
@@ -254,7 +281,7 @@ final class JobWorker {
       );
       final remoteRequestId = job.payload['remoteRequestId'];
       if (remoteRequestId is String && _isRequestInactive(remoteRequestId)) {
-        database.jobs.markFailed(job.id, errorMessage);
+        database.jobs.markCancelled(job.id);
         return;
       }
       if (!isTerminal && job.attempts < job.maxAttempts) {
@@ -418,11 +445,14 @@ final class JobWorker {
   }
 
   Future<bool> _handlePollDownload(JobRecord job) async {
-    final remoteRequestId = job.payload['remoteRequestId'] as String;
+    final remoteRequestId = job.payload['remoteRequestId'];
+    final rawRequest = job.payload['request'];
+    if (remoteRequestId is! String || rawRequest is! Map) {
+      throw const _TerminalJobError('Malformed poll_download job payload.');
+    }
     if (_isRequestInactive(remoteRequestId)) {
       return false;
     }
-    final rawRequest = job.payload['request'] as Map;
     final request = FulfillmentRequestPayload.fromJson(<String, Object?>{
       for (final entry in rawRequest.entries)
         if (entry.key is String) entry.key as String: entry.value,
@@ -512,6 +542,7 @@ final class JobWorker {
           stage: 'downloading',
           message: 'Downloading via qBittorrent.',
         );
+        break;
       }
     }
 
@@ -590,8 +621,8 @@ final class JobWorker {
     }
 
     final sourceDirectory = Directory(localPath);
-    var hasAudioFile = false;
     final archiveFiles = <File>[];
+    final looseFiles = <File>[];
     await for (final entity in sourceDirectory.list(
       recursive: true,
       followLinks: false,
@@ -601,22 +632,27 @@ final class JobWorker {
         continue;
       }
       final lower = entity.path.toLowerCase();
-      if (ArchiveClassifier.allAudioExtensions.contains(
-        path.extension(lower),
-      )) {
-        hasAudioFile = true;
-        break;
-      }
       if (_isSupportedArchivePath(lower)) {
         archiveFiles.add(File(entity.path));
+      } else {
+        looseFiles.add(File(entity.path));
       }
     }
 
-    if (!hasAudioFile && archiveFiles.isNotEmpty) {
+    if (archiveFiles.isNotEmpty) {
       archiveFiles.sort((left, right) => left.path.compareTo(right.path));
       await _deleteDirectoryBestEffort(extractDir);
       await extractDir.create(recursive: true);
       try {
+        for (final looseFile in looseFiles) {
+          final relative = path.relative(
+            looseFile.path,
+            from: sourceDirectory.path,
+          );
+          final destination = File(resolvePathWithinRoot(extractDir, relative));
+          await destination.parent.create(recursive: true);
+          await looseFile.copy(destination.path);
+        }
         await _extractArchivesWithQuotas(
           archiveFiles,
           extractDir,
@@ -641,12 +677,17 @@ final class JobWorker {
   }
 
   Future<void> _handleImportDirectory(JobRecord job) async {
-    final remoteRequestId = job.payload['remoteRequestId'] as String;
+    final remoteRequestId = job.payload['remoteRequestId'];
+    final sourcePath = job.payload['sourcePath'];
+    final rawRequest = job.payload['request'];
+    if (remoteRequestId is! String ||
+        sourcePath is! String ||
+        rawRequest is! Map) {
+      throw const _TerminalJobError('Malformed import_directory job payload.');
+    }
     if (_isRequestInactive(remoteRequestId)) {
       return;
     }
-    final sourcePath = job.payload['sourcePath'] as String;
-    final rawRequest = job.payload['request'] as Map;
     final request = FulfillmentRequestPayload.fromJson(<String, Object?>{
       for (final entry in rawRequest.entries)
         if (entry.key is String) entry.key as String: entry.value,
@@ -759,7 +800,9 @@ final class JobWorker {
             'Download plan exceeded maximum entry count ($maxPlanEntries).',
           );
         }
-        for (final volume in volumes) {
+        final seenVolumeNames = <String>{};
+        for (var index = 0; index < volumes.length; index++) {
+          final volume = volumes[index];
           final remainingBytes = maxTotalDownloadBytes - totalDownloadedBytes;
           if (remainingBytes <= 0) {
             throw _TerminalJobError(
@@ -768,10 +811,14 @@ final class JobWorker {
             );
           }
           final perFileMaxBytes = min(maxDownloadBytes, remainingBytes);
-          final safeName = sanitizeFilename(
+          final baseName = sanitizeFilename(
             volume.filename,
             fallback: 'part.zip',
           );
+          final safeName = seenVolumeNames.add(baseName.toLowerCase())
+              ? baseName
+              : '${(index + 1).toString().padLeft(3, '0')}_$baseName';
+          seenVolumeNames.add(safeName.toLowerCase());
           final response = await runnerClient.fetchMedia(
             RunnerFetchMediaRequest(
               url: volume.url,
@@ -992,8 +1039,12 @@ final class JobWorker {
   String _mapRemoteStoragePath(String host, String remotePath) {
     final mapper = remotePathMapper;
     if (mapper == null) {
-      _rejectSymlinkSegments(dataDirectory, remotePath);
-      return resolvePathWithinRoot(dataDirectory, remotePath);
+      final candidate = _toRelativeWithinRootIfAbsolute(
+        dataDirectory,
+        remotePath,
+      );
+      _rejectSymlinkSegments(dataDirectory, candidate);
+      return resolvePathWithinRoot(dataDirectory, candidate);
     }
     final unResolvedRelativePath = _resolveUnresolvedMappedRelativePath(
       mapper: mapper,
@@ -1250,6 +1301,36 @@ final class JobWorker {
       caseSensitive: false,
     );
     return boundaryPattern.hasMatch(itemName);
+  }
+
+  static String _toRelativeWithinRootIfAbsolute(
+    Directory root,
+    String candidatePath,
+  ) {
+    final trimmed = candidatePath.trim();
+    if (!path.isAbsolute(trimmed)) {
+      return trimmed;
+    }
+    final normalizedRoot = path.normalize(root.absolute.path);
+    final normalizedCandidate = path.normalize(trimmed);
+    final compareRoot = Platform.isWindows
+        ? normalizedRoot.toLowerCase()
+        : normalizedRoot;
+    final compareCandidate = Platform.isWindows
+        ? normalizedCandidate.toLowerCase()
+        : normalizedCandidate;
+    final rootPrefix = compareRoot.endsWith(path.separator)
+        ? compareRoot
+        : '$compareRoot${path.separator}';
+    if (compareCandidate == compareRoot) {
+      return '.';
+    }
+    if (!compareCandidate.startsWith(rootPrefix)) {
+      throw _TerminalJobError(
+        'Completed download path "$candidatePath" is outside data directory.',
+      );
+    }
+    return path.relative(normalizedCandidate, from: normalizedRoot);
   }
 
   Duration _computeBackoff(int attempts) {

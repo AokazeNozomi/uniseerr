@@ -254,10 +254,30 @@ final class PxExtensionRuntime {
     }
   }
 
+  static const int maxSettingsNestingDepth = 32;
+
+  static void _assertMaxNestingDepth(Object? value, int depth) {
+    if (depth > maxSettingsNestingDepth) {
+      throw const ValidationError(
+        'Extension settings exceed maximum nesting depth of $maxSettingsNestingDepth.',
+      );
+    }
+    if (value is Map) {
+      for (final entry in value.values) {
+        _assertMaxNestingDepth(entry, depth + 1);
+      }
+    } else if (value is List) {
+      for (final item in value) {
+        _assertMaxNestingDepth(item, depth + 1);
+      }
+    }
+  }
+
   void _installReadOnlyHostBootstrap(
     SourceJsRuntime runtime,
     Map<String, Object?> settings,
   ) {
+    _assertMaxNestingDepth(settings, 0);
     final encodedSettingsJson = jsonEncode(settings);
     final escapedJsonLiteral = jsonEncode(encodedSettingsJson)
         .replaceAll('\u2028', r'\u2028')
@@ -265,17 +285,20 @@ final class PxExtensionRuntime {
     final bootstrapScript =
         '''
 (function () {
-  function deepFreeze(value) {
+  function deepFreeze(value, depth) {
+    if (depth > $maxSettingsNestingDepth) {
+      return value;
+    }
     if (value && typeof value === 'object') {
       Object.freeze(value);
       const keys = Object.keys(value);
       for (let index = 0; index < keys.length; index++) {
-        deepFreeze(value[keys[index]]);
+        deepFreeze(value[keys[index]], depth + 1);
       }
     }
     return value;
   }
-  const settingsSnapshot = deepFreeze(JSON.parse($escapedJsonLiteral));
+  const settingsSnapshot = deepFreeze(JSON.parse($escapedJsonLiteral), 0);
   const host = globalThis.phonarrHost;
   const rawFetch = host.fetch;
   host.fetch = async function fetch(input, init) {
@@ -299,7 +322,8 @@ final class PxExtensionRuntime {
     const responseHeaders = deepFreeze(
       rawResponse.headers && typeof rawResponse.headers === 'object'
         ? Object.assign({}, rawResponse.headers)
-        : {}
+        : {},
+      0
     );
     return Object.freeze({
       status: rawResponse.status,

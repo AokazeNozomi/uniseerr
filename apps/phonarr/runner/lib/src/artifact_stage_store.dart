@@ -120,6 +120,26 @@ final class ArtifactStageStore {
     await file.delete();
   }
 
+  /// Removes stale entries inside [stageDirectory] without following symlinks.
+  Future<int> purgeAll() async {
+    if (!await stageDirectory.exists()) {
+      return 0;
+    }
+    var removed = 0;
+    await for (final entity in stageDirectory.list(
+      recursive: false,
+      followLinks: false,
+    )) {
+      try {
+        await entity.delete(recursive: true);
+        removed += 1;
+      } on FileSystemException {
+        // Best-effort startup cleanup.
+      }
+    }
+    return removed;
+  }
+
   /// Lists all currently staged artifact identifiers in sorted order.
   Future<List<String>> listStagedIds() async {
     if (!await stageDirectory.exists()) {

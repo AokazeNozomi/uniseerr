@@ -113,6 +113,31 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /swagger-ui/{file}:
+    get:
+      tags: [System]
+      summary: Authenticated self-hosted Swagger UI static asset
+      parameters:
+        - name: file
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [swagger-ui.css, swagger-ui-bundle.js]
+      responses:
+        '200':
+          description: Allowlisted Swagger UI CSS or JavaScript asset.
+          content:
+            text/css:
+              schema:
+                type: string
+            application/javascript:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /api/v1/auth/status:
     get:
       tags: [Auth]

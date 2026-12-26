@@ -208,7 +208,7 @@ final class FulfillmentService {
       );
       if (entries.isEmpty) throw const NotFoundError('Work not found.');
       return FulfillmentCatalogDetail.fromJson(
-        _catalogItem(providerId, entries.single),
+        _catalogItem(providerId, entries.first),
       );
     }
 
@@ -295,14 +295,16 @@ final class FulfillmentService {
       createdAt: now,
       updatedAt: now,
     );
-    database.requests.insert(record);
-    database.jobs.enqueue(
-      jobType: 'fulfill_request',
-      payload: <String, Object?>{
-        'remoteRequestId': remoteRequestId,
-        'request': payload.toJson(),
-      },
-    );
+    database.manager.runInImmediateTransaction((_) {
+      database.requests.insert(record);
+      database.jobs.enqueue(
+        jobType: 'fulfill_request',
+        payload: <String, Object?>{
+          'remoteRequestId': remoteRequestId,
+          'request': payload.toJson(),
+        },
+      );
+    });
 
     final status = record.toJobStatus();
     await webhookDispatcher.dispatch(
@@ -330,29 +332,45 @@ final class FulfillmentService {
   }
 
   /// Cancels an active fulfillment request and cancels queued jobs for it.
-  FulfillmentJobStatus cancelRequest(String remoteRequestId) {
-    final existing = database.requests.findById(remoteRequestId);
-    if (existing == null) {
-      throw NotFoundError('Request "$remoteRequestId" was not found.');
-    }
-    if (existing.status == 'cancelled') {
-      return existing.toJobStatus();
-    }
-    if (existing.status == 'completed' || existing.status == 'failed') {
-      throw ConflictError(
-        'Cannot cancel request "${existing.remoteRequestId}" '
-        'because it is already ${existing.status}.',
+  Future<FulfillmentJobStatus> cancelRequest(String remoteRequestId) async {
+    final result = database.manager.runInImmediateTransaction((_) {
+      final existing = database.requests.findById(remoteRequestId);
+      if (existing == null) {
+        throw NotFoundError('Request "$remoteRequestId" was not found.');
+      }
+      if (existing.status == 'cancelled') {
+        return (record: existing, transitioned: false);
+      }
+      if (existing.status == 'completed' || existing.status == 'failed') {
+        throw ConflictError(
+          'Cannot cancel request "${existing.remoteRequestId}" '
+          'because it is already ${existing.status}.',
+        );
+      }
+      database.jobs.cancelForRequest(remoteRequestId);
+      final updated = database.requests.updateProgress(
+        remoteRequestId: remoteRequestId,
+        status: 'cancelled',
+        progressPercent: existing.progressPercent,
+        stage: 'cancelled',
+        message: 'Request cancelled by caller.',
+      )!;
+      return (record: updated, transitioned: true);
+    });
+    if (result.transitioned) {
+      await webhookDispatcher.dispatch(
+        FulfillmentWebhookEvent(
+          instanceId: webhookDispatcher.instanceId,
+          remoteRequestId: result.record.remoteRequestId,
+          uniseerrRequestId: result.record.uniseerrRequestId,
+          status: result.record.status,
+          progressPercent: result.record.progressPercent,
+          stage: result.record.stage,
+          isAdult: result.record.isAdult,
+        ),
       );
     }
-    database.jobs.cancelForRequest(remoteRequestId);
-    final updated = database.requests.updateProgress(
-      remoteRequestId: remoteRequestId,
-      status: 'cancelled',
-      progressPercent: existing.progressPercent,
-      stage: 'cancelled',
-      message: 'Request cancelled by caller.',
-    );
-    return updated!.toJobStatus();
+    return result.record.toJobStatus();
   }
 
   /// Lists promoted library items.
@@ -376,7 +394,9 @@ final class FulfillmentService {
     final extraState = <String, Object?>{};
     if (keigoSubClient.isConfigured) {
       try {
-        final status = await keigoSubClient.getStatus(work.externalId);
+        final status = await keigoSubClient.getStatus(
+          work.workCode ?? work.externalId,
+        );
         extraState['subtitlesStatus'] = status.status;
       } on DomainError {
         extraState['subtitlesStatus'] = 'unavailable';
@@ -413,17 +433,43 @@ final class FulfillmentService {
       case 'generate_subtitles':
         final scriptsDir = Directory(path.join(targetPath, '_scripts'));
         final scriptPaths = <String>[];
-        if (await scriptsDir.exists()) {
+        final scriptsDirType = await FileSystemEntity.type(
+          scriptsDir.path,
+          followLinks: false,
+        );
+        if (scriptsDirType == FileSystemEntityType.link) {
+          throw const ForbiddenError(
+            'Refusing to read symlinked _scripts directory.',
+          );
+        }
+        if (scriptsDirType == FileSystemEntityType.directory) {
           await for (final entity in scriptsDir.list(followLinks: false)) {
-            if (entity is File) {
+            final entityType = await FileSystemEntity.type(
+              entity.path,
+              followLinks: false,
+            );
+            if (entityType == FileSystemEntityType.link) {
+              throw const ForbiddenError(
+                'Refusing to submit symlinked script file.',
+              );
+            }
+            if (entityType == FileSystemEntityType.file) {
               scriptPaths.add(entity.path);
             }
           }
           scriptPaths.sort();
         }
-        final effectiveLrcMode = parameters['lrcMode'] is String
-            ? parameters['lrcMode'] as String
+        final rawEffectiveMode = parameters['lrcMode'] is String
+            ? (parameters['lrcMode'] as String).trim().toLowerCase()
             : database.settings.getDefaultLrcMode();
+        final effectiveLrcMode = rawEffectiveMode == 'en'
+            ? 'en-only'
+            : rawEffectiveMode;
+        if (!_validLrcModes.contains(effectiveLrcMode)) {
+          throw ValidationError(
+            'Parameter "lrcMode" must be one of: ${_validLrcModes.join(', ')}.',
+          );
+        }
         final result = await keigoSubClient.submitJob(
           externalId: work.workCode ?? work.externalId,
           targetPath: targetPath,

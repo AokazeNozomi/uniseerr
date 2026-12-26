@@ -33,14 +33,16 @@ export function App() {
   }, [checkAuth]);
 
   async function handleLogout() {
+    setAuthError(null);
     try {
       await api.logout();
-    } finally {
       setAuthStatus((current) =>
         current
           ? { ...current, authenticated: false, username: null }
           : { initialized: true, authenticated: false },
       );
+    } catch (caught) {
+      setAuthError(caught instanceof ApiError ? caught.message : 'Unable to sign out.');
     }
   }
 
@@ -107,6 +109,11 @@ export function App() {
       authMode={authStatus.authMode}
       onLogout={() => void handleLogout()}
     >
+      {authError ? (
+        <div className="mb-4">
+          <ErrorBanner message={authError} />
+        </div>
+      ) : null}
       {activeTab === 'library' ? <LibraryView /> : null}
       {activeTab === 'queue' ? <QueueView username={authStatus.username} /> : null}
       {activeTab === 'extensions' ? <ExtensionsView /> : null}

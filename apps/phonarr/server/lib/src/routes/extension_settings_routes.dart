@@ -42,7 +42,7 @@ void registerExtensionAndSettingsRoutes({
     shelf.Request request,
     String repoId,
   ) async {
-    await extensionService.deleteRepository(Uri.decodeComponent(repoId));
+    await extensionService.deleteRepository(_decodeParam(repoId, 'repoId'));
     return jsonResponse(200, const <String, Object?>{'ok': true});
   });
 
@@ -51,7 +51,7 @@ void registerExtensionAndSettingsRoutes({
     String repoId,
   ) async {
     final extensions = await extensionService.syncRepository(
-      Uri.decodeComponent(repoId),
+      _decodeParam(repoId, 'repoId'),
     );
     return jsonResponse(200, <String, Object?>{
       'items': extensions
@@ -74,7 +74,7 @@ void registerExtensionAndSettingsRoutes({
     String extensionId,
   ) async {
     final extension = await extensionService.installExtension(
-      Uri.decodeComponent(extensionId),
+      _decodeParam(extensionId, 'extensionId'),
     );
     return jsonResponse(200, extension.toJson());
   });
@@ -89,7 +89,7 @@ void registerExtensionAndSettingsRoutes({
       throw const ValidationError('Field "expectedSha256" is required.');
     }
     final extension = await extensionService.approveExtension(
-      Uri.decodeComponent(extensionId),
+      _decodeParam(extensionId, 'extensionId'),
       expectedSha256: expectedSha256,
     );
     return jsonResponse(200, extension.toJson());
@@ -100,7 +100,7 @@ void registerExtensionAndSettingsRoutes({
     String extensionId,
   ) async {
     final extension = await extensionService.disableExtension(
-      Uri.decodeComponent(extensionId),
+      _decodeParam(extensionId, 'extensionId'),
     );
     return jsonResponse(200, extension.toJson());
   });
@@ -111,7 +111,7 @@ void registerExtensionAndSettingsRoutes({
   ) async {
     final body = await readJsonObject(request);
     final extension = extensionService.updateSettings(
-      Uri.decodeComponent(extensionId),
+      _decodeParam(extensionId, 'extensionId'),
       body,
     );
     return jsonResponse(200, extension.toJson());
@@ -158,4 +158,14 @@ void registerExtensionAndSettingsRoutes({
       'settings': database.settings.getAll(),
     });
   });
+}
+
+String _decodeParam(String raw, String name) {
+  try {
+    return Uri.decodeComponent(raw);
+  } on ArgumentError {
+    throw ValidationError('Invalid URL encoding in "$name".');
+  } on FormatException {
+    throw ValidationError('Invalid URL encoding in "$name".');
+  }
 }

@@ -47,6 +47,11 @@ void preflightZipCentralDirectory(
       verify: true,
       files: false,
     )) {
+      if ((header.generalPurposeBitFlag & 0x1) != 0) {
+        throw ForbiddenError(
+          'Blocked encrypted entry in $label archive: ${header.filename}',
+        );
+      }
       final rawName = header.filename;
       final unixMode = header.externalFileAttributes >> 16;
       if (isUnixSymlinkMode(unixMode)) {
@@ -134,7 +139,14 @@ final class JvmArtifactStaticScanner {
     'java/nio/file/',
     'java/net/Socket',
     'java/net/ServerSocket',
+    'java/net/URLClassLoader',
+    'dalvik/system/DexClassLoader',
+    'dalvik/system/PathClassLoader',
+    'dalvik/system/InMemoryDexClassLoader',
+    'javax/script/ScriptEngine',
     'java/lang/reflect/Method',
+    'java/lang/System;->load',
+    'loadLibrary',
   ];
 
   static final RegExp _forbiddenExecPattern = RegExp(
@@ -144,9 +156,14 @@ final class JvmArtifactStaticScanner {
   final int maxEntries;
   final int maxUncompressedBytes;
 
-  /// Scans all `.class` and `.dex` entries of a JAR/APK ZIP archive and
-  /// returns any forbidden API findings found.
-  List<JvmStaticScanFinding> scanZipBytes(Uint8List bytes) {
+  /// Scans all `.class`, `.dex`, and nested `.jar` entries of a JAR/APK ZIP
+  /// archive and returns any forbidden API findings found.
+  List<JvmStaticScanFinding> scanZipBytes(Uint8List bytes, {int depth = 0}) {
+    if (depth > 3) {
+      throw const ValidationError(
+        'JVM artifact nested JAR recursion exceeded maximum depth.',
+      );
+    }
     preflightZipCentralDirectory(
       bytes,
       maxEntries: maxEntries,
@@ -183,6 +200,12 @@ final class JvmArtifactStaticScanner {
         if (entry.isDirectory || entry.name.endsWith('/')) {
           continue;
         }
+        final lowerPath = normalizedPath.toLowerCase();
+        if (!lowerPath.endsWith('.class') &&
+            !lowerPath.endsWith('.dex') &&
+            !lowerPath.endsWith('.jar')) {
+          continue;
+        }
 
         final output = _BoundedMemoryOutputStream(
           remainingBytes: remainingBytes,
@@ -193,8 +216,8 @@ final class JvmArtifactStaticScanner {
         final entryBytes = output.takeBytes();
         remainingBytes -= entryBytes.length;
 
-        final lowerPath = normalizedPath.toLowerCase();
-        if (!lowerPath.endsWith('.class') && !lowerPath.endsWith('.dex')) {
+        if (lowerPath.endsWith('.jar')) {
+          findings.addAll(scanZipBytes(entryBytes, depth: depth + 1));
           continue;
         }
 

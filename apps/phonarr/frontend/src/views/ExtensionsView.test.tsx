@@ -88,7 +88,7 @@ describe('ExtensionsView Trust Gate', () => {
     await user.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
 
     expect(
-      screen.getByRole('dialog', { name: 'UnisourceTrustGate — Sample Audio Source' }),
+      screen.getByRole('dialog', { name: 'TrustGate — Sample Audio Source' }),
     ).toBeInTheDocument();
     expect(screen.getByText(sha)).toBeInTheDocument();
     expect(screen.getByText(prevSha)).toBeInTheDocument();
@@ -188,5 +188,55 @@ describe('ExtensionsView Trust Gate', () => {
     expect(screen.queryByText('First Repo')).not.toBeInTheDocument();
     expect(screen.getByText('Second Bundle')).toBeInTheDocument();
     expect(screen.getByText('Second Repo')).toBeInTheDocument();
+  });
+
+  it('disables Approve until a .px bundle is installed with a SHA-256 digest', async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/extensions/repos') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'repo-1',
+              name: 'Audio Repo',
+              indexUrl: 'https://example.org/audio/index.json',
+              enabled: true,
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'uninstalled-px',
+              repoId: 'repo-1',
+              name: 'Uninstalled Audio Source',
+              version: '1.0.0',
+              downloadUrl: 'https://example.org/audio/source.px',
+              sha256: '',
+              allowedHosts: ['audio.example.org'],
+              jpProxyPolicy: 'never',
+              status: 'pending_approval',
+              installed: false,
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<ExtensionsView />);
+
+    expect(await screen.findByText('Uninstalled Audio Source')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
+
+    const dialog = screen.getByRole('dialog', {
+      name: 'TrustGate — Uninstalled Audio Source',
+    });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
   });
 });

@@ -418,7 +418,9 @@ final class RunnerRpcServer {
           (hit) => FulfillmentCatalogItem(
             providerId: hit.ref.source.sourceId,
             externalId: hit.ref.mangaId,
-            canonicalUrl: hit.ref.context['url'] as String?,
+            canonicalUrl: hit.ref.context['url'] is String
+                ? hit.ref.context['url'] as String
+                : null,
             title: hit.title,
             creators: hit.authors,
             contentRating: ContentRatingLevel.unknown.name,

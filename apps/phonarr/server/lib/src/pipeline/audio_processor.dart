@@ -112,7 +112,8 @@ final class AudioProcessor {
     _rejectSymlink(audioFile.path);
     final extension = path.extension(audioFile.path).toLowerCase();
     if (extension == '.flac') {
-      final audioPath = _validatedAbsolutePath(audioFile);
+      final temporaryFile = _siblingTempFile(audioFile, '.flac');
+      final audioPath = _validatedAbsolutePath(temporaryFile);
       final arguments = <String>['--remove-all-tags'];
       _addMetaflacTag(arguments, 'TITLE', metadata.title);
       _addMetaflacTag(arguments, 'ARTIST', metadata.artist);
@@ -125,20 +126,26 @@ final class AudioProcessor {
         ..add('--')
         ..add(audioPath);
 
-      await _gate.run(() async {
-        final result = await _runCommand(
-          metaflacExecutable,
-          arguments,
-          timeout: metadataTimeout,
-        );
-        if (result.exitCode != 0) {
-          throw UpstreamError(
-            'metaflac tagging failed (exit ${result.exitCode}): '
-            '${_stderrSummary(result)}',
+      try {
+        await audioFile.copy(temporaryFile.path);
+        await _gate.run(() async {
+          final result = await _runCommand(
+            metaflacExecutable,
+            arguments,
+            timeout: metadataTimeout,
           );
-        }
-      });
-      applyContainerPermissions(audioFile.path);
+          if (result.exitCode != 0) {
+            throw UpstreamError(
+              'metaflac tagging failed (exit ${result.exitCode}): '
+              '${_stderrSummary(result)}',
+            );
+          }
+        });
+        await _atomicReplace(temporaryFile, audioFile);
+      } catch (_) {
+        await _deleteQuietly(temporaryFile);
+        rethrow;
+      }
       return;
     }
 
@@ -213,7 +220,8 @@ final class AudioProcessor {
       );
     }
     final header = await _readMagicHeader(sourceFile);
-    if (detectRasterImage(header) == null) {
+    final detected = detectRasterImage(header);
+    if (detected == null) {
       throw const UnsupportedMediaTypeError(
         'Cover source file is not a supported raster image.',
       );
@@ -229,6 +237,13 @@ final class AudioProcessor {
           '-nostdin',
           '-protocol_whitelist',
           'file',
+          if (detected.extension == '.jpg' ||
+              detected.extension == '.png') ...<String>[
+            '-f',
+            'image2',
+            '-pattern_type',
+            'none',
+          ],
           '-i',
           inputSpec,
           '-frames:v',
@@ -281,9 +296,17 @@ final class AudioProcessor {
       exitCode = await process.exitCode.timeout(timeout);
     } on TimeoutException {
       process.kill(ProcessSignal.sigkill);
+      await process.exitCode.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => -1,
+      );
       await Future.wait<void>(<Future<void>>[
-        stdoutFuture.catchError((Object _) {}),
-        stderrFuture.catchError((Object _) {}),
+        stdoutFuture
+            .timeout(const Duration(seconds: 3), onTimeout: () {})
+            .catchError((Object _) {}),
+        stderrFuture
+            .timeout(const Duration(seconds: 3), onTimeout: () {})
+            .catchError((Object _) {}),
       ]);
       throw UpstreamError(
         '$executable timed out after ${timeout.inSeconds} seconds.',

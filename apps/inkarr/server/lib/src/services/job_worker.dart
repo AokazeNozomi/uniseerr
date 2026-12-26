@@ -138,9 +138,27 @@ final class JobWorker {
     }
     _running = true;
     _stopping = false;
-    final recovered = database.jobs.recoverInterruptedJobs();
-    if (recovered > 0) {
-      _logger.info('Recovered $recovered interrupted job(s) from prior run.');
+    final recovery = database.jobs.recoverInterruptedJobsWithFailedRequests();
+    if (recovery.recoveredCount > 0) {
+      _logger.info(
+        'Recovered ${recovery.recoveredCount} interrupted job(s) from prior run.',
+      );
+    }
+    for (final failedRequest in recovery.failedRequests) {
+      unawaited(
+        webhookDispatcher.dispatch(
+          FulfillmentWebhookEvent(
+            instanceId: webhookDispatcher.instanceId,
+            remoteRequestId: failedRequest.remoteRequestId,
+            uniseerrRequestId: failedRequest.uniseerrRequestId,
+            status: failedRequest.status,
+            progressPercent: failedRequest.progressPercent,
+            stage: failedRequest.stage,
+            error: failedRequest.error,
+            isAdult: failedRequest.isAdult,
+          ),
+        ),
+      );
     }
     unawaited(cleanupAbandonedStaging());
     _timer = Timer.periodic(pollInterval, (_) {
@@ -159,29 +177,36 @@ final class JobWorker {
       return 0;
     }
     var removed = 0;
-    await for (final entity in downloadsRoot.list(followLinks: false)) {
-      final type = await FileSystemEntity.type(entity.path, followLinks: false);
-      if (type != FileSystemEntityType.directory) continue;
-      final baseName = path.basename(entity.path);
-      final remoteRequestId = baseName.endsWith('-extract')
-          ? baseName.substring(0, baseName.length - '-extract'.length)
-          : baseName;
-      final current = database.requests.findById(remoteRequestId);
-      final isActive =
-          current != null &&
-          const {
-            'queued',
-            'downloading',
-            'importing',
-            'processing',
-          }.contains(current.status);
-      if (isActive) continue;
-      try {
-        await entity.delete(recursive: true);
-        removed++;
-      } on FileSystemException {
-        // Best-effort cleanup of abandoned staging directory.
+    try {
+      await for (final entity in downloadsRoot.list(followLinks: false)) {
+        final type = await FileSystemEntity.type(
+          entity.path,
+          followLinks: false,
+        );
+        if (type != FileSystemEntityType.directory) continue;
+        final baseName = path.basename(entity.path);
+        final remoteRequestId = baseName.endsWith('-extract')
+            ? baseName.substring(0, baseName.length - '-extract'.length)
+            : baseName;
+        final current = database.requests.findById(remoteRequestId);
+        final isActive =
+            current != null &&
+            const {
+              'queued',
+              'downloading',
+              'importing',
+              'processing',
+            }.contains(current.status);
+        if (isActive) continue;
+        try {
+          await entity.delete(recursive: true);
+          removed++;
+        } on FileSystemException {
+          // Best-effort cleanup of abandoned staging directory.
+        }
       }
+    } on FileSystemException {
+      // Best-effort scan of staging directory.
     }
     return removed;
   }
@@ -235,13 +260,15 @@ final class JobWorker {
         final current = remoteRequestId is String
             ? database.requests.findById(remoteRequestId)
             : null;
-        final skipMarkCompleted =
-            remoteRequestId is String &&
-            (current == null ||
-                current.status == 'cancelled' ||
-                current.status == 'failed');
-        if (!skipMarkCompleted) {
-          database.jobs.markCompleted(job.id);
+        if (current?.status == 'cancelled') {
+          database.jobs.markCancelled(job.id);
+        } else {
+          final skipMarkCompleted =
+              remoteRequestId is String &&
+              (current == null || current.status == 'failed');
+          if (!skipMarkCompleted) {
+            database.jobs.markCompleted(job.id);
+          }
         }
       }
     } on Object catch (error) {
@@ -260,7 +287,7 @@ final class JobWorker {
       );
       final remoteRequestId = job.payload['remoteRequestId'];
       if (remoteRequestId is String && _isRequestInactive(remoteRequestId)) {
-        database.jobs.markFailed(job.id, errorMessage);
+        database.jobs.markCancelled(job.id);
         return;
       }
       if (!isTerminal && job.attempts < job.maxAttempts) {
@@ -474,162 +501,192 @@ final class JobWorker {
       );
       await chapterDir.create(recursive: true);
 
-      final progress = 15 + ((chapterIndex / chapters.length) * 65);
-      await _updateAndNotify(
-        remoteRequestId: remoteRequestId,
-        status: 'downloading',
-        progressPercent: progress,
-        stage: 'downloading',
-        message: 'Fetching chapter ${chapterIndex + 1} of ${chapters.length}.',
-      );
-
-      final pages = await _downloadGate.run(() async {
-        final chapterPages = await extensionService.withStagedExtension(
-          extension.id,
-          (stagedId) => runnerClient.getPages(
-            stagedId: stagedId,
-            externalId: request.externalId,
-            chapterId: chapter.chapterId,
-            chapterTitle: chapter.title,
-            chapterUrl: chapter.url,
-            itemContext: detailResult.context,
-            chapterContext: chapter.context,
-            settings: extension.settings,
-          ),
+      try {
+        final progress = 15 + ((chapterIndex / chapters.length) * 65);
+        await _updateAndNotify(
+          remoteRequestId: remoteRequestId,
+          status: 'downloading',
+          progressPercent: progress,
+          stage: 'downloading',
+          message:
+              'Fetching chapter ${chapterIndex + 1} of ${chapters.length}.',
         );
-        if (chapterPages.length > maxPlanEntries) {
-          throw _TerminalJobError(
-            'Chapter page count exceeded limit ($maxPlanEntries).',
-          );
+        if (_isRequestInactive(remoteRequestId)) {
+          return;
         }
-        chapterPages.sort((left, right) => left.index.compareTo(right.index));
 
-        final width = max(4, chapterPages.length.toString().length);
-        var savedPages = 0;
-        for (var pageIndex = 0; pageIndex < chapterPages.length; pageIndex++) {
-          if (_isRequestInactive(remoteRequestId)) {
-            return savedPages;
-          }
-          final page = chapterPages[pageIndex];
-          final remainingBytes = maxTotalDownloadBytes - totalBytesDownloaded;
-          if (remainingBytes <= 0) {
-            throw _TerminalJobError(
-              'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
-            );
-          }
-          final perPageLimit = min(maxPageBytes, remainingBytes);
-          final List<int> bytes;
-          if (page.base64Data != null && page.base64Data!.isNotEmpty) {
-            try {
-              bytes = base64Decode(page.base64Data!);
-            } on FormatException {
-              throw _TerminalJobError(
-                'Extension returned invalid base64 page payload.',
-              );
-            }
-            if (bytes.length > perPageLimit) {
-              throw _TerminalJobError(
-                'Inline page exceeded size limit ($perPageLimit bytes).',
-              );
-            }
-          } else if (page.imageUrl != null && page.imageUrl!.isNotEmpty) {
-            final validatedUri = validateStrictPublicHttpUrl(page.imageUrl!);
-            if (validatedUri == null) {
-              throw _TerminalJobError(
-                'Blocked non-public page URL returned by extension.',
-              );
-            }
-            final fetched = await runnerClient.fetchMedia(
-              RunnerFetchMediaRequest(
-                url: validatedUri.toString(),
-                headers: page.headers,
-                allowedHosts: <String>[validatedUri.host],
-                maxBytes: perPageLimit,
-                requireRasterImage: true,
-              ),
-            );
-            bytes = base64Decode(fetched.base64Bytes);
-          } else {
-            warnings.add('Skipped non-image page ${page.index}.');
-            continue;
-          }
-
-          if (bytes.length > remainingBytes) {
-            throw _TerminalJobError(
-              'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
-            );
-          }
-          final detected = detectRasterImage(bytes);
-          if (detected == null) {
-            throw _TerminalJobError(
-              'Page ${page.index} failed raster image magic-byte verification.',
-            );
-          }
-          totalBytesDownloaded += bytes.length;
-          savedPages += 1;
-          final pageFile = File(
-            resolvePathWithinRoot(
-              chapterDir,
-              '${savedPages.toString().padLeft(width, '0')}${detected.extension}',
+        final pages = await _downloadGate.run(() async {
+          final chapterPages = await extensionService.withStagedExtension(
+            extension.id,
+            (stagedId) => runnerClient.getPages(
+              stagedId: stagedId,
+              externalId: request.externalId,
+              chapterId: chapter.chapterId,
+              chapterTitle: chapter.title,
+              chapterUrl: chapter.url,
+              itemContext: detailResult.context,
+              chapterContext: chapter.context,
+              settings: extension.settings,
             ),
           );
-          await atomicWriteFile(pageFile, bytes);
-        }
-        return savedPages;
-      });
+          if (chapterPages.length > maxPlanEntries) {
+            throw _TerminalJobError(
+              'Chapter page count exceeded limit ($maxPlanEntries).',
+            );
+          }
+          chapterPages.sort((left, right) => left.index.compareTo(right.index));
 
-      if (_isRequestInactive(remoteRequestId)) {
-        return;
-      }
-      if (pages == 0) {
-        throw _TerminalJobError(
-          'Chapter "${chapter.chapterId}" yielded zero valid raster pages.',
-        );
-      }
+          final width = max(4, chapterPages.length.toString().length);
+          var savedPages = 0;
+          for (
+            var pageIndex = 0;
+            pageIndex < chapterPages.length;
+            pageIndex++
+          ) {
+            if (_isRequestInactive(remoteRequestId)) {
+              return savedPages;
+            }
+            final page = chapterPages[pageIndex];
+            final remainingBytes = maxTotalDownloadBytes - totalBytesDownloaded;
+            if (remainingBytes <= 0) {
+              throw _TerminalJobError(
+                'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
+              );
+            }
+            final perPageLimit = min(maxPageBytes, remainingBytes);
+            final List<int> bytes;
+            if (page.base64Data != null && page.base64Data!.isNotEmpty) {
+              try {
+                bytes = base64Decode(page.base64Data!);
+              } on FormatException {
+                throw _TerminalJobError(
+                  'Extension returned invalid base64 page payload.',
+                );
+              }
+              if (bytes.length > perPageLimit) {
+                throw _TerminalJobError(
+                  'Inline page exceeded size limit ($perPageLimit bytes).',
+                );
+              }
+            } else if (page.imageUrl != null && page.imageUrl!.isNotEmpty) {
+              final validatedUri = validateStrictPublicHttpUrl(page.imageUrl!);
+              if (validatedUri == null) {
+                throw _TerminalJobError(
+                  'Blocked non-public page URL returned by extension.',
+                );
+              }
+              final fetched = await runnerClient.fetchMedia(
+                RunnerFetchMediaRequest(
+                  url: validatedUri.toString(),
+                  headers: page.headers,
+                  allowedHosts: <String>[validatedUri.host],
+                  maxBytes: perPageLimit,
+                  requireRasterImage: true,
+                ),
+              );
+              bytes = base64Decode(fetched.base64Bytes);
+            } else {
+              warnings.add('Skipped non-image page ${page.index}.');
+              continue;
+            }
 
-      final chapterLabel = chapter.title?.trim().isNotEmpty == true
-          ? chapter.title!.trim()
-          : (chapter.chapterNumber != null
-                ? 'Chapter ${chapter.chapterNumber}'
-                : 'Chapter ${chapterIndex + 1}');
-      final result = await _packageGate.run<CbzPackageResult?>(() async {
+            if (bytes.length > remainingBytes) {
+              throw _TerminalJobError(
+                'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
+              );
+            }
+            final detected = detectRasterImage(bytes);
+            if (detected == null) {
+              throw _TerminalJobError(
+                'Page ${page.index} failed raster image magic-byte verification.',
+              );
+            }
+            totalBytesDownloaded += bytes.length;
+            savedPages += 1;
+            final pageFile = File(
+              resolvePathWithinRoot(
+                chapterDir,
+                '${savedPages.toString().padLeft(width, '0')}${detected.extension}',
+              ),
+            );
+            await atomicWriteFile(pageFile, bytes);
+          }
+          return savedPages;
+        });
+
         if (_isRequestInactive(remoteRequestId)) {
-          return null;
+          return;
         }
-        return cbzPackager.packageDirectory(
-          CbzPackageRequest(
-            providerId: extension.id,
-            externalId: request.externalId,
-            title: detailResult.detail.title.isNotEmpty
-                ? detailResult.detail.title
-                : request.title,
-            subtitle: detailResult.detail.subtitle,
-            series: detailResult.detail.title.isNotEmpty
-                ? detailResult.detail.title
-                : request.title,
-            chapterLabel: chapterLabel,
-            chapterNumber: chapter.chapterNumber?.toString(),
-            volumeNumber: chapter.volumeNumber?.toInt(),
-            canonicalIds: <String, String>{extension.id: request.externalId},
-            authors: detailResult.detail.creators.isNotEmpty
-                ? detailResult.detail.creators
-                : request.creators,
-            tags: detailResult.detail.tags.isNotEmpty
-                ? detailResult.detail.tags
-                : request.tags,
-            language: chapter.language ?? detailResult.detail.language,
-            summary: detailResult.detail.description,
-            webUrl: validateStrictPublicHttpUrl(
-              detailResult.detail.canonicalUrl ?? '',
-            )?.toString(),
-            isAdult: isAdult,
-            isOneshot: isOneshot,
-            sourceDirectory: chapterDir,
-          ),
+        if (pages == 0) {
+          throw _TerminalJobError(
+            'Chapter "${chapter.chapterId}" yielded zero valid raster pages.',
+          );
+        }
+
+        final baseTitle = chapter.title?.trim() ?? '';
+        final chapterLabel = _buildUniqueChapterLabel(
+          baseTitle: baseTitle,
+          chapterNumber: chapter.chapterNumber,
+          volumeNumber: chapter.volumeNumber,
+          chapterIndex: chapterIndex,
+          isMultiChapter: chapters.length > 1,
         );
-      });
-      if (result != null) {
-        warnings.addAll(result.warnings);
+        void beforePublish() {
+          if (_isRequestInactive(remoteRequestId)) {
+            throw const ConflictError('Request no longer active.');
+          }
+        }
+
+        final result = await _packageGate.run<CbzPackageResult?>(() async {
+          if (_isRequestInactive(remoteRequestId)) {
+            return null;
+          }
+          try {
+            return await cbzPackager.packageDirectory(
+              CbzPackageRequest(
+                providerId: extension.id,
+                externalId: request.externalId,
+                title: detailResult.detail.title.isNotEmpty
+                    ? detailResult.detail.title
+                    : request.title,
+                subtitle: detailResult.detail.subtitle,
+                series: detailResult.detail.title.isNotEmpty
+                    ? detailResult.detail.title
+                    : request.title,
+                chapterLabel: chapterLabel,
+                chapterNumber: chapter.chapterNumber?.toString(),
+                volumeNumber: chapter.volumeNumber?.toInt(),
+                canonicalIds: <String, String>{
+                  extension.id: request.externalId,
+                },
+                authors: detailResult.detail.creators.isNotEmpty
+                    ? detailResult.detail.creators
+                    : request.creators,
+                tags: detailResult.detail.tags.isNotEmpty
+                    ? detailResult.detail.tags
+                    : request.tags,
+                language: chapter.language ?? detailResult.detail.language,
+                summary: detailResult.detail.description,
+                webUrl: validateStrictPublicHttpUrl(
+                  detailResult.detail.canonicalUrl ?? '',
+                )?.toString(),
+                isAdult: isAdult,
+                isOneshot: isOneshot,
+                beforePublish: beforePublish,
+                sourceDirectory: chapterDir,
+              ),
+            );
+          } on ValidationError catch (error) {
+            throw _TerminalJobError(error.message);
+          } on ForbiddenError catch (error) {
+            throw _TerminalJobError(error.message);
+          }
+        });
+        if (result != null) {
+          warnings.addAll(result.warnings);
+        }
+      } finally {
+        await _deleteDirectoryBestEffort(chapterDir);
       }
     }
 
@@ -653,11 +710,14 @@ final class JobWorker {
   }
 
   Future<bool> _handlePollDownload(JobRecord job) async {
-    final remoteRequestId = job.payload['remoteRequestId'] as String;
+    final remoteRequestId = job.payload['remoteRequestId'];
+    final rawRequest = job.payload['request'];
+    if (remoteRequestId is! String || rawRequest is! Map) {
+      throw const _TerminalJobError('Malformed poll_download job payload.');
+    }
     if (_isRequestInactive(remoteRequestId)) {
       return false;
     }
-    final rawRequest = job.payload['request'] as Map;
     final request = FulfillmentRequestPayload.fromJson(
       _stringKeyMap(rawRequest),
     );
@@ -746,6 +806,7 @@ final class JobWorker {
           stage: 'downloading',
           message: 'Downloading via qBittorrent.',
         );
+        break;
       }
     }
 
@@ -872,17 +933,27 @@ final class JobWorker {
   }
 
   Future<void> _handleImportDirectory(JobRecord job) async {
-    final remoteRequestId = job.payload['remoteRequestId'] as String;
+    final remoteRequestId = job.payload['remoteRequestId'];
+    final sourcePath = job.payload['sourcePath'];
+    final rawRequest = job.payload['request'];
+    if (remoteRequestId is! String ||
+        sourcePath is! String ||
+        rawRequest is! Map) {
+      throw const _TerminalJobError('Malformed import_directory job payload.');
+    }
     if (_isRequestInactive(remoteRequestId)) {
       return;
     }
-    final sourcePath = job.payload['sourcePath'] as String;
-    final rawRequest = job.payload['request'] as Map;
     final request = FulfillmentRequestPayload.fromJson(
       _stringKeyMap(rawRequest),
     );
     final safePath = resolvePathWithinRoot(dataDirectory, sourcePath);
     await _packageAndComplete(
+      beforePublish: () {
+        if (_isRequestInactive(remoteRequestId)) {
+          throw const ConflictError('Request no longer active.');
+        }
+      },
       remoteRequestId: remoteRequestId,
       request: request,
       sourceDirectory: Directory(safePath),
@@ -1098,8 +1169,12 @@ final class JobWorker {
   String mapRemoteStoragePath(String host, String remotePath) {
     final mapper = remotePathMapper;
     if (mapper == null) {
-      _rejectSymlinkSegments(dataDirectory, remotePath);
-      return resolvePathWithinRoot(dataDirectory, remotePath);
+      final candidate = _toRelativeWithinRootIfAbsolute(
+        dataDirectory,
+        remotePath,
+      );
+      _rejectSymlinkSegments(dataDirectory, candidate);
+      return resolvePathWithinRoot(dataDirectory, candidate);
     }
     final unresolvedRelativePath = _resolveUnresolvedMappedRelativePath(
       mapper: mapper,
@@ -1388,6 +1463,59 @@ final class JobWorker {
         // Best-effort cleanup of temporary download/extract directory.
       }
     }
+  }
+
+  static String _buildUniqueChapterLabel({
+    required String baseTitle,
+    required num? chapterNumber,
+    required num? volumeNumber,
+    required int chapterIndex,
+    required bool isMultiChapter,
+  }) {
+    final prefixParts = <String>[
+      if (volumeNumber != null) 'Vol ${volumeNumber.toInt()}',
+      if (chapterNumber != null) 'Ch $chapterNumber',
+    ];
+    final prefix = prefixParts.join(' ');
+    if (prefix.isNotEmpty) {
+      return baseTitle.isNotEmpty ? '$prefix - $baseTitle' : prefix;
+    }
+    if (baseTitle.isEmpty) {
+      return 'Chapter ${chapterIndex + 1}';
+    }
+    return isMultiChapter
+        ? '${(chapterIndex + 1).toString().padLeft(4, '0')} - $baseTitle'
+        : baseTitle;
+  }
+
+  static String _toRelativeWithinRootIfAbsolute(
+    Directory root,
+    String candidatePath,
+  ) {
+    final trimmed = candidatePath.trim();
+    if (!path.isAbsolute(trimmed)) {
+      return trimmed;
+    }
+    final normalizedRoot = path.normalize(root.absolute.path);
+    final normalizedCandidate = path.normalize(trimmed);
+    final compareRoot = Platform.isWindows
+        ? normalizedRoot.toLowerCase()
+        : normalizedRoot;
+    final compareCandidate = Platform.isWindows
+        ? normalizedCandidate.toLowerCase()
+        : normalizedCandidate;
+    final rootPrefix = compareRoot.endsWith(path.separator)
+        ? compareRoot
+        : '$compareRoot${path.separator}';
+    if (compareCandidate == compareRoot) {
+      return '.';
+    }
+    if (!compareCandidate.startsWith(rootPrefix)) {
+      throw _TerminalJobError(
+        'Completed download path "$candidatePath" is outside data directory.',
+      );
+    }
+    return path.relative(normalizedCandidate, from: normalizedRoot);
   }
 
   Duration _computeBackoff(int attempts) {

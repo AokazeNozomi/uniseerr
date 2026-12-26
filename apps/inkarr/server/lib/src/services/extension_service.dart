@@ -28,7 +28,7 @@ final class ExtensionService {
            PublicHttpClient(
              httpsOnly: httpsOnly,
              maxResponseBytes: maxArtifactBytes,
-             maxRedirects: 0,
+             maxRedirects: 5,
            ),
        _ownsHttpClient = publicHttpClient == null,
        _secretRedactor = secretRedactor ?? SecretRedactor() {
@@ -89,6 +89,16 @@ final class ExtensionService {
         (id != null && id.trim().isNotEmpty ? id.trim() : null) ??
         sha256Hex('${ecosystem.wireValue}|$validatedUri').substring(0, 16);
     _validateIdentifier(repoId, 'repository id');
+
+    final existingByUrl = database.extensions
+        .listRepositories()
+        .where((repo) => repo.indexUrl == validatedUri.toString())
+        .firstOrNull;
+    if (existingByUrl != null && existingByUrl.id != repoId) {
+      throw ConflictError(
+        'Extension repository for "$validatedUri" is already registered.',
+      );
+    }
 
     final repository = ExtensionRepository(
       id: repoId,
@@ -418,6 +428,13 @@ final class ExtensionService {
     try {
       return await action(stagedId);
     } on NotFoundError {
+      invalidateStagedExtension(extensionId);
+      final restagedId = await ensureApprovedAndStage(extensionId);
+      return action(restagedId);
+    } on ForbiddenError catch (error) {
+      if (error.code != 'trust_denied') {
+        rethrow;
+      }
       invalidateStagedExtension(extensionId);
       final restagedId = await ensureApprovedAndStage(extensionId);
       return action(restagedId);

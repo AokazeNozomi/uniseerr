@@ -488,6 +488,8 @@ void main() {
         ),
       );
       expect(response.stagedId, contains('tachi_com.example.safe_'));
+      expect(await store.purgeAll(), greaterThan(0));
+      expect(await store.listStagedIds(), isEmpty);
     });
   });
 }

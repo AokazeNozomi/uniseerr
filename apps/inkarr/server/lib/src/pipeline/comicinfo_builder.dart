@@ -184,18 +184,37 @@ final class ComicInfoBuilder {
     );
   }
 
-  /// Extracts canonical identifier pairs such as `AniList:12345` or
-  /// `provider:123456` from a `ComicInfo.xml` `Notes` field.
+  static const Set<String> _knownCanonicalIdKeys = <String>{
+    'anilist',
+    'mal',
+    'myanimelist',
+    'mangadex',
+    'mu',
+    'mangaupdates',
+    'dlsite',
+    'tmdb',
+    'tvdb',
+    'imdb',
+    'anidb',
+    'kitsu',
+    'inkarr',
+    'phonarr',
+  };
+
+  /// Extracts known canonical identifier pairs such as `AniList:12345` or
+  /// `dlsite:RJ123456` from a `ComicInfo.xml` `Notes` field.
   static Map<String, String> parseCanonicalIdsFromNotes(String? notes) {
     if (notes == null || notes.trim().isEmpty) {
       return const <String, String>{};
     }
     final result = <String, String>{};
-    final pattern = RegExp(r'([A-Za-z][A-Za-z0-9._-]{1,39}):([A-Za-z0-9._-]+)');
+    final pattern = RegExp(
+      r'(?:^|[\s;,])([A-Za-z][A-Za-z0-9._-]{1,39}):([A-Za-z0-9._-]+)',
+    );
     for (final match in pattern.allMatches(notes)) {
       final rawKey = match.group(1)!.toLowerCase();
       final value = match.group(2)!;
-      if (rawKey == 'http' || rawKey == 'https') {
+      if (!_knownCanonicalIdKeys.contains(rawKey)) {
         continue;
       }
       result[rawKey] = value;
@@ -425,11 +444,15 @@ Future<CbzInspectionSummary> inspectCbzFile(
         if (zipFile != null) {
           final output = _BoundedOutputMemoryStream(maxComicInfoBytes);
           zipFile.decompress(output);
-          final xmlText = utf8.decode(
-            output.takeBytes(),
-            allowMalformed: false,
-          );
-          comicInfo = ComicInfoBuilder.parseXml(xmlText);
+          try {
+            final xmlText = utf8.decode(
+              output.takeBytes(),
+              allowMalformed: false,
+            );
+            comicInfo = ComicInfoBuilder.parseXml(xmlText);
+          } on FormatException {
+            comicInfo = null;
+          }
         }
         break;
       }
@@ -440,8 +463,6 @@ Future<CbzInspectionSummary> inspectCbzFile(
     );
   } on ArchiveException catch (error) {
     throw ValidationError('Invalid CBZ archive: ${error.message}');
-  } on FormatException {
-    return const CbzInspectionSummary(imagePageCount: 0);
   } finally {
     await inputStream.close();
   }

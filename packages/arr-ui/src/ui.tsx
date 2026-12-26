@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
 export type BadgeTone = 'neutral' | 'indigo' | 'emerald' | 'amber' | 'rose' | 'sky';
@@ -65,6 +65,9 @@ export function Modal({
   children: ReactNode;
   maxWidthClass?: string;
 }) {
+  const titleId = useId();
+  const backdropMouseDownRef = useRef(false);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
@@ -78,8 +81,16 @@ export function Modal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
-      aria-label={title}
-      onClick={onClose}
+      aria-labelledby={titleId}
+      onMouseDown={(event) => {
+        backdropMouseDownRef.current = event.target === event.currentTarget;
+      }}
+      onMouseUp={(event) => {
+        if (backdropMouseDownRef.current && event.target === event.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <div
         className={`flex max-h-[90vh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-xl border border-[#232B40] bg-[#111520] shadow-2xl`}
@@ -87,7 +98,9 @@ export function Modal({
       >
         <div className="flex items-start justify-between gap-4 border-b border-[#1F2638] px-5 py-4">
           <div className="min-w-0">
-            <h2 className="truncate text-lg font-semibold text-white">{title}</h2>
+            <h2 id={titleId} className="truncate text-lg font-semibold text-white">
+              {title}
+            </h2>
             {subtitle ? <p className="mt-0.5 truncate text-sm text-slate-400">{subtitle}</p> : null}
           </div>
           <button

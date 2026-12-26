@@ -77,6 +77,12 @@ Future<void> main() async {
     stageDirectory: stageDirectory,
     allowJvmExtensions: allowJvmExtensions,
   );
+  final purgedCount = await stageStore.purgeAll();
+  if (purgedCount > 0) {
+    logger.info(
+      'Purged $purgedCount stale entry/entries from stage directory.',
+    );
+  }
   final trustGate = DigestPinnedTrustGate();
   final unisourceHost = InkarrUnisourceHost(
     cacheRootDirectory: stageDirectory,

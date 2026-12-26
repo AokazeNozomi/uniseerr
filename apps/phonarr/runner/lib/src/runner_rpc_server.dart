@@ -194,7 +194,14 @@ final class RunnerRpcServer {
     final stagedId = _requireString(json, 'stagedId');
     final query = _requireString(json, 'query');
     final page = _optionalInt(json, 'page') ?? 1;
-    final filters = _optionalObjectMap(json, 'filters');
+    final limit = _optionalInt(json, 'limit');
+    if (limit != null && limit < 1) {
+      throw const ValidationError('Field "limit" must be >= 1.');
+    }
+    final rawFilters = _optionalObjectMap(json, 'filters');
+    final filters = limit != null && !rawFilters.containsKey('limit')
+        ? <String, Object?>{...rawFilters, 'limit': limit}
+        : rawFilters;
     final settings = _optionalObjectMap(json, 'settings');
 
     final package = await stageStore.loadPackage(stagedId);

@@ -79,6 +79,7 @@ export function QueueView({ username }: { username?: string | null } = {}) {
         current.map((item) => (item.id === request.id ? updated : item)),
       );
       setNotice(`Cancelled request "${request.title}".`);
+      await loadData();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to cancel request.');
     } finally {
@@ -119,6 +120,7 @@ export function QueueView({ username }: { username?: string | null } = {}) {
       });
       setRequests((current) => [created, ...current]);
       setNotice(`Queued "${release.title}" from ${release.indexer}.`);
+      await loadData();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to queue release.');
     } finally {

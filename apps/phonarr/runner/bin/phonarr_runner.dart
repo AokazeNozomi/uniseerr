@@ -62,6 +62,12 @@ Future<void> main() async {
   final stageStore = ArtifactStageStore(
     stageDirectory: Directory(stageDirectoryPath),
   );
+  final purgedCount = await stageStore.purgeAll();
+  if (purgedCount > 0) {
+    logger.info(
+      'Purged $purgedCount stale entry/entries from stage directory.',
+    );
+  }
   final extensionRuntime = PxExtensionRuntime(
     httpExecutor: httpExecutor,
     redactor: redactor,

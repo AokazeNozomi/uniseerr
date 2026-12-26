@@ -17,6 +17,8 @@ describe('LibraryView', () => {
 
   it('displays counts, canonical IDs, hydration badge, and triggers hydrate, reinject, and rescan actions', async () => {
     const user = userEvent.setup();
+    let isHydrated = false;
+    let hasComicInfo = false;
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/library') {
@@ -36,7 +38,8 @@ describe('LibraryView', () => {
                 relativePath: 'Sample Manga Volume',
                 chapterCount: 12,
                 pageCount: 248,
-                hasComicInfo: false,
+                ...(isHydrated ? { hydrationStatus: 'hydrated' } : {}),
+                hasComicInfo,
               },
               updatedAt: '2026-12-01T00:00:00Z',
             },
@@ -44,6 +47,7 @@ describe('LibraryView', () => {
         });
       }
       if (url === '/api/v1/library/manga-1/actions/hydrate' && init?.method === 'POST') {
+        isHydrated = true;
         return jsonResponse({
           ok: true,
           message: 'AniList metadata hydrated.',
@@ -51,6 +55,7 @@ describe('LibraryView', () => {
         });
       }
       if (url === '/api/v1/library/manga-1/actions/reinject_comicinfo' && init?.method === 'POST') {
+        hasComicInfo = true;
         return jsonResponse({
           ok: true,
           message: 'ComicInfo.xml re-injected.',

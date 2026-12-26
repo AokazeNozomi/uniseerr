@@ -91,8 +91,8 @@ void registerFulfillmentRoutes({
     String externalId,
   ) async {
     final detail = await fulfillmentService.getCatalogItem(
-      providerId: Uri.decodeComponent(providerId),
-      externalId: Uri.decodeComponent(externalId),
+      providerId: _decodeParam(providerId, 'providerId'),
+      externalId: _decodeParam(externalId, 'externalId'),
     );
     return jsonResponse(200, detail.toJson());
   });
@@ -150,16 +150,20 @@ void registerFulfillmentRoutes({
   registry.addProtected1('DELETE', '/api/v1/requests/<id>', (
     shelf.Request request,
     String id,
-  ) {
-    final status = fulfillmentService.cancelRequest(Uri.decodeComponent(id));
+  ) async {
+    final status = await fulfillmentService.cancelRequest(
+      _decodeParam(id, 'id'),
+    );
     return jsonResponse(200, status.toJson());
   });
 
   registry.addProtected1('POST', '/api/v1/requests/<id>/cancel', (
     shelf.Request request,
     String id,
-  ) {
-    final status = fulfillmentService.cancelRequest(Uri.decodeComponent(id));
+  ) async {
+    final status = await fulfillmentService.cancelRequest(
+      _decodeParam(id, 'id'),
+    );
     return jsonResponse(200, status.toJson());
   });
 
@@ -199,7 +203,7 @@ void registerFulfillmentRoutes({
     String externalId,
   ) {
     final item = fulfillmentService.getLibraryItem(
-      Uri.decodeComponent(externalId),
+      _decodeParam(externalId, 'externalId'),
     );
     return jsonResponse(200, item.toJson());
   });
@@ -216,7 +220,7 @@ void registerFulfillmentRoutes({
       throw ValidationError('Invalid action payload: ${error.message}');
     }
     final result = await fulfillmentService.runLibraryAction(
-      externalId: Uri.decodeComponent(externalId),
+      externalId: _decodeParam(externalId, 'externalId'),
       action: actionRequest.action,
       parameters: actionRequest.parameters,
     );
@@ -235,8 +239,8 @@ void registerFulfillmentRoutes({
             }
           : body;
       final result = await fulfillmentService.runLibraryAction(
-        externalId: Uri.decodeComponent(externalId),
-        action: Uri.decodeComponent(action),
+        externalId: _decodeParam(externalId, 'externalId'),
+        action: _decodeParam(action, 'action'),
         parameters: parameters,
       );
       return jsonResponse(200, result.toJson());
@@ -287,7 +291,8 @@ void registerFulfillmentRoutes({
     return jsonResponse(200, {'configured': true, 'cookieCount': count});
   });
   registry.addProtected2('DELETE', sessionPath, (request, user, id) async {
-    if ((await ProviderExtension.stores())[id]?['receiveSession'] == true) {
+    final descriptor = await providerSession.manifest(id);
+    if (descriptor['receiveSession'] == true) {
       await providerSession.invoke(
         parsePositiveInt(user, 'userId'),
         id,
@@ -317,4 +322,14 @@ void registerFulfillmentRoutes({
       });
     },
   );
+}
+
+String _decodeParam(String raw, String name) {
+  try {
+    return Uri.decodeComponent(raw);
+  } on ArgumentError {
+    throw ValidationError('Invalid URL encoding in "$name".');
+  } on FormatException {
+    throw ValidationError('Invalid URL encoding in "$name".');
+  }
 }

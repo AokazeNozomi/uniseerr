@@ -20,12 +20,16 @@ final class ExtensionService {
     required this.extensionsDirectory,
     required this.runnerClient,
     http.Client? publicHttpClient,
+    SecretRedactor? secretRedactor,
     this.httpsOnly = true,
     this.maxPxEntries = defaultMaxPxEntries,
     this.maxPxUncompressedBytes = defaultMaxPxUncompressedBytes,
   }) : _publicHttpClient =
            publicHttpClient ?? PublicHttpClient(httpsOnly: httpsOnly),
-       _ownsHttpClient = publicHttpClient == null;
+       _ownsHttpClient = publicHttpClient == null,
+       _secretRedactor = secretRedactor ?? SecretRedactor() {
+    registerStoredSecrets();
+  }
 
   static const int defaultMaxPxEntries = 64;
   static const int defaultMaxPxUncompressedBytes = 10 * 1024 * 1024;
@@ -45,7 +49,17 @@ final class ExtensionService {
   final RunnerRpcClient runnerClient;
   final http.Client _publicHttpClient;
   final bool _ownsHttpClient;
+  final SecretRedactor _secretRedactor;
   final bool httpsOnly;
+
+  /// Registers all existing non-empty secret-like per-extension setting values
+  /// with the injected [SecretRedactor].
+  void registerStoredSecrets() {
+    for (final extension in database.extensions.listExtensions()) {
+      _registerExtensionSecrets(extension);
+    }
+  }
+
   final int maxPxEntries;
   final int maxPxUncompressedBytes;
 
@@ -239,8 +253,13 @@ final class ExtensionService {
     return updated;
   }
 
-  List<InstalledExtension> listExtensions({ExtensionStatus? status}) =>
-      database.extensions.listExtensions(status: status);
+  List<InstalledExtension> listExtensions({ExtensionStatus? status}) {
+    final extensions = database.extensions.listExtensions(status: status);
+    for (final extension in extensions) {
+      _registerExtensionSecrets(extension);
+    }
+    return extensions;
+  }
 
   /// Downloads and verifies the `.px` artifact (both SHA-256 and embedded
   /// `Payload/source.json` policy fields) into `<CONFIG_DIR>/extensions/`,
@@ -335,10 +354,24 @@ final class ExtensionService {
 
   InstalledExtension updateSettings(
     String extensionId,
-    Map<String, Object?> settings,
+    Map<String, Object?> rawUpdates,
   ) {
-    _requireExtension(extensionId);
-    database.extensions.updateSettings(extensionId, settings);
+    final existing = _requireExtension(extensionId);
+    final merged = Map<String, Object?>.from(existing.settings);
+    for (final entry in rawUpdates.entries) {
+      if (isSecretLikeSettingKey(entry.key) &&
+          entry.value == redactedSettingSentinel) {
+        continue;
+      }
+      merged[entry.key] = entry.value;
+      if (isSecretLikeSettingKey(entry.key) && entry.value is String) {
+        final secretValue = entry.value as String;
+        if (secretValue.isNotEmpty) {
+          _secretRedactor.register(secretValue);
+        }
+      }
+    }
+    database.extensions.updateSettings(extensionId, merged);
     return _requireExtension(extensionId);
   }
 
@@ -433,7 +466,19 @@ final class ExtensionService {
     if (extension == null) {
       throw NotFoundError('Extension "$extensionId" was not found.');
     }
+    _registerExtensionSecrets(extension);
     return extension;
+  }
+
+  void _registerExtensionSecrets(InstalledExtension extension) {
+    for (final entry in extension.settings.entries) {
+      if (isSecretLikeSettingKey(entry.key) && entry.value is String) {
+        final secretValue = entry.value as String;
+        if (secretValue.isNotEmpty) {
+          _secretRedactor.register(secretValue);
+        }
+      }
+    }
   }
 
   Future<Uint8List> _readVerifiedArtifactBytes(

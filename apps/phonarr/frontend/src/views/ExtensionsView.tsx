@@ -89,7 +89,8 @@ export function ExtensionsView() {
     try {
       const synced = await api.syncExtensionRepo(repo.id);
       setExtensions((current) => {
-        const byId = new Map(current.map((item) => [item.id, item]));
+        const retained = current.filter((item) => item.repoId !== repo.id);
+        const byId = new Map(retained.map((item) => [item.id, item]));
         for (const item of synced) {
           byId.set(item.id, item);
         }
@@ -188,7 +189,7 @@ export function ExtensionsView() {
           <h1 className="text-2xl font-semibold tracking-tight text-white">Extensions</h1>
           <p className="mt-1 text-sm text-slate-400">
             Manage external <code className="text-indigo-300">.px</code> repositories gated by{' '}
-            <span className="font-medium text-slate-200">UnisourceTrustGate</span> SHA-256 verification.
+            <span className="font-medium text-slate-200">TrustGate</span> SHA-256 verification.
           </p>
         </div>
         <button
@@ -383,7 +384,7 @@ export function ExtensionsView() {
 
       {reviewBundle ? (
         <Modal
-          title={`UnisourceTrustGate — ${reviewBundle.name}`}
+          title={`TrustGate — ${reviewBundle.name}`}
           subtitle={`Version ${reviewBundle.version} · Status: ${trustBadge(reviewBundle.trustStatus).label}`}
           onClose={() => setReviewBundle(null)}
           maxWidthClass="max-w-xl"
@@ -395,6 +396,12 @@ export function ExtensionsView() {
                 <p className="mt-1">
                   The upstream bundle differs from your previously approved digest. Verify the new checksum and host permissions before approving.
                 </p>
+              </div>
+            ) : null}
+
+            {!reviewBundle.installed || !reviewBundle.sha256.trim() ? (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                Install the bundle first so its SHA-256 digest can be verified.
               </div>
             ) : null}
 
@@ -450,7 +457,11 @@ export function ExtensionsView() {
               </button>
               <button
                 type="button"
-                disabled={busyId === reviewBundle.id}
+                disabled={
+                  busyId === reviewBundle.id ||
+                  !reviewBundle.installed ||
+                  !reviewBundle.sha256.trim()
+                }
                 onClick={() => void handleApprove(reviewBundle)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
               >

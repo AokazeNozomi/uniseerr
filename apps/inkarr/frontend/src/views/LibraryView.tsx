@@ -35,7 +35,19 @@ export function LibraryView() {
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [busyWorkId, setBusyWorkId] = useState<string | null>(null);
+  const [busyWorkIds, setBusyWorkIds] = useState<Set<string>>(() => new Set());
+
+  function setWorkBusy(workId: string, busy: boolean) {
+    setBusyWorkIds((current) => {
+      const next = new Set(current);
+      if (busy) {
+        next.add(workId);
+      } else {
+        next.delete(workId);
+      }
+      return next;
+    });
+  }
 
   const loadLibrary = useCallback(async () => {
     setLoading(true);
@@ -74,41 +86,32 @@ export function LibraryView() {
   }
 
   async function handleHydrate(work: LibraryWork) {
-    setBusyWorkId(work.id);
+    setWorkBusy(work.id, true);
     setError(null);
     setNotice(null);
     try {
       const result = await api.hydrateLibraryWork(work.id);
-      const nextStatus = (result.status as HydrationStatus | null) ?? 'hydrated';
-      setWorks((current) =>
-        current.map((item) =>
-          item.id === work.id ? { ...item, hydrationStatus: nextStatus } : item,
-        ),
-      );
       setNotice(result.message ?? `Hydrated metadata for "${work.title}".`);
+      await loadLibrary();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to hydrate metadata.');
     } finally {
-      setBusyWorkId(null);
+      setWorkBusy(work.id, false);
     }
   }
 
   async function handleReinjectComicInfo(work: LibraryWork) {
-    setBusyWorkId(work.id);
+    setWorkBusy(work.id, true);
     setError(null);
     setNotice(null);
     try {
       const result = await api.reinjectComicInfo(work.id);
-      setWorks((current) =>
-        current.map((item) =>
-          item.id === work.id ? { ...item, hasComicInfo: true } : item,
-        ),
-      );
       setNotice(result.message ?? `Re-injected ComicInfo.xml for "${work.title}".`);
+      await loadLibrary();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to re-inject ComicInfo.xml.');
     } finally {
-      setBusyWorkId(null);
+      setWorkBusy(work.id, false);
     }
   }
 
@@ -188,7 +191,7 @@ export function LibraryView() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {filteredWorks.map((work) => {
             const hBadge = hydrationBadge(work.hydrationStatus);
-            const busy = busyWorkId === work.id;
+            const busy = busyWorkIds.has(work.id);
             const safeCover = isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
             const canonicalEntries = Object.entries(work.canonicalIds);
 

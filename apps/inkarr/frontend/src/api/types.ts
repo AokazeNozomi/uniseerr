@@ -125,6 +125,8 @@ export interface ExtensionBundle {
   installed: boolean;
   enabled: boolean;
   contentRating?: string | null;
+  languages?: string[];
+  apiFamily?: string | null;
   capabilities: string[];
   updatedAt?: string | null;
 }

@@ -138,11 +138,22 @@ final class ArtifactStageStore {
       'sizeBytes': bytes.length,
     });
     await atomicWriteFile(destinationFile, bytes, posixMode: privateFileMode);
-    await atomicWriteFile(
-      metadataFile,
-      utf8.encode(metadataJson),
-      posixMode: privateFileMode,
-    );
+    try {
+      await atomicWriteFile(
+        metadataFile,
+        utf8.encode(metadataJson),
+        posixMode: privateFileMode,
+      );
+    } catch (_) {
+      try {
+        if (await destinationFile.exists()) {
+          await destinationFile.delete();
+        }
+      } on FileSystemException {
+        // Best-effort rollback when metadata write fails.
+      }
+      rethrow;
+    }
 
     return StageArtifactResponse(
       stagedId: stagedId,
@@ -241,6 +252,26 @@ final class ArtifactStageStore {
     if (await metadataFile.exists()) {
       await metadataFile.delete();
     }
+  }
+
+  /// Removes stale entries inside [stageDirectory] without following symlinks.
+  Future<int> purgeAll() async {
+    if (!await stageDirectory.exists()) {
+      return 0;
+    }
+    var removed = 0;
+    await for (final entity in stageDirectory.list(
+      recursive: false,
+      followLinks: false,
+    )) {
+      try {
+        await entity.delete(recursive: true);
+        removed += 1;
+      } on FileSystemException {
+        // Best-effort startup cleanup.
+      }
+    }
+    return removed;
   }
 
   /// Lists all currently staged artifact identifiers in sorted order.

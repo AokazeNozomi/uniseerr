@@ -56,6 +56,7 @@ export function Layout({
               <button
                 key={id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => onSelectTab(id)}
                 className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition ${
                   active
@@ -124,6 +125,7 @@ export function Layout({
               <button
                 key={id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => onSelectTab(id)}
                 className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
                   active ? 'bg-indigo-500/20 text-indigo-200' : 'text-slate-400'

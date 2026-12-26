@@ -2,10 +2,8 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
-import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
-import 'package:shelf_static/shelf_static.dart';
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
@@ -181,6 +179,7 @@ final class PhonarrApp {
       extensionsDirectory: extensionsDirectory,
       runnerClient: runnerClient,
       publicHttpClient: extensionHttpClient,
+      secretRedactor: effectiveRedactor,
     );
 
     final coverCacheService = CoverCacheService(
@@ -245,7 +244,9 @@ final class PhonarrApp {
     );
 
     final router = Router(
-      notFoundHandler: _buildFallbackHandler(config.staticDir),
+      notFoundHandler: createSpaFallbackHandler(
+        staticDirectory: config.staticDir,
+      ),
     );
     final registry = RouteRegistry(
       router: router,
@@ -283,7 +284,12 @@ final class PhonarrApp {
             logger: effectiveLogger,
           ),
         )
-        .addMiddleware(_securityHeadersPreservingSandboxMiddleware())
+        .addMiddleware(
+          securityHeadersMiddleware(
+            preserveStricterCsp: true,
+            preserveExplicitCacheControl: true,
+          ),
+        )
         .addMiddleware(
           sameOriginCsrfMiddleware(
             proxyPolicy: config.trustedProxyPolicy,
@@ -359,73 +365,5 @@ final class PhonarrApp {
       client.close();
     }
     database.close();
-  }
-
-  static shelf.Middleware _securityHeadersPreservingSandboxMiddleware() {
-    final baseline = securityHeadersMiddleware();
-    return (shelf.Handler innerHandler) {
-      return (shelf.Request request) async {
-        String? strictPolicy;
-        Future<shelf.Response> wrappedInner(shelf.Request innerRequest) async {
-          final response = await innerHandler(innerRequest);
-          final existingPolicy = response.headers['content-security-policy'];
-          if (existingPolicy != null) {
-            final lowerPolicy = existingPolicy.toLowerCase();
-            if (lowerPolicy.contains('sandbox') ||
-                lowerPolicy.contains("default-src 'none'")) {
-              strictPolicy = existingPolicy;
-            }
-          }
-          return response;
-        }
-
-        final response = await baseline(wrappedInner)(request);
-        if (strictPolicy != null) {
-          return response.change(
-            headers: <String, Object>{'content-security-policy': strictPolicy!},
-          );
-        }
-        return response;
-      };
-    };
-  }
-
-  static shelf.Handler _buildFallbackHandler(String? staticDir) {
-    if (staticDir == null || staticDir.trim().isEmpty) {
-      return (shelf.Request request) =>
-          const NotFoundError('Route not found.').toShelfResponse();
-    }
-    final directory = Directory(staticDir);
-    if (!directory.existsSync()) {
-      return (shelf.Request request) =>
-          const NotFoundError('Route not found.').toShelfResponse();
-    }
-    final staticHandler = createStaticHandler(
-      directory.path,
-      defaultDocument: 'index.html',
-    );
-    final indexFile = File(path.join(directory.path, 'index.html'));
-    return (shelf.Request request) async {
-      final requestPath = '/${request.url.path}';
-      if (requestPath == '/api' ||
-          requestPath.startsWith('/api/') ||
-          requestPath == '/api-docs' ||
-          requestPath.startsWith('/api-docs/')) {
-        return const NotFoundError('Route not found.').toShelfResponse();
-      }
-      final response = await staticHandler(request);
-      if (response.statusCode != 404 ||
-          request.method != 'GET' ||
-          !await indexFile.exists()) {
-        return response;
-      }
-      final html = await indexFile.readAsString();
-      return shelf.Response.ok(
-        html,
-        headers: const <String, String>{
-          'content-type': 'text/html; charset=utf-8',
-        },
-      );
-    };
   }
 }

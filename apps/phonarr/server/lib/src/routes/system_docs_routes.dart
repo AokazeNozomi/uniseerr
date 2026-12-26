@@ -1,11 +1,17 @@
 import 'dart:io';
 
+import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../config/phonarr_config.dart';
 import '../services/fulfillment_service.dart';
+
+const Map<String, String> _swaggerUiAssetContentTypes = <String, String>{
+  'swagger-ui.css': 'text/css; charset=utf-8',
+  'swagger-ui-bundle.js': 'application/javascript; charset=utf-8',
+};
 
 const String _swaggerDocsHtml = '''<!doctype html>
 <html lang="en">
@@ -111,6 +117,41 @@ void registerSystemDocsRoutes({
       headers: const <String, String>{
         'content-type': 'application/yaml; charset=utf-8',
         'cache-control': 'no-store',
+      },
+    );
+  });
+
+  registry.addProtected1('GET', '/swagger-ui/<file>', (
+    shelf.Request request,
+    String file,
+  ) async {
+    final contentType = _swaggerUiAssetContentTypes[file];
+    if (contentType == null) {
+      throw const NotFoundError('Swagger UI asset was not found.');
+    }
+    final staticDir = config.staticDir;
+    if (staticDir == null || staticDir.trim().isEmpty) {
+      throw const NotFoundError('Swagger UI asset was not found.');
+    }
+    final swaggerRoot = Directory(path.join(staticDir, 'swagger-ui'));
+    if (!await swaggerRoot.exists()) {
+      throw const NotFoundError('Swagger UI asset was not found.');
+    }
+    final assetPath = resolvePathWithinRoot(swaggerRoot, file);
+    final entityType = await FileSystemEntity.type(
+      assetPath,
+      followLinks: false,
+    );
+    if (entityType != FileSystemEntityType.file) {
+      throw const NotFoundError('Swagger UI asset was not found.');
+    }
+    final bytes = await File(assetPath).readAsBytes();
+    return shelf.Response.ok(
+      bytes,
+      headers: <String, String>{
+        'content-type': contentType,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
       },
     );
   });

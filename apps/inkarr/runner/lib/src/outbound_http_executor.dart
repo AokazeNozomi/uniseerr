@@ -40,10 +40,15 @@ final class OutboundHttpResult {
 
 @immutable
 final class _StoredCookie {
-  const _StoredCookie({required this.value, required this.secure});
+  const _StoredCookie({
+    required this.value,
+    required this.secure,
+    this.expiresAt,
+  });
 
   final String value;
   final bool secure;
+  final DateTime? expiresAt;
 }
 
 /// Host-scoped in-memory cookie jar isolated to a single extension instance.
@@ -56,18 +61,31 @@ final class ExtensionCookieJar {
       <String, Map<String, _StoredCookie>>{};
 
   /// Returns a `Cookie` header value for [host], or `null` when empty.
-  String? headerForHost(String host, {bool isHttps = false}) {
+  String? headerForHost(String host, {bool isHttps = false, DateTime? now}) {
     final normalizedHost = host.trim().toLowerCase();
     final cookies = _cookiesByHost[normalizedHost];
     if (cookies == null || cookies.isEmpty) {
       return null;
     }
+    final effectiveNow = (now ?? DateTime.now()).toUtc();
+    final expiredNames = <String>[];
     final pairs = <String>[];
     for (final entry in cookies.entries) {
+      final expiresAt = entry.value.expiresAt;
+      if (expiresAt != null && !expiresAt.isAfter(effectiveNow)) {
+        expiredNames.add(entry.key);
+        continue;
+      }
       if (entry.value.secure && !isHttps) {
         continue;
       }
       pairs.add('${entry.key}=${entry.value.value}');
+    }
+    for (final name in expiredNames) {
+      cookies.remove(name);
+    }
+    if (cookies.isEmpty) {
+      _cookiesByHost.remove(normalizedHost);
     }
     if (pairs.isEmpty) {
       return null;
@@ -76,11 +94,16 @@ final class ExtensionCookieJar {
   }
 
   /// Stores cookies from `Set-Cookie` headers strictly under [host].
-  void recordSetCookies(String host, Iterable<String> setCookieValues) {
+  void recordSetCookies(
+    String host,
+    Iterable<String> setCookieValues, {
+    DateTime? now,
+  }) {
     final normalizedHost = host.trim().toLowerCase();
     if (normalizedHost.isEmpty || containsControlCharacters(normalizedHost)) {
       return;
     }
+    final effectiveNow = (now ?? DateTime.now()).toUtc();
     for (final rawHeader in setCookieValues) {
       if (containsControlCharacters(rawHeader)) {
         continue;
@@ -111,13 +134,58 @@ final class ExtensionCookieJar {
         continue;
       }
       var isSecure = false;
+      DateTime? expiresFromAttribute;
+      int? maxAgeSeconds;
       for (var index = 1; index < segments.length; index++) {
-        if (segments[index].trim().toLowerCase() == 'secure') {
-          isSecure = true;
-          break;
+        final attribute = segments[index].trim();
+        final attrEquals = attribute.indexOf('=');
+        if (attrEquals < 0) {
+          if (attribute.toLowerCase() == 'secure') {
+            isSecure = true;
+          }
+          continue;
+        }
+        final attrName = attribute
+            .substring(0, attrEquals)
+            .trim()
+            .toLowerCase();
+        final attrValue = attribute.substring(attrEquals + 1).trim();
+        if (attrName == 'max-age') {
+          final parsedMaxAge = int.tryParse(attrValue);
+          if (parsedMaxAge != null) {
+            maxAgeSeconds = parsedMaxAge;
+          }
+        } else if (attrName == 'expires') {
+          try {
+            expiresFromAttribute = HttpDate.parse(attrValue).toUtc();
+          } on FormatException {
+            // Ignore malformed Expires attributes per RFC 6265.
+          } on HttpException {
+            // Ignore malformed Expires attributes per RFC 6265.
+          }
         }
       }
-      final stored = _StoredCookie(value: value, secure: isSecure);
+      DateTime? expiresAt;
+      if (maxAgeSeconds != null) {
+        expiresAt = maxAgeSeconds <= 0
+            ? effectiveNow
+            : effectiveNow.add(Duration(seconds: maxAgeSeconds));
+      } else {
+        expiresAt = expiresFromAttribute;
+      }
+      if (expiresAt != null && !expiresAt.isAfter(effectiveNow)) {
+        final existing = _cookiesByHost[normalizedHost];
+        existing?.remove(name);
+        if (existing != null && existing.isEmpty) {
+          _cookiesByHost.remove(normalizedHost);
+        }
+        continue;
+      }
+      final stored = _StoredCookie(
+        value: value,
+        secure: isSecure,
+        expiresAt: expiresAt,
+      );
       final hostCookies = _cookiesByHost[normalizedHost];
       if (hostCookies == null) {
         if (_cookiesByHost.length >= maxHosts) {
@@ -365,7 +433,7 @@ final class OutboundHttpExecutor {
           headers: headers,
           bodyBytes: bodyBytes,
           maxBytes: maxBytes,
-          remaining: remainingBudget(),
+          deadline: deadline,
         );
       case JpProxyPolicy.always:
         final proxyClient = _proxyClient;
@@ -382,7 +450,7 @@ final class OutboundHttpExecutor {
           headers: headers,
           bodyBytes: bodyBytes,
           maxBytes: maxBytes,
-          remaining: remainingBudget(),
+          deadline: deadline,
         );
       case JpProxyPolicy.fallback403451:
         final directResult = await _sendSingleHop(
@@ -392,7 +460,7 @@ final class OutboundHttpExecutor {
           headers: headers,
           bodyBytes: bodyBytes,
           maxBytes: maxBytes,
-          remaining: remainingBudget(),
+          deadline: deadline,
         );
         if ((directResult.statusCode == HttpStatus.forbidden ||
                 directResult.statusCode ==
@@ -406,7 +474,7 @@ final class OutboundHttpExecutor {
             headers: headers,
             bodyBytes: bodyBytes,
             maxBytes: maxBytes,
-            remaining: remainingBudget(),
+            deadline: deadline,
           );
         }
         return directResult;
@@ -441,8 +509,12 @@ final class OutboundHttpExecutor {
     required Map<String, String> headers,
     required Uint8List? bodyBytes,
     required int maxBytes,
-    required Duration remaining,
+    required DateTime deadline,
   }) async {
+    final sendRemaining = deadline.difference(DateTime.now());
+    if (sendRemaining <= Duration.zero) {
+      throw const UpstreamError('Outbound request timed out.');
+    }
     final request = http.Request(method, uri)..followRedirects = false;
     request.headers.addAll(headers);
     if (bodyBytes != null && bodyBytes.isNotEmpty) {
@@ -451,7 +523,7 @@ final class OutboundHttpExecutor {
 
     final http.StreamedResponse response;
     try {
-      response = await client.send(request).timeout(remaining);
+      response = await client.send(request).timeout(sendRemaining);
     } on TimeoutException {
       throw const UpstreamError('Outbound request timed out.');
     } on SocketException catch (error) {
@@ -471,7 +543,7 @@ final class OutboundHttpExecutor {
     final body = await _readBoundedBytes(
       response.stream,
       maxBytes: maxBytes,
-      deadline: DateTime.now().add(remaining),
+      deadline: deadline,
     );
     final normalizedHeaders = <String, String>{};
     for (final entry in response.headers.entries) {

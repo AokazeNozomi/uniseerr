@@ -49,7 +49,7 @@ final class CoverCacheService {
            PublicHttpClient(
              httpsOnly: true,
              maxRedirects: 0,
-             maxResponseBytes: 10 * 1024 * 1024,
+             maxResponseBytes: maxCoverBytes,
            ),
        _ownsHttpClient = publicHttpClient == null;
 

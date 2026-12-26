@@ -100,7 +100,8 @@ export function ExtensionsView() {
     try {
       const synced = await api.syncExtensionRepo(repo.id);
       setExtensions((current) => {
-        const byId = new Map(current.map((item) => [item.id, item]));
+        const retained = current.filter((item) => item.repoId !== repo.id);
+        const byId = new Map(retained.map((item) => [item.id, item]));
         for (const item of synced) {
           byId.set(item.id, item);
         }
@@ -336,6 +337,10 @@ export function ExtensionsView() {
                       <span className="text-sm font-semibold text-white">{bundle.name}</span>
                       <Badge>v{bundle.version}</Badge>
                       <Badge tone="indigo">{bundle.ecosystem}</Badge>
+                      {bundle.apiFamily ? <Badge tone="neutral">{bundle.apiFamily}</Badge> : null}
+                      {bundle.languages && bundle.languages.length > 0 ? (
+                        <Badge tone="neutral">{bundle.languages.join(', ')}</Badge>
+                      ) : null}
                       {bundle.contentRating ? (
                         <Badge tone={bundle.contentRating.toLowerCase() === 'safe' ? 'sky' : 'amber'}>
                           {bundle.contentRating}
@@ -450,6 +455,20 @@ export function ExtensionsView() {
                     {reviewBundle.contentRating ?? 'unrated'}
                   </p>
                 </div>
+                {reviewBundle.apiFamily ? (
+                  <div>
+                    <div className="font-medium text-slate-400">API Family</div>
+                    <p className="mt-1 font-mono text-slate-200">{reviewBundle.apiFamily}</p>
+                  </div>
+                ) : null}
+                {reviewBundle.languages && reviewBundle.languages.length > 0 ? (
+                  <div>
+                    <div className="font-medium text-slate-400">Languages</div>
+                    <p className="mt-1 font-mono text-slate-200">
+                      {reviewBundle.languages.join(', ')}
+                    </p>
+                  </div>
+                ) : null}
               </div>
 
               <div>

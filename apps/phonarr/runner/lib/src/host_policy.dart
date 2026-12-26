@@ -242,18 +242,39 @@ String validateStrictFilename(String rawFilename) {
 }
 
 /// Validates an optional outbound HTTP proxy URI configured by the operator.
+///
+/// Rejects `https://` proxy URIs because `dart:io` `HttpClient.findProxy`
+/// speaks plain HTTP to the proxy hop without wrapping TLS.
 Uri validateProxyUri(String rawProxyUrl) {
   final parsed = Uri.tryParse(rawProxyUrl.trim());
   if (parsed == null || !parsed.hasScheme || parsed.host.isEmpty) {
-    throw const ValidationError('JP_PROXY_URL must be a valid HTTP(S) URL.');
+    throw const ValidationError('JP_PROXY_URL must be a valid HTTP URL.');
   }
   final scheme = parsed.scheme.toLowerCase();
-  if (scheme != 'http' && scheme != 'https') {
-    throw const ValidationError('JP_PROXY_URL must use http or https scheme.');
+  if (scheme != 'http') {
+    throw const ValidationError(
+      'JP_PROXY_URL must use http scheme (TLS proxy hops are not supported).',
+    );
   }
   if (_containsControlCharacters(rawProxyUrl)) {
     throw const ValidationError(
       'JP_PROXY_URL must not contain control characters.',
+    );
+  }
+  final literalIp = parseIpAddress(parsed.host);
+  if (literalIp != null) {
+    if (!isPublicIpAddress(literalIp)) {
+      throw const ForbiddenError(
+        'JP_PROXY_URL must not target a non-public IP address.',
+      );
+    }
+  } else if (!_isValidDomainName(
+    parsed.host.endsWith('.')
+        ? parsed.host.substring(0, parsed.host.length - 1).toLowerCase()
+        : parsed.host.toLowerCase(),
+  )) {
+    throw ForbiddenError(
+      'JP_PROXY_URL host "${parsed.host}" is blocked by internal domain policy.',
     );
   }
   return parsed;

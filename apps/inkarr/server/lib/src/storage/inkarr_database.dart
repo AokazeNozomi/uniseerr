@@ -594,7 +594,8 @@ final class MangaWorkRepository {
 
   MangaWorkRecord? findByExternalId(String externalId) {
     final rows = _manager.database.select(
-      'SELECT * FROM manga_works WHERE external_id = ? LIMIT 1;',
+      'SELECT * FROM manga_works WHERE external_id = ? '
+      'ORDER BY updated_at DESC, provider_id ASC LIMIT 1;',
       <Object?>[externalId],
     );
     if (rows.isEmpty) {
@@ -880,12 +881,26 @@ final class JobQueueRepository {
     );
   }
 
+  void markCancelled(int id) {
+    _manager.database.execute(
+      "UPDATE job_queue SET status = 'cancelled', updated_at = ? WHERE id = ?;",
+      <Object?>[_utcNowIso(), id],
+    );
+  }
+
   /// Recovers jobs left in `'running'` state after an unclean server restart.
   ///
   /// Rows with remaining retries (`attempts < max_attempts`) are reset to
-  /// `'pending'` due at [now]; exhausted rows are marked `'failed'`. Returns
-  /// the total number of recovered rows.
+  /// `'pending'` due at [now]; exhausted rows and their active linked
+  /// `fulfillment_requests` rows are marked `'failed'`.
   int recoverInterruptedJobs({DateTime? now}) {
+    return recoverInterruptedJobsWithFailedRequests(now: now).recoveredCount;
+  }
+
+  /// Recovers interrupted jobs and returns any linked `fulfillment_requests`
+  /// transitioned to `'failed'` so the worker can emit signed webhooks.
+  ({int recoveredCount, List<FulfillmentRequestRecord> failedRequests})
+  recoverInterruptedJobsWithFailedRequests({DateTime? now}) {
     final reference = (now ?? DateTime.now()).toUtc().toIso8601String();
     return _manager.runInImmediateTransaction((database) {
       database.execute(
@@ -894,6 +909,18 @@ final class JobQueueRepository {
         <Object?>[reference, reference],
       );
       final requeued = database.updatedRows;
+      final exhaustedRows = database.select(
+        'SELECT payload_json FROM job_queue '
+        "WHERE status = 'running' AND attempts >= max_attempts;",
+      );
+      final exhaustedRequestIds = <String>{};
+      for (final row in exhaustedRows) {
+        final payload = _decodeObjectMap(row['payload_json'] as String);
+        final remoteRequestId = payload['remoteRequestId'];
+        if (remoteRequestId is String && remoteRequestId.isNotEmpty) {
+          exhaustedRequestIds.add(remoteRequestId);
+        }
+      }
       database.execute(
         "UPDATE job_queue SET status = 'failed', "
         "last_error = 'Job interrupted by server restart.', updated_at = ? "
@@ -901,7 +928,31 @@ final class JobQueueRepository {
         <Object?>[reference],
       );
       final failed = database.updatedRows;
-      return requeued + failed;
+      final failedRequests = <FulfillmentRequestRecord>[];
+      for (final remoteRequestId in exhaustedRequestIds) {
+        database.execute(
+          "UPDATE fulfillment_requests SET status = 'failed', stage = 'failed', "
+          "error = 'Job interrupted by server restart.', updated_at = ? "
+          'WHERE remote_request_id = ? '
+          "AND status NOT IN ('completed', 'failed', 'cancelled');",
+          <Object?>[reference, remoteRequestId],
+        );
+        if (database.updatedRows > 0) {
+          final updatedRows = database.select(
+            'SELECT * FROM fulfillment_requests WHERE remote_request_id = ? LIMIT 1;',
+            <Object?>[remoteRequestId],
+          );
+          if (updatedRows.isNotEmpty) {
+            failedRequests.add(
+              FulfillmentRequestRepository._mapRequest(updatedRows.first),
+            );
+          }
+        }
+      }
+      return (
+        recoveredCount: requeued + failed,
+        failedRequests: failedRequests,
+      );
     });
   }
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -565,9 +566,18 @@ final class InkarrUnisourceHost {
   final Map<String, UnisourceSession> _sessionsByStagedId =
       <String, UnisourceSession>{};
   final Map<String, String> _sessionSettingsHashByStagedId = <String, String>{};
+  final Map<String, Future<UnisourceSession>> _openingSessions =
+      <String, Future<UnisourceSession>>{};
+  final Map<String, int> _sessionGenerations = <String, int>{};
   final Map<String, (String ecosystem, List<Uri> trustKeys, String sha256)>
   _stagedApprovals =
       <String, (String ecosystem, List<Uri> trustKeys, String sha256)>{};
+
+  int _bumpSessionGeneration(String stagedId) {
+    final next = (_sessionGenerations[stagedId] ?? 0) + 1;
+    _sessionGenerations[stagedId] = next;
+    return next;
+  }
 
   /// All registered ecosystem identifiers in declaration order.
   List<String> get ecosystems => List<String>.unmodifiable(registry.ecosystems);
@@ -649,6 +659,7 @@ final class InkarrUnisourceHost {
 
   /// Revokes trust approval previously recorded for [stagedId].
   void revokeStagedApproval(String stagedId) {
+    _bumpSessionGeneration(stagedId);
     final approval = _stagedApprovals.remove(stagedId);
     final gate = trustGate;
     if (approval != null && gate is DigestPinnedTrustGate) {
@@ -661,6 +672,7 @@ final class InkarrUnisourceHost {
 
   /// Closes any live session associated with [stagedId] and removes it.
   Future<void> closeSession(String stagedId) async {
+    _bumpSessionGeneration(stagedId);
     final session = _sessionsByStagedId.remove(stagedId);
     _sessionSettingsHashByStagedId.remove(stagedId);
     if (session != null) {
@@ -761,15 +773,44 @@ final class InkarrUnisourceHost {
       if (cachedHash == null || cachedHash == settingsHash) {
         return existing;
       }
+      _bumpSessionGeneration(safeId);
       _sessionsByStagedId.remove(safeId);
       _sessionSettingsHashByStagedId.remove(safeId);
       await existing.close();
+    }
+    final generation = _sessionGenerations[safeId] ?? 0;
+    final openingKey = '$safeId|$settingsHash|$generation';
+    final inFlight = _openingSessions[openingKey];
+    if (inFlight != null) {
+      return inFlight;
     }
     final resolver = _sessionResolver;
     if (resolver != null) {
       return resolver(safeId, settings);
     }
 
+    final future = _openAndCacheSession(
+      safeId: safeId,
+      settings: settings,
+      settingsHash: settingsHash,
+      generation: generation,
+    );
+    _openingSessions[openingKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_openingSessions[openingKey], future)) {
+        unawaited(_openingSessions.remove(openingKey));
+      }
+    }
+  }
+
+  Future<UnisourceSession> _openAndCacheSession({
+    required String safeId,
+    required Map<String, Object?> settings,
+    required String settingsHash,
+    required int generation,
+  }) async {
     final store = stageStore;
     if (store == null) {
       throw NotFoundError('No active session for staged artifact "$safeId".');
@@ -814,6 +855,12 @@ final class InkarrUnisourceHost {
         for (var index = 1; index < value.length; index++) {
           await value[index].close();
         }
+        if ((_sessionGenerations[safeId] ?? 0) != generation) {
+          await primary.close();
+          throw ConflictError(
+            'Session for staged artifact "$safeId" was invalidated while opening.',
+          );
+        }
         _sessionsByStagedId[safeId] = primary;
         _sessionSettingsHashByStagedId[safeId] = settingsHash;
         return primary;
@@ -822,6 +869,13 @@ final class InkarrUnisourceHost {
 
   /// Releases all hosted sessions and owned HTTP clients.
   Future<void> close() async {
+    for (final stagedId in <String>{
+      ..._sessionsByStagedId.keys,
+      ..._sessionGenerations.keys,
+      ..._openingSessions.keys.map((key) => key.split('|').first),
+    }) {
+      _bumpSessionGeneration(stagedId);
+    }
     final sessions = _sessionsByStagedId.values.toList(growable: false);
     _sessionsByStagedId.clear();
     _sessionSettingsHashByStagedId.clear();

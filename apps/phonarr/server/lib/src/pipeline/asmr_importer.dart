@@ -76,6 +76,34 @@ final class AsmrImporter {
   }) : _logger = logger ?? Logger('phonarr.importer');
 
   static final Random _random = Random.secure();
+  static final RegExp _numberChunkPattern = RegExp(r'(\d+|\D+)');
+
+  static int _compareNatural(String left, String right) {
+    final leftChunks = _numberChunkPattern
+        .allMatches(left.toLowerCase())
+        .map((match) => match.group(0)!)
+        .toList(growable: false);
+    final rightChunks = _numberChunkPattern
+        .allMatches(right.toLowerCase())
+        .map((match) => match.group(0)!)
+        .toList(growable: false);
+    final minLength = leftChunks.length < rightChunks.length
+        ? leftChunks.length
+        : rightChunks.length;
+    for (var index = 0; index < minLength; index++) {
+      final a = leftChunks[index];
+      final b = rightChunks[index];
+      final aNum = int.tryParse(a);
+      final bNum = int.tryParse(b);
+      final cmp = (aNum != null && bNum != null)
+          ? aNum.compareTo(bNum)
+          : a.compareTo(b);
+      if (cmp != 0) {
+        return cmp;
+      }
+    }
+    return leftChunks.length.compareTo(rightChunks.length);
+  }
 
   final Directory asmrDirectory;
   final PhonarrDatabase database;
@@ -144,9 +172,9 @@ final class AsmrImporter {
             break;
         }
       }
-      audioPaths.sort();
-      scriptPaths.sort();
-      extraPaths.sort();
+      audioPaths.sort(_compareNatural);
+      scriptPaths.sort(_compareNatural);
+      extraPaths.sort(_compareNatural);
 
       if (audioPaths.isEmpty) {
         throw const ValidationError(

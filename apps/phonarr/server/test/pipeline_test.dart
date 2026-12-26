@@ -237,6 +237,8 @@ void main() {
         ),
       );
       expect(calls[1].$1, 'metaflac');
+      final taggedArg = calls[1].$2.last;
+      expect(taggedArg, matches(RegExp(r'\.01\.[0-9a-f]+\.tmp\.flac$')));
       expect(
         calls[1].$2,
         containsAll(<String>[
@@ -247,13 +249,14 @@ void main() {
           '--set-tag=ALBUMARTIST=Circle',
           '--set-tag=TRACKNUMBER=1',
           '--',
-          flacFile.absolute.path,
+          taggedArg,
         ]),
       );
       expect(calls[1].$2.sublist(calls[1].$2.length - 2), <String>[
         '--',
-        flacFile.absolute.path,
+        taggedArg,
       ]);
+      expect(await flacFile.exists(), isTrue);
 
       final mp3File = File(path.join(tempDir.path, '02.mp3'));
       await mp3File.writeAsBytes(<int>[3, 4]);

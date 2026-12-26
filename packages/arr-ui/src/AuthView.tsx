@@ -1,4 +1,4 @@
-import { useState, type ComponentType, type FormEvent } from 'react';
+import { useEffect, useState, type ComponentType, type FormEvent } from 'react';
 import { Lock, ShieldCheck } from 'lucide-react';
 import { ErrorBanner } from './ui';
 
@@ -32,6 +32,13 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setUsername(mode === 'setup' ? 'admin' : '');
+    setPassword('');
+    setConfirmPassword('');
+    setError(null);
+  }, [mode]);
 
   const isSetup = mode === 'setup';
 
