@@ -1,6 +1,6 @@
 name: phonarr
 description: Core Phonarr server, audio transcoding/tagging pipeline, Prowlarr/download client ingestion, KeigoSub client, and Fulfillment Protocol v1 API.
-version: 0.1.1
+version: 0.2.0
 repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 
@@ -18,7 +18,7 @@ dependencies:
   shelf: ^1.4.2
   shelf_router: ^1.1.4
   sqlite3: ^2.7.5
-  uniseerr_core: ^0.1.2
+  uniseerr_core: ^0.2.0
 
 dev_dependencies:
   lints: ^6.0.0

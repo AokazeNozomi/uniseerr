@@ -1,6 +1,6 @@
 name: uniseerr_core
 description: Shared security, SSRF HTTP, Argon2id FFI, Fulfillment Protocol v1, ArchiveExtractor, Prowlarr/download client, and OpenAPI parity foundation for UniSeerr, Inkarr, and Phonarr.
-version: 0.1.2
+version: 0.2.0
 repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 

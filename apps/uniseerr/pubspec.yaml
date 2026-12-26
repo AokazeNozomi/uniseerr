@@ -1,6 +1,6 @@
 name: uniseerr
 description: Pure-API unified multi-media discovery and request portal for Movies, TV, Anime, Manga/Comics, and Audio/Voiceworks.
-version: 1.0.1
+version: 1.1.0
 repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 
@@ -19,7 +19,7 @@ dependencies:
   shelf_router: ^1.1.4
   shelf_static: ^1.1.3
   sqlite3: ^2.7.5
-  uniseerr_core: ^0.1.2
+  uniseerr_core: ^0.2.0
 
 dev_dependencies:
   lints: ^6.0.0
