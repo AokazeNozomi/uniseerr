@@ -1,9 +1,0 @@
-name: uniseerr_core_workspace
-description: Shared Dart foundation and JavaScript provider workspace for UniSeerr, Inkarr, and Phonarr.
-publish_to: none
-
-environment:
-  sdk: ^3.14.0
-
-workspace:
-  - packages/uniseerr_foundation
