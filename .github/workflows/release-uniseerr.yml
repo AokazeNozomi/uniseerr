@@ -114,7 +114,8 @@ jobs:
             exit 0
           fi
           ARGS=(--repo "$GITHUB_REPOSITORY" --generate-notes --title "$RELEASE_TAG")
-          if [[ "$RELEASE_TAG" == *-* ]]; then
+          VERSION="${RELEASE_TAG#uniseerr-v}"
+          if [[ "$VERSION" == *-* ]]; then
             ARGS+=(--prerelease)
           fi
           gh release create "$RELEASE_TAG" "${ARGS[@]}"
