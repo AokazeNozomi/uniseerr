@@ -74,7 +74,7 @@ final class FulfillmentService {
     ];
     return FulfillmentSystemStatus(
       appName: 'Phonarr',
-      version: '0.2.0',
+      version: '0.3.0',
       mediaType: 'asmr',
       capabilities: capabilities,
       providers: providers,
