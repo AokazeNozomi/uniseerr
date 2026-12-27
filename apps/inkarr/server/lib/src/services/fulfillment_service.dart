@@ -4,12 +4,11 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/anilist_client.dart';
-import '../clients/komga_notifier.dart';
 import '../clients/runner_rpc_client.dart';
-import '../pipeline/cbz_packager.dart';
+import '../domain/inkarr_models.dart';
 import '../storage/inkarr_database.dart';
-import '../storage/inkarr_models.dart';
 import 'extension_service.dart';
+import 'library_service.dart';
 import 'metadata_hydrator.dart';
 
 /// Core Fulfillment Protocol v1 orchestrator for manga, comics, and doujinshi
@@ -18,15 +17,13 @@ import 'metadata_hydrator.dart';
 final class FulfillmentService {
   const FulfillmentService({
     required this.database,
-    required this.providerSession,
     required this.extensionService,
     required this.runnerClient,
     required this.aniListClient,
     required this.coverCacheService,
     required this.prowlarrClient,
-    required this.cbzPackager,
+    required this.libraryService,
     required this.metadataHydrator,
-    required this.komgaNotifier,
     required this.webhookDispatcher,
     this.anilistEnabled = true,
   });
@@ -34,7 +31,6 @@ final class FulfillmentService {
   /// Standard Newznab Books/Comics categories for manga and doujinshi.
   static const List<int> mangaIndexerCategories = <int>[7000, 7030];
   static final Random _random = Random.secure();
-  final ProviderSession providerSession;
 
   final InkarrDatabase database;
   final ExtensionService extensionService;
@@ -42,9 +38,8 @@ final class FulfillmentService {
   final AniListClient aniListClient;
   final CoverCacheService coverCacheService;
   final ProwlarrClient? prowlarrClient;
-  final CbzPackager cbzPackager;
+  final LibraryService libraryService;
   final MetadataHydrator metadataHydrator;
-  final KomgaNotifier komgaNotifier;
   final WebhookDispatcher webhookDispatcher;
   final bool anilistEnabled;
 
@@ -52,8 +47,6 @@ final class FulfillmentService {
   /// active providers.
   Future<FulfillmentSystemStatus> getSystemStatus() async {
     final installed = await ProviderExtension.manifests();
-    final stores = Map.of(installed)
-      ..removeWhere((_, m) => m['cookieDomain'] is! String);
     final approvedExtensions = extensionService.listExtensions(
       status: ExtensionStatus.approved,
     );
@@ -61,20 +54,11 @@ final class FulfillmentService {
       'catalog',
       'requests',
       'library',
-      if (stores.values.any((store) => store['accountUnavailable'] == null))
-        'provider_session',
       if (anilistEnabled && installed.containsKey('anilist')) 'hydrate',
       if (prowlarrClient != null) 'releases',
       if (approvedExtensions.isNotEmpty) 'extensions',
     ];
     final providers = <FulfillmentProviderInfo>[
-      for (final entry in stores.entries)
-        FulfillmentProviderInfo(
-          id: entry.key,
-          name: entry.value['name']! as String,
-          enabled: true,
-          ecosystem: 'retail',
-        ),
       if (anilistEnabled && installed.containsKey('anilist'))
         const FulfillmentProviderInfo(
           id: 'anilist',
@@ -82,9 +66,7 @@ final class FulfillmentService {
           enabled: true,
           ecosystem: 'metadata',
         ),
-      for (final extension in approvedExtensions.where(
-        (e) => !stores.containsKey(e.id),
-      ))
+      for (final extension in approvedExtensions)
         FulfillmentProviderInfo(
           id: extension.id,
           name: extension.name,
@@ -101,9 +83,9 @@ final class FulfillmentService {
     );
   }
 
-  /// Browses catalog items via the selected provider (retail, `anilist`, or
-  /// an approved user extension).
-  Future<List<FulfillmentCatalogItem>> browseCatalog({
+  /// Browses catalog items via the selected provider (`anilist` or an approved
+  /// user extension).
+  Future<RunnerCatalogPage> browseCatalog({
     String? providerId,
     String? query,
     String? mode,
@@ -113,41 +95,33 @@ final class FulfillmentService {
   }) async {
     final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
         ? providerId!.trim()
-        : await ProviderExtension.defaultStore();
-    if (effectiveProvider == null) return [];
-    if ((await ProviderExtension.stores()).containsKey(effectiveProvider)) {
-      final entries = await providerSession.items(
-        0,
-        effectiveProvider,
-        'browse',
-        query: query,
-        page: page,
-      );
-      return entries
-          .map(
-            (item) => FulfillmentCatalogItem.fromJson(
-              _catalogItem(effectiveProvider, item),
-            ),
-          )
-          .toList();
+        : extensionService
+              .listExtensions(status: ExtensionStatus.approved)
+              .firstOrNull
+              ?.id;
+    if (effectiveProvider == null) {
+      return const RunnerCatalogPage(items: <FulfillmentCatalogItem>[]);
     }
 
     if (effectiveProvider == 'anilist') {
       _requireAniListEnabled();
       final searchText = query?.trim() ?? '';
       if (searchText.isEmpty) {
-        return const <FulfillmentCatalogItem>[];
+        return const RunnerCatalogPage(items: <FulfillmentCatalogItem>[]);
       }
       final results = await aniListClient.searchManga(
         query: searchText,
         page: page,
         limit: limit,
       );
-      return results.map(_mapAniListSummary).toList(growable: false);
+      return RunnerCatalogPage(
+        items: results.map(_mapAniListSummary).toList(growable: false),
+        hasMore: results.length >= limit,
+      );
     }
 
     final extension = _requireApprovedExtension(effectiveProvider);
-    final items = await extensionService.withStagedExtension(
+    final result = await extensionService.withStagedExtension(
       extension.id,
       (stagedId) => runnerClient.browse(
         stagedId: stagedId,
@@ -159,13 +133,16 @@ final class FulfillmentService {
         settings: extension.settings,
       ),
     );
-    return items
-        .map((item) => _rewriteItemCover(extension, item))
-        .toList(growable: false);
+    return RunnerCatalogPage(
+      items: result.items
+          .map((item) => _rewriteItemCover(extension, item))
+          .toList(growable: false),
+      hasMore: result.hasMore,
+    );
   }
 
   /// Searches catalog items across the selected provider.
-  Future<List<FulfillmentCatalogItem>> searchCatalog({
+  Future<RunnerCatalogPage> searchCatalog({
     required String query,
     String? providerId,
     String? cursor,
@@ -178,23 +155,12 @@ final class FulfillmentService {
     }
     final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
         ? providerId!.trim()
-        : await ProviderExtension.defaultStore();
-    if (effectiveProvider == null) return [];
-    if ((await ProviderExtension.stores()).containsKey(effectiveProvider)) {
-      final entries = await providerSession.items(
-        0,
-        effectiveProvider,
-        'search',
-        query: query,
-        page: page,
-      );
-      return entries
-          .map(
-            (item) => FulfillmentCatalogItem.fromJson(
-              _catalogItem(effectiveProvider, item),
-            ),
-          )
-          .toList();
+        : extensionService
+              .listExtensions(status: ExtensionStatus.approved)
+              .firstOrNull
+              ?.id;
+    if (effectiveProvider == null) {
+      return const RunnerCatalogPage(items: <FulfillmentCatalogItem>[]);
     }
 
     if (effectiveProvider == 'anilist') {
@@ -204,11 +170,14 @@ final class FulfillmentService {
         page: page,
         limit: limit,
       );
-      return results.map(_mapAniListSummary).toList(growable: false);
+      return RunnerCatalogPage(
+        items: results.map(_mapAniListSummary).toList(growable: false),
+        hasMore: results.length >= limit,
+      );
     }
 
     final extension = _requireApprovedExtension(effectiveProvider);
-    final items = await extensionService.withStagedExtension(
+    final result = await extensionService.withStagedExtension(
       extension.id,
       (stagedId) => runnerClient.search(
         stagedId: stagedId,
@@ -219,9 +188,12 @@ final class FulfillmentService {
         settings: extension.settings,
       ),
     );
-    return items
-        .map((item) => _rewriteItemCover(extension, item))
-        .toList(growable: false);
+    return RunnerCatalogPage(
+      items: result.items
+          .map((item) => _rewriteItemCover(extension, item))
+          .toList(growable: false),
+      hasMore: result.hasMore,
+    );
   }
 
   /// Fetches full catalog metadata detail for one item.
@@ -229,19 +201,6 @@ final class FulfillmentService {
     required String providerId,
     required String externalId,
   }) async {
-    if ((await ProviderExtension.stores()).containsKey(providerId)) {
-      final entries = await providerSession.items(
-        0,
-        providerId,
-        'detail',
-        externalId: externalId,
-      );
-      if (entries.isEmpty) throw const NotFoundError('Work not found.');
-      return FulfillmentCatalogDetail.fromJson(
-        _catalogItem(providerId, entries.first),
-      );
-    }
-
     if (providerId == 'anilist') {
       _requireAniListEnabled();
       final id = int.tryParse(externalId.trim());
@@ -270,8 +229,6 @@ final class FulfillmentService {
   /// Searches Prowlarr using Books/Comics categories (`7000`, `7030`).
   Future<List<FulfillmentReleaseCandidate>> searchReleases({
     required String query,
-    String? providerId,
-    String? externalId,
   }) async {
     final client = prowlarrClient;
     if (client == null) {
@@ -283,6 +240,10 @@ final class FulfillmentService {
     }
     return client.search(query: trimmed, categories: mangaIndexerCategories);
   }
+
+  /// Lists recent background queue jobs.
+  List<JobRecord> listQueueJobs({int limit = 100}) =>
+      database.jobs.listRecent(limit: limit.clamp(1, 500));
 
   /// Persists a fulfillment request and enqueues a background job, returning
   /// the initial queued status snapshot for HTTP `202 Accepted`.
@@ -296,29 +257,8 @@ final class FulfillmentService {
     }
     final providerId = (payload.providerId?.trim().isNotEmpty ?? false)
         ? payload.providerId!.trim()
-        : await ProviderExtension.defaultStore() ?? 'local';
-    final now = DateTime.now().toUtc().toIso8601String();
-    if (payload.releaseOverride == null) {
-      final store = (await ProviderExtension.stores())[providerId];
-      if (store?['downloadProtocol'] == 'originals-v1') {
-        final userId = payload.requestedByUserId;
-        if (userId == null ||
-            (await providerSession.invoke(
-                  userId,
-                  providerId,
-                  'sessionStatus',
-                  {},
-                ))['downloads'] !=
-                true) {
-          throw const ForbiddenError(
-            'Authorize original downloads for this instance in Account.',
-          );
-        }
-      }
-      if (store?['fulfillmentUnavailable'] case final String reason) {
-        throw ServiceUnavailableError(reason);
-      }
-    }
+        : 'local';
+    final now = formatSqliteUtcTimestamp(DateTime.now());
     final remoteRequestId = _generateRequestId();
     final isAdult = payload.options['isAdult'] == true;
 
@@ -338,14 +278,16 @@ final class FulfillmentService {
       createdAt: now,
       updatedAt: now,
     );
-    database.manager.runInImmediateTransaction((_) {
+    database.manager.runInImmediateTransaction((sqliteDb) {
       database.requests.insert(record);
-      database.jobs.enqueue(
+      database.jobs.enqueueInTransaction(
+        sqliteDb,
         jobType: 'fulfill_request',
         payload: <String, Object?>{
           'remoteRequestId': remoteRequestId,
           'request': payload.toJson(),
         },
+        maxAttempts: 3,
       );
     });
 
@@ -377,7 +319,9 @@ final class FulfillmentService {
   /// Cancels an active fulfillment request idempotently. Returns `409 Conflict`
   /// when the request is already in a terminal `completed` or `failed` state.
   Future<FulfillmentJobStatus> cancelRequest(String remoteRequestId) async {
-    final result = database.manager.runInImmediateTransaction((_) {
+    // Cancel matching jobs and update request status in one immediate
+    // transaction without nesting JobQueueRepository.cancelForRequest.
+    final result = database.manager.runInImmediateTransaction((sqliteDb) {
       final existing = database.requests.findById(remoteRequestId);
       if (existing == null) {
         throw NotFoundError('Request "$remoteRequestId" was not found.');
@@ -391,7 +335,7 @@ final class FulfillmentService {
           'because it is already ${existing.status}.',
         );
       }
-      database.jobs.cancelForRequest(remoteRequestId);
+      database.jobs.cancelForRequestInTransaction(sqliteDb, remoteRequestId);
       final updated = database.requests.updateProgress(
         remoteRequestId: remoteRequestId,
         status: 'cancelled',
@@ -445,10 +389,14 @@ final class FulfillmentService {
     Map<String, Object?> parameters = const <String, Object?>{},
   }) async {
     final normalizedAction = action.trim().toLowerCase();
+    final rawProviderId = parameters['providerId'];
+    final providerId =
+        rawProviderId is String && rawProviderId.trim().isNotEmpty
+        ? rawProviderId.trim()
+        : null;
     switch (normalizedAction) {
       case 'rescan':
-        final scannedCount = await cbzPackager.scanLibrary();
-        komgaNotifier.scheduleScan();
+        final scannedCount = await libraryService.scanLibrary();
         return FulfillmentActionResult(
           ok: true,
           message: 'Library scan completed.',
@@ -468,6 +416,7 @@ final class FulfillmentService {
           }
           final result = await metadataHydrator.hydrateFromTargetSource(
             externalId: externalId,
+            providerId: providerId,
             targetProviderId: targetProviderId,
             targetExternalId: targetExternalId,
           );
@@ -484,16 +433,46 @@ final class FulfillmentService {
         }
         _requireAniListEnabled();
         final rawAnilistId = parameters['anilistId'] ?? targetExternalId;
-        final anilistId = rawAnilistId is num
-            ? rawAnilistId.toInt()
-            : (rawAnilistId is String
-                  ? int.tryParse(rawAnilistId.trim())
-                  : null);
+        final int? anilistId;
+        if (rawAnilistId == null ||
+            (rawAnilistId is String && rawAnilistId.trim().isEmpty)) {
+          anilistId = null;
+        } else if (rawAnilistId is int) {
+          if (rawAnilistId <= 0) {
+            throw const ValidationError(
+              'Parameter "anilistId" must be a positive integer.',
+            );
+          }
+          anilistId = rawAnilistId;
+        } else if (rawAnilistId is num &&
+            rawAnilistId.isFinite &&
+            rawAnilistId.toInt() == rawAnilistId) {
+          final parsed = rawAnilistId.toInt();
+          if (parsed <= 0) {
+            throw const ValidationError(
+              'Parameter "anilistId" must be a positive integer.',
+            );
+          }
+          anilistId = parsed;
+        } else if (rawAnilistId is String) {
+          final parsed = int.tryParse(rawAnilistId.trim());
+          if (parsed == null || parsed <= 0) {
+            throw const ValidationError(
+              'Parameter "anilistId" must be a positive integer.',
+            );
+          }
+          anilistId = parsed;
+        } else {
+          throw const ValidationError(
+            'Parameter "anilistId" must be a positive integer.',
+          );
+        }
         final query = parameters['query'] is String
             ? parameters['query'] as String
             : null;
         final result = await metadataHydrator.hydrateFromAniList(
           externalId: externalId,
+          providerId: providerId,
           anilistId: anilistId,
           query: query,
         );
@@ -509,7 +488,10 @@ final class FulfillmentService {
         );
 
       case 'reinject_comicinfo':
-        final result = await metadataHydrator.reinjectComicInfo(externalId);
+        final result = await metadataHydrator.reinjectComicInfo(
+          externalId,
+          providerId: providerId,
+        );
         return FulfillmentActionResult(
           ok: true,
           message: 'ComicInfo.xml re-injected.',
@@ -525,16 +507,6 @@ final class FulfillmentService {
     if (!anilistEnabled) {
       throw const ServiceUnavailableError('AniList integration is disabled.');
     }
-  }
-
-  Map<String, Object?> _catalogItem(String id, Map<String, Object?> item) {
-    final cover = item['coverRef'];
-    return {
-      ...item,
-      'providerId': id,
-      if (cover is String)
-        'coverRef': coverCacheService.registerCover(providerId: id, url: cover),
-    };
   }
 
   InstalledExtension _requireApprovedExtension(String providerId) {
@@ -672,6 +644,7 @@ final class FulfillmentService {
       providerId: extension.id,
       url: validated.toString(),
       allowedHosts: <String>[validated.host],
+      jpProxyPolicy: JpProxyPolicy.fallback403451,
       useRunner: true,
     );
   }

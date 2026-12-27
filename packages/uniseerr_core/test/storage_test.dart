@@ -107,6 +107,43 @@ void main() {
       expect(rows.first['body'], 'saved');
     });
 
+    test(
+      'runInImmediateTransaction recovers cleanly when BEGIN IMMEDIATE fails',
+      () {
+        final dbPath = path.join(tempDirectory.path, 'busy.db');
+        final first = SqliteDatabaseManager.open(
+          dbPath,
+          busyTimeoutMilliseconds: 0,
+        );
+        final second = SqliteDatabaseManager.open(
+          dbPath,
+          busyTimeoutMilliseconds: 0,
+        );
+        addTearDown(first.close);
+        addTearDown(second.close);
+
+        first.database.execute('CREATE TABLE items (id INTEGER PRIMARY KEY);');
+        first.database.execute('BEGIN IMMEDIATE;');
+        try {
+          expect(
+            () => second.runInImmediateTransaction((db) {
+              db.execute('INSERT INTO items (id) VALUES (1);');
+            }),
+            throwsA(isA<Exception>()),
+          );
+        } finally {
+          first.database.execute('ROLLBACK;');
+        }
+
+        // Must not be stuck in _inTransaction == true after failed BEGIN IMMEDIATE.
+        second.runInImmediateTransaction((db) {
+          db.execute('INSERT INTO items (id) VALUES (2);');
+        });
+        final rows = second.database.select('SELECT id FROM items;');
+        expect(rows.map((row) => row['id']).toList(), <int>[2]);
+      },
+    );
+
     test('rejects duplicate and non-positive migration versions', () {
       final manager = SqliteDatabaseManager.inMemory();
       addTearDown(manager.close);

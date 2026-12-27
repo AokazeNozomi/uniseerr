@@ -4,6 +4,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
+import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 
 /// SQLite repository for configured external `*arr` and media-server instances,
@@ -31,17 +32,17 @@ final class ServiceInstanceRepository {
     Map<String, Object?> extra = const <String, Object?>{},
     DateTime? now,
   }) {
-    final cleanId = _requireText(id, 'id');
-    final cleanName = _requireText(name, 'name');
-    final cleanBaseUrl = _requireText(baseUrl, 'baseUrl');
+    final cleanId = requireNonEmptyText(id, 'id');
+    final cleanName = requireNonEmptyText(name, 'name');
+    final cleanBaseUrl = requireNonEmptyText(baseUrl, 'baseUrl');
     if (normalizeOrigin(cleanBaseUrl) == null) {
       throw const ValidationError('Invalid service instance base URL.');
     }
-    final cleanPublicUrl = _normalizeOptional(publicUrl);
+    final cleanPublicUrl = normalizeOptionalText(publicUrl);
     if (cleanPublicUrl != null && normalizeOrigin(cleanPublicUrl) == null) {
       throw const ValidationError('Invalid service instance public URL.');
     }
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     try {
       _database.execute(
         '''
@@ -57,12 +58,12 @@ final class ServiceInstanceRepository {
           cleanName,
           cleanBaseUrl,
           cleanPublicUrl,
-          _normalizeOptional(apiKey),
-          _normalizeOptional(webhookSecret),
+          normalizeOptionalText(apiKey),
+          normalizeOptionalText(webhookSecret),
           jsonEncode(mediaTypes.map((type) => type.wireValue).toList()),
           isAdult ? 1 : 0,
           enabled ? 1 : 0,
-          _normalizeOptional(defaultRootFolder),
+          normalizeOptionalText(defaultRootFolder),
           defaultQualityProfileId,
           jsonEncode(extra),
           timestamp,
@@ -149,7 +150,7 @@ final class ServiceInstanceRepository {
       );
     }
 
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     return _manager.runInImmediateTransaction((database) {
       final existing = _selectById(database, id);
       if (existing == null) {
@@ -157,7 +158,7 @@ final class ServiceInstanceRepository {
       }
 
       final nextBaseUrl = baseUrl != null
-          ? _requireText(baseUrl, 'baseUrl')
+          ? requireNonEmptyText(baseUrl, 'baseUrl')
           : existing.baseUrl;
       final nextOrigin = normalizeOrigin(nextBaseUrl);
       if (nextOrigin == null) {
@@ -187,17 +188,17 @@ final class ServiceInstanceRepository {
 
       final nextPublicUrl = clearPublicUrl
           ? null
-          : (_normalizeOptional(publicUrl) ?? existing.publicUrl);
+          : (normalizeOptionalText(publicUrl) ?? existing.publicUrl);
       if (nextPublicUrl != null && normalizeOrigin(nextPublicUrl) == null) {
         throw const ValidationError('Invalid service instance public URL.');
       }
 
       final nextApiKey = clearApiKey
           ? null
-          : (_normalizeOptional(apiKey) ?? existing.apiKey);
+          : (normalizeOptionalText(apiKey) ?? existing.apiKey);
       final nextWebhookSecret = clearWebhookSecret
           ? null
-          : (_normalizeOptional(webhookSecret) ?? existing.webhookSecret);
+          : (normalizeOptionalText(webhookSecret) ?? existing.webhookSecret);
       final nextMediaTypes = mediaTypes ?? existing.mediaTypes;
 
       database.execute(
@@ -218,7 +219,7 @@ final class ServiceInstanceRepository {
         WHERE id = ?;
         ''',
         <Object?>[
-          name != null ? _requireText(name, 'name') : existing.name,
+          name != null ? requireNonEmptyText(name, 'name') : existing.name,
           nextBaseUrl,
           nextPublicUrl,
           nextApiKey,
@@ -228,7 +229,7 @@ final class ServiceInstanceRepository {
           (enabled ?? existing.enabled) ? 1 : 0,
           clearDefaultRootFolder
               ? null
-              : (_normalizeOptional(defaultRootFolder) ??
+              : (normalizeOptionalText(defaultRootFolder) ??
                     existing.defaultRootFolder),
           clearDefaultQualityProfileId
               ? null
@@ -255,24 +256,5 @@ final class ServiceInstanceRepository {
       <Object?>[id],
     );
     return rows.isEmpty ? null : ServiceInstanceRecord.fromRow(rows.first);
-  }
-
-  static String _isoNow([DateTime? timestamp]) =>
-      (timestamp ?? DateTime.now()).toUtc().toIso8601String();
-
-  static String _requireText(String value, String fieldName) {
-    final trimmed = value.trim();
-    if (trimmed.isEmpty) {
-      throw ValidationError('$fieldName must not be empty.');
-    }
-    return trimmed;
-  }
-
-  static String? _normalizeOptional(String? value) {
-    if (value == null) {
-      return null;
-    }
-    final trimmed = value.trim();
-    return trimmed.isEmpty ? null : trimmed;
   }
 }

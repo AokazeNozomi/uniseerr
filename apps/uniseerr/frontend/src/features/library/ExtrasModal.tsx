@@ -1,9 +1,11 @@
 import { useQuery } from '@tanstack/react-query';
-import { AlertTriangle, FileText, Loader2 } from 'lucide-react';
-import { apiFetch, ApiError } from '../../core/api/client';
+import { FileText } from 'lucide-react';
+import { apiFetch } from '../../core/api/client';
 import { safeExternalUrl, type ExtraAsset, type LibraryItem } from '../../core/api/types';
 import { EmptyState } from '../../core/ui/EmptyState';
+import { LoadingState } from '../../core/ui/LoadingState';
 import { ModalDialog } from '../../core/ui/ModalDialog';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 
 export function ExtrasModal({
   item,
@@ -29,29 +31,13 @@ export function ExtrasModal({
       maxWidthClass="max-w-4xl"
     >
       {extrasQuery.isLoading ? (
-        <div className="flex items-center justify-center py-12 text-slate-400">
-          <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
-          Loading extras via UniSeerr proxy…
-        </div>
+        <LoadingState label="Loading extras via UniSeerr proxy…" />
       ) : extrasQuery.isError ? (
-        <div
-          role="alert"
-          className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
-        >
-          <AlertTriangle className="h-8 w-8 text-rose-400" />
-          <p className="text-sm text-rose-100">
-            {extrasQuery.error instanceof ApiError
-              ? extrasQuery.error.message
-              : 'Unable to load extras.'}
-          </p>
-          <button
-            type="button"
-            onClick={() => void extrasQuery.refetch()}
-            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-          >
-            Retry
-          </button>
-        </div>
+        <QueryErrorBanner
+          error={extrasQuery.error}
+          fallbackMessage="Unable to load extras."
+          onRetry={() => void extrasQuery.refetch()}
+        />
       ) : extras.length === 0 ? (
         <EmptyState
           icon={FileText}

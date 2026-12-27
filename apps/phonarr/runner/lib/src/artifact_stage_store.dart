@@ -7,6 +7,20 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'px_package_loader.dart';
 
+final class _CachedPackage {
+  const _CachedPackage({
+    required this.modified,
+    required this.sizeBytes,
+    required this.sha256Hex,
+    required this.package,
+  });
+
+  final DateTime modified;
+  final int sizeBytes;
+  final String sha256Hex;
+  final PxPackage package;
+}
+
 /// Ephemeral on-disk store for SHA-256-verified `.px` extension artifacts.
 final class ArtifactStageStore {
   ArtifactStageStore({
@@ -38,6 +52,9 @@ final class ArtifactStageStore {
   final int maxStagedArtifacts;
   final int maxArtifactBytes;
 
+  final Map<String, String> _expectedSha256ById = <String, String>{};
+  final Map<String, _CachedPackage> _packageCache = <String, _CachedPackage>{};
+
   /// Verifies integrity and `.px` package policy before persisting [request].
   Future<StageArtifactResponse> stage(StageArtifactRequest request) async {
     final ecosystem = validateSafeIdentifier(
@@ -59,7 +76,7 @@ final class ArtifactStageStore {
       throw const ForbiddenError('Artifact SHA-256 verification failed.');
     }
 
-    loader.loadBytes(bytes);
+    final package = loader.loadBytes(bytes);
 
     final stagedId = deriveStagedArtifactId(
       ecosystem,
@@ -86,6 +103,14 @@ final class ArtifactStageStore {
     }
 
     await atomicWriteFile(destinationFile, bytes, posixMode: privateFileMode);
+    final stat = await destinationFile.stat();
+    _expectedSha256ById[stagedId] = actualSha256;
+    _packageCache[stagedId] = _CachedPackage(
+      modified: stat.modified,
+      sizeBytes: stat.size,
+      sha256Hex: actualSha256,
+      package: package,
+    );
     return StageArtifactResponse(
       stagedId: stagedId,
       sha256: actualSha256,
@@ -93,25 +118,66 @@ final class ArtifactStageStore {
     );
   }
 
-  /// Loads and re-validates a previously staged `.px` package.
+  /// Loads, re-verifies SHA-256 integrity, and returns a cached or freshly
+  /// decoded [PxPackage] for [stagedId].
   Future<PxPackage> loadPackage(String stagedId) async {
     final file = _resolveArtifactFile(stagedId);
-    if (!await file.exists()) {
+    final entityType = await FileSystemEntity.type(
+      file.path,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.link) {
+      _packageCache.remove(stagedId);
+      throw ForbiddenError(
+        'Staged artifact "$stagedId" must not be a symlink.',
+      );
+    }
+    if (entityType != FileSystemEntityType.file) {
+      _packageCache.remove(stagedId);
       throw NotFoundError('Staged artifact "$stagedId" was not found.');
     }
-    final length = await file.length();
-    if (length > maxArtifactBytes) {
+    final stat = await file.stat();
+    if (stat.size > maxArtifactBytes) {
+      _packageCache.remove(stagedId);
       throw ValidationError(
         'Staged artifact "$stagedId" exceeds maximum size limit.',
       );
     }
+
     final bytes = await file.readAsBytes();
-    return loader.loadBytes(bytes);
+    final actualSha256 = sha256.convert(bytes).toString().toLowerCase();
+    final expectedSha256 = _expectedSha256ById[stagedId];
+    if (expectedSha256 != null &&
+        !constantTimeEqualsString(actualSha256, expectedSha256)) {
+      _packageCache.remove(stagedId);
+      throw ForbiddenError(
+        'Staged artifact "$stagedId" SHA-256 verification failed.',
+      );
+    }
+
+    final cached = _packageCache[stagedId];
+    if (cached != null &&
+        cached.modified == stat.modified &&
+        cached.sizeBytes == stat.size &&
+        constantTimeEqualsString(cached.sha256Hex, actualSha256)) {
+      return cached.package;
+    }
+
+    final package = loader.loadBytes(bytes);
+    _packageCache[stagedId] = _CachedPackage(
+      modified: stat.modified,
+      sizeBytes: stat.size,
+      sha256Hex: actualSha256,
+      package: package,
+    );
+    return package;
   }
 
-  /// Deletes a staged `.px` artifact from disk.
+  /// Deletes a staged `.px` artifact from disk and clears its cache entries.
   Future<void> delete(String stagedId) async {
     final file = _resolveArtifactFile(stagedId);
+    _packageCache.remove(stagedId);
+    _expectedSha256ById.remove(stagedId);
     if (!await file.exists()) {
       throw NotFoundError('Staged artifact "$stagedId" was not found.');
     }
@@ -119,7 +185,11 @@ final class ArtifactStageStore {
   }
 
   /// Removes stale entries inside [stageDirectory] without following symlinks.
-  Future<int> purgeAll() => purgeStageDirectory(stageDirectory);
+  Future<int> purgeAll() {
+    _packageCache.clear();
+    _expectedSha256ById.clear();
+    return purgeStageDirectory(stageDirectory);
+  }
 
   /// Lists all currently staged artifact identifiers in sorted order.
   Future<List<String>> listStagedIds() async {

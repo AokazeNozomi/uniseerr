@@ -2,7 +2,7 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'radarr_client.dart';
+import 'arr_v3_client.dart';
 
 /// Series record returned by Sonarr v3 or Whisparr v3 `/api/v3/series`.
 @immutable
@@ -86,7 +86,7 @@ class SonarrClient {
       '/api/v3/system/status',
       headers: _headers,
     );
-    return ArrSystemStatus.fromJson(_requireMap(decoded));
+    return ArrSystemStatus.fromJson(requireArrObject(decoded, serviceName));
   }
 
   Future<List<SonarrSeries>> getSeries() async {
@@ -95,9 +95,10 @@ class SonarrClient {
       '/api/v3/series',
       headers: _headers,
     );
-    return _requireMapList(decoded)
-        .map(SonarrSeries.fromJson)
-        .toList(growable: false);
+    return requireArrObjectList(
+      decoded,
+      serviceName,
+    ).map(SonarrSeries.fromJson).toList(growable: false);
   }
 
   Future<List<ArrRootFolder>> getRootFolders() async {
@@ -106,9 +107,10 @@ class SonarrClient {
       '/api/v3/rootfolder',
       headers: _headers,
     );
-    return _requireMapList(decoded)
-        .map(ArrRootFolder.fromJson)
-        .toList(growable: false);
+    return requireArrObjectList(
+      decoded,
+      serviceName,
+    ).map(ArrRootFolder.fromJson).toList(growable: false);
   }
 
   Future<List<ArrQualityProfile>> getQualityProfiles() async {
@@ -117,9 +119,10 @@ class SonarrClient {
       '/api/v3/qualityprofile',
       headers: _headers,
     );
-    return _requireMapList(decoded)
-        .map(ArrQualityProfile.fromJson)
-        .toList(growable: false);
+    return requireArrObjectList(
+      decoded,
+      serviceName,
+    ).map(ArrQualityProfile.fromJson).toList(growable: false);
   }
 
   Future<SonarrSeries> addSeries({
@@ -151,28 +154,8 @@ class SonarrClient {
         },
       },
     );
-    return SonarrSeries.fromJson(_requireMap(decoded));
+    return SonarrSeries.fromJson(requireArrObject(decoded, serviceName));
   }
 
   void close() => _client.close();
-
-  Map<String, Object?> _requireMap(Object? decoded) {
-    if (decoded is Map<String, Object?>) {
-      return decoded;
-    }
-    if (decoded is Map) {
-      return Map<String, Object?>.from(decoded);
-    }
-    throw UpstreamError('Expected JSON object from $serviceName.');
-  }
-
-  List<Map<String, Object?>> _requireMapList(Object? decoded) {
-    if (decoded is! List) {
-      throw UpstreamError('Expected JSON array from $serviceName.');
-    }
-    return <Map<String, Object?>>[
-      for (final entry in decoded)
-        if (entry is Map) Map<String, Object?>.from(entry),
-    ];
-  }
 }

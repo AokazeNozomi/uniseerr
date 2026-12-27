@@ -14,7 +14,7 @@
 
 ## Current Features
 
-- Zero built-in gray-area scrapers or DRM circumvention; relies on Prowlarr, clean retail DLsite metadata, and sandboxed external extensions.
+- Zero built-in gray-area scrapers or DRM circumvention; relies on Prowlarr and sandboxed external extensions.
 - Isolated multi-ecosystem runner sidecar (`aidoku`, `paperback`, `mangayomi`, and opt-in `tachi` catalog discovery, signing-key pinning, and static bytecode scanning fail-closed behind `ALLOW_JVM_EXTENSIONS=false`; full JVM worker execution is experimental/deferred) with zero `/config` or `/data` mounts.
 - Mandatory SHA-256 `UnisourceTrustGate` requiring explicit approval (digest, previous digest, ecosystem, version, languages, and content rating) before bundles execute.
 - Streaming `.cbz` packaging and `ComicInfo.xml` injection with one-click re-injection and library rescanning.
@@ -60,8 +60,6 @@ dart format --output=none --set-exit-if-changed apps/inkarr && dart analyze --fa
 
 See the repository for license details.
 
-## Built-in providers
+## Built-in metadata extension & community sources
 
-Prowlarr, SABnzbd, qBittorrent, Komga, and Fulfillment webhook integrations use direct Dart `ServiceHttpClient` clients. External catalog and retail adapters (`anilist.js` and the DLsite Python extension) are removable extensions distributed with `uniseerr_core`. Dart builds the vendored QuickJS-ng library with a native C toolchain. Built-in JavaScript providers share four lazy Dart worker isolates, with a separate runtime per active provider and a fresh context per call. Node is only needed for frontend tooling. Docker includes an app-specific, read-only set of scripts under `/app/providers`. Keep this directory separate from user-controlled configuration. Community extensions use the existing runner trust checks.
-
-Upgrade UniSeerr, Inkarr and Phonarr together. Public DLsite lookup accepts an exact work code. Sign in through UniSeerr and choose **Sync purchase access** for compatible receivers. Purchase sync is read-only and preserves existing download permissions. Choose **Allow downloads** on this receiver to authorize purchased originals, or **Switch to read-only** to revoke download access while keeping purchase lookup. Verification codes remain unavailable with the pinned `dlsite-async` release.
+Prowlarr, SABnzbd, qBittorrent, Komga, and Fulfillment webhook integrations use direct Dart `ServiceHttpClient` clients. The only built-in removable extension is `anilist.js` (metadata only), distributed under `/app/providers` in Docker and executed via QuickJS-ng worker isolates. Node is only needed for frontend tooling. Zero Python runtime or bundled store adapters ship in Inkarr. All content and store sources are installed from user-added repositories under **Extensions**, configured via the Extension Settings modal, and browsed from the **Browse** tab.

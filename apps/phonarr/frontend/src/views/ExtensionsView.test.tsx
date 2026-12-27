@@ -1,14 +1,8 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { jsonResponse } from '../test/http_fixtures';
 import { ExtensionsView } from './ExtensionsView';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 describe('ExtensionsView Trust Gate', () => {
   beforeEach(() => {
@@ -238,5 +232,109 @@ describe('ExtensionsView Trust Gate', () => {
     });
     expect(dialog).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+  });
+
+  it('opens ExtensionSettingsModal, preserves [REDACTED] secrets on save, and renders save errors inside the modal only', async () => {
+    const user = userEvent.setup();
+    const sha = 'c'.repeat(64);
+    let saveAttempts = 0;
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/extensions/repos') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'repo-1',
+              name: 'Audio Repo',
+              indexUrl: 'https://example.org/audio/index.json',
+              enabled: true,
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'sample-audio',
+              repoId: 'repo-1',
+              name: 'Sample Audio Source',
+              version: '1.0.0',
+              downloadUrl: 'https://example.org/audio/source.px',
+              sha256: sha,
+              approvedSha256: sha,
+              allowedHosts: ['audio.example.org'],
+              jpProxyPolicy: 'fallback_403_451',
+              status: 'approved',
+              installed: true,
+              settings: {
+                locale: 'ja-JP',
+                apiToken: '[REDACTED]',
+              },
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions/sample-audio/settings' && init?.method === 'PUT') {
+        saveAttempts += 1;
+        if (saveAttempts === 1) {
+          return jsonResponse({ error: 'Upstream rejected settings.' }, 500);
+        }
+        return jsonResponse({
+          id: 'sample-audio',
+          repoId: 'repo-1',
+          name: 'Sample Audio Source',
+          version: '1.0.0',
+          downloadUrl: 'https://example.org/audio/source.px',
+          sha256: sha,
+          approvedSha256: sha,
+          allowedHosts: ['audio.example.org'],
+          jpProxyPolicy: 'fallback_403_451',
+          status: 'approved',
+          installed: true,
+          settings: {
+            locale: 'en-US',
+            apiToken: '[REDACTED]',
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<ExtensionsView />);
+
+    expect(await screen.findByText('Sample Audio Source')).toBeInTheDocument();
+    expect(screen.getByText('1 allowed host')).toBeInTheDocument();
+    expect(screen.getByText('JP Proxy: fallback_403_451')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Settings for Sample Audio Source' }));
+    const dialog = screen.getByRole('dialog', { name: 'Settings — Sample Audio Source' });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByText('Stored')).toBeInTheDocument();
+
+    const localeInput = screen.getByLabelText('locale');
+    await user.clear(localeInput);
+    await user.type(localeInput, 'en-US');
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    expect(await screen.findAllByText('Upstream rejected settings.')).toHaveLength(1);
+    expect(dialog).toContainElement(screen.getByText('Upstream rejected settings.'));
+
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: 'Settings — Sample Audio Source' }),
+      ).not.toBeInTheDocument();
+    });
+
+    const putCalls = fetchMock.mock.calls.filter(
+      ([url, init]) =>
+        url === '/api/v1/extensions/sample-audio/settings' && init?.method === 'PUT',
+    );
+    expect(putCalls).toHaveLength(2);
+    expect(JSON.parse(String(putCalls[1]?.[1]?.body))).toEqual({ locale: 'en-US' });
+    expect(await screen.findByText('Saved settings for "Sample Audio Source".')).toBeInTheDocument();
   });
 });

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Compass, Loader2, Search, X } from 'lucide-react';
+import { Compass, Search, X } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../../app/AuthGate';
 import { apiFetch } from '../../core/api/client';
@@ -12,6 +12,7 @@ import {
   type SearchResponse,
 } from '../../core/api/types';
 import { EmptyState } from '../../core/ui/EmptyState';
+import { LoadingState } from '../../core/ui/LoadingState';
 import { MediaCard } from '../../core/ui/MediaCard';
 import { MediaDetailModal } from './MediaDetailModal';
 
@@ -123,10 +124,7 @@ export function DiscoverPage() {
 
       {isSearching ? (
         searchQuery.isLoading ? (
-          <div className="flex items-center justify-center py-16 text-slate-400">
-            <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
-            Searching…
-          </div>
+          <LoadingState label="Searching…" className="py-16" />
         ) : searchQuery.isError ? (
           <EmptyState
             icon={Compass}
@@ -157,10 +155,7 @@ export function DiscoverPage() {
           </section>
         )
       ) : discoverQuery.isLoading ? (
-        <div className="flex items-center justify-center py-16 text-slate-400">
-          <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
-          Loading discovery rails…
-        </div>
+        <LoadingState label="Loading discovery rails…" className="py-16" />
       ) : discoverQuery.isError ? (
         <EmptyState
           icon={Compass}

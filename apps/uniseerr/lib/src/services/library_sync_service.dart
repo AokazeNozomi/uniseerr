@@ -1,8 +1,9 @@
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/uniseerr_core.dart' hide detectRasterImage;
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/jellyfin_client.dart';
 import '../clients/komga_client.dart';
@@ -10,6 +11,7 @@ import '../clients/radarr_client.dart';
 import '../clients/scryer_client.dart';
 import '../clients/shoko_client.dart';
 import '../clients/sonarr_client.dart';
+import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
@@ -37,22 +39,31 @@ final class ProxiedExtraAsset {
 /// instances, strictly filtered by [AdultPolicy] on reads and proxying
 /// capability-gated Fulfillment actions and sandboxed extras safely.
 class LibrarySyncService {
+  static const int defaultMaxExtraFileBytes = 50 * 1024 * 1024;
+  static const int _maxSyncPages = 200;
+
   LibrarySyncService({
     required this.database,
     required this.integrationService,
     required this.coverStore,
     this.httpClient,
+    http.Client? extrasHttpClient,
     SecretRedactor? redactor,
+    Logger? logger,
     DateTime Function()? clock,
-    this.maxExtraFileBytes = 50 * 1024 * 1024,
-  }) : redactor = redactor ?? SecretRedactor(),
+    this.maxExtraFileBytes = defaultMaxExtraFileBytes,
+  }) : _extrasHttpClient = extrasHttpClient ?? httpClient,
+       redactor = redactor ?? SecretRedactor(),
+       _logger = logger ?? Logger('uniseerr.library_sync'),
        _clock = clock ?? DateTime.now;
 
   final UniseerrDatabase database;
   final IntegrationService integrationService;
   final CoverStore coverStore;
   final http.Client? httpClient;
+  final http.Client? _extrasHttpClient;
   final SecretRedactor redactor;
+  final Logger _logger;
   final DateTime Function() _clock;
   final int maxExtraFileBytes;
   Future<Map<String, Object?>>? _inFlightSync;
@@ -217,7 +228,7 @@ class LibrarySyncService {
     final client = ServiceHttpClient(
       baseUrl: instance.baseUrl,
       serviceName: instance.name,
-      httpClient: httpClient,
+      httpClient: _extrasHttpClient,
       redactor: redactor,
       maxResponseBytes: maxExtraFileBytes,
     );
@@ -286,7 +297,7 @@ class LibrarySyncService {
     final client = ServiceHttpClient(
       baseUrl: instance.baseUrl,
       serviceName: instance.name,
-      httpClient: httpClient,
+      httpClient: _extrasHttpClient,
       redactor: redactor,
       maxResponseBytes: maxExtraFileBytes,
     );
@@ -305,7 +316,7 @@ class LibrarySyncService {
         throw const UpstreamError('Extra asset exceeds maximum allowed size.');
       }
       final bytes = response.bodyBytes;
-      final detectedRaster = detectRasterImage(bytes);
+      final detectedRaster = detectRasterImage(bytes)?.mimeType;
       final safeFilename = _sanitizeFilename(trimmedAssetId);
       if (detectedRaster != null) {
         return ProxiedExtraAsset(
@@ -353,298 +364,357 @@ class LibrarySyncService {
     );
   }
 
-  Future<int> _syncInstance(ServiceInstanceRecord instance) async {
+  Future<int> _syncInstance(ServiceInstanceRecord instance) {
     final apiKey = instance.apiKey ?? '';
-    switch (instance.kind) {
-      case ServiceInstanceKind.radarr:
-        final client = RadarrClient(
-          baseUrl: instance.baseUrl,
-          apiKey: apiKey,
-          httpClient: httpClient,
-          redactor: redactor,
-        );
-        try {
-          final movies = await client.getMovies();
-          var count = 0;
-          for (final movie in movies) {
-            if (!movie.hasFile || movie.tmdbId <= 0) {
-              continue;
-            }
-            _upsertSyncedItem(
-              id: CanonicalMediaId(
-                mediaType: MediaType.movie,
-                providerId: 'tmdb',
-                externalId: '${movie.tmdbId}',
-              ),
-              canonicalIds: <String, String>{
-                'tmdb': '${movie.tmdbId}',
-                if (movie.imdbId != null && movie.imdbId!.isNotEmpty)
-                  'imdb': movie.imdbId!,
-              },
-              title: movie.title,
-              isAdult: instance.isAdult,
-              instanceId: instance.id,
-            );
-            count += 1;
-          }
-          return count;
-        } finally {
-          client.close();
+    return switch (instance.kind) {
+      ServiceInstanceKind.radarr => _syncRadarr(instance, apiKey),
+      ServiceInstanceKind.sonarr ||
+      ServiceInstanceKind.whisparr => _syncSonarr(instance, apiKey),
+      ServiceInstanceKind.scryer => _syncScryer(instance, apiKey),
+      ServiceInstanceKind.jellyfin => _syncJellyfin(instance, apiKey),
+      ServiceInstanceKind.komga => _syncKomga(instance, apiKey),
+      ServiceInstanceKind.shoko => _syncShoko(instance, apiKey),
+      ServiceInstanceKind.inkarr ||
+      ServiceInstanceKind.phonarr => _syncFulfillment(instance),
+    };
+  }
+
+  /// Fetches paginated batches sequentially and applies [onItem] until a page
+  /// returns fewer than [pageSize] items or [_maxSyncPages] is reached.
+  Future<int> collectPaginatedItems<T>({
+    required int pageSize,
+    int startPage = 0,
+    required Future<List<T>> Function(int page, int pageSize) fetchPage,
+    required bool Function(T item) onItem,
+  }) async {
+    var synced = 0;
+    for (var offset = 0; offset < _maxSyncPages; offset += 1) {
+      final page = startPage + offset;
+      final items = await fetchPage(page, pageSize);
+      for (final item in items) {
+        if (onItem(item)) {
+          synced += 1;
         }
-      case ServiceInstanceKind.sonarr:
-      case ServiceInstanceKind.whisparr:
-        final client = SonarrClient(
-          baseUrl: instance.baseUrl,
-          apiKey: apiKey,
-          serviceName: instance.kind == ServiceInstanceKind.whisparr
-              ? 'Whisparr'
-              : 'Sonarr',
-          httpClient: httpClient,
-          redactor: redactor,
-        );
-        try {
-          final seriesList = await client.getSeries();
-          var count = 0;
-          for (final series in seriesList) {
-            if (!series.hasFiles || series.tvdbId <= 0) {
-              continue;
-            }
-            final isAnime = series.seriesType?.toLowerCase() == 'anime';
-            _upsertSyncedItem(
-              id: CanonicalMediaId(
-                mediaType: isAnime ? MediaType.anime : MediaType.tv,
-                providerId: 'tvdb',
-                externalId: '${series.tvdbId}',
-              ),
-              canonicalIds: <String, String>{
-                'tvdb': '${series.tvdbId}',
-                if (series.tmdbId != null) 'tmdb': '${series.tmdbId}',
-                if (series.imdbId != null && series.imdbId!.isNotEmpty)
-                  'imdb': series.imdbId!,
-              },
-              title: series.title,
-              isAdult:
-                  instance.isAdult ||
-                  instance.kind == ServiceInstanceKind.whisparr,
-              instanceId: instance.id,
-            );
-            count += 1;
-          }
-          return count;
-        } finally {
-          client.close();
-        }
-      case ServiceInstanceKind.scryer:
-        final client = ScryerClient(
-          baseUrl: instance.baseUrl,
-          apiKey: apiKey,
-          httpClient: httpClient,
-          redactor: redactor,
-        );
-        try {
-          final titles = await client.getTitles();
-          for (final title in titles) {
-            final mediaType = switch (title.facet.toLowerCase()) {
-              'movie' => MediaType.movie,
-              'anime' => MediaType.anime,
-              _ => MediaType.tv,
-            };
-            final providerId = title.anilistId != null
-                ? 'anilist'
-                : (title.tmdbId != null ? 'tmdb' : 'scryer');
-            final externalId = title.anilistId ?? title.tmdbId ?? title.id;
-            _upsertSyncedItem(
-              id: CanonicalMediaId(
-                mediaType: mediaType,
-                providerId: providerId,
-                externalId: externalId,
-              ),
-              canonicalIds: <String, String>{
-                if (title.tmdbId != null) 'tmdb': title.tmdbId!,
-                if (title.tvdbId != null) 'tvdb': title.tvdbId!,
-                if (title.anilistId != null) 'anilist': title.anilistId!,
-                if (title.malId != null) 'mal': title.malId!,
-              },
-              title: title.name,
-              isAdult: instance.isAdult,
-              instanceId: instance.id,
-            );
-          }
-          return titles.length;
-        } finally {
-          client.close();
-        }
-      case ServiceInstanceKind.jellyfin:
-        final client = JellyfinClient(
-          baseUrl: instance.baseUrl,
-          apiKey: apiKey,
-          publicUrl: instance.publicUrl,
-          httpClient: httpClient,
-          redactor: redactor,
-        );
-        try {
-          const pageSize = 500;
-          var count = 0;
-          for (var page = 0; page < 200; page += 1) {
-            final items = await client.listItems(
-              startIndex: page * pageSize,
-              limit: pageSize,
-            );
-            for (final item in items) {
-              final mediaType = item.type.toLowerCase() == 'movie'
-                  ? MediaType.movie
-                  : MediaType.tv;
-              final tmdbId = item.providerIds['tmdb'];
-              final tvdbId = item.providerIds['tvdb'];
-              final providerId = tmdbId != null
-                  ? 'tmdb'
-                  : (tvdbId != null ? 'tvdb' : 'jellyfin');
-              final externalId = tmdbId ?? tvdbId ?? item.id;
-              _upsertSyncedItem(
-                id: CanonicalMediaId(
-                  mediaType: mediaType,
-                  providerId: providerId,
-                  externalId: externalId,
-                ),
-                canonicalIds: item.providerIds,
-                title: item.name,
-                isAdult: instance.isAdult,
-                instanceId: instance.id,
-                playbackUrl: item.playbackUrl,
-              );
-              count += 1;
-            }
-            if (items.length < pageSize) {
-              break;
-            }
-          }
-          return count;
-        } finally {
-          client.close();
-        }
-      case ServiceInstanceKind.komga:
-        final client = KomgaClient(
-          baseUrl: instance.baseUrl,
-          apiKey: apiKey,
-          publicUrl: instance.publicUrl,
-          httpClient: httpClient,
-          redactor: redactor,
-        );
-        try {
-          const pageSize = 200;
-          var count = 0;
-          for (var page = 0; page < 200; page += 1) {
-            final seriesList = await client.listSeries(
-              page: page,
-              size: pageSize,
-            );
-            for (final series in seriesList) {
-              final hasAdultTag = series.tags.any(AdultPolicy.isAdultRating);
-              _upsertSyncedItem(
-                id: CanonicalMediaId(
-                  mediaType: MediaType.manga,
-                  providerId: 'komga',
-                  externalId: series.id,
-                ),
-                canonicalIds: series.links,
-                title: series.name,
-                isAdult: instance.isAdult || hasAdultTag,
-                instanceId: instance.id,
-                playbackUrl: series.playbackUrl,
-              );
-              count += 1;
-            }
-            if (seriesList.length < pageSize) {
-              break;
-            }
-          }
-          return count;
-        } finally {
-          client.close();
-        }
-      case ServiceInstanceKind.shoko:
-        final client = ShokoClient(
-          baseUrl: instance.baseUrl,
-          apiKey: apiKey,
-          publicUrl: instance.publicUrl,
-          httpClient: httpClient,
-          redactor: redactor,
-        );
-        try {
-          const pageSize = 100;
-          var count = 0;
-          for (var page = 1; page <= 200; page += 1) {
-            final seriesList = await client.listSeries(
-              page: page,
-              pageSize: pageSize,
-            );
-            for (final series in seriesList) {
-              final providerId = series.anidbId != null ? 'anidb' : 'shoko';
-              final externalId = series.anidbId != null
-                  ? '${series.anidbId}'
-                  : '${series.id}';
-              _upsertSyncedItem(
-                id: CanonicalMediaId(
-                  mediaType: MediaType.anime,
-                  providerId: providerId,
-                  externalId: externalId,
-                ),
-                canonicalIds: <String, String>{
-                  if (series.anidbId != null) 'anidb': '${series.anidbId}',
-                  if (series.tvdbIds.isNotEmpty)
-                    'tvdb': '${series.tvdbIds.first}',
-                },
-                title: series.name,
-                isAdult: instance.isAdult,
-                instanceId: instance.id,
-                playbackUrl: series.playbackUrl,
-              );
-              count += 1;
-            }
-            if (seriesList.length < pageSize) {
-              break;
-            }
-          }
-          return count;
-        } finally {
-          client.close();
-        }
-      case ServiceInstanceKind.inkarr:
-      case ServiceInstanceKind.phonarr:
-        final client = integrationService.createFulfillmentClient(instance);
-        try {
-          final mediaType = instance.kind == ServiceInstanceKind.phonarr
-              ? MediaType.audio
-              : MediaType.manga;
-          const pageSize = 200;
-          var count = 0;
-          for (var page = 1; page <= 200; page += 1) {
-            final items = await client.listLibrary(page: page, limit: pageSize);
-            for (final item in items) {
-              _upsertSyncedItem(
-                id: CanonicalMediaId(
-                  mediaType: mediaType,
-                  providerId: item.providerId.toLowerCase(),
-                  externalId: item.externalId,
-                ),
-                canonicalIds: item.canonicalIds,
-                title: item.title,
-                subtitle: item.subtitle,
-                isAdult: instance.isAdult || item.isAdult,
-                instanceId: instance.id,
-                capabilitiesState: item.capabilitiesState,
-              );
-              count += 1;
-            }
-            if (items.length < pageSize) {
-              break;
-            }
-          }
-          return count;
-        } finally {
-          client.close();
-        }
+      }
+      if (items.length < pageSize) {
+        break;
+      }
     }
+    return synced;
+  }
+
+  Future<int> _syncRadarr(ServiceInstanceRecord instance, String apiKey) async {
+    final client = RadarrClient(
+      baseUrl: instance.baseUrl,
+      apiKey: apiKey,
+      httpClient: httpClient,
+      redactor: redactor,
+    );
+    try {
+      final movies = await client.getMovies();
+      var count = 0;
+      for (final movie in movies) {
+        if (!movie.hasFile || movie.tmdbId <= 0) {
+          continue;
+        }
+        if (_tryUpsertSyncedItem(
+          id: CanonicalMediaId(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: '${movie.tmdbId}',
+          ),
+          canonicalIds: <String, String>{
+            'tmdb': '${movie.tmdbId}',
+            if (movie.imdbId != null && movie.imdbId!.isNotEmpty)
+              'imdb': movie.imdbId!,
+          },
+          title: movie.title,
+          isAdult: instance.isAdult,
+          instanceId: instance.id,
+        )) {
+          count += 1;
+        }
+      }
+      return count;
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<int> _syncSonarr(ServiceInstanceRecord instance, String apiKey) async {
+    final client = SonarrClient(
+      baseUrl: instance.baseUrl,
+      apiKey: apiKey,
+      serviceName: instance.kind == ServiceInstanceKind.whisparr
+          ? 'Whisparr'
+          : 'Sonarr',
+      httpClient: httpClient,
+      redactor: redactor,
+    );
+    try {
+      final seriesList = await client.getSeries();
+      var count = 0;
+      for (final series in seriesList) {
+        if (!series.hasFiles || series.tvdbId <= 0) {
+          continue;
+        }
+        final isAnime = series.seriesType?.toLowerCase() == 'anime';
+        if (_tryUpsertSyncedItem(
+          id: CanonicalMediaId(
+            mediaType: isAnime ? MediaType.anime : MediaType.tv,
+            providerId: 'tvdb',
+            externalId: '${series.tvdbId}',
+          ),
+          canonicalIds: <String, String>{
+            'tvdb': '${series.tvdbId}',
+            if (series.tmdbId != null) 'tmdb': '${series.tmdbId}',
+            if (series.imdbId != null && series.imdbId!.isNotEmpty)
+              'imdb': series.imdbId!,
+          },
+          title: series.title,
+          isAdult:
+              instance.isAdult || instance.kind == ServiceInstanceKind.whisparr,
+          instanceId: instance.id,
+        )) {
+          count += 1;
+        }
+      }
+      return count;
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<int> _syncScryer(ServiceInstanceRecord instance, String apiKey) async {
+    final client = ScryerClient(
+      baseUrl: instance.baseUrl,
+      apiKey: apiKey,
+      httpClient: httpClient,
+      redactor: redactor,
+    );
+    try {
+      final titles = await client.getTitles();
+      var count = 0;
+      for (final title in titles) {
+        final mediaType = switch (title.facet.toLowerCase()) {
+          'movie' => MediaType.movie,
+          'anime' => MediaType.anime,
+          _ => MediaType.tv,
+        };
+        final providerId = title.anilistId != null
+            ? 'anilist'
+            : (title.tmdbId != null ? 'tmdb' : 'scryer');
+        final externalId = title.anilistId ?? title.tmdbId ?? title.id;
+        if (_tryUpsertSyncedItem(
+          id: CanonicalMediaId(
+            mediaType: mediaType,
+            providerId: providerId,
+            externalId: externalId,
+          ),
+          canonicalIds: <String, String>{
+            if (title.tmdbId != null) 'tmdb': title.tmdbId!,
+            if (title.tvdbId != null) 'tvdb': title.tvdbId!,
+            if (title.anilistId != null) 'anilist': title.anilistId!,
+            if (title.malId != null) 'mal': title.malId!,
+          },
+          title: title.name,
+          isAdult: instance.isAdult,
+          instanceId: instance.id,
+        )) {
+          count += 1;
+        }
+      }
+      return count;
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<int> _syncJellyfin(
+    ServiceInstanceRecord instance,
+    String apiKey,
+  ) async {
+    final client = JellyfinClient(
+      baseUrl: instance.baseUrl,
+      apiKey: apiKey,
+      publicUrl: instance.publicUrl,
+      httpClient: httpClient,
+      redactor: redactor,
+    );
+    try {
+      return await collectPaginatedItems<JellyfinItem>(
+        pageSize: 500,
+        fetchPage: (page, size) =>
+            client.listItems(startIndex: page * size, limit: size),
+        onItem: (item) {
+          final mediaType = item.type.toLowerCase() == 'movie'
+              ? MediaType.movie
+              : MediaType.tv;
+          final tmdbId = item.providerIds['tmdb'];
+          final tvdbId = item.providerIds['tvdb'];
+          final providerId = tmdbId != null
+              ? 'tmdb'
+              : (tvdbId != null ? 'tvdb' : 'jellyfin');
+          final externalId = tmdbId ?? tvdbId ?? item.id;
+          return _tryUpsertSyncedItem(
+            id: CanonicalMediaId(
+              mediaType: mediaType,
+              providerId: providerId,
+              externalId: externalId,
+            ),
+            canonicalIds: item.providerIds,
+            title: item.name,
+            isAdult: instance.isAdult,
+            instanceId: instance.id,
+            playbackUrl: item.playbackUrl,
+          );
+        },
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<int> _syncKomga(ServiceInstanceRecord instance, String apiKey) async {
+    final client = KomgaClient(
+      baseUrl: instance.baseUrl,
+      apiKey: apiKey,
+      publicUrl: instance.publicUrl,
+      httpClient: httpClient,
+      redactor: redactor,
+    );
+    try {
+      return await collectPaginatedItems<KomgaSeries>(
+        pageSize: 200,
+        fetchPage: (page, size) => client.listSeries(page: page, size: size),
+        onItem: (series) {
+          final hasAdultTag = series.tags.any(AdultPolicy.isAdultRating);
+          return _tryUpsertSyncedItem(
+            id: CanonicalMediaId(
+              mediaType: MediaType.manga,
+              providerId: 'komga',
+              externalId: series.id,
+            ),
+            canonicalIds: series.links,
+            title: series.name,
+            isAdult: instance.isAdult || hasAdultTag,
+            instanceId: instance.id,
+            playbackUrl: series.playbackUrl,
+          );
+        },
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<int> _syncShoko(ServiceInstanceRecord instance, String apiKey) async {
+    final client = ShokoClient(
+      baseUrl: instance.baseUrl,
+      apiKey: apiKey,
+      publicUrl: instance.publicUrl,
+      httpClient: httpClient,
+      redactor: redactor,
+    );
+    try {
+      return await collectPaginatedItems<ShokoSeries>(
+        pageSize: 100,
+        startPage: 1,
+        fetchPage: (page, size) =>
+            client.listSeries(page: page, pageSize: size),
+        onItem: (series) {
+          final providerId = series.anidbId != null ? 'anidb' : 'shoko';
+          final externalId = series.anidbId != null
+              ? '${series.anidbId}'
+              : '${series.id}';
+          return _tryUpsertSyncedItem(
+            id: CanonicalMediaId(
+              mediaType: MediaType.anime,
+              providerId: providerId,
+              externalId: externalId,
+            ),
+            canonicalIds: <String, String>{
+              if (series.anidbId != null) 'anidb': '${series.anidbId}',
+              if (series.tvdbIds.isNotEmpty) 'tvdb': '${series.tvdbIds.first}',
+            },
+            title: series.name,
+            isAdult: instance.isAdult,
+            instanceId: instance.id,
+            playbackUrl: series.playbackUrl,
+          );
+        },
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<int> _syncFulfillment(ServiceInstanceRecord instance) async {
+    final client = integrationService.createFulfillmentClient(instance);
+    try {
+      final mediaType = instance.kind == ServiceInstanceKind.phonarr
+          ? MediaType.audio
+          : MediaType.manga;
+      return await collectPaginatedItems<FulfillmentLibraryItem>(
+        pageSize: 200,
+        startPage: 1,
+        fetchPage: (page, size) => client.listLibrary(page: page, limit: size),
+        onItem: (item) => _tryUpsertSyncedItem(
+          id: CanonicalMediaId(
+            mediaType: mediaType,
+            providerId: item.providerId.toLowerCase(),
+            externalId: item.externalId,
+          ),
+          canonicalIds: item.canonicalIds,
+          title: item.title,
+          subtitle: item.subtitle,
+          isAdult: instance.isAdult || item.isAdult,
+          instanceId: instance.id,
+          capabilitiesState: item.capabilitiesState,
+        ),
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  bool _tryUpsertSyncedItem({
+    required CanonicalMediaId id,
+    Map<String, String> canonicalIds = const <String, String>{},
+    required String title,
+    String? subtitle,
+    required bool isAdult,
+    String? instanceId,
+    String? playbackUrl,
+    String? coverRef,
+    Map<String, Object?> capabilitiesState = const <String, Object?>{},
+  }) {
+    if (title.trim().isEmpty ||
+        id.providerId.trim().isEmpty ||
+        id.externalId.trim().isEmpty) {
+      _logger.warning(
+        'Skipping malformed library item from instance=${instanceId ?? 'unknown'} '
+        '(provider="${id.providerId}", externalId="${id.externalId}", '
+        'emptyTitle=${title.trim().isEmpty}).',
+      );
+      return false;
+    }
+    _upsertSyncedItem(
+      id: CanonicalMediaId(
+        mediaType: id.mediaType,
+        providerId: id.providerId.trim().toLowerCase(),
+        externalId: id.externalId.trim(),
+      ),
+      canonicalIds: canonicalIds,
+      title: title,
+      subtitle: subtitle,
+      isAdult: isAdult,
+      instanceId: instanceId,
+      playbackUrl: playbackUrl,
+      coverRef: coverRef,
+      capabilitiesState: capabilitiesState,
+    );
+    return true;
   }
 
   void _upsertSyncedItem({

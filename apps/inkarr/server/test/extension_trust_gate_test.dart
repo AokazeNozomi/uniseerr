@@ -404,13 +404,13 @@ void main() {
       200,
     );
 
-    final items = await app.extensionService.withStagedExtension(
+    final page = await app.extensionService.withStagedExtension(
       'my-ext',
       (stagedId) => app.runnerClient.browse(stagedId: stagedId),
     );
     expect(stageCount, 2);
     expect(usedStagedIds, <String>['staged-1', 'staged-2']);
-    expect(items.single.title, 'Recovered Manga');
+    expect(page.items.single.title, 'Recovered Manga');
   });
 
   test('re-fetches catalog before staging and after runner restart 404 for mangayomi extension', () async {
@@ -529,11 +529,11 @@ void main() {
     );
     addTearDown(service.close);
 
-    final items = await service.withStagedExtension(
+    final page = await service.withStagedExtension(
       'my-restart',
       (stagedId) => runnerClient.browse(stagedId: stagedId),
     );
-    expect(items.single.title, 'Catalog Repopulated Manga');
+    expect(page.items.single.title, 'Catalog Repopulated Manga');
     expect(events, <String>[
       'catalog:fetch',
       'stage:1',
@@ -737,6 +737,400 @@ void main() {
     await expectLater(
       service.ensureApprovedAndStage('stable-ext'),
       throwsA(isA<ForbiddenError>()),
+    );
+  });
+
+  test('preserves 403 trust_denied code for auto-restage and maps 409/415 runner errors', () async {
+    final db = InkarrDatabase.inMemory();
+    addTearDown(db.close);
+    final bundle = Uint8List.fromList(utf8.encode('trust-restage-bundle'));
+    final sha = sha256.convert(bundle).toString();
+    final extDir = Directory('${tempDir.path}/trust_restage_ext');
+    await extDir.create(recursive: true);
+    final artifactFile = File('${extDir.path}/trust-ext.aix');
+    await artifactFile.writeAsBytes(bundle);
+
+    db.extensions.upsertDiscoveredExtension(
+      id: 'trust-ext',
+      repoId: 'repo-t',
+      ecosystem: ExtensionEcosystem.aidoku,
+      name: 'Trust Ext',
+      version: '1.0.0',
+      downloadUrl: 'https://repo.example.com/trust.aix',
+      sha256: sha,
+      languages: const <String>['en'],
+      contentRating: 'safe',
+    );
+    db.extensions.setInstalledArtifact(
+      id: 'trust-ext',
+      artifactPath: artifactFile.path,
+    );
+    db.extensions.approveExtension('trust-ext', sha);
+
+    var stageCount = 0;
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'runner-secret',
+      httpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/rpc/v1/artifacts/stage') {
+          stageCount += 1;
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'stagedId': 'st-$stageCount',
+              'sha256': sha,
+              'sizeBytes': bundle.length,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/rpc/v1/sessions/browse') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          if (body['stagedId'] == 'st-1') {
+            return http.Response(
+              jsonEncode(const <String, Object?>{
+                'error': <String, Object?>{
+                  'code': 'trust_denied',
+                  'message': 'approval expired',
+                },
+              }),
+              403,
+            );
+          }
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'items': <Object?>[],
+              'hasMore': true,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/rpc/v1/sessions/search') {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'error': <String, Object?>{
+                'code': 'stale_ref',
+                'message': 'conflict',
+              },
+            }),
+            409,
+          );
+        }
+        if (request.url.path == '/rpc/v1/sessions/item') {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'error': <String, Object?>{
+                'code': 'unsupported_api',
+                'message': 'bad media type',
+              },
+            }),
+            415,
+          );
+        }
+        return http.Response('unexpected', 404);
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient((_) async => http.Response('', 200)),
+    );
+    addTearDown(service.close);
+
+    final page = await service.withStagedExtension(
+      'trust-ext',
+      (stagedId) => runnerClient.browse(stagedId: stagedId),
+    );
+    expect(stageCount, 2);
+    expect(page.hasMore, isTrue);
+
+    await expectLater(
+      runnerClient.search(stagedId: 'st-2', query: 'x'),
+      throwsA(
+        isA<ConflictError>().having((error) => error.code, 'code', 'stale_ref'),
+      ),
+    );
+    await expectLater(
+      runnerClient.getItem(stagedId: 'st-2', externalId: 'item-1'),
+      throwsA(
+        isA<UnsupportedMediaTypeError>().having(
+          (error) => error.code,
+          'code',
+          'unsupported_api',
+        ),
+      ),
+    );
+  });
+
+  test('syncRepository rolls back all DB mutations and keeps prior artifacts on conflict or invalid entry', () async {
+    final db = InkarrDatabase.inMemory();
+    addTearDown(db.close);
+
+    final bundleV1 = Uint8List.fromList(utf8.encode('atomic-sync-v1'));
+    final shaV1 = sha256.convert(bundleV1).toString();
+    final shaV2 = sha256.convert(utf8.encode('atomic-sync-v2')).toString();
+    final extDir = Directory('${tempDir.path}/atomic_sync_ext');
+    await extDir.create(recursive: true);
+
+    var phase = 'initial';
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'runner-secret',
+      httpClient: MockClient((http.Request request) async {
+        final body = jsonDecode(request.body) as Map<String, Object?>;
+        final repoUrl = body['repositoryUrl'] as String;
+        if (repoUrl.contains('owner.json')) {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'owned-ext',
+                  'ecosystem': 'aidoku',
+                  'name': 'Owned Ext',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/owned.aix',
+                  'sha256': shaV1,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'extensions': phase == 'invalid'
+                ? <Map<String, Object?>>[
+                    <String, Object?>{
+                      'id': 'new-ext',
+                      'ecosystem': 'aidoku',
+                      'name': 'New Ext',
+                      'version': '1.0.0',
+                      'downloadUrl': 'https://other.example.com/new.aix',
+                      'sha256': shaV2,
+                    },
+                    <String, Object?>{
+                      'id': 'bad-ext',
+                      'ecosystem': 'aidoku',
+                      'name': 'Bad Ext',
+                      'version': '1.0.0',
+                      'downloadUrl': 'https://other.example.com/bad.aix',
+                      'sha256': 'not-a-sha256',
+                    },
+                  ]
+                : <Map<String, Object?>>[
+                    <String, Object?>{
+                      'id': 'new-ext',
+                      'ecosystem': 'aidoku',
+                      'name': 'New Ext',
+                      'version': '1.0.0',
+                      'downloadUrl': 'https://other.example.com/new.aix',
+                      'sha256': shaV2,
+                    },
+                    <String, Object?>{
+                      'id': 'owned-ext',
+                      'ecosystem': 'aidoku',
+                      'name': 'Hijack',
+                      'version': '9.9.9',
+                      'downloadUrl': 'https://other.example.com/hijack.aix',
+                      'sha256': shaV2,
+                    },
+                  ],
+          }),
+          200,
+        );
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient(
+        (_) async => http.Response.bytes(bundleV1, 200),
+      ),
+    );
+    addTearDown(service.close);
+
+    final ownerRepo = service.addRepository(
+      name: 'Owner Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/owner.json',
+    );
+    final otherRepo = service.addRepository(
+      name: 'Other Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://other.example.com/other.json',
+    );
+    await service.syncRepository(ownerRepo.id);
+    final installed = await service.installExtension('owned-ext');
+
+    phase = 'invalid';
+    await expectLater(
+      service.syncRepository(otherRepo.id),
+      throwsA(isA<ValidationError>()),
+    );
+    expect(db.extensions.getExtension('new-ext'), isNull);
+    expect(db.extensions.getRepository(otherRepo.id)!.lastSyncedAt, isNull);
+
+    phase = 'conflict';
+    await expectLater(
+      service.syncRepository(otherRepo.id),
+      throwsA(isA<ConflictError>()),
+    );
+    expect(db.extensions.getExtension('new-ext'), isNull);
+    expect(db.extensions.getExtension('owned-ext')!.repoId, ownerRepo.id);
+    expect(await File(installed.artifactPath!).exists(), isTrue);
+    expect(db.extensions.getRepository(otherRepo.id)!.lastSyncedAt, isNull);
+  });
+
+  test('syncRepositoryBatch throws NotFoundError when repository is deleted mid-sync', () async {
+    final db = InkarrDatabase.inMemory();
+    addTearDown(db.close);
+
+    final bundle = Uint8List.fromList(utf8.encode('mid-sync-delete-bundle'));
+    final sha = sha256.convert(bundle).toString();
+    late final ExtensionService service;
+    late final ExtensionRepository repo;
+
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'runner-secret',
+      httpClient: MockClient((http.Request request) async {
+        // Delete repository while fetchCatalog is in flight.
+        db.extensions.deleteRepository(repo.id);
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'extensions': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'orphan-candidate',
+                'ecosystem': 'aidoku',
+                'name': 'Orphan Candidate',
+                'version': '1.0.0',
+                'downloadUrl': 'https://repo.example.com/orphan.aix',
+                'sha256': sha,
+              },
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    service = ExtensionService(
+      database: db,
+      extensionsDirectory: Directory('${tempDir.path}/mid_sync_ext'),
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient(
+        (_) async => http.Response.bytes(bundle, 200),
+      ),
+    );
+    addTearDown(service.close);
+
+    repo = service.addRepository(
+      name: 'Ephemeral Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/ephemeral.json',
+    );
+
+    await expectLater(
+      service.syncRepository(repo.id),
+      throwsA(isA<NotFoundError>()),
+    );
+    expect(db.extensions.getExtension('orphan-candidate'), isNull);
+    expect(db.extensions.listExtensions(), isEmpty);
+  });
+
+  test('redacts, preserves, and registers nested extension secrets using shared helpers', () async {
+    final db = InkarrDatabase.inMemory();
+    db.extensions.upsertDiscoveredExtension(
+      id: 'nested-secret-ext',
+      repoId: 'repo-nested',
+      ecosystem: ExtensionEcosystem.aidoku,
+      name: 'Nested Secret Ext',
+      version: '1.0.0',
+      downloadUrl: 'https://repo.example.com/nested.aix',
+      sha256: 'c' * 64,
+      languages: const <String>['en'],
+      contentRating: 'safe',
+    );
+    db.extensions.updateSettings('nested-secret-ext', const <String, Object?>{
+      'auth': <String, Object?>{
+        'token': 'nested-existing-token-123',
+        'username': 'reader-a',
+      },
+      'cookies': <String>['nested-cookie-456'],
+    });
+
+    final redactor = SecretRedactor();
+    final app = InkarrApp.create(
+      config: InkarrConfig(
+        configDir: '${tempDir.path}/config_nested_secret',
+        dataDir: '${tempDir.path}/data_nested_secret',
+        mangaDir: '${tempDir.path}/data_nested_secret/media/manga',
+        doujinshiDir: '${tempDir.path}/data_nested_secret/doujinshi',
+        apiKey: 'test-api-key',
+      ),
+      database: db,
+      redactor: redactor,
+    );
+    addTearDown(app.close);
+
+    expect(
+      redactor.redactString('t=nested-existing-token-123 c=nested-cookie-456'),
+      isNot(contains('nested-existing-token-123')),
+    );
+    expect(
+      redactor.redactString('c=nested-cookie-456'),
+      isNot(contains('nested-cookie-456')),
+    );
+
+    final putResponse = await app.handler(
+      shelf.Request(
+        'PUT',
+        Uri.parse(
+          'http://localhost:8092/api/v1/extensions/nested-secret-ext/settings',
+        ),
+        headers: const <String, String>{
+          'x-api-key': 'test-api-key',
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'auth': <String, Object?>{
+            'token': redactedSettingSentinel,
+            'username': 'reader-b',
+            'apiKey': 'nested-new-api-key-789',
+          },
+          'cookies': <String>[redactedSettingSentinel],
+        }),
+      ),
+    );
+    expect(putResponse.statusCode, 200);
+    final putBody = await putResponse.readAsString();
+    expect(putBody, isNot(contains('nested-existing-token-123')));
+    expect(putBody, isNot(contains('nested-cookie-456')));
+    expect(putBody, isNot(contains('nested-new-api-key-789')));
+
+    final responseJson = jsonDecode(putBody) as Map<String, Object?>;
+    final responseSettings = responseJson['settings'] as Map<String, Object?>;
+    final responseAuth = responseSettings['auth'] as Map<String, Object?>;
+    expect(responseAuth['token'], redactedSettingSentinel);
+    expect(responseAuth['apiKey'], redactedSettingSentinel);
+    expect(responseAuth['username'], 'reader-b');
+    expect(responseSettings['cookies'], <String>[redactedSettingSentinel]);
+
+    final stored = db.extensions.getExtension('nested-secret-ext')!;
+    final storedAuth = stored.settings['auth'] as Map<String, Object?>;
+    expect(storedAuth['token'], 'nested-existing-token-123');
+    expect(storedAuth['apiKey'], 'nested-new-api-key-789');
+    expect(storedAuth['username'], 'reader-b');
+    expect(stored.settings['cookies'], <String>['nested-cookie-456']);
+    expect(
+      redactor.redactString('k=nested-new-api-key-789'),
+      isNot(contains('nested-new-api-key-789')),
     );
   });
 }

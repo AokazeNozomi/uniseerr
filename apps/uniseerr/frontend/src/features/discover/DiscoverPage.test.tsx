@@ -1,33 +1,16 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AuthGate } from '../../app/AuthGate';
-import type { AuthStatus } from '../../core/api/types';
-import { ToastProvider } from '../../core/ui/ToastProvider';
+import { makeAuthStatus, renderWithAuth, renderWithProviders } from '../../test/renderWithAuth';
 import { DiscoverPage } from './DiscoverPage';
+import { MediaDetailModal } from './MediaDetailModal';
 
 function renderDiscover(effectiveAllowAdult: boolean) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  const auth: AuthStatus = {
-    initialized: true,
-    authMode: 'local',
-    authenticated: true,
-    oidcEnabled: false,
-    user: {
-      id: 'u1',
-      username: 'viewer',
-      role: 'user',
-      allowAdult: effectiveAllowAdult,
-      autoApprove: false,
-      quotaLimit: 10,
-      enabled: true,
-    },
+  const auth = makeAuthStatus({
+    role: 'user',
+    allowAdult: effectiveAllowAdult,
     effectiveAllowAdult,
-  };
+  });
 
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const url = typeof input === 'string' ? input : input.toString();
@@ -44,8 +27,8 @@ function renderDiscover(effectiveAllowAdult: boolean) {
               items: [
                 {
                   mediaType: 'manga',
-                  providerId: 'dlsite',
-                  externalId: 'RJ000123',
+                  providerId: 'sample',
+                  externalId: 'EXT000123',
                   title: 'Marked Adult Work',
                   isAdult: true,
                   availabilityStatus: 'none',
@@ -68,15 +51,14 @@ function renderDiscover(effectiveAllowAdult: boolean) {
         { status: 200 },
       );
     }
-    if (url.startsWith('/api/v1/discover/manga/dlsite/RJ000123')) {
+    if (url.startsWith('/api/v1/discover/manga/sample/EXT000123')) {
       return new Response(
         JSON.stringify({
           mediaType: 'manga',
-          providerId: 'dlsite',
-          externalId: 'RJ000123',
-          title: 'Marked Adult Work',
+          providerId: 'sample',
+          externalId: 'EXT000123',
+          title: 'Marked Adult Work Updated',
           overview: 'Catalog overview.',
-          fulfillmentUnavailable: 'Original files are unavailable.',
           isAdult: true,
           mediaServerLinks: [{ label: 'Open in Komga', service: 'komga', url: 'https://komga.example.com/series/1' }],
         }),
@@ -89,17 +71,7 @@ function renderDiscover(effectiveAllowAdult: boolean) {
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   });
 
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <ToastProvider>
-        <MemoryRouter>
-          <AuthGate>
-            <DiscoverPage />
-          </AuthGate>
-        </MemoryRouter>
-      </ToastProvider>
-    </QueryClientProvider>,
-  );
+  return renderWithAuth(<DiscoverPage />);
 }
 
 describe('DiscoverPage & AdultPolicy gating', () => {
@@ -127,11 +99,70 @@ describe('DiscoverPage & AdultPolicy gating', () => {
       'https://komga.example.com/series/1',
     );
     const request = screen.getByRole('button', { name: 'Request' });
-    expect(await screen.findByText(/Original files are unavailable/)).toBeInTheDocument();
-    expect(request).toBeDisabled();
-    await user.click(screen.getByText('FLAC Lossless Edition'));
     expect(request).toBeEnabled();
     await user.click(screen.getByText('FLAC Lossless Edition'));
-    expect(request).toBeDisabled();
+    expect(request).toBeEnabled();
+  });
+
+  it('does not refetch releases when detail title changes and skips onClose if item switches mid-request', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    let releaseCalls = 0;
+    let resolveRequest!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/releases')) {
+        releaseCalls += 1;
+        return Response.json({ releases: [] });
+      }
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveRequest = resolve;
+        });
+      }
+      return Response.json({
+        mediaType: 'manga',
+        providerId: 'sample',
+        externalId: url.includes('item-1') ? 'item-1' : 'item-2',
+        title: url.includes('item-1') ? 'Updated Title One' : 'Item Two',
+        isAdult: false,
+      });
+    });
+
+    const { rerender, queryClient } = renderWithProviders(
+      <MediaDetailModal
+        item={{
+          mediaType: 'manga',
+          providerId: 'sample',
+          externalId: 'item-1',
+          title: 'Title One',
+          supportsReleasePicker: true,
+        }}
+        effectiveAllowAdult={false}
+        onClose={onClose}
+      />,
+    );
+
+    expect(await screen.findByText('Updated Title One')).toBeVisible();
+    await waitFor(() => expect(releaseCalls).toBe(1));
+
+    await user.click(screen.getByRole('button', { name: 'Request' }));
+    rerender(
+      <MediaDetailModal
+        item={{
+          mediaType: 'manga',
+          providerId: 'sample',
+          externalId: 'item-2',
+          title: 'Item Two',
+          supportsReleasePicker: true,
+        }}
+        effectiveAllowAdult={false}
+        onClose={onClose}
+      />,
+    );
+    expect(queryClient).toBeDefined();
+    resolveRequest(Response.json({ id: 'req-1' }, { status: 201 }));
+    await waitFor(() => expect(screen.getByText('Requested "Updated Title One"')).toBeVisible());
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

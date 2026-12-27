@@ -16,11 +16,11 @@ import 'pipeline/asmr_importer.dart';
 import 'pipeline/audio_processor.dart';
 import 'routes/extension_settings_routes.dart';
 import 'routes/fulfillment_routes.dart';
-import 'routes/system_docs_routes.dart';
 import 'services/extension_service.dart';
 import 'services/extras_service.dart';
 import 'services/fulfillment_service.dart';
 import 'services/job_worker.dart';
+import 'services/library_promotion_service.dart';
 import 'storage/phonarr_database.dart';
 
 /// Assembled Phonarr core application wiring persistence, security middleware,
@@ -33,10 +33,10 @@ final class PhonarrApp {
     required this.authService,
     required this.extensionService,
     required this.runnerClient,
-    required this.providerSession,
     required this.coverCacheService,
     required this.audioProcessor,
     required this.asmrImporter,
+    required this.libraryPromotionService,
     required this.extrasService,
     required this.jellyfinNotifier,
     required this.keigoSubClient,
@@ -48,7 +48,6 @@ final class PhonarrApp {
     required this.jobWorker,
     required this.registeredRoutes,
     required this.handler,
-    required this._ownedHttpClients,
   });
 
   /// Constructs a wired [PhonarrApp] with optional test doubles for every
@@ -61,7 +60,6 @@ final class PhonarrApp {
     PasswordHasher? passwordHasher,
     BoundedRateLimiter? rateLimiter,
     CommandRunner? commandRunner,
-    http.Client? providerHttpClient,
     http.Client? extensionHttpClient,
     http.Client? coverHttpClient,
     http.Client? runnerHttpClient,
@@ -82,14 +80,12 @@ final class PhonarrApp {
     final effectiveLogger = logger ?? Logger('phonarr');
     final effectiveDatabase =
         database ?? PhonarrDatabase.open(config.databasePath);
-    final ownedHttpClients = <http.Client>[];
 
     final asmrDirectory = Directory(config.asmrDir);
     final doujinshiDirectory = Directory(config.doujinshiDir);
     final dataDirectory = Directory(config.dataDir);
     final extensionsDirectory = Directory(config.extensionsDirectory);
     final coversDirectory = Directory(config.coversDirectory);
-    final providerCookiesDirectory = Directory(config.providerCookiesDirectory);
 
     final runnerClient = RunnerRpcClient(
       baseUrl: config.runnerUrl,
@@ -189,19 +185,16 @@ final class PhonarrApp {
       publicHttpClient: coverHttpClient,
     );
 
-    final providerSession = ProviderSession(
-      cookiesDirectory: providerCookiesDirectory,
-      httpClient: providerHttpClient,
-      clock: clock,
-      secretRedactor: effectiveRedactor,
-    );
-
     final audioProcessor = AudioProcessor(commandRunner: commandRunner);
 
     final asmrImporter = AsmrImporter(
       asmrDirectory: asmrDirectory,
-      database: effectiveDatabase,
       audioProcessor: audioProcessor,
+    );
+
+    final libraryPromotionService = LibraryPromotionService(
+      database: effectiveDatabase,
+      asmrImporter: asmrImporter,
       jellyfinNotifier: jellyfinNotifier,
       keigoSubClient: keigoSubClient,
       logger: effectiveLogger,
@@ -214,14 +207,13 @@ final class PhonarrApp {
     );
 
     final fulfillmentService = FulfillmentService(
-      providerSession: providerSession,
       database: effectiveDatabase,
       asmrDirectory: asmrDirectory,
       extensionService: extensionService,
       runnerClient: runnerClient,
       coverCacheService: coverCacheService,
       prowlarrClient: prowlarrClient,
-      asmrImporter: asmrImporter,
+      libraryPromotionService: libraryPromotionService,
       extrasService: extrasService,
       jellyfinNotifier: jellyfinNotifier,
       keigoSubClient: keigoSubClient,
@@ -233,8 +225,7 @@ final class PhonarrApp {
       dataDirectory: dataDirectory,
       extensionService: extensionService,
       runnerClient: runnerClient,
-      providerSession: providerSession,
-      asmrImporter: asmrImporter,
+      libraryPromotionService: libraryPromotionService,
       webhookDispatcher: webhookDispatcher,
       prowlarrClient: prowlarrClient,
       sabnzbdClient: sabnzbdClient,
@@ -255,22 +246,22 @@ final class PhonarrApp {
       principalContextKey: 'phonarr.principal',
     );
 
-    registerSystemDocsRoutes(
+    registerArrSystemDocsRoutes(
+      appName: 'Phonarr',
       registry: registry,
-      config: config,
-      fulfillmentService: fulfillmentService,
+      systemStatusProvider: () async =>
+          (await fulfillmentService.getSystemStatus()).toJson(),
+      summaryProvider: config.toRedactedSummary,
+      staticDirectory: config.staticDir,
       openApiYamlOverride: openApiYamlOverride,
       openApiSpecPath: openApiSpecPath,
     );
     registerAuthRoutes(registry, authService);
     registerFulfillmentRoutes(
       registry: registry,
-      database: effectiveDatabase,
       fulfillmentService: fulfillmentService,
       coverCacheService: coverCacheService,
       extrasService: extrasService,
-      providerSession: providerSession,
-      asmrImporter: asmrImporter,
     );
     registerExtensionAndSettingsRoutes(
       registry: registry,
@@ -308,10 +299,10 @@ final class PhonarrApp {
       authService: authService,
       extensionService: extensionService,
       runnerClient: runnerClient,
-      providerSession: providerSession,
       coverCacheService: coverCacheService,
       audioProcessor: audioProcessor,
       asmrImporter: asmrImporter,
+      libraryPromotionService: libraryPromotionService,
       extrasService: extrasService,
       jellyfinNotifier: jellyfinNotifier,
       keigoSubClient: keigoSubClient,
@@ -323,7 +314,6 @@ final class PhonarrApp {
       jobWorker: jobWorker,
       registeredRoutes: registry.routes,
       handler: handler,
-      ownedHttpClients: ownedHttpClients,
     );
   }
 
@@ -333,10 +323,10 @@ final class PhonarrApp {
   final AuthService authService;
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
-  final ProviderSession providerSession;
   final CoverCacheService coverCacheService;
   final AudioProcessor audioProcessor;
   final AsmrImporter asmrImporter;
+  final LibraryPromotionService libraryPromotionService;
   final ExtrasService extrasService;
   final JellyfinNotifier jellyfinNotifier;
   final KeigoSubClient keigoSubClient;
@@ -348,7 +338,6 @@ final class PhonarrApp {
   final JobWorker jobWorker;
   final List<RegisteredRoute> registeredRoutes;
   final shelf.Handler handler;
-  final List<http.Client> _ownedHttpClients;
 
   /// Stops background workers and closes database/HTTP resources.
   Future<void> close() async {
@@ -362,9 +351,6 @@ final class PhonarrApp {
     qbittorrentClient?.close();
     extensionService.close();
     coverCacheService.close();
-    for (final client in _ownedHttpClients) {
-      client.close();
-    }
     database.close();
   }
 }

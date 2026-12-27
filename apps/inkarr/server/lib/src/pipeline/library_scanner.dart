@@ -2,22 +2,57 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:logging/logging.dart';
+import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../clients/komga_notifier.dart';
-import '../storage/inkarr_database.dart';
-import '../storage/inkarr_models.dart';
+import 'cbz_archive.dart';
 import 'comicinfo_builder.dart';
+
+final RegExp _naturalNamePattern = RegExp(r'(\d+|\D+)');
+
+/// Pure filesystem description of a discovered `.cbz` work or series directory.
+@immutable
+final class ScannedLibraryWork {
+  const ScannedLibraryWork({
+    required this.externalId,
+    required this.providerId,
+    required this.canonicalIds,
+    required this.title,
+    this.authors,
+    this.artists,
+    this.tags,
+    this.language,
+    this.isAdult,
+    required this.defaultIsAdult,
+    required this.relativePath,
+    required this.pageCount,
+    required this.chapterCount,
+  });
+
+  final String externalId;
+  final String providerId;
+  final Map<String, String> canonicalIds;
+  final String title;
+  final List<String>? authors;
+  final List<String>? artists;
+  final List<String>? tags;
+  final String? language;
+  final bool? isAdult;
+  final bool defaultIsAdult;
+  final String relativePath;
+  final int pageCount;
+  final int chapterCount;
+}
 
 /// Compares path/title segments in natural numeric order (e.g. `2` before `10`).
 int compareNaturalNames(String left, String right) {
-  final pattern = RegExp(r'(\d+|\D+)');
-  final leftMatches = pattern
+  final leftMatches = _naturalNamePattern
       .allMatches(left.toLowerCase())
       .map((match) => match.group(0)!)
       .toList(growable: false);
-  final rightMatches = pattern
+  final rightMatches = _naturalNamePattern
       .allMatches(right.toLowerCase())
       .map((match) => match.group(0)!)
       .toList(growable: false);
@@ -41,14 +76,12 @@ int compareNaturalNames(String left, String right) {
   return leftMatches.length.compareTo(rightMatches.length);
 }
 
-/// Scans `DOUJINSHI_DIR` and `MANGA_DIR` for existing `.cbz` archives and
-/// indexes them into `manga_works`.
+/// Pure filesystem scanner inspecting `DOUJINSHI_DIR` and `MANGA_DIR` for
+/// valid `.cbz` archives without touching SQLite or external services.
 final class LibraryScanner {
   LibraryScanner({
     required this.mangaDirectory,
     required this.doujinshiDirectory,
-    required this.database,
-    required this.komgaNotifier,
     Logger? logger,
   }) : _logger = logger ?? Logger('inkarr.scanner');
 
@@ -59,38 +92,37 @@ final class LibraryScanner {
 
   final Directory mangaDirectory;
   final Directory doujinshiDirectory;
-  final InkarrDatabase database;
-  final KomgaNotifier komgaNotifier;
   final Logger _logger;
 
-  /// Scans both `DOUJINSHI_DIR` and `MANGA_DIR` for existing `.cbz` archives.
-  Future<int> scanLibrary() async {
-    var indexedCount = 0;
-    indexedCount += await _scanRoot(
-      rootDirectory: doujinshiDirectory,
-      prefix: 'doujinshi',
-      defaultIsAdult: true,
+  /// Scans both `DOUJINSHI_DIR` and `MANGA_DIR` for valid `.cbz` archives.
+  Future<List<ScannedLibraryWork>> scan() async {
+    final works = <ScannedLibraryWork>[];
+    works.addAll(
+      await _scanRoot(
+        rootDirectory: doujinshiDirectory,
+        prefix: 'doujinshi',
+        defaultIsAdult: true,
+      ),
     );
-    indexedCount += await _scanRoot(
-      rootDirectory: mangaDirectory,
-      prefix: 'manga',
-      defaultIsAdult: false,
+    works.addAll(
+      await _scanRoot(
+        rootDirectory: mangaDirectory,
+        prefix: 'manga',
+        defaultIsAdult: false,
+      ),
     );
-    if (indexedCount > 0) {
-      komgaNotifier.scheduleScan();
-    }
-    return indexedCount;
+    return List<ScannedLibraryWork>.unmodifiable(works);
   }
 
-  Future<int> _scanRoot({
+  Future<List<ScannedLibraryWork>> _scanRoot({
     required Directory rootDirectory,
     required String prefix,
     required bool defaultIsAdult,
   }) async {
     if (!await rootDirectory.exists()) {
-      return 0;
+      return const <ScannedLibraryWork>[];
     }
-    var count = 0;
+    final discovered = <ScannedLibraryWork>[];
     final seriesGroups = <String, List<File>>{};
     await for (final entity in rootDirectory.list(
       recursive: true,
@@ -118,32 +150,32 @@ final class LibraryScanner {
             .putIfAbsent(seriesFolder, () => <File>[])
             .add(File(entity.path));
       } else {
-        final ok = await _indexSingleCbz(
+        final work = await _inspectSingleCbz(
           cbzFile: File(entity.path),
           storedRelativePath: '$prefix/$relative',
           defaultIsAdult: defaultIsAdult,
         );
-        if (ok) {
-          count += 1;
+        if (work != null) {
+          discovered.add(work);
         }
       }
     }
 
     for (final entry in seriesGroups.entries) {
-      final ok = await _indexSeriesDirectory(
+      final work = await _inspectSeriesDirectory(
         seriesFolder: entry.key,
         cbzFiles: entry.value,
         storedRelativePath: '$prefix/${entry.key}',
         defaultIsAdult: defaultIsAdult,
       );
-      if (ok) {
-        count += 1;
+      if (work != null) {
+        discovered.add(work);
       }
     }
-    return count;
+    return discovered;
   }
 
-  Future<bool> _indexSingleCbz({
+  Future<ScannedLibraryWork?> _inspectSingleCbz({
     required File cbzFile,
     required String storedRelativePath,
     required bool defaultIsAdult,
@@ -155,11 +187,11 @@ final class LibraryScanner {
       _logger.warning(
         'Skipping invalid CBZ "${cbzFile.path}": ${error.message}',
       );
-      return false;
+      return null;
     }
 
     final stem = path.basenameWithoutExtension(cbzFile.path);
-    final extracted = await _parseFilenameIdentity(stem);
+    final extracted = _parseFilenameIdentity(stem);
     final comicInfo = summary.comicInfo;
     final canonicalIds = <String, String>{
       ...?comicInfo?.canonicalIds,
@@ -176,37 +208,24 @@ final class LibraryScanner {
         sanitizePathSegment(stem, fallback: 'cbz');
     final title = comicInfo?.title ?? extracted.cleanTitle;
 
-    final existing = database.works.findByKey(providerId, externalId);
-    database.works.upsert(
-      MangaWorkRecord(
-        externalId: externalId,
-        providerId: providerId,
-        canonicalIds: <String, String>{
-          ...?existing?.canonicalIds,
-          providerId: externalId,
-          ...canonicalIds,
-        },
-        title: title,
-        subtitle: existing?.subtitle,
-        authors: comicInfo?.writers ?? existing?.authors ?? const <String>[],
-        artists: comicInfo?.pencillers ?? existing?.artists ?? const <String>[],
-        tags: comicInfo?.tags ?? existing?.tags ?? const <String>[],
-        language: comicInfo?.languageIso ?? existing?.language,
-        isAdult: comicInfo?.isAdult ?? existing?.isAdult ?? defaultIsAdult,
-        relativePath: storedRelativePath,
-        pageCount: summary.imagePageCount,
-        chapterCount: 1,
-        komgaBookId: existing?.komgaBookId,
-        komgaSeriesId: existing?.komgaSeriesId,
-        hydratedSource: existing?.hydratedSource,
-        hydratedExternalId: existing?.hydratedExternalId,
-        updatedAt: DateTime.now().toUtc().toIso8601String(),
-      ),
+    return ScannedLibraryWork(
+      externalId: externalId,
+      providerId: providerId,
+      canonicalIds: canonicalIds,
+      title: title,
+      authors: comicInfo?.writers,
+      artists: comicInfo?.pencillers,
+      tags: comicInfo?.tags,
+      language: comicInfo?.languageIso,
+      isAdult: comicInfo?.isAdult,
+      defaultIsAdult: defaultIsAdult,
+      relativePath: storedRelativePath,
+      pageCount: summary.imagePageCount,
+      chapterCount: 1,
     );
-    return true;
   }
 
-  Future<bool> _indexSeriesDirectory({
+  Future<ScannedLibraryWork?> _inspectSeriesDirectory({
     required String seriesFolder,
     required List<File> cbzFiles,
     required String storedRelativePath,
@@ -229,10 +248,10 @@ final class LibraryScanner {
       }
     }
     if (validChapters == 0) {
-      return false;
+      return null;
     }
 
-    final extracted = await _parseFilenameIdentity(seriesFolder);
+    final extracted = _parseFilenameIdentity(seriesFolder);
     final canonicalIds = <String, String>{
       ...?primaryInfo?.canonicalIds,
       if (extracted.identity case final identity?)
@@ -249,40 +268,24 @@ final class LibraryScanner {
     final title =
         primaryInfo?.series ?? primaryInfo?.title ?? extracted.cleanTitle;
 
-    final existing = database.works.findByKey(providerId, externalId);
-    database.works.upsert(
-      MangaWorkRecord(
-        externalId: externalId,
-        providerId: providerId,
-        canonicalIds: <String, String>{
-          ...?existing?.canonicalIds,
-          providerId: externalId,
-          ...canonicalIds,
-        },
-        title: title,
-        subtitle: existing?.subtitle,
-        authors: primaryInfo?.writers ?? existing?.authors ?? const <String>[],
-        artists:
-            primaryInfo?.pencillers ?? existing?.artists ?? const <String>[],
-        tags: primaryInfo?.tags ?? existing?.tags ?? const <String>[],
-        language: primaryInfo?.languageIso ?? existing?.language,
-        isAdult: primaryInfo?.isAdult ?? existing?.isAdult ?? defaultIsAdult,
-        relativePath: storedRelativePath,
-        pageCount: totalPages,
-        chapterCount: validChapters,
-        komgaBookId: existing?.komgaBookId,
-        komgaSeriesId: existing?.komgaSeriesId,
-        hydratedSource: existing?.hydratedSource,
-        hydratedExternalId: existing?.hydratedExternalId,
-        updatedAt: DateTime.now().toUtc().toIso8601String(),
-      ),
+    return ScannedLibraryWork(
+      externalId: externalId,
+      providerId: providerId,
+      canonicalIds: canonicalIds,
+      title: title,
+      authors: primaryInfo?.writers,
+      artists: primaryInfo?.pencillers,
+      tags: primaryInfo?.tags,
+      language: primaryInfo?.languageIso,
+      isAdult: primaryInfo?.isAdult,
+      defaultIsAdult: defaultIsAdult,
+      relativePath: storedRelativePath,
+      pageCount: totalPages,
+      chapterCount: validChapters,
     );
-    return true;
   }
 
-  static Future<_ParsedFilenameIdentity> _parseFilenameIdentity(
-    String stem,
-  ) async {
+  static _ParsedFilenameIdentity _parseFilenameIdentity(String stem) {
     var working = stem.trim();
     String? explicitId;
     final idMatch = _idFilenamePattern.firstMatch(working);
@@ -290,7 +293,10 @@ final class LibraryScanner {
       explicitId = idMatch.group(1);
       working = working.substring(0, idMatch.start).trim();
     }
-    final identity = await ProviderExtension.identify(working);
+    final workCode = extractWorkCode(working);
+    final identity = workCode != null
+        ? (providerId: 'local', externalId: workCode)
+        : null;
     return _ParsedFilenameIdentity(
       cleanTitle: working.isEmpty ? stem.trim() : working,
       explicitId: explicitId,

@@ -356,6 +356,84 @@ void main() {
     },
   );
 
+  test('clears extension cookies even when delete finds no staged artifact', () async {
+    final pxBytes = buildPxZip(
+      manifest: sampleManifest(),
+      script: r'''
+async function getWorkDetail(id) {
+  const res = await phonarrHost.fetch({ url: 'https://audio.example.com/item' });
+  return {
+    providerId: 'example.audio',
+    externalId: id,
+    title: res.body,
+    contentRating: 'safe',
+  };
+}
+''',
+    );
+    final cookieExecutor = OutboundHttpExecutor(
+      directClient: MockClient((http.Request request) async {
+        return http.Response(
+          request.headers['cookie'] ?? 'none',
+          200,
+          headers: const <String, String>{
+            'set-cookie': 'session=persist-1; Path=/',
+          },
+        );
+      }),
+    );
+    addTearDown(cookieExecutor.close);
+    final store = ArtifactStageStore(stageDirectory: tempDirectory);
+    final runtime = PxExtensionRuntime(httpExecutor: cookieExecutor);
+    final cookieServer = RunnerRpcServer(
+      runnerToken: runnerToken,
+      stageStore: store,
+      extensionRuntime: runtime,
+      mediaFetcher: RunnerMediaFetcher(httpExecutor: cookieExecutor),
+    );
+    final httpServer = await cookieServer.start(bindHost: '127.0.0.1', port: 0);
+    final localBase = Uri.parse('http://127.0.0.1:${httpServer.port}');
+    addTearDown(() => cookieServer.close(force: true));
+
+    final staged = await store.stage(
+      StageArtifactRequest(
+        ecosystem: 'phonarr',
+        artifactId: 'cookie.ext',
+        expectedSha256: sha256.convert(pxBytes).toString(),
+        base64Bytes: base64Encode(pxBytes),
+      ),
+    );
+    final pkg = await store.loadPackage(staged.stagedId);
+    await runtime.getWorkDetail(
+      extensionKey: staged.stagedId,
+      package: pkg,
+      externalId: 'w1',
+    );
+    // Remove artifact file directly so delete throws 404 NotFoundError.
+    await File('${tempDirectory.path}/${staged.stagedId}.px').delete();
+    final deleteRes = await client.delete(
+      localBase.resolve('/rpc/v1/artifacts/${staged.stagedId}'),
+      headers: const <String, String>{'x-runner-token': runnerToken},
+    );
+    expect(deleteRes.statusCode, equals(404));
+
+    // Re-stage the same artifact and verify cookie jar was cleared by finally.
+    await store.stage(
+      StageArtifactRequest(
+        ecosystem: 'phonarr',
+        artifactId: 'cookie.ext',
+        expectedSha256: sha256.convert(pxBytes).toString(),
+        base64Bytes: base64Encode(pxBytes),
+      ),
+    );
+    final afterDelete = await runtime.getWorkDetail(
+      extensionKey: staged.stagedId,
+      package: await store.loadPackage(staged.stagedId),
+      externalId: 'w1',
+    );
+    expect(afterDelete.title, equals('none'));
+  });
+
   test(
     'bin/phonarr_runner.dart exits non-zero when RUNNER_TOKEN is unset',
     () async {

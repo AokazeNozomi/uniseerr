@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, ShieldAlert } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { apiFetch, ApiError } from '../../core/api/client';
+import { invalidateAdultScopedQueries } from '../../core/api/invalidate';
 import type { UserProfile, UserRole } from '../../core/api/types';
+import { LoadingState } from '../../core/ui/LoadingState';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
 
 export function UsersSection() {
@@ -15,18 +17,6 @@ export function UsersSection() {
     queryFn: () => apiFetch<{ items: UserProfile[] }>('/api/v1/users'),
   });
 
-  useEffect(() => {
-    const items = usersQuery.data?.items;
-    if (!items) {
-      return;
-    }
-    const nextDrafts: Record<string, string> = {};
-    for (const user of items) {
-      nextDrafts[user.id] = String(user.quotaLimit);
-    }
-    setQuotaDrafts(nextDrafts);
-  }, [usersQuery.data]);
-
   const updateMutation = useMutation({
     mutationFn: ({ id, patch }: { id: string; patch: Partial<UserProfile> }) =>
       apiFetch<UserProfile>(`/api/v1/users/${encodeURIComponent(id)}`, {
@@ -34,19 +24,19 @@ export function UsersSection() {
         body: JSON.stringify(patch),
       }),
     onSuccess: async (_data, variables) => {
+      if ('quotaLimit' in variables.patch) {
+        setQuotaDrafts((previous) => {
+          const next = { ...previous };
+          delete next[variables.id];
+          return next;
+        });
+      }
       pushToast('User updated', 'success');
       const invalidations: Promise<unknown>[] = [
         queryClient.invalidateQueries({ queryKey: ['admin-users'] }),
       ];
       if ('allowAdult' in variables.patch) {
-        invalidations.push(
-          queryClient.invalidateQueries({ queryKey: ['auth-status'] }),
-          queryClient.invalidateQueries({ queryKey: ['discover'] }),
-          queryClient.invalidateQueries({ queryKey: ['search'] }),
-          queryClient.invalidateQueries({ queryKey: ['library'] }),
-          queryClient.invalidateQueries({ queryKey: ['requests'] }),
-          queryClient.invalidateQueries({ queryKey: ['watch-rules'] }),
-        );
+        invalidations.push(invalidateAdultScopedQueries(queryClient));
       }
       await Promise.all(invalidations);
     },
@@ -56,32 +46,16 @@ export function UsersSection() {
   });
 
   if (usersQuery.isLoading) {
-    return (
-      <div className="flex items-center justify-center py-10 text-slate-400">
-        <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
-        Loading users…
-      </div>
-    );
+    return <LoadingState label="Loading users…" className="py-10" />;
   }
 
   if (usersQuery.isError) {
     return (
-      <div
-        role="alert"
-        className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
-      >
-        <ShieldAlert className="h-8 w-8 text-rose-400" />
-        <p className="text-sm text-rose-100">
-          {usersQuery.error instanceof ApiError ? usersQuery.error.message : 'Unable to load users.'}
-        </p>
-        <button
-          type="button"
-          onClick={() => void usersQuery.refetch()}
-          className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-        >
-          Retry
-        </button>
-      </div>
+      <QueryErrorBanner
+        error={usersQuery.error}
+        fallbackMessage="Unable to load users."
+        onRetry={() => void usersQuery.refetch()}
+      />
     );
   }
 
@@ -111,6 +85,7 @@ export function UsersSection() {
               <td className="px-4 py-3">
                 <select
                   aria-label={`Role for ${user.username}`}
+                  disabled={updateMutation.isPending}
                   value={user.role}
                   onChange={(event) =>
                     updateMutation.mutate({
@@ -118,7 +93,7 @@ export function UsersSection() {
                       patch: { role: event.target.value as UserRole },
                     })
                   }
-                  className="rounded-lg border border-slate-700 bg-[#0b0f19] px-2.5 py-1 text-xs text-white"
+                  className="rounded-lg border border-slate-700 bg-[#0b0f19] px-2.5 py-1 text-xs text-white disabled:opacity-50"
                 >
                   <option value="user">User</option>
                   <option value="admin">Admin</option>
@@ -128,6 +103,7 @@ export function UsersSection() {
                 <input
                   type="checkbox"
                   aria-label={`Allow adult for ${user.username}`}
+                  disabled={updateMutation.isPending}
                   checked={user.allowAdult}
                   onChange={(event) =>
                     updateMutation.mutate({
@@ -135,13 +111,14 @@ export function UsersSection() {
                       patch: { allowAdult: event.target.checked },
                     })
                   }
-                  className="h-4 w-4 accent-rose-500"
+                  className="h-4 w-4 accent-rose-500 disabled:opacity-50"
                 />
               </td>
               <td className="px-4 py-3">
                 <input
                   type="checkbox"
                   aria-label={`Auto-approve for ${user.username}`}
+                  disabled={updateMutation.isPending}
                   checked={user.autoApprove}
                   onChange={(event) =>
                     updateMutation.mutate({
@@ -149,7 +126,7 @@ export function UsersSection() {
                       patch: { autoApprove: event.target.checked },
                     })
                   }
-                  className="h-4 w-4 accent-indigo-500"
+                  className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
                 />
               </td>
               <td className="px-4 py-3">
@@ -157,18 +134,33 @@ export function UsersSection() {
                   type="number"
                   min={0}
                   aria-label={`Quota for ${user.username}`}
+                  disabled={updateMutation.isPending}
                   value={quotaDrafts[user.id] ?? String(user.quotaLimit)}
                   onChange={(event) =>
                     setQuotaDrafts((previous) => ({ ...previous, [user.id]: event.target.value }))
                   }
                   onBlur={(event) => {
-                    const value = Math.max(0, Number(event.target.value) || 0);
-                    setQuotaDrafts((previous) => ({ ...previous, [user.id]: String(value) }));
+                    const raw = event.target.value.trim();
+                    if (!/^\d+$/.test(raw)) {
+                      setQuotaDrafts((previous) => {
+                        const next = { ...previous };
+                        delete next[user.id];
+                        return next;
+                      });
+                      return;
+                    }
+                    const value = Number(raw);
                     if (value !== user.quotaLimit) {
                       updateMutation.mutate({ id: user.id, patch: { quotaLimit: value } });
+                    } else {
+                      setQuotaDrafts((previous) => {
+                        const next = { ...previous };
+                        delete next[user.id];
+                        return next;
+                      });
                     }
                   }}
-                  className="w-20 rounded-lg border border-slate-700 bg-[#0b0f19] px-2.5 py-1 text-xs text-white"
+                  className="w-20 rounded-lg border border-slate-700 bg-[#0b0f19] px-2.5 py-1 text-xs text-white disabled:opacity-50"
                 />
               </td>
             </tr>

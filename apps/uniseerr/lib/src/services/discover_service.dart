@@ -3,6 +3,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import '../clients/anilist_client.dart';
 import '../clients/tmdb_client.dart';
 import '../config/uniseerr_config.dart';
+import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
@@ -58,6 +59,23 @@ class DiscoverService {
     final normalizedFilter = filter.trim().toLowerCase().isEmpty
         ? 'all'
         : filter.trim().toLowerCase();
+    final enabledDomains = PortalSerializers.readEnabledDomains(database)
+        .toSet();
+    final requestedType = normalizedFilter == 'all'
+        ? null
+        : MediaType.tryParse(normalizedFilter);
+    if (normalizedFilter != 'all' && requestedType == null) {
+      return const <String, Object?>{
+        'rails': <Map<String, Object?>>[],
+        'items': <Map<String, Object?>>[],
+      };
+    }
+    if (requestedType != null && !enabledDomains.contains(requestedType)) {
+      return const <String, Object?>{
+        'rails': <Map<String, Object?>>[],
+        'items': <Map<String, Object?>>[],
+      };
+    }
     final cacheKey = '$scope:discover:$normalizedFilter:$page';
     final cached = cache.get(cacheKey);
     List<Map<String, Object?>> rails;
@@ -66,14 +84,14 @@ class DiscoverService {
     } else {
       rails = await _fetchDiscoverRails(
         normalizedFilter: normalizedFilter,
+        enabledDomains: enabledDomains,
         allowAdult: effectiveAdult,
         page: page,
       );
       cache.set(cacheKey, rails);
     }
 
-    final enabledDomains = PortalSerializers.readEnabledDomains(database)
-        .toSet();
+    final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
     final overlaidRails = <Map<String, Object?>>[];
     final flatItems = <Map<String, Object?>>[];
     for (final rail in rails) {
@@ -83,7 +101,7 @@ class DiscoverService {
         if (!enabledDomains.contains(item.id.mediaType)) {
           continue;
         }
-        final itemIsAdult = _isItemAdult(item);
+        final itemIsAdult = _isItemAdult(item, libraryCache: libraryCache);
         if (!AdultPolicy.canView(
           isAdult: itemIsAdult,
           serverAllowAdult: serverAllowAdult,
@@ -95,6 +113,7 @@ class DiscoverService {
           item,
           effectiveAdult: effectiveAdult,
           isAdultOverride: itemIsAdult,
+          libraryCache: libraryCache,
         );
         visible.add(serialized);
         flatItems.add(serialized);
@@ -137,7 +156,22 @@ class DiscoverService {
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: userAllowAdult,
     );
-    final normalizedType = mediaTypeFilter?.trim().toLowerCase() ?? 'all';
+    final rawType = mediaTypeFilter?.trim().toLowerCase();
+    final normalizedType = (rawType == null || rawType.isEmpty)
+        ? 'all'
+        : rawType;
+    final parsedType = normalizedType == 'all'
+        ? null
+        : MediaType.tryParse(normalizedType);
+    final enabledDomains = PortalSerializers.readEnabledDomains(database)
+        .toSet();
+    if (normalizedType != 'all' &&
+        (parsedType == null || !enabledDomains.contains(parsedType))) {
+      return const <String, Object?>{
+        'items': <Map<String, Object?>>[],
+        'total': 0,
+      };
+    }
     final normalizedProvider = providerId?.trim().toLowerCase();
     final providerSegment =
         normalizedProvider != null && normalizedProvider.isNotEmpty
@@ -154,14 +188,14 @@ class DiscoverService {
         query: trimmedQuery,
         normalizedType: normalizedType,
         providerId: normalizedProvider,
+        enabledDomains: enabledDomains,
         allowAdult: effectiveAdult,
         page: page,
       );
       cache.set(cacheKey, items);
     }
 
-    final enabledDomains = PortalSerializers.readEnabledDomains(database)
-        .toSet();
+    final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
     final visible = <Map<String, Object?>>[];
     for (final item in items) {
       if (!enabledDomains.contains(item.id.mediaType)) {
@@ -172,7 +206,7 @@ class DiscoverService {
           item.id.providerId.toLowerCase() != normalizedProvider) {
         continue;
       }
-      final itemIsAdult = _isItemAdult(item);
+      final itemIsAdult = _isItemAdult(item, libraryCache: libraryCache);
       if (!AdultPolicy.canView(
         isAdult: itemIsAdult,
         serverAllowAdult: serverAllowAdult,
@@ -185,6 +219,7 @@ class DiscoverService {
           item,
           effectiveAdult: effectiveAdult,
           isAdultOverride: itemIsAdult,
+          libraryCache: libraryCache,
         ),
       );
     }
@@ -209,31 +244,57 @@ class DiscoverService {
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: userAllowAdult,
     );
+    final rawType = mediaTypeFilter?.trim().toLowerCase();
+    final normalizedType = (rawType == null || rawType.isEmpty)
+        ? 'all'
+        : rawType;
+    final parsedType = normalizedType == 'all'
+        ? null
+        : MediaType.tryParse(normalizedType);
+    final enabledDomains = PortalSerializers.readEnabledDomains(database)
+        .toSet();
+    if (normalizedType != 'all' &&
+        (parsedType == null || !enabledDomains.contains(parsedType))) {
+      return const <String, Object?>{'items': <Map<String, Object?>>[]};
+    }
+    final normalizedProvider = providerId?.trim().toLowerCase();
+    final providerSegment =
+        normalizedProvider != null && normalizedProvider.isNotEmpty
+        ? normalizedProvider
+        : 'any';
+    final normalizedQuery = query?.trim() ?? '';
     final cacheKey =
-        '$scope:browse:${mediaTypeFilter ?? 'all'}:${providerId ?? 'any'}:${query ?? ''}:$page:$limit';
+        '$scope:browse:$normalizedType:$providerSegment:$normalizedQuery:$page:$limit';
     final cached = cache.get(cacheKey);
     List<CatalogItem> items;
     if (cached is List<CatalogItem>) {
       items = cached;
     } else {
       items = await _fetchBrowseItems(
-        mediaType: MediaType.tryParse(mediaTypeFilter),
-        providerId: providerId?.trim().toLowerCase(),
-        query: query?.trim(),
+        mediaType: parsedType,
+        providerId: normalizedProvider != null && normalizedProvider.isNotEmpty
+            ? normalizedProvider
+            : null,
+        query: normalizedQuery,
+        enabledDomains: enabledDomains,
         page: page,
         limit: limit,
         allowAdult: effectiveAdult,
       );
       cache.set(cacheKey, items);
     }
-    final enabledDomains = PortalSerializers.readEnabledDomains(database)
-        .toSet();
+    final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
     final visible = <Map<String, Object?>>[];
     for (final item in items) {
       if (!enabledDomains.contains(item.id.mediaType)) {
         continue;
       }
-      final itemIsAdult = _isItemAdult(item);
+      if (normalizedProvider != null &&
+          normalizedProvider.isNotEmpty &&
+          item.id.providerId.toLowerCase() != normalizedProvider) {
+        continue;
+      }
+      final itemIsAdult = _isItemAdult(item, libraryCache: libraryCache);
       if (!AdultPolicy.canView(
         isAdult: itemIsAdult,
         serverAllowAdult: serverAllowAdult,
@@ -246,13 +307,14 @@ class DiscoverService {
           item,
           effectiveAdult: effectiveAdult,
           isAdultOverride: itemIsAdult,
+          libraryCache: libraryCache,
         ),
       );
     }
     return <String, Object?>{'items': visible};
   }
 
-  /// Fetches full item detail while enforcing [AdultPolicy].
+  /// Fetches full item detail while enforcing [AdultPolicy] and enabled domains.
   Future<Map<String, Object?>> getItemDetail({
     required CanonicalMediaId mediaId,
     required bool serverAllowAdult,
@@ -262,8 +324,17 @@ class DiscoverService {
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: userAllowAdult,
     );
+    final enabledDomains = PortalSerializers.readEnabledDomains(database)
+        .toSet();
+    if (!enabledDomains.contains(mediaId.mediaType)) {
+      throw ForbiddenError(
+        'Media domain "${mediaId.mediaType.wireValue}" is currently disabled.',
+        code: 'domain_disabled',
+      );
+    }
+    final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
     if (!AdultPolicy.canView(
-      isAdult: _isLocallyAdult(mediaId),
+      isAdult: _isLocallyAdult(mediaId, libraryCache: libraryCache),
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: userAllowAdult,
     )) {
@@ -274,7 +345,10 @@ class DiscoverService {
     }
     CatalogDetail? detail;
 
-    if (mediaId.providerId == 'tmdb' && tmdbClient != null) {
+    if (mediaId.providerId == 'tmdb' &&
+        (mediaId.mediaType == MediaType.movie ||
+            mediaId.mediaType == MediaType.tv) &&
+        tmdbClient != null) {
       final numericId = int.tryParse(mediaId.externalId);
       if (numericId == null) {
         throw const ValidationError('TMDB externalId must be numeric.');
@@ -286,6 +360,8 @@ class DiscoverService {
               allowAdult: effectiveAdult,
             );
     } else if (mediaId.providerId == 'anilist' &&
+        (mediaId.mediaType == MediaType.anime ||
+            mediaId.mediaType == MediaType.manga) &&
         anilistClient != null &&
         config.anilistEnabled) {
       final numericId = int.tryParse(mediaId.externalId);
@@ -297,17 +373,21 @@ class DiscoverService {
         anilistId: numericId,
         allowAdult: effectiveAdult,
       );
-    } else {
+    } else if (mediaId.mediaType == MediaType.manga ||
+        mediaId.mediaType == MediaType.audio) {
       detail = await _fetchFulfillmentDetail(
         mediaId: mediaId,
         allowAdult: effectiveAdult,
+        libraryCache: libraryCache,
       );
     }
 
     if (detail == null) {
       throw NotFoundError('Catalog item "${mediaId.key}" was not found.');
     }
-    final effectiveItemIsAdult = detail.isAdult || _isLocallyAdult(mediaId);
+    libraryCache.clear();
+    final effectiveItemIsAdult =
+        detail.isAdult || _isLocallyAdult(mediaId, libraryCache: libraryCache);
     if (!AdultPolicy.canView(
       isAdult: effectiveItemIsAdult,
       serverAllowAdult: serverAllowAdult,
@@ -323,14 +403,8 @@ class DiscoverService {
       detail.toSummary(),
       effectiveAdult: effectiveAdult,
       isAdultOverride: effectiveItemIsAdult,
+      libraryCache: libraryCache,
     );
-    if (mediaId.mediaType == MediaType.manga ||
-        mediaId.mediaType == MediaType.audio) {
-      final store = (await ProviderExtension.stores())[mediaId.providerId];
-      if (store?['fulfillmentUnavailable'] case final String reason) {
-        baseItem['fulfillmentUnavailable'] = reason;
-      }
-    }
     return <String, Object?>{
       ...baseItem,
       if (detail.creators.isNotEmpty) 'creator': detail.creators.join(', '),
@@ -453,6 +527,7 @@ class DiscoverService {
 
   Future<List<Map<String, Object?>>> _fetchDiscoverRails({
     required String normalizedFilter,
+    required Set<MediaType> enabledDomains,
     required bool allowAdult,
     required int page,
   }) async {
@@ -462,8 +537,11 @@ class DiscoverService {
         : MediaType.tryParse(normalizedFilter);
     final tasks = <Future<Map<String, Object?>?>>[];
 
+    bool shouldFetch(MediaType type) =>
+        enabledDomains.contains(type) && (includeAll || selectedType == type);
+
     if (tmdbClient != null) {
-      if (includeAll || selectedType == MediaType.movie) {
+      if (shouldFetch(MediaType.movie)) {
         tasks.add(() async {
           try {
             final movies = await tmdbClient!.discoverMovies(
@@ -481,7 +559,7 @@ class DiscoverService {
           }
         }());
       }
-      if (includeAll || selectedType == MediaType.tv) {
+      if (shouldFetch(MediaType.tv)) {
         tasks.add(() async {
           try {
             final shows = await tmdbClient!.discoverTv(
@@ -502,7 +580,7 @@ class DiscoverService {
     }
 
     if (anilistClient != null && config.anilistEnabled) {
-      if (includeAll || selectedType == MediaType.anime) {
+      if (shouldFetch(MediaType.anime)) {
         tasks.add(() async {
           try {
             final anime = await anilistClient!.discover(
@@ -521,7 +599,7 @@ class DiscoverService {
           }
         }());
       }
-      if (includeAll || selectedType == MediaType.manga) {
+      if (shouldFetch(MediaType.manga)) {
         tasks.add(() async {
           try {
             final manga = await anilistClient!.discover(
@@ -542,9 +620,9 @@ class DiscoverService {
       }
     }
 
-    if (includeAll || selectedType == MediaType.manga) {
+    if (shouldFetch(MediaType.manga)) {
       tasks.add(() async {
-        final inkarrItems = await _browseFulfillmentKind(
+        final inkarrItems = await _queryFulfillmentKind(
           ServiceInstanceKind.inkarr,
           MediaType.manga,
           page: page,
@@ -562,9 +640,9 @@ class DiscoverService {
       }());
     }
 
-    if (includeAll || selectedType == MediaType.audio) {
+    if (shouldFetch(MediaType.audio)) {
       tasks.add(() async {
-        final phonarrItems = await _browseFulfillmentKind(
+        final phonarrItems = await _queryFulfillmentKind(
           ServiceInstanceKind.phonarr,
           MediaType.audio,
           page: page,
@@ -590,6 +668,7 @@ class DiscoverService {
     required String query,
     required String normalizedType,
     String? providerId,
+    required Set<MediaType> enabledDomains,
     required bool allowAdult,
     required int page,
   }) async {
@@ -601,13 +680,14 @@ class DiscoverService {
     final allowFulfillment =
         !filterByProvider || (providerId != 'tmdb' && providerId != 'anilist');
 
+    bool shouldFetch(MediaType type) =>
+        enabledDomains.contains(type) && (includeAll || selectedType == type);
+
     final tasks = <Future<List<CatalogItem>>>[];
 
     if (allowTmdb &&
         tmdbClient != null &&
-        (includeAll ||
-            selectedType == MediaType.movie ||
-            selectedType == MediaType.tv)) {
+        (shouldFetch(MediaType.movie) || shouldFetch(MediaType.tv))) {
       tasks.add(() async {
         try {
           final tmdbResults = await tmdbClient!.searchMulti(
@@ -617,7 +697,8 @@ class DiscoverService {
           );
           return <CatalogItem>[
             for (final item in tmdbResults)
-              if (selectedType == null || item.id.mediaType == selectedType)
+              if ((selectedType == null || item.id.mediaType == selectedType) &&
+                  enabledDomains.contains(item.id.mediaType))
                 item,
           ];
         } on Object {
@@ -627,7 +708,7 @@ class DiscoverService {
     }
 
     if (allowAnilist && anilistClient != null && config.anilistEnabled) {
-      if (includeAll || selectedType == MediaType.anime) {
+      if (shouldFetch(MediaType.anime)) {
         tasks.add(() async {
           try {
             return await anilistClient!.search(
@@ -641,7 +722,7 @@ class DiscoverService {
           }
         }());
       }
-      if (includeAll || selectedType == MediaType.manga) {
+      if (shouldFetch(MediaType.manga)) {
         tasks.add(() async {
           try {
             return await anilistClient!.search(
@@ -657,9 +738,9 @@ class DiscoverService {
       }
     }
 
-    if (allowFulfillment && (includeAll || selectedType == MediaType.manga)) {
+    if (allowFulfillment && shouldFetch(MediaType.manga)) {
       tasks.add(
-        _searchFulfillmentKind(
+        _queryFulfillmentKind(
           ServiceInstanceKind.inkarr,
           MediaType.manga,
           providerId: providerId,
@@ -670,9 +751,9 @@ class DiscoverService {
       );
     }
 
-    if (allowFulfillment && (includeAll || selectedType == MediaType.audio)) {
+    if (allowFulfillment && shouldFetch(MediaType.audio)) {
       tasks.add(
-        _searchFulfillmentKind(
+        _queryFulfillmentKind(
           ServiceInstanceKind.phonarr,
           MediaType.audio,
           providerId: providerId,
@@ -698,6 +779,7 @@ class DiscoverService {
     MediaType? mediaType,
     String? providerId,
     String? query,
+    required Set<MediaType> enabledDomains,
     required int page,
     required int limit,
     required bool allowAdult,
@@ -707,35 +789,132 @@ class DiscoverService {
         query: query,
         normalizedType: mediaType?.wireValue ?? 'all',
         providerId: providerId,
+        enabledDomains: enabledDomains,
         allowAdult: allowAdult,
         page: page,
       );
     }
-    if (providerId == 'tmdb' && tmdbClient != null) {
-      if (mediaType == MediaType.tv) {
-        return tmdbClient!.discoverTv(page: page, allowAdult: allowAdult);
+    if (providerId == 'tmdb') {
+      if (tmdbClient == null) {
+        return const <CatalogItem>[];
       }
+      if (mediaType == MediaType.tv) {
+        return enabledDomains.contains(MediaType.tv)
+            ? tmdbClient!.discoverTv(page: page, allowAdult: allowAdult)
+            : const <CatalogItem>[];
+      }
+      if (mediaType == MediaType.movie) {
+        return enabledDomains.contains(MediaType.movie)
+            ? tmdbClient!.discoverMovies(page: page, allowAdult: allowAdult)
+            : const <CatalogItem>[];
+      }
+      if (mediaType == null) {
+        if (enabledDomains.contains(MediaType.movie)) {
+          return tmdbClient!.discoverMovies(page: page, allowAdult: allowAdult);
+        }
+        if (enabledDomains.contains(MediaType.tv)) {
+          return tmdbClient!.discoverTv(page: page, allowAdult: allowAdult);
+        }
+      }
+      return const <CatalogItem>[];
+    }
+    if (providerId == 'anilist') {
+      if (anilistClient == null || !config.anilistEnabled) {
+        return const <CatalogItem>[];
+      }
+      if (mediaType == MediaType.anime || mediaType == MediaType.manga) {
+        return enabledDomains.contains(mediaType)
+            ? anilistClient!.discover(
+                mediaType: mediaType!,
+                page: page,
+                perPage: limit,
+                allowAdult: allowAdult,
+              )
+            : const <CatalogItem>[];
+      }
+      if (mediaType == null) {
+        final targetType = enabledDomains.contains(MediaType.anime)
+            ? MediaType.anime
+            : (enabledDomains.contains(MediaType.manga)
+                  ? MediaType.manga
+                  : null);
+        if (targetType == null) {
+          return const <CatalogItem>[];
+        }
+        return anilistClient!.discover(
+          mediaType: targetType,
+          page: page,
+          perPage: limit,
+          allowAdult: allowAdult,
+        );
+      }
+      return const <CatalogItem>[];
+    }
+    if (providerId != null && providerId.isNotEmpty) {
+      if (mediaType == MediaType.audio) {
+        return enabledDomains.contains(MediaType.audio)
+            ? _queryFulfillmentKind(
+                ServiceInstanceKind.phonarr,
+                MediaType.audio,
+                providerId: providerId,
+                page: page,
+                limit: limit,
+                allowAdult: allowAdult,
+              )
+            : const <CatalogItem>[];
+      }
+      if (mediaType == MediaType.manga) {
+        return enabledDomains.contains(MediaType.manga)
+            ? _queryFulfillmentKind(
+                ServiceInstanceKind.inkarr,
+                MediaType.manga,
+                providerId: providerId,
+                page: page,
+                limit: limit,
+                allowAdult: allowAdult,
+              )
+            : const <CatalogItem>[];
+      }
+      if (mediaType == null) {
+        final tasks = <Future<List<CatalogItem>>>[
+          if (enabledDomains.contains(MediaType.manga))
+            _queryFulfillmentKind(
+              ServiceInstanceKind.inkarr,
+              MediaType.manga,
+              providerId: providerId,
+              page: page,
+              limit: limit,
+              allowAdult: allowAdult,
+            ),
+          if (enabledDomains.contains(MediaType.audio))
+            _queryFulfillmentKind(
+              ServiceInstanceKind.phonarr,
+              MediaType.audio,
+              providerId: providerId,
+              page: page,
+              limit: limit,
+              allowAdult: allowAdult,
+            ),
+        ];
+        final batches = await Future.wait(tasks);
+        return <CatalogItem>[for (final batch in batches) ...batch];
+      }
+      return const <CatalogItem>[];
+    }
+    if (mediaType == MediaType.movie &&
+        tmdbClient != null &&
+        enabledDomains.contains(MediaType.movie)) {
       return tmdbClient!.discoverMovies(page: page, allowAdult: allowAdult);
     }
-    if (providerId == 'anilist' &&
-        anilistClient != null &&
-        config.anilistEnabled) {
-      return anilistClient!.discover(
-        mediaType: mediaType ?? MediaType.anime,
-        page: page,
-        perPage: limit,
-        allowAdult: allowAdult,
-      );
-    }
-    if (mediaType == MediaType.movie && tmdbClient != null) {
-      return tmdbClient!.discoverMovies(page: page, allowAdult: allowAdult);
-    }
-    if (mediaType == MediaType.tv && tmdbClient != null) {
+    if (mediaType == MediaType.tv &&
+        tmdbClient != null &&
+        enabledDomains.contains(MediaType.tv)) {
       return tmdbClient!.discoverTv(page: page, allowAdult: allowAdult);
     }
     if (mediaType == MediaType.anime &&
         anilistClient != null &&
-        config.anilistEnabled) {
+        config.anilistEnabled &&
+        enabledDomains.contains(MediaType.anime)) {
       return anilistClient!.discover(
         mediaType: MediaType.anime,
         page: page,
@@ -743,21 +922,21 @@ class DiscoverService {
         allowAdult: allowAdult,
       );
     }
-    if (mediaType == MediaType.audio) {
-      return _browseFulfillmentKind(
+    if (mediaType == MediaType.audio &&
+        enabledDomains.contains(MediaType.audio)) {
+      return _queryFulfillmentKind(
         ServiceInstanceKind.phonarr,
         MediaType.audio,
-        providerId: providerId,
         page: page,
         limit: limit,
         allowAdult: allowAdult,
       );
     }
-    if (mediaType == MediaType.manga) {
-      return _browseFulfillmentKind(
+    if (mediaType == MediaType.manga &&
+        enabledDomains.contains(MediaType.manga)) {
+      return _queryFulfillmentKind(
         ServiceInstanceKind.inkarr,
         MediaType.manga,
-        providerId: providerId,
         page: page,
         limit: limit,
         allowAdult: allowAdult,
@@ -766,10 +945,11 @@ class DiscoverService {
     return const <CatalogItem>[];
   }
 
-  Future<List<CatalogItem>> _browseFulfillmentKind(
+  Future<List<CatalogItem>> _queryFulfillmentKind(
     ServiceInstanceKind kind,
     MediaType mediaType, {
     String? providerId,
+    String? query,
     int page = 1,
     int limit = 24,
     required bool allowAdult,
@@ -781,11 +961,18 @@ class DiscoverService {
       eligible.map((instance) async {
         final client = integrationService.createFulfillmentClient(instance);
         try {
-          final items = await client.browseCatalog(
-            providerId: providerId,
-            page: page,
-            limit: limit,
-          );
+          final items = query != null && query.isNotEmpty
+              ? await client.searchCatalog(
+                  query: query,
+                  providerId: providerId,
+                  page: page,
+                )
+              : await client.browseCatalog(
+                  providerId: providerId,
+                  page: page,
+                  limit: limit,
+                );
+          final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
           final mapped = <CatalogItem>[];
           for (final item in items) {
             final canonicalId = CanonicalMediaId(
@@ -796,77 +983,7 @@ class DiscoverService {
             final isAdult =
                 instance.isAdult ||
                 AdultPolicy.isAdultRating(item.contentRating) ||
-                _isLocallyAdult(canonicalId);
-            if (isAdult && !allowAdult) {
-              continue;
-            }
-            final coverUrl = item.coverRef != null
-                ? coverStore.registerCover(
-                    mediaId: canonicalId,
-                    isAdult: isAdult,
-                    instanceId: instance.id,
-                    fulfillmentCoverRef: item.coverRef,
-                  )
-                : null;
-            mapped.add(
-              CatalogItem(
-                id: canonicalId,
-                title: item.title,
-                subtitle: item.subtitle,
-                creators: item.creators,
-                tags: item.tags,
-                language: item.language,
-                contentRating: ContentRating.parseOrUnknown(item.contentRating),
-                isAdult: isAdult,
-                coverRef: coverUrl,
-                canonicalUrl: item.canonicalUrl,
-                metrics: item.metrics,
-              ),
-            );
-          }
-          return mapped;
-        } on Object {
-          // Ignore unreachable instance.
-          return const <CatalogItem>[];
-        } finally {
-          client.close();
-        }
-      }),
-    );
-    return <CatalogItem>[for (final batch in batches) ...batch];
-  }
-
-  Future<List<CatalogItem>> _searchFulfillmentKind(
-    ServiceInstanceKind kind,
-    MediaType mediaType, {
-    String? providerId,
-    required String query,
-    required int page,
-    required bool allowAdult,
-  }) async {
-    final eligible = database
-        .listInstances(kind: kind, enabled: true)
-        .where((instance) => !instance.isAdult || allowAdult);
-    final batches = await Future.wait(
-      eligible.map((instance) async {
-        final client = integrationService.createFulfillmentClient(instance);
-        try {
-          final items = await client.searchCatalog(
-            query: query,
-            providerId: providerId,
-            page: page,
-          );
-          final mapped = <CatalogItem>[];
-          for (final item in items) {
-            final canonicalId = CanonicalMediaId(
-              mediaType: mediaType,
-              providerId: item.providerId.toLowerCase(),
-              externalId: item.externalId,
-            );
-            final isAdult =
-                instance.isAdult ||
-                AdultPolicy.isAdultRating(item.contentRating) ||
-                _isLocallyAdult(canonicalId);
+                _isLocallyAdult(canonicalId, libraryCache: libraryCache);
             if (isAdult && !allowAdult) {
               continue;
             }
@@ -909,6 +1026,7 @@ class DiscoverService {
   Future<CatalogDetail?> _fetchFulfillmentDetail({
     required CanonicalMediaId mediaId,
     required bool allowAdult,
+    required Map<CanonicalMediaId, LibraryItemRecord?> libraryCache,
   }) async {
     final kind = mediaId.mediaType == MediaType.audio
         ? ServiceInstanceKind.phonarr
@@ -926,7 +1044,7 @@ class DiscoverService {
         final isAdult =
             instance.isAdult ||
             AdultPolicy.isAdultRating(detail.contentRating) ||
-            _isLocallyAdult(mediaId);
+            _isLocallyAdult(mediaId, libraryCache: libraryCache);
         final coverUrl = detail.coverRef != null
             ? coverStore.registerCover(
                 mediaId: mediaId,
@@ -964,18 +1082,43 @@ class DiscoverService {
     return null;
   }
 
-  bool _isItemAdult(CatalogItem item) =>
-      item.isAdult || _isLocallyAdult(item.id);
+  LibraryItemRecord? _lookupLibraryItem(
+    CanonicalMediaId mediaId,
+    Map<CanonicalMediaId, LibraryItemRecord?> libraryCache,
+  ) {
+    if (libraryCache.containsKey(mediaId)) {
+      return libraryCache[mediaId];
+    }
+    final record = database.getLibraryItem(mediaId);
+    libraryCache[mediaId] = record;
+    return record;
+  }
 
-  bool _isLocallyAdult(CanonicalMediaId mediaId) =>
-      coverStore.isCanonicalMediaAdult(mediaId);
+  bool _isItemAdult(
+    CatalogItem item, {
+    required Map<CanonicalMediaId, LibraryItemRecord?> libraryCache,
+  }) => item.isAdult || _isLocallyAdult(item.id, libraryCache: libraryCache);
+
+  bool _isLocallyAdult(
+    CanonicalMediaId mediaId, {
+    Map<CanonicalMediaId, LibraryItemRecord?>? libraryCache,
+  }) {
+    final libraryItem = libraryCache != null
+        ? _lookupLibraryItem(mediaId, libraryCache)
+        : database.getLibraryItem(mediaId);
+    return (libraryItem?.isAdult ?? false) ||
+        database.hasAdultRequestForMedia(mediaId) ||
+        coverStore.isMediaAdult(mediaId);
+  }
 
   Map<String, Object?> _serializeCatalogItem(
     CatalogItem item, {
     required bool effectiveAdult,
     bool? isAdultOverride,
+    required Map<CanonicalMediaId, LibraryItemRecord?> libraryCache,
   }) {
-    final effectiveItemIsAdult = isAdultOverride ?? _isItemAdult(item);
+    final effectiveItemIsAdult =
+        isAdultOverride ?? _isItemAdult(item, libraryCache: libraryCache);
     String? coverUrl;
     if (item.coverRef != null && item.coverRef!.isNotEmpty) {
       if (item.coverRef!.startsWith('/api/v1/covers/')) {
@@ -988,11 +1131,12 @@ class DiscoverService {
         );
       }
     }
+    final libraryItem = _lookupLibraryItem(item.id, libraryCache);
     final availability = _resolveAvailability(
       item.id,
+      libraryItem: libraryItem,
       effectiveAdult: effectiveAdult,
     );
-    final libraryItem = database.getLibraryItem(item.id);
     final links = <Map<String, Object?>>[];
     if (libraryItem != null &&
         (!libraryItem.isAdult || effectiveAdult) &&
@@ -1024,9 +1168,9 @@ class DiscoverService {
 
   String _resolveAvailability(
     CanonicalMediaId mediaId, {
+    required LibraryItemRecord? libraryItem,
     required bool effectiveAdult,
   }) {
-    final libraryItem = database.getLibraryItem(mediaId);
     if (libraryItem != null && (!libraryItem.isAdult || effectiveAdult)) {
       return 'available';
     }

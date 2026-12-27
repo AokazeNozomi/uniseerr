@@ -2,7 +2,13 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { BookText, ExternalLink, FolderOpen, RefreshCw, Save } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import type { PhonarrSettings } from '../api/types';
-import { Badge, ErrorBanner, NoticeBanner } from '@uniseerr/arr-ui';
+import {
+  Badge,
+  ErrorBanner,
+  isAbortError,
+  NoticeBanner,
+  useLatestRequest,
+} from '@uniseerr/arr-ui';
 
 const DOCS_URL = 'https://aokazenozomi.github.io/uniseerr/phonarr/';
 
@@ -12,19 +18,25 @@ export function SettingsView() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const loadRequest = useLatestRequest();
 
   const loadSettings = useCallback(async () => {
+    const handle = loadRequest.begin();
     setLoading(true);
     setError(null);
     try {
       const data = await api.getSettings();
+      if (!handle.isCurrent()) return;
       setSettings(data);
     } catch (caught) {
+      if (!handle.isCurrent() || isAbortError(caught)) return;
       setError(caught instanceof ApiError ? caught.message : 'Failed to load settings.');
     } finally {
-      setLoading(false);
+      if (handle.isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [loadRequest]);
 
   useEffect(() => {
     void loadSettings();
@@ -33,6 +45,8 @@ export function SettingsView() {
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!settings) return;
+    loadRequest.cancel();
+    setLoading(false);
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -82,7 +96,7 @@ export function SettingsView() {
           <button
             type="button"
             onClick={() => void loadSettings()}
-            disabled={loading}
+            disabled={loading || saving}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#232B40] bg-[#111520] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-[#192033] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -101,18 +115,11 @@ export function SettingsView() {
       ) : settings ? (
         <>
           <section className="rounded-xl border border-[#1F2638] bg-[#111520] p-5">
-            <div className="mb-4 flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold text-white">Integration Status</h2>
-                <p className="mt-0.5 text-xs text-slate-400">
-                  Read-only view of environment-configured service endpoints.
-                </p>
-              </div>
-              {typeof settings.runnerHealthy === 'boolean' ? (
-                <Badge tone={settings.runnerHealthy ? 'emerald' : 'rose'}>
-                  Runner: {settings.runnerHealthy ? 'Healthy' : 'Unreachable'}
-                </Badge>
-              ) : null}
+            <div className="mb-4">
+              <h2 className="text-base font-semibold text-white">Integration Status</h2>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Read-only view of environment-configured service endpoints.
+              </p>
             </div>
 
             {settings.integrations.length === 0 ? (
@@ -209,11 +216,12 @@ export function SettingsView() {
                 <span className="text-slate-200">Prefer lossless releases</span>
                 <input
                   type="checkbox"
+                  disabled={saving}
                   checked={settings.preferLossless}
                   onChange={(event) =>
                     setSettings({ ...settings, preferLossless: event.target.checked })
                   }
-                  className="h-4 w-4 accent-indigo-500"
+                  className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
                 />
               </label>
 
@@ -221,11 +229,12 @@ export function SettingsView() {
                 <span className="text-slate-200">Transcode WAV to FLAC</span>
                 <input
                   type="checkbox"
+                  disabled={saving}
                   checked={settings.transcodeWavToFlac}
                   onChange={(event) =>
                     setSettings({ ...settings, transcodeWavToFlac: event.target.checked })
                   }
-                  className="h-4 w-4 accent-indigo-500"
+                  className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
                 />
               </label>
             </div>
@@ -236,6 +245,7 @@ export function SettingsView() {
               </label>
               <select
                 id="default-lrc-mode"
+                disabled={saving}
                 value={settings.defaultLrcMode}
                 onChange={(event) =>
                   setSettings({
@@ -243,7 +253,7 @@ export function SettingsView() {
                     defaultLrcMode: event.target.value as 'en-only' | 'bilingual',
                   })
                 }
-                className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none disabled:opacity-50"
               >
                 <option value="bilingual">Bilingual (JP + EN)</option>
                 <option value="en-only">English Only</option>

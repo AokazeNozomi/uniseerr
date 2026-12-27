@@ -1,7 +1,6 @@
-import 'dart:typed_data';
-
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
+
+import 'adult_policy.dart';
 
 /// Unified media categories supported by UniSeerr.
 enum MediaType {
@@ -391,33 +390,6 @@ final class CatalogDetail {
     requestStatus: requestStatus,
   );
 
-  /// Returns a copy with updated library/request overlay fields.
-  CatalogDetail copyWith({String? libraryStatus, String? requestStatus}) {
-    return CatalogDetail(
-      id: id,
-      title: title,
-      subtitle: subtitle,
-      overview: overview,
-      creators: creators,
-      tags: tags,
-      language: language,
-      contentRating: contentRating,
-      isAdult: isAdult,
-      coverRef: coverRef,
-      canonicalUrl: canonicalUrl,
-      releaseDate: releaseDate,
-      metrics: metrics,
-      libraryStatus: libraryStatus ?? this.libraryStatus,
-      requestStatus: requestStatus ?? this.requestStatus,
-      previewRefs: previewRefs,
-      audioPreviewRef: audioPreviewRef,
-      unitCount: unitCount,
-      status: status,
-      runtimeMinutes: runtimeMinutes,
-      externalIds: externalIds,
-    );
-  }
-
   Map<String, Object?> toJson() => <String, Object?>{
     'id': id.toJson(),
     'title': title,
@@ -441,154 +413,6 @@ final class CatalogDetail {
     if (runtimeMinutes != null) 'runtimeMinutes': runtimeMinutes,
     'externalIds': externalIds,
   };
-}
-
-/// Single authoritative policy governing adult content visibility across
-/// UniSeerr.
-final class AdultPolicy {
-  const AdultPolicy._();
-
-  static const Set<String> _adultRatings = <String>{
-    'adult',
-    'nsfw',
-    'r18',
-    '18+',
-    'rx',
-    'erotica',
-    'explicit',
-  };
-
-  /// Returns `true` only when both the server setting and the user preference
-  /// permit adult content.
-  static bool effectiveAllowAdult({
-    required bool serverAllowAdult,
-    required bool userAllowAdult,
-  }) => serverAllowAdult && userAllowAdult;
-
-  /// Returns `true` when the item may be shown under the effective policy.
-  static bool canView({
-    required bool isAdult,
-    required bool serverAllowAdult,
-    required bool userAllowAdult,
-  }) =>
-      !isAdult ||
-      effectiveAllowAdult(
-        serverAllowAdult: serverAllowAdult,
-        userAllowAdult: userAllowAdult,
-      );
-
-  /// Returns the cache partition scope separating adult and SFW responses.
-  static String cacheScope({
-    required bool serverAllowAdult,
-    required bool userAllowAdult,
-  }) =>
-      effectiveAllowAdult(
-        serverAllowAdult: serverAllowAdult,
-        userAllowAdult: userAllowAdult,
-      )
-      ? 'adult'
-      : 'sfw';
-
-  /// Classifies raw provider rating labels as adult.
-  static bool isAdultRating(String? rawRating) {
-    if (rawRating == null) {
-      return false;
-    }
-    final normalized = rawRating.trim().toLowerCase();
-    if (normalized.isEmpty) {
-      return false;
-    }
-    if (_adultRatings.contains(normalized)) {
-      return true;
-    }
-    final compact = normalized.replaceAll('-', '').replaceAll(' ', '');
-    return compact == 'r18';
-  }
-}
-
-const Set<String> _reservedInternalSuffixes = <String>{
-  '.local',
-  '.internal',
-  '.home.arpa',
-  '.localhost',
-};
-
-/// Strictly validates that [rawUrl] is a public HTTP(S) URL suitable for
-/// outbound cover fetches, OIDC discovery, or webhook delivery.
-///
-/// Rejects everything blocked by [validatePublicHttpUrl] (non-HTTP(S) schemes,
-/// `http` when [httpsOnly] is `true`, userinfo, backslashes, control
-/// characters, and non-public IP literals) plus single-label hostnames and
-/// reserved internal domains (`localhost`, `.local`, `.internal`, `.home.arpa`).
-Uri? validateStrictPublicHttpUrl(String rawUrl, {bool httpsOnly = false}) {
-  final validated = validatePublicHttpUrl(rawUrl, httpsOnly: httpsOnly);
-  if (validated == null) {
-    return null;
-  }
-  final host = validated.host.toLowerCase();
-  if (parseIpAddress(host) != null) {
-    return validated;
-  }
-  if (!host.contains('.')) {
-    return null;
-  }
-  if (host == 'localhost') {
-    return null;
-  }
-  for (final suffix in _reservedInternalSuffixes) {
-    if (host.endsWith(suffix)) {
-      return null;
-    }
-  }
-  return validated;
-}
-
-/// Detects canonical raster image MIME types from magic bytes.
-///
-/// Supports JPEG, PNG, WebP, GIF, and BMP. Returns `null` for SVG, HTML, text,
-/// or unrecognized byte sequences.
-String? detectRasterImage(Uint8List bytes) {
-  if (bytes.length >= 3 &&
-      bytes[0] == 0xff &&
-      bytes[1] == 0xd8 &&
-      bytes[2] == 0xff) {
-    return 'image/jpeg';
-  }
-  if (bytes.length >= 8 &&
-      bytes[0] == 0x89 &&
-      bytes[1] == 0x50 &&
-      bytes[2] == 0x4e &&
-      bytes[3] == 0x47 &&
-      bytes[4] == 0x0d &&
-      bytes[5] == 0x0a &&
-      bytes[6] == 0x1a &&
-      bytes[7] == 0x0a) {
-    return 'image/png';
-  }
-  if (bytes.length >= 12 &&
-      bytes[0] == 0x52 &&
-      bytes[1] == 0x49 &&
-      bytes[2] == 0x46 &&
-      bytes[3] == 0x46 &&
-      bytes[8] == 0x57 &&
-      bytes[9] == 0x45 &&
-      bytes[10] == 0x42 &&
-      bytes[11] == 0x50) {
-    return 'image/webp';
-  }
-  if (bytes.length >= 6 &&
-      bytes[0] == 0x47 &&
-      bytes[1] == 0x49 &&
-      bytes[2] == 0x46 &&
-      bytes[3] == 0x38 &&
-      (bytes[4] == 0x37 || bytes[4] == 0x39) &&
-      bytes[5] == 0x61) {
-    return 'image/gif';
-  }
-  if (bytes.length >= 6 && bytes[0] == 0x42 && bytes[1] == 0x4d) {
-    return 'image/bmp';
-  }
-  return null;
 }
 
 String _requireNonEmptyString(Map<String, Object?> json, String key) {

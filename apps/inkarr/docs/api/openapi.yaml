@@ -5,8 +5,8 @@ info:
   description: >-
     Zero-scraper Manga, Comics, and Doujinshi acquisition and CBZ packaging
     service implementing Fulfillment Protocol v1, multi-ecosystem TrustGate
-    extension hosting via `inkarr-runner`, clean retail Provider integration,
-    scoped AniList metadata hydration, and Komga library scan notifications.
+    extension hosting via `inkarr-runner`, scoped AniList metadata
+    hydration, and Komga library scan notifications.
 servers:
   - url: /
 security:
@@ -26,8 +26,6 @@ tags:
     description: Promoted CBZ library browsing, rescanning, ComicInfo.xml re-injection, and explicit metadata hydration.
   - name: Extensions
     description: Multi-ecosystem (Aidoku, Paperback, Mangayomi, Tachi) repositories and SHA-256 TrustGate approval lifecycle.
-  - name: Provider
-    description: Isolated per-user Provider session sync and purchased Doujinshi/Manga library listing.
   - name: Settings
     description: Non-secret persisted application settings.
 paths:
@@ -654,90 +652,6 @@ paths:
           $ref: '#/components/responses/NotFound'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-  /api/v1/users/{userId}/providers/{providerId}/session:
-    parameters:
-      - { name: providerId, in: path, required: true, schema: { type: string } }
-    get:
-      tags: [Provider]
-      summary: Check whether a user has a saved and usable provider session
-      parameters:
-        - $ref: '#/components/parameters/UserIdPath'
-      responses:
-        '200':
-          description: Session configuration status (never returns cookies).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProviderSessionStatus'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-    put:
-      tags: [Provider]
-      summary: Store or update a user's isolated provider session cookies
-      parameters:
-        - $ref: '#/components/parameters/UserIdPath'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ProviderSessionRequest'
-      responses:
-        '409': { description: Session revision expired or changed }
-        '503': { description: Provider operation unavailable in this build }
-        '200':
-          description: Session stored with `0600` permissions.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProviderSessionStatus'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-    delete:
-      tags: [Provider]
-      summary: Delete a user's stored provider session
-      parameters:
-        - $ref: '#/components/parameters/UserIdPath'
-      responses:
-        '200':
-          description: Session cleared.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProviderSessionStatus'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-  /api/v1/users/{userId}/providers/{providerId}/purchases:
-    parameters:
-      - { name: providerId, in: path, required: true, schema: { type: string } }
-    get:
-      tags: [Provider]
-      summary: List purchased Provider Doujinshi/Manga works for a user
-      parameters:
-        - $ref: '#/components/parameters/UserIdPath'
-        - name: query
-          in: query
-          schema:
-            type: string
-      responses:
-        '503': { description: Provider operation unavailable in this build }
-        '200':
-          description: Purchased Doujinshi/Manga works.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [items]
-                properties:
-                  items:
-                    type: array
-                    items:
-                      type: object
-                      additionalProperties: true
-        '401':
-          $ref: '#/components/responses/Unauthorized'
   /api/v1/extensions/repos:
     get:
       tags: [Extensions]
@@ -1223,12 +1137,14 @@ components:
               type: string
     CatalogItemListResponse:
       type: object
-      required: [items]
+      required: [items, hasMore]
       properties:
         items:
           type: array
           items:
             $ref: '#/components/schemas/FulfillmentCatalogItem'
+        hasMore:
+          type: boolean
     FulfillmentReleaseCandidate:
       type: object
       required: [guid, indexerId, title, sizeBytes, protocol]
@@ -1366,33 +1282,6 @@ components:
         data:
           type: object
           additionalProperties: true
-    ProviderSessionRequest:
-      type: object
-      description: Legacy providers accept a string or array. Verified receivers require an array of scoped cookies, sessionProtocol and the current revision from GET. A successful PUT, DELETE or restart invalidates the revision.
-      required: [cookies]
-      properties:
-        sessionProtocol: { type: string, enum: [verified-v1, originals-v1] }
-        revision: { type: string }
-        cookies:
-          oneOf:
-            - type: string
-            - type: array
-              items:
-                type: object
-    ProviderSessionStatus:
-      type: object
-      required: [configured, cookieCount]
-      properties:
-        sessionProtocol: { type: string, enum: [verified-v1] }
-        downloadProtocol: { type: string, enum: [originals-v1] }
-        downloads: { type: boolean, description: Both purchase and storefront scopes saved }
-        revision: { type: string, description: Short-lived session update ticket }
-        configured:
-          type: boolean
-        saved:
-          type: boolean
-        cookieCount:
-          type: integer
     ExtensionRepository:
       type: object
       required: [id, name, ecosystem, indexUrl, enabled, createdAt]

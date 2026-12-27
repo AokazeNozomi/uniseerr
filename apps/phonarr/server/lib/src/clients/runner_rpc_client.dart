@@ -1,8 +1,22 @@
-import 'dart:convert';
-
 import 'package:http/http.dart' as http;
+import 'package:meta/meta.dart';
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+
+/// Paginated catalog response returned by `phonarr-runner` browse and search
+/// RPC operations.
+@immutable
+final class RunnerCatalogPage {
+  const RunnerCatalogPage({required this.items, required this.hasMore});
+
+  final List<FulfillmentCatalogItem> items;
+  final bool hasMore;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'items': items.map((item) => item.toJson()).toList(growable: false),
+    'hasMore': hasMore,
+  };
+}
 
 /// Authenticated RPC client targeting the isolated `phonarr-runner` container.
 final class RunnerRpcClient {
@@ -13,17 +27,15 @@ final class RunnerRpcClient {
     SecretRedactor? redactor,
     Duration timeout = const Duration(seconds: 60),
     int maxResponseBytes = defaultMaxResponseBytes,
-  }) : _token = token,
-       _redactor = redactor ?? SecretRedactor(),
-       _serviceClient = _buildServiceClient(
+  }) : _transport = ArrRunnerRpcTransport(
          baseUrl: baseUrl,
+         token: token,
+         serviceName: 'phonarr-runner',
          httpClient: httpClient,
          redactor: redactor,
          timeout: timeout,
          maxResponseBytes: maxResponseBytes,
-       ) {
-    _redactor.register(token);
-  }
+       );
 
   /// Maximum raw media payload expected from `phonarr-runner` (`256 MiB`).
   static const int defaultMaxMediaBytes = 256 * 1024 * 1024;
@@ -32,48 +44,24 @@ final class RunnerRpcClient {
   static const int defaultMaxResponseBytes =
       ((defaultMaxMediaBytes + 2) ~/ 3) * 4 + 65536;
 
-  final String? _token;
-  final SecretRedactor _redactor;
-  final ServiceHttpClient? _serviceClient;
+  final ArrRunnerRpcTransport _transport;
+
+  /// Shared secret redactor used across RPC transport and error mapping.
+  SecretRedactor get redactor => _transport.redactor;
 
   /// Returns `true` when both `RUNNER_URL` and `RUNNER_TOKEN` are configured.
-  bool get isConfigured =>
-      _serviceClient != null && _token != null && _token.isNotEmpty;
+  bool get isConfigured => _transport.isConfigured;
 
   /// Stages a verified `.px` bundle inside the runner.
-  Future<StageArtifactResponse> stageArtifact(
-    StageArtifactRequest request,
-  ) async {
-    final json = await _postJson(const <String>[
-      'rpc',
-      'v1',
-      'artifacts',
-      'stage',
-    ], request.toJson());
-    return StageArtifactResponse.fromJson(json);
-  }
+  Future<StageArtifactResponse> stageArtifact(StageArtifactRequest request) =>
+      _transport.stageArtifact(request);
 
   /// Removes a previously staged artifact from the runner.
-  Future<void> deleteArtifact(String stagedId) async {
-    final client = _requireClient();
-    final response = await client.send(
-      http.Request(
-        'DELETE',
-        client.buildUriWithSegments(<String>[
-          'rpc',
-          'v1',
-          'artifacts',
-          stagedId,
-        ]),
-      )..headers.addAll(_headers()),
-    );
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw _mapError(client, response.statusCode, response.body);
-    }
-  }
+  Future<void> deleteArtifact(String stagedId) =>
+      _transport.deleteArtifact(stagedId);
 
   /// Calls the runner's browse operation for a staged `.px` extension.
-  Future<List<FulfillmentCatalogItem>> browse({
+  Future<RunnerCatalogPage> browse({
     required String stagedId,
     String? query,
     String? sort,
@@ -81,7 +69,8 @@ final class RunnerRpcClient {
     int limit = 24,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
-    final json = await _postJson(
+    _registerSecretSettings(settings);
+    final json = await _transport.postJson(
       const <String>['rpc', 'v1', 'sessions', 'browse'],
       <String, Object?>{
         'stagedId': stagedId,
@@ -92,18 +81,19 @@ final class RunnerRpcClient {
         'settings': settings,
       },
     );
-    return _decodeCatalogItems(json);
+    return _decodeCatalogPage(json);
   }
 
   /// Calls the runner's search operation for a staged `.px` extension.
-  Future<List<FulfillmentCatalogItem>> search({
+  Future<RunnerCatalogPage> search({
     required String stagedId,
     required String query,
     int page = 1,
     int limit = 24,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
-    final json = await _postJson(
+    _registerSecretSettings(settings);
+    final json = await _transport.postJson(
       const <String>['rpc', 'v1', 'sessions', 'search'],
       <String, Object?>{
         'stagedId': stagedId,
@@ -113,7 +103,7 @@ final class RunnerRpcClient {
         'settings': settings,
       },
     );
-    return _decodeCatalogItems(json);
+    return _decodeCatalogPage(json);
   }
 
   /// Fetches full work metadata from a staged `.px` extension.
@@ -122,7 +112,8 @@ final class RunnerRpcClient {
     required String externalId,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
-    final json = await _postJson(
+    _registerSecretSettings(settings);
+    final json = await _transport.postJson(
       const <String>['rpc', 'v1', 'sessions', 'item'],
       <String, Object?>{
         'stagedId': stagedId,
@@ -139,7 +130,8 @@ final class RunnerRpcClient {
     required String externalId,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
-    final json = await _postJson(
+    _registerSecretSettings(settings);
+    final json = await _transport.postJson(
       const <String>['rpc', 'v1', 'sessions', 'download_plan'],
       <String, Object?>{
         'stagedId': stagedId,
@@ -153,64 +145,17 @@ final class RunnerRpcClient {
   /// Fetches remote media bytes through the runner's SSRF-hardened proxy.
   Future<RunnerFetchMediaResponse> fetchMedia(
     RunnerFetchMediaRequest request,
-  ) async {
-    final json = await _postJson(const <String>[
-      'rpc',
-      'v1',
-      'media',
-      'fetch',
-    ], request.toJson());
-    return RunnerFetchMediaResponse.fromJson(json);
+  ) => _transport.fetchMedia(request);
+
+  void close() => _transport.close();
+
+  void _registerSecretSettings(Map<String, Object?> settings) {
+    for (final secretValue in collectSecretSettingValues(settings)) {
+      _transport.redactor.registerEphemeral(secretValue);
+    }
   }
 
-  void close() => _serviceClient?.close();
-
-  ServiceHttpClient _requireClient() {
-    final client = _serviceClient;
-    if (client == null || _token == null || _token.isEmpty) {
-      throw const ServiceUnavailableError(
-        'Runner RPC client is not configured.',
-      );
-    }
-    return client;
-  }
-
-  Map<String, String> _headers() => <String, String>{
-    'x-runner-token': _token!,
-    'accept': 'application/json',
-  };
-
-  Future<Map<String, Object?>> _postJson(
-    List<String> segments,
-    Map<String, Object?> body,
-  ) async {
-    final client = _requireClient();
-    final request = http.Request('POST', client.buildUriWithSegments(segments))
-      ..headers.addAll(_headers())
-      ..headers['content-type'] = 'application/json; charset=utf-8'
-      ..body = jsonEncode(body);
-    final response = await client.send(request);
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw _mapError(client, response.statusCode, response.body);
-    }
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(response.body);
-    } on FormatException {
-      throw const UpstreamError('phonarr-runner returned invalid JSON.');
-    }
-    if (decoded is! Map) {
-      throw const UpstreamError(
-        'Expected JSON object response from phonarr-runner.',
-      );
-    }
-    return <String, Object?>{
-      for (final entry in decoded.entries)
-        if (entry.key is String) entry.key as String: entry.value,
-    };
-  }
-
-  List<FulfillmentCatalogItem> _decodeCatalogItems(Map<String, Object?> json) {
+  RunnerCatalogPage _decodeCatalogPage(Map<String, Object?> json) {
     final rawItems = json['items'];
     if (rawItems is! List) {
       throw const UpstreamError(
@@ -229,43 +174,10 @@ final class RunnerRpcClient {
         }),
       );
     }
-    return items;
-  }
-
-  DomainError _mapError(
-    ServiceHttpClient client,
-    int statusCode,
-    String rawBody,
-  ) {
-    final message = client.formatHttpErrorMessage(statusCode, rawBody);
-    return switch (statusCode) {
-      400 => ValidationError(message),
-      401 => UnauthorizedError(message),
-      403 => ForbiddenError(message),
-      404 => NotFoundError(message),
-      429 => RateLimitError(message),
-      503 => ServiceUnavailableError(message),
-      _ => UpstreamError(message),
-    };
-  }
-
-  static ServiceHttpClient? _buildServiceClient({
-    required String? baseUrl,
-    required http.Client? httpClient,
-    required SecretRedactor? redactor,
-    required Duration timeout,
-    required int maxResponseBytes,
-  }) {
-    if (baseUrl == null || baseUrl.trim().isEmpty) {
-      return null;
-    }
-    return ServiceHttpClient(
-      baseUrl: baseUrl,
-      serviceName: 'phonarr-runner',
-      httpClient: httpClient,
-      redactor: redactor,
-      timeout: timeout,
-      maxResponseBytes: maxResponseBytes,
+    final rawHasMore = json['hasMore'];
+    return RunnerCatalogPage(
+      items: items,
+      hasMore: rawHasMore is bool ? rawHasMore : false,
     );
   }
 }

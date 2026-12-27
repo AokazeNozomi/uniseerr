@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Activity, Download, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { isAbortError, useBusyIds, useLatestRequest } from './async';
 import { ApiError, formatBytes } from './http';
 import { Badge, ErrorBanner, NoticeBanner, type BadgeTone } from './ui';
 
@@ -100,28 +101,35 @@ export function ArrQueueView({
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<ArrReleaseSearchResult[] | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const { addBusyId, removeBusyId, isBusy } = useBusyIds();
+  const dataRequest = useLatestRequest();
+  const searchRequest = useLatestRequest();
 
   const loadData = useCallback(async () => {
+    const handle = dataRequest.begin();
     setLoading(true);
     setError(null);
     try {
       const [queueItems, requestItems] = await Promise.all([getQueue(), getRequests()]);
+      if (!handle.isCurrent()) return;
       setJobs(queueItems);
       setRequests(requestItems);
     } catch (caught) {
+      if (!handle.isCurrent() || isAbortError(caught)) return;
       setError(caught instanceof ApiError ? caught.message : 'Failed to load queue and requests.');
     } finally {
-      setLoading(false);
+      if (handle.isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, [getQueue, getRequests]);
+  }, [dataRequest, getQueue, getRequests]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
   async function handleCancelRequest(request: ArrMediaRequest) {
-    setBusyId(request.id);
+    addBusyId(request.id);
     setError(null);
     setNotice(null);
     try {
@@ -134,7 +142,7 @@ export function ArrQueueView({
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to cancel request.');
     } finally {
-      setBusyId(null);
+      removeBusyId(request.id);
     }
   }
 
@@ -142,20 +150,25 @@ export function ArrQueueView({
     event.preventDefault();
     const trimmed = searchQuery.trim();
     if (!trimmed) return;
+    const handle = searchRequest.begin();
     setSearching(true);
     setError(null);
     try {
       const results = await searchReleases(trimmed);
+      if (!handle.isCurrent()) return;
       setSearchResults(results);
     } catch (caught) {
+      if (!handle.isCurrent() || isAbortError(caught)) return;
       setError(caught instanceof ApiError ? caught.message : 'Prowlarr release search failed.');
     } finally {
-      setSearching(false);
+      if (handle.isCurrent()) {
+        setSearching(false);
+      }
     }
   }
 
   async function handleGrabRelease(release: ArrReleaseSearchResult) {
-    setBusyId(release.id);
+    addBusyId(release.id);
     setError(null);
     setNotice(null);
     try {
@@ -175,7 +188,7 @@ export function ArrQueueView({
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to queue release.');
     } finally {
-      setBusyId(null);
+      removeBusyId(release.id);
     }
   }
 
@@ -254,7 +267,7 @@ export function ArrQueueView({
                       <td className="py-3 text-right">
                         <button
                           type="button"
-                          disabled={busyId === release.id}
+                          disabled={isBusy(release.id)}
                           onClick={() => void handleGrabRelease(release)}
                           className="inline-flex items-center gap-1 rounded-lg bg-indigo-600/90 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
                         >
@@ -337,7 +350,7 @@ export function ArrQueueView({
                   <button
                     type="button"
                     disabled={
-                      busyId === request.id ||
+                      isBusy(request.id) ||
                       NON_CANCELLABLE_STATUSES.has(request.status.toLowerCase())
                     }
                     onClick={() => void handleCancelRequest(request)}

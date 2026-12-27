@@ -2,26 +2,16 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'comicinfo_builder.dart';
 
-final RegExp _windowsDrivePrefix = RegExp(r'^[A-Za-z]:');
 final Random _random = Random.secure();
-
-const Set<String> _imageExtensions = <String>{
-  '.jpg',
-  '.jpeg',
-  '.png',
-  '.webp',
-  '.gif',
-  '.bmp',
-};
 
 /// Summary extracted during CBZ inspection.
 @immutable
@@ -102,14 +92,17 @@ void _injectComicInfoInIsolate({
   OutputFileStream? outputStream;
   try {
     inputStream = InputFileStream(cbzPath);
-    _preflightZipEntries(
+    if (inputStream.length <= 0) {
+      throw const ValidationError('CBZ archive is empty.');
+    }
+    preflightZipCentralDirectoryStream(
       inputStream,
       maxFiles: maxFiles,
       maxUncompressedBytes: maxUncompressedBytes,
+      label: 'CBZ',
     );
     outputStream = OutputFileStream(tempPath);
-    final encoder = ZipEncoder(streamed: true);
-    encoder.startEncode(outputStream);
+    final encoder = ZipEncoder(streamed: true)..startEncode(outputStream);
 
     final directory = ZipDirectory();
     for (final header in directory.headers(
@@ -117,7 +110,10 @@ void _injectComicInfoInIsolate({
       verify: true,
       files: true,
     )) {
-      final normalizedPath = _validateStrictZipEntryPath(header.filename);
+      final normalizedPath = validateStrictRelativePath(
+        header.filename,
+        allowTrailingSlash: true,
+      );
       if (normalizedPath.toLowerCase() == comicInfoEntryName.toLowerCase()) {
         continue;
       }
@@ -126,8 +122,10 @@ void _injectComicInfoInIsolate({
         continue;
       }
       if (_isDirectoryHeader(header)) {
-        final dirEntry = ArchiveFile.directory('$normalizedPath/');
-        encoder.add(dirEntry, autoClose: false);
+        encoder.add(
+          ArchiveFile.directory('$normalizedPath/'),
+          autoClose: false,
+        );
         continue;
       }
       final entry = ArchiveFile.file(
@@ -146,8 +144,9 @@ void _injectComicInfoInIsolate({
 
     final comicInfoEntry = ArchiveFile.bytes(comicInfoEntryName, xmlBytes)
       ..compression = CompressionType.deflate;
-    encoder.add(comicInfoEntry);
-    encoder.endEncode();
+    encoder
+      ..add(comicInfoEntry)
+      ..endEncode();
   } finally {
     outputStream?.closeSync();
     inputStream?.closeSync();
@@ -179,23 +178,31 @@ CbzInspectionSummary _inspectCbzInIsolate({
 }) {
   final inputStream = InputFileStream(cbzPath);
   try {
-    final preflight = _preflightZipEntries(
+    if (inputStream.length <= 0) {
+      throw const ValidationError('CBZ archive is empty.');
+    }
+    preflightZipCentralDirectoryStream(
       inputStream,
       maxFiles: maxFiles,
       maxUncompressedBytes: maxUncompressedBytes,
+      label: 'CBZ',
     );
+    var imagePageCount = 0;
     ComicInfoMetadata? comicInfo;
-    if (preflight.hasComicInfo) {
-      final directory = ZipDirectory();
-      for (final header in directory.headers(
-        inputStream,
-        verify: true,
-        files: true,
-      )) {
-        final normalizedPath = _validateStrictZipEntryPath(header.filename);
-        if (normalizedPath.toLowerCase() != comicInfoEntryName.toLowerCase()) {
-          continue;
-        }
+    final directory = ZipDirectory();
+    for (final header in directory.headers(
+      inputStream,
+      verify: true,
+      files: true,
+    )) {
+      if (_isDirectoryHeader(header)) {
+        continue;
+      }
+      final normalizedPath = validateStrictRelativePath(
+        header.filename,
+        allowTrailingSlash: true,
+      );
+      if (normalizedPath.toLowerCase() == comicInfoEntryName.toLowerCase()) {
         if (header.uncompressedSize > maxComicInfoBytes) {
           throw const ValidationError(
             'Embedded ComicInfo.xml exceeds maximum size limit.',
@@ -203,7 +210,13 @@ CbzInspectionSummary _inspectCbzInIsolate({
         }
         final zipFile = header.file;
         if (zipFile != null) {
-          final output = _BoundedOutputMemoryStream(maxComicInfoBytes);
+          final output = BoundedMemoryOutputStream(
+            remainingBytes: maxComicInfoBytes,
+            label: 'ComicInfo.xml',
+            onQuotaExceeded: (_) => const ValidationError(
+              'Embedded ComicInfo.xml exceeds maximum size limit.',
+            ),
+          );
           zipFile.decompress(output);
           try {
             final xmlText = utf8.decode(
@@ -215,11 +228,16 @@ CbzInspectionSummary _inspectCbzInIsolate({
             comicInfo = null;
           }
         }
-        break;
+        continue;
+      }
+      if (rasterImageExtensions.contains(
+        path.extension(normalizedPath).toLowerCase(),
+      )) {
+        imagePageCount += 1;
       }
     }
     return CbzInspectionSummary(
-      imagePageCount: preflight.imagePageCount,
+      imagePageCount: imagePageCount,
       comicInfo: comicInfo,
     );
   } on ArchiveException catch (error) {
@@ -227,102 +245,6 @@ CbzInspectionSummary _inspectCbzInIsolate({
   } finally {
     inputStream.closeSync();
   }
-}
-
-final class _PreflightResult {
-  const _PreflightResult({
-    required this.imagePageCount,
-    required this.hasComicInfo,
-  });
-
-  final int imagePageCount;
-  final bool hasComicInfo;
-}
-
-_PreflightResult _preflightZipEntries(
-  InputFileStream inputStream, {
-  required int maxFiles,
-  required int maxUncompressedBytes,
-}) {
-  if (inputStream.length <= 0) {
-    throw const ValidationError('CBZ archive is empty.');
-  }
-  final directory = ZipDirectory();
-  final seenPaths = <String>{};
-  var entryCount = 0;
-  var totalUncompressedBytes = 0;
-  var imagePageCount = 0;
-  var hasComicInfo = false;
-
-  for (final header in directory.headers(
-    inputStream,
-    verify: true,
-    files: false,
-  )) {
-    if ((header.generalPurposeBitFlag & ZipEncoder.fileEncryptionBit) != 0) {
-      throw ForbiddenError(
-        'Encrypted entries are forbidden in CBZ archive: ${header.filename}',
-      );
-    }
-    final unixMode = header.externalFileAttributes >> 16;
-    final fileType = unixMode & 0xF000;
-    if (fileType == 0xA000) {
-      throw ForbiddenError(
-        'Blocked symlink entry in CBZ archive: ${header.filename}',
-      );
-    }
-    if (unixMode != 0 &&
-        fileType != 0 &&
-        fileType != 0x8000 &&
-        fileType != 0x4000) {
-      throw ForbiddenError(
-        'Blocked non-regular entry in CBZ archive: ${header.filename}',
-      );
-    }
-
-    final normalizedPath = _validateStrictZipEntryPath(header.filename);
-    if (!seenPaths.add(normalizedPath.toLowerCase())) {
-      throw ValidationError(
-        'Duplicate entry path in CBZ archive: $normalizedPath',
-      );
-    }
-
-    entryCount += 1;
-    if (entryCount > maxFiles) {
-      throw ValidationError(
-        'CBZ archive exceeds maximum entry count ($maxFiles).',
-      );
-    }
-
-    if (_isDirectoryHeader(header)) {
-      continue;
-    }
-    if (header.uncompressedSize < 0 ||
-        header.uncompressedSize >
-            maxUncompressedBytes - totalUncompressedBytes) {
-      throw ValidationError(
-        'CBZ archive exceeds maximum uncompressed size ($maxUncompressedBytes bytes).',
-      );
-    }
-    totalUncompressedBytes += header.uncompressedSize;
-
-    if (normalizedPath.toLowerCase() == comicInfoEntryName.toLowerCase()) {
-      hasComicInfo = true;
-    } else if (_imageExtensions.contains(
-      path.extension(normalizedPath).toLowerCase(),
-    )) {
-      imagePageCount += 1;
-    }
-  }
-
-  if (directory.filePosition < 0) {
-    throw const ValidationError('File is not a valid ZIP/CBZ archive.');
-  }
-
-  return _PreflightResult(
-    imagePageCount: imagePageCount,
-    hasComicInfo: hasComicInfo,
-  );
 }
 
 bool _isDirectoryHeader(ZipFileHeader header) {
@@ -334,35 +256,6 @@ bool _isDirectoryHeader(ZipFileHeader header) {
       (unixMode != 0 && fileType == 0x4000);
 }
 
-String _validateStrictZipEntryPath(String rawPath) {
-  if (rawPath.isEmpty || _containsControlCharacters(rawPath)) {
-    throw ForbiddenError('Invalid relative path in CBZ archive: "$rawPath".');
-  }
-  if (rawPath.contains(r'\')) {
-    throw ForbiddenError(
-      'Backslashes are forbidden in CBZ archive path: "$rawPath".',
-    );
-  }
-  if (rawPath.startsWith('/') || _windowsDrivePrefix.hasMatch(rawPath)) {
-    throw ForbiddenError(
-      'Absolute paths are forbidden in CBZ archive: "$rawPath".',
-    );
-  }
-  var candidate = rawPath;
-  if (candidate.endsWith('/')) {
-    candidate = candidate.substring(0, candidate.length - 1);
-    if (candidate.isEmpty) {
-      throw ForbiddenError('Invalid empty path in CBZ archive: "$rawPath".');
-    }
-  }
-  for (final segment in candidate.split('/')) {
-    if (segment.isEmpty || segment == '.' || segment == '..') {
-      throw ForbiddenError('Unsafe path segment in CBZ archive: "$rawPath".');
-    }
-  }
-  return candidate;
-}
-
 Future<void> _rejectSymlinkPathAsync(File file) async {
   if (await FileSystemEntity.type(file.parent.path, followLinks: false) ==
           FileSystemEntityType.link ||
@@ -372,85 +265,7 @@ Future<void> _rejectSymlinkPathAsync(File file) async {
   }
 }
 
-bool _containsControlCharacters(String value) {
-  for (var index = 0; index < value.length; index++) {
-    final codeUnit = value.codeUnitAt(index);
-    if (codeUnit < 0x20 || codeUnit == 0x7F) {
-      return true;
-    }
-  }
-  return false;
-}
-
 String _randomHexToken() {
   final bytes = List<int>.generate(8, (_) => _random.nextInt(256));
   return bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
-}
-
-final class _BoundedOutputMemoryStream extends OutputStream {
-  _BoundedOutputMemoryStream(this.maxBytes)
-    : super(byteOrder: ByteOrder.littleEndian);
-
-  final int maxBytes;
-  final BytesBuilder _builder = BytesBuilder(copy: false);
-  int _written = 0;
-
-  void _reserve(int count) {
-    if (count < 0 || count > maxBytes - _written) {
-      throw const ValidationError(
-        'Embedded ComicInfo.xml exceeds maximum size limit.',
-      );
-    }
-    _written += count;
-  }
-
-  Uint8List takeBytes() => _builder.takeBytes();
-
-  @override
-  int get length => _written;
-
-  @override
-  void clear() {
-    _builder.clear();
-    _written = 0;
-  }
-
-  @override
-  void flush() {}
-
-  @override
-  void writeByte(int value) {
-    _reserve(1);
-    _builder.addByte(value);
-  }
-
-  @override
-  void writeBytes(List<int> bytes, {int? length}) {
-    final count = length ?? bytes.length;
-    _reserve(count);
-    if (count == bytes.length) {
-      _builder.add(bytes);
-    } else {
-      _builder.add(bytes.sublist(0, count));
-    }
-  }
-
-  @override
-  void writeRange(Uint8List bytes, int start, int end) {
-    final count = end - start;
-    _reserve(count);
-    _builder.add(Uint8List.sublistView(bytes, start, end));
-  }
-
-  @override
-  void writeStream(InputStream stream) {
-    _reserve(stream.length);
-    _builder.add(stream.toUint8List());
-  }
-
-  @override
-  Uint8List subset(int start, [int? end]) {
-    final snapshot = _builder.toBytes();
-    return Uint8List.sublistView(snapshot, start, end);
-  }
 }

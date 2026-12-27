@@ -15,7 +15,7 @@ void registerLibraryRoutes(
   required LibrarySyncService librarySyncService,
 }) {
   routes.get('/api/v1/library', (shelf.Request request) {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final query = request.url.queryParameters;
     final items = librarySyncService.listLibrary(
       serverAllowAdult: auth.serverAllowAdult,
@@ -27,7 +27,7 @@ void registerLibraryRoutes(
   });
 
   routes.post('/api/v1/library/sync', (shelf.Request request) async {
-    authService.requireAdmin(request);
+    authService.requireAdmin(authRequestContextFromShelf(request));
     final summary = await librarySyncService.syncAll();
     return jsonResponse(summary);
   });
@@ -41,7 +41,9 @@ void registerLibraryRoutes(
       String externalId,
       String action,
     ) async {
-      final auth = authService.requireAuth(request);
+      final auth = authService.requireAuth(
+        authRequestContextFromShelf(request),
+      );
       final parameters = await readJsonObject(request);
       final mediaId = CanonicalMediaId(
         mediaType: PortalSerializers.parseMediaType(
@@ -69,7 +71,9 @@ void registerLibraryRoutes(
       String providerId,
       String externalId,
     ) async {
-      final auth = authService.requireAuth(request);
+      final auth = authService.requireAuth(
+        authRequestContextFromShelf(request),
+      );
       final assetId =
           request.url.queryParameters['id'] ??
           request.url.queryParameters['asset'] ??
@@ -100,7 +104,7 @@ void registerLibraryRoutes(
     String providerId,
     String externalId,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final mediaId = CanonicalMediaId(
       mediaType: PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
@@ -159,7 +163,7 @@ void registerLibraryRoutes(
     shelf.Request request,
     String itemKey,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final assetId =
         request.url.queryParameters['id'] ??
         request.url.queryParameters['asset'] ??
@@ -181,7 +185,7 @@ void registerLibraryRoutes(
     shelf.Request request,
     String itemKey,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final mediaId = LibrarySyncService.parseCompositeKey(itemKey);
     final items = await librarySyncService.listExtras(
       mediaId: mediaId,
@@ -199,7 +203,7 @@ Future<shelf.Response> _handleCompositeAction(
   required AuthService authService,
   required LibrarySyncService librarySyncService,
 }) async {
-  final auth = authService.requireAuth(request);
+  final auth = authService.requireAuth(authRequestContextFromShelf(request));
   final parameters = await readJsonObject(request);
   final mediaId = LibrarySyncService.parseCompositeKey(itemKey);
   final result = await librarySyncService.runAction(

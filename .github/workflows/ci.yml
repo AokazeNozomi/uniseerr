@@ -38,15 +38,6 @@ jobs:
         with:
           sdk: "3.14.0"
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Install trusted Python provider dependencies
-        run: |
-          python -m pip install --only-binary=:all: dlsite-async==1.1.0 curl-cffi==0.17.1
-          echo "PROVIDER_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-
       - name: Resolve workspace dependencies
         run: dart pub get
 
@@ -59,13 +50,6 @@ jobs:
       - name: Run uniseerr_core tests
         working-directory: packages/uniseerr_core
         run: dart test -r expanded
-
-      - name: Check Python providers
-        working-directory: packages/uniseerr_core/lib/providers
-        run: |
-          python -m pip install mypy
-          python -m mypy --ignore-missing-imports --explicit-package-bases worker.py provider_errors.py dlsite.py downloads
-          python -m unittest discover -s ../../test -p 'test_*.py'
 
       - name: Check JavaScript providers
         run: npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_core/tsconfig.json
@@ -81,15 +65,6 @@ jobs:
       - uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
         with:
           sdk: "3.14"
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Install trusted Python provider dependencies
-        run: |
-          python -m pip install --only-binary=:all: dlsite-async==1.1.0 curl-cffi==0.17.1
-          echo "PROVIDER_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
 
       - name: Resolve workspace dependencies
         run: dart pub get
@@ -134,15 +109,6 @@ jobs:
       - uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
         with:
           sdk: "3.14"
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Install trusted Python provider dependencies
-        run: |
-          python -m pip install --only-binary=:all: dlsite-async==1.1.0 curl-cffi==0.17.1
-          echo "PROVIDER_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
 
       - name: Resolve workspace dependencies
         run: dart pub get
@@ -190,15 +156,6 @@ jobs:
         with:
           sdk: "3.14"
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Install trusted Python provider dependencies
-        run: |
-          python -m pip install --only-binary=:all: dlsite-async==1.1.0 curl-cffi==0.17.1
-          echo "PROVIDER_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-
       - name: Resolve workspace dependencies
         run: dart pub get
 
@@ -229,6 +186,7 @@ jobs:
       - name: Test and build frontends
         run: |
           npm ci
+          npm run typecheck --workspaces --if-present
           npm test --workspaces --if-present
           npm run build --workspaces --if-present
 

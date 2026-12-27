@@ -8,8 +8,6 @@ import 'package:meta/meta.dart';
 import 'package:pointycastle/export.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../domain/media_identity.dart';
-
 /// Generated PKCE S256 verifier and challenge pair.
 @immutable
 final class PkcePair {
@@ -98,14 +96,14 @@ class OidcClient {
     http.Client? httpClient,
     SecretRedactor? redactor,
     Duration timeout = const Duration(seconds: 20),
-  }) : issuerUrl = _normalizeIssuerUrl(issuerUrl),
+  }) : issuerUrl = _normalizeConfiguredIssuerUrl(issuerUrl),
        _clock = clock ?? DateTime.now,
        _httpClient =
            httpClient ?? PublicHttpClient(httpsOnly: true, timeout: timeout),
        _ownsClient = httpClient == null,
        _redactor = redactor ?? SecretRedactor() {
     if (clientId.trim().isEmpty) {
-      throw ArgumentError.value(clientId, 'clientId', 'Must not be empty.');
+      throw const ValidationError('OIDC clientId must not be empty.');
     }
     _redactor.register(_clientSecret);
   }
@@ -153,8 +151,9 @@ class OidcClient {
     );
     final json = await _getJson(discoveryUri, 'OIDC discovery');
     final rawIssuer = _requireString(json, 'issuer', 'OIDC discovery');
-    final normalizedDiscoveredIssuer = _normalizeIssuerUrl(rawIssuer);
-    if (normalizedDiscoveredIssuer != issuerUrl) {
+    final normalizedDiscoveredIssuer = _tryNormalizeIssuerUrl(rawIssuer);
+    if (normalizedDiscoveredIssuer == null ||
+        normalizedDiscoveredIssuer != issuerUrl) {
       throw const UpstreamError(
         'OIDC discovery issuer does not match configured issuer URL.',
       );
@@ -568,7 +567,11 @@ class OidcClient {
     String? accessToken,
   }) {
     final rawIssuer = payload['iss'];
-    if (rawIssuer is! String || _normalizeIssuerUrl(rawIssuer) != issuerUrl) {
+    if (rawIssuer is! String) {
+      throw const UnauthorizedError('OIDC ID token issuer mismatch.');
+    }
+    final normalizedIssuer = _tryNormalizeIssuerUrl(rawIssuer);
+    if (normalizedIssuer == null || normalizedIssuer != issuerUrl) {
       throw const UnauthorizedError('OIDC ID token issuer mismatch.');
     }
     final rawAudience = payload['aud'];
@@ -705,15 +708,21 @@ class OidcClient {
     throw UpstreamError('Expected JSON object from $label.');
   }
 
-  static String _normalizeIssuerUrl(String rawIssuer) {
+  static String _normalizeConfiguredIssuerUrl(String rawIssuer) {
+    final normalized = _tryNormalizeIssuerUrl(rawIssuer);
+    if (normalized == null) {
+      throw const ValidationError(
+        'OIDC issuer URL must be a strict public HTTPS URL.',
+      );
+    }
+    return normalized;
+  }
+
+  static String? _tryNormalizeIssuerUrl(String rawIssuer) {
     final trimmed = rawIssuer.trim();
     final validated = validateStrictPublicHttpUrl(trimmed, httpsOnly: true);
     if (validated == null) {
-      throw ArgumentError.value(
-        rawIssuer,
-        'issuerUrl',
-        'OIDC issuer URL must be a strict public HTTPS URL.',
-      );
+      return null;
     }
     return trimmed.endsWith('/')
         ? trimmed.substring(0, trimmed.length - 1)

@@ -49,7 +49,6 @@ final class KomgaNotifier {
   final ServiceHttpClient? _serviceClient;
 
   Timer? _debounceTimer;
-  bool _pendingScan = false;
   bool _disposed = false;
 
   bool get _hasAuth =>
@@ -66,14 +65,11 @@ final class KomgaNotifier {
       libraryId!.isNotEmpty &&
       _hasAuth;
 
-  bool get hasPendingScan => _pendingScan;
-
   /// Schedules a debounced library scan so bulk promotions trigger one scan.
   void scheduleScan() {
     if (!isConfigured || _disposed) {
       return;
     }
-    _pendingScan = true;
     _debounceTimer?.cancel();
     _debounceTimer = Timer(debounceDuration, () {
       unawaited(flushNow());
@@ -86,10 +82,8 @@ final class KomgaNotifier {
     _debounceTimer?.cancel();
     _debounceTimer = null;
     if (!isConfigured || _disposed) {
-      _pendingScan = false;
       return false;
     }
-    _pendingScan = false;
     final client = _serviceClient!;
     final uri = client.buildUriWithSegments(<String>[
       'api',

@@ -42,7 +42,7 @@ void registerExtensionAndSettingsRoutes({
     shelf.Request request,
     String repoId,
   ) async {
-    await extensionService.deleteRepository(_decodeParam(repoId, 'repoId'));
+    await extensionService.deleteRepository(decodeRouteParam(repoId, 'repoId'));
     return jsonResponse(200, const <String, Object?>{'ok': true});
   });
 
@@ -51,7 +51,7 @@ void registerExtensionAndSettingsRoutes({
     String repoId,
   ) async {
     final extensions = await extensionService.syncRepository(
-      _decodeParam(repoId, 'repoId'),
+      decodeRouteParam(repoId, 'repoId'),
     );
     return jsonResponse(200, <String, Object?>{
       'items': extensions
@@ -74,7 +74,7 @@ void registerExtensionAndSettingsRoutes({
     String extensionId,
   ) async {
     final extension = await extensionService.installExtension(
-      _decodeParam(extensionId, 'extensionId'),
+      decodeRouteParam(extensionId, 'extensionId'),
     );
     return jsonResponse(200, extension.toJson());
   });
@@ -89,7 +89,7 @@ void registerExtensionAndSettingsRoutes({
       throw const ValidationError('Field "expectedSha256" is required.');
     }
     final extension = await extensionService.approveExtension(
-      _decodeParam(extensionId, 'extensionId'),
+      decodeRouteParam(extensionId, 'extensionId'),
       expectedSha256: expectedSha256,
     );
     return jsonResponse(200, extension.toJson());
@@ -100,7 +100,7 @@ void registerExtensionAndSettingsRoutes({
     String extensionId,
   ) async {
     final extension = await extensionService.disableExtension(
-      _decodeParam(extensionId, 'extensionId'),
+      decodeRouteParam(extensionId, 'extensionId'),
     );
     return jsonResponse(200, extension.toJson());
   });
@@ -111,7 +111,7 @@ void registerExtensionAndSettingsRoutes({
   ) async {
     final body = await readJsonObject(request);
     final extension = extensionService.updateSettings(
-      _decodeParam(extensionId, 'extensionId'),
+      decodeRouteParam(extensionId, 'extensionId'),
       body,
     );
     return jsonResponse(200, extension.toJson());
@@ -140,13 +140,7 @@ void registerExtensionAndSettingsRoutes({
       if (key.isEmpty || key.length > 100) {
         throw ValidationError('Invalid setting key "$key".');
       }
-      final lower = key.toLowerCase();
-      if (lower.contains('secret') ||
-          lower.contains('password') ||
-          lower.contains('apikey') ||
-          lower.contains('api_key') ||
-          lower.contains('token') ||
-          lower.contains('cookie')) {
+      if (isSecretLikeSettingKey(key)) {
         throw ValidationError(
           'Credential setting "$key" must be configured via environment variables.',
         );
@@ -158,14 +152,4 @@ void registerExtensionAndSettingsRoutes({
       'settings': database.settings.getAll(),
     });
   });
-}
-
-String _decodeParam(String raw, String name) {
-  try {
-    return Uri.decodeComponent(raw);
-  } on ArgumentError {
-    throw ValidationError('Invalid URL encoding in "$name".');
-  } on FormatException {
-    throw ValidationError('Invalid URL encoding in "$name".');
-  }
 }

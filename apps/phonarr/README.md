@@ -14,7 +14,7 @@
 
 ## Current Features
 
-- Zero built-in gray-area scrapers; uses Prowlarr, clean retail DLsite metadata, and sandboxed external extensions.
+- Zero built-in gray-area scrapers; uses Prowlarr and sandboxed external `.px` extensions.
 - Isolated QuickJS-ng runner sidecar with no config or media mounts and strict host allowlists.
 - SHA-256 trust gate requiring explicit approval before new or updated extension bundles can run.
 - Lossless-first audio imports with automatic WAV-to-FLAC transcoding and script preservation.
@@ -61,8 +61,6 @@ dart format --output=none --set-exit-if-changed apps/phonarr && dart analyze --f
 
 See the repository for license details.
 
-## Built-in providers
+## Integrations & extensions
 
-Prowlarr, SABnzbd, qBittorrent, Jellyfin, KeigoSub, and Fulfillment webhook integrations use direct Dart `ServiceHttpClient` clients. The DLsite retail adapter is a removable Python extension distributed with `uniseerr_core`. Node is only needed for frontend tooling. Docker includes an app-specific, read-only set of scripts under `/app/providers`. Keep this directory separate from user-controlled configuration. Community extensions use the existing runner trust checks.
-
-Upgrade UniSeerr, Inkarr and Phonarr together. Public DLsite lookup accepts an exact work code. Sign in through UniSeerr and choose **Sync purchase access** for compatible receivers. Purchase sync is read-only and preserves existing download permissions. Choose **Allow downloads** on this receiver to authorize purchased originals, or **Switch to read-only** to revoke download access while keeping purchase lookup. Verification codes remain unavailable with the pinned `dlsite-async` release.
+Prowlarr, SABnzbd, qBittorrent, Jellyfin, KeigoSub, and Fulfillment webhook integrations use direct Dart `ServiceHttpClient` clients. Zero Python runtime or bundled store adapters ship in Phonarr. Node is only needed for frontend tooling. All catalog and store sources are installed from user-added `.px` repositories under **Extensions**, gated by SHA-256 `TrustGate` inside `phonarr-runner`, configured via the Extension Settings modal, and browsed from the **Browse** tab.

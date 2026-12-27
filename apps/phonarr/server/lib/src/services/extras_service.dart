@@ -54,7 +54,7 @@ final class ServedExtraFile {
     'content-type': contentType,
     'content-disposition': contentDisposition,
     'x-content-type-options': 'nosniff',
-    'content-security-policy': "default-src 'none'; sandbox",
+    'content-security-policy': sandboxAssetContentSecurityPolicy,
     'cache-control': 'no-store',
   };
 }
@@ -108,7 +108,7 @@ final class ExtrasService {
           .replaceAll(r'\', '/');
       final file = File(entity.path);
       final stat = await file.stat();
-      final header = await _readMagicHeader(file);
+      final header = await readMagicHeader(file);
       final detected = detectRasterImage(header);
       entries.add(
         ExtraFileEntry(
@@ -171,7 +171,7 @@ final class ExtrasService {
     final safeDownloadName = sanitizeFilename(
       path.basename(resolvedPath),
       fallback: 'extra.bin',
-    ).replaceAll('"', '');
+    );
     return ServedExtraFile(
       bytes: bytes,
       contentType: 'application/octet-stream',
@@ -291,17 +291,5 @@ final class ExtrasService {
       );
     }
     return Directory(extrasPath);
-  }
-
-  static Future<List<int>> _readMagicHeader(File file) async {
-    final stream = file.openRead(0, 16);
-    final bytes = <int>[];
-    await for (final chunk in stream) {
-      bytes.addAll(chunk);
-      if (bytes.length >= 16) {
-        break;
-      }
-    }
-    return bytes;
   }
 }

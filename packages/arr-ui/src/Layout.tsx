@@ -1,5 +1,6 @@
 import type { ComponentType, ReactNode } from 'react';
 import {
+  Compass,
   ExternalLink,
   ListChecks,
   LogOut,
@@ -7,7 +8,7 @@ import {
   Settings,
 } from 'lucide-react';
 
-export type NavTab = 'library' | 'queue' | 'extensions' | 'settings';
+export type NavTab = 'library' | 'browse' | 'queue' | 'extensions' | 'settings';
 
 export function Layout({
   appName,
@@ -17,6 +18,7 @@ export function Layout({
   username,
   authMode,
   onLogout,
+  showBrowse = true,
   children,
 }: {
   appName: string;
@@ -26,11 +28,13 @@ export function Layout({
   username?: string | null;
   authMode?: string | null;
   onLogout: () => void;
+  showBrowse?: boolean;
   children: ReactNode;
 }) {
   const showSignOut = authMode !== 'external';
   const navItems: Array<{ id: NavTab; label: string; icon: ComponentType<{ className?: string }> }> = [
     { id: 'library', label: 'Library', icon: AppIcon },
+    ...(showBrowse ? [{ id: 'browse' as const, label: 'Browse', icon: Compass }] : []),
     { id: 'queue', label: 'Queue & Requests', icon: ListChecks },
     { id: 'extensions', label: 'Extensions', icon: Puzzle },
     { id: 'settings', label: 'Settings', icon: Settings },

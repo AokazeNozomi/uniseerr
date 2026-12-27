@@ -3,8 +3,11 @@ import { BookOpen, ExternalLink, Loader2, Save, ShieldAlert } from 'lucide-react
 import { useEffect, useState } from 'react';
 import { useAuth } from '../../app/AuthGate';
 import { apiFetch, ApiError } from '../../core/api/client';
+import { invalidateAdultScopedQueries } from '../../core/api/invalidate';
 import { MEDIA_DOMAINS, type AppSettings, type MediaDomain } from '../../core/api/types';
 import { EmptyState } from '../../core/ui/EmptyState';
+import { LoadingState } from '../../core/ui/LoadingState';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
 import { InstancesSection } from './InstancesSection';
 import { UsersSection } from './UsersSection';
@@ -69,13 +72,7 @@ export function AdminSettingsPage() {
       pushToast('Settings saved', 'success');
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['admin-settings'] }),
-        queryClient.invalidateQueries({ queryKey: ['auth-status'] }),
-        queryClient.invalidateQueries({ queryKey: ['discover'] }),
-        queryClient.invalidateQueries({ queryKey: ['search'] }),
-        queryClient.invalidateQueries({ queryKey: ['library'] }),
-        queryClient.invalidateQueries({ queryKey: ['requests'] }),
-        queryClient.invalidateQueries({ queryKey: ['watch-rules'] }),
-        queryClient.invalidateQueries({ queryKey: ['provider-purchases'] }),
+        invalidateAdultScopedQueries(queryClient),
       ]);
     },
     onError: (error) => {
@@ -158,29 +155,13 @@ export function AdminSettingsPage() {
 
       {tab === 'general' ? (
         settingsQuery.isLoading ? (
-          <div className="flex items-center justify-center py-12 text-slate-400">
-            <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
-            Loading settings…
-          </div>
+          <LoadingState label="Loading settings…" />
         ) : settingsQuery.isError ? (
-          <div
-            role="alert"
-            className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
-          >
-            <ShieldAlert className="h-8 w-8 text-rose-400" />
-            <p className="text-sm text-rose-100">
-              {settingsQuery.error instanceof ApiError
-                ? settingsQuery.error.message
-                : 'Unable to load global settings.'}
-            </p>
-            <button
-              type="button"
-              onClick={() => void settingsQuery.refetch()}
-              className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-            >
-              Retry
-            </button>
-          </div>
+          <QueryErrorBanner
+            error={settingsQuery.error}
+            fallbackMessage="Unable to load global settings."
+            onRetry={() => void settingsQuery.refetch()}
+          />
         ) : (
           <form
             onSubmit={(event) => {

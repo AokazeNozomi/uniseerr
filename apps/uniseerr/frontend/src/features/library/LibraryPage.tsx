@@ -1,12 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  AlertTriangle,
   Droplets,
   ExternalLink,
   Images,
   Languages,
   Library,
-  Loader2,
   RefreshCw,
   Subtitles,
 } from 'lucide-react';
@@ -23,6 +21,8 @@ import {
 } from '../../core/api/types';
 import { Badge } from '../../core/ui/Badge';
 import { EmptyState } from '../../core/ui/EmptyState';
+import { LoadingState } from '../../core/ui/LoadingState';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
 import { ExtrasModal } from './ExtrasModal';
 
@@ -119,29 +119,13 @@ export function LibraryPage() {
       </div>
 
       {libraryQuery.isLoading ? (
-        <div className="flex items-center justify-center py-16 text-slate-400">
-          <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
-          Loading library…
-        </div>
+        <LoadingState label="Loading library…" className="py-16" />
       ) : libraryQuery.isError ? (
-        <div
-          role="alert"
-          className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
-        >
-          <AlertTriangle className="h-8 w-8 text-rose-400" />
-          <p className="text-sm text-rose-100">
-            {libraryQuery.error instanceof ApiError
-              ? libraryQuery.error.message
-              : 'Unable to load library.'}
-          </p>
-          <button
-            type="button"
-            onClick={() => void libraryQuery.refetch()}
-            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-          >
-            Retry
-          </button>
-        </div>
+        <QueryErrorBanner
+          error={libraryQuery.error}
+          fallbackMessage="Unable to load library."
+          onRetry={() => void libraryQuery.refetch()}
+        />
       ) : items.length === 0 ? (
         <EmptyState
           icon={Library}

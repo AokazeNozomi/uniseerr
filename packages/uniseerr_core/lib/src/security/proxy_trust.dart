@@ -153,10 +153,15 @@ class TrustedProxyPolicy {
     );
   }
 
+  /// Returns `true` when the policy is configured with at least one valid
+  /// network and zero invalid entries.
+  bool get isValid =>
+      isConfigured && invalidEntries.isEmpty && networks.isNotEmpty;
+
   /// Returns `true` only when the policy is cleanly configured with valid
   /// networks and [host] parses as an IP inside one of [networks].
   bool isTrusted(String? host) {
-    if (!isConfigured || invalidEntries.isNotEmpty || networks.isEmpty) {
+    if (!isValid) {
       return false;
     }
     if (host == null || host.trim().isEmpty) {

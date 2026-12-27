@@ -2,20 +2,14 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExtensionsView } from './ExtensionsView';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
+import { jsonResponse } from '../test/http_fixtures';
 
 describe('ExtensionsView UnisourceTrustGate', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('adds multi-ecosystem repositories and supports TrustGate review with SHA-256, previous digest, ecosystem, content rating, and expectedSha256 approve', async () => {
+  it('adds multi-ecosystem repositories and supports TrustGate review with SHA-256, previous digest, ecosystem, languages, content rating, and expectedSha256 approve without fabricated host/proxy fields', async () => {
     const user = userEvent.setup();
     const sha = 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0';
     const prevSha = '0000000000000000000000000000000000000000000000000000000000001111';
@@ -65,10 +59,8 @@ describe('ExtensionsView UnisourceTrustGate', () => {
               downloadUrl: 'https://example.org/extensions/sample-manga.js',
               sha256: sha,
               approvedSha256: prevSha,
-              allowedHosts: ['manga.example.org', 'cdn.example.org'],
-              jpProxyPolicy: 'fallback_403_451',
+              languages: ['en', 'ja'],
               contentRating: 'suggestive',
-              capabilities: ['browse', 'search'],
               settings: {},
               status: 'digest_changed',
               installed: true,
@@ -87,10 +79,8 @@ describe('ExtensionsView UnisourceTrustGate', () => {
           downloadUrl: 'https://example.org/extensions/sample-manga.js',
           sha256: sha,
           approvedSha256: sha,
-          allowedHosts: ['manga.example.org', 'cdn.example.org'],
-          jpProxyPolicy: 'fallback_403_451',
+          languages: ['en', 'ja'],
           contentRating: 'suggestive',
-          capabilities: ['browse', 'search'],
           settings: {},
           status: 'approved',
           installed: true,
@@ -104,6 +94,7 @@ describe('ExtensionsView UnisourceTrustGate', () => {
 
     expect(await screen.findByText('Sample Manga Source')).toBeInTheDocument();
     expect(screen.getByText('Digest Changed')).toBeInTheDocument();
+    expect(screen.queryByText(/JP Proxy:/i)).not.toBeInTheDocument();
 
     // Add a paperback repository
     await user.type(screen.getByPlaceholderText('Repository name'), 'Paperback Index');
@@ -135,13 +126,15 @@ describe('ExtensionsView UnisourceTrustGate', () => {
       name: 'UnisourceTrustGate — Sample Manga Source',
     });
     expect(dialog).toBeInTheDocument();
+    expect(within(dialog).getByText('Version 1.2.0 · Status: Digest Changed')).toBeInTheDocument();
     expect(within(dialog).getByText(sha)).toBeInTheDocument();
     expect(within(dialog).getByText(prevSha)).toBeInTheDocument();
     expect(within(dialog).getByText('mangayomi')).toBeInTheDocument();
+    expect(within(dialog).getByText('en, ja')).toBeInTheDocument();
     expect(within(dialog).getByText('suggestive')).toBeInTheDocument();
-    expect(within(dialog).getByText('manga.example.org')).toBeInTheDocument();
-    expect(within(dialog).getByText('cdn.example.org')).toBeInTheDocument();
-    expect(within(dialog).getByText('fallback_403_451')).toBeInTheDocument();
+    expect(within(dialog).queryByText('No external hosts declared.')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('Allowed Hosts (egress allowlist)')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/JP Proxy/i)).not.toBeInTheDocument();
 
     await user.click(within(dialog).getByRole('button', { name: 'Approve' }));
 
@@ -199,8 +192,9 @@ describe('ExtensionsView UnisourceTrustGate', () => {
               ecosystem: 'aidoku',
               downloadUrl: 'https://example.org/first/bundle.aix',
               sha256: sha,
-              allowedHosts: ['first.example.org'],
-              jpProxyPolicy: 'never',
+              languages: ['en'],
+              contentRating: 'safe',
+              settings: {},
               status: 'pending_approval',
               installed: false,
             },
@@ -212,8 +206,9 @@ describe('ExtensionsView UnisourceTrustGate', () => {
               ecosystem: 'tachi',
               downloadUrl: 'https://example.org/second/bundle.apk',
               sha256: sha,
-              allowedHosts: ['second.example.org'],
-              jpProxyPolicy: 'never',
+              languages: ['ja'],
+              contentRating: 'safe',
+              settings: {},
               status: 'approved',
               installed: true,
             },
@@ -241,7 +236,7 @@ describe('ExtensionsView UnisourceTrustGate', () => {
     expect(screen.getByText('Second Repo')).toBeInTheDocument();
   });
 
-  it('disables Approve until bundle is installed with a SHA-256 digest and omits empty host allowlist badge', async () => {
+  it('disables Approve until bundle is installed with a SHA-256 digest and omits host/proxy fields', async () => {
     const user = userEvent.setup();
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -273,6 +268,7 @@ describe('ExtensionsView UnisourceTrustGate', () => {
               status: 'pending_approval',
               languages: ['en'],
               contentRating: 'safe',
+              settings: {},
               installed: false,
             },
           ],
@@ -284,8 +280,8 @@ describe('ExtensionsView UnisourceTrustGate', () => {
     render(<ExtensionsView />);
 
     expect(await screen.findByText('Uninstalled Source')).toBeInTheDocument();
-    expect(screen.queryByText(/0 allowed hosts?/i)).not.toBeInTheDocument();
-    expect(screen.getByText('JP Proxy: never')).toBeInTheDocument();
+    expect(screen.queryByText(/allowed hosts?/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('JP Proxy: never')).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
 
@@ -295,6 +291,139 @@ describe('ExtensionsView UnisourceTrustGate', () => {
     expect(
       within(dialog).getByText('Install the bundle first so its SHA-256 digest can be verified.'),
     ).toBeInTheDocument();
+    expect(within(dialog).queryByText('No external hosts declared.')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('JP Proxy: never')).not.toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
+  });
+
+  it('opens ExtensionSettingsModal and preserves [REDACTED] secrets when saving other settings', async () => {
+    const user = userEvent.setup();
+    const sha = 'c'.repeat(64);
+    let savedPayload: unknown = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/extensions/repos') {
+        return jsonResponse({ items: [] });
+      }
+      if (url === '/api/v1/extensions') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'ext-settings-1',
+              repoId: 'repo-1',
+              name: 'Configurable Source',
+              version: '1.0.0',
+              ecosystem: 'aidoku',
+              downloadUrl: 'https://example.org/configurable.aix',
+              sha256: sha,
+              languages: ['en'],
+              contentRating: 'safe',
+              settings: {
+                apiToken: '[REDACTED]',
+                pageLimit: '25',
+              },
+              status: 'approved',
+              installed: true,
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions/ext-settings-1/settings' && init?.method === 'PUT') {
+        savedPayload = JSON.parse(String(init.body));
+        return jsonResponse({
+          id: 'ext-settings-1',
+          repoId: 'repo-1',
+          name: 'Configurable Source',
+          version: '1.0.0',
+          ecosystem: 'aidoku',
+          downloadUrl: 'https://example.org/configurable.aix',
+          sha256: sha,
+          languages: ['en'],
+          contentRating: 'safe',
+          settings: {
+            apiToken: '[REDACTED]',
+            pageLimit: '50',
+          },
+          status: 'approved',
+          installed: true,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<ExtensionsView />);
+
+    await user.click(await screen.findByRole('button', { name: 'Settings for Configurable Source' }));
+
+    const dialog = screen.getByRole('dialog', { name: 'Settings — Configurable Source' });
+    const secretInput = within(dialog).getByLabelText(/apiToken/);
+    expect(secretInput).toHaveValue('');
+    expect(secretInput).toHaveAttribute('placeholder', 'Stored (leave blank to keep)');
+
+    const pageLimitInput = within(dialog).getByLabelText('pageLimit');
+    await user.clear(pageLimitInput);
+    await user.type(pageLimitInput, '50');
+    await user.click(within(dialog).getByRole('button', { name: 'Save Settings' }));
+
+    await waitFor(() => {
+      expect(savedPayload).toEqual({ pageLimit: '50' });
+    });
+    expect(await screen.findByText('Saved settings for "Configurable Source".')).toBeInTheDocument();
+  });
+
+  it('displays settings save errors inside ExtensionSettingsModal without duplicating a page banner', async () => {
+    const user = userEvent.setup();
+    const sha = 'd'.repeat(64);
+    const errorMessage = 'Invalid extension setting value.';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/extensions/repos') {
+        return jsonResponse({ items: [] });
+      }
+      if (url === '/api/v1/extensions') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'ext-settings-err',
+              repoId: 'repo-1',
+              name: 'Failing Source',
+              version: '1.0.0',
+              ecosystem: 'aidoku',
+              downloadUrl: 'https://example.org/failing.aix',
+              sha256: sha,
+              languages: ['en'],
+              contentRating: 'safe',
+              settings: {
+                endpoint: 'https://old.example.org',
+              },
+              status: 'approved',
+              installed: true,
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions/ext-settings-err/settings' && init?.method === 'PUT') {
+        return jsonResponse(
+          { error: { code: 'bad_request', message: errorMessage } },
+          400,
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<ExtensionsView />);
+
+    await user.click(await screen.findByRole('button', { name: 'Settings for Failing Source' }));
+
+    const dialog = screen.getByRole('dialog', { name: 'Settings — Failing Source' });
+    const endpointInput = within(dialog).getByLabelText('endpoint');
+    await user.clear(endpointInput);
+    await user.type(endpointInput, 'not-a-url');
+    await user.click(within(dialog).getByRole('button', { name: 'Save Settings' }));
+
+    expect(await within(dialog).findByText(errorMessage)).toBeInTheDocument();
+    expect(screen.getAllByText(errorMessage)).toHaveLength(1);
   });
 });

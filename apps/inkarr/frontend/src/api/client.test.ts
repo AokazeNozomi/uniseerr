@@ -1,12 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from './client';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
+import { jsonResponse } from '../test/http_fixtures';
 
 describe('api client mutating request headers and error parsing', () => {
   beforeEach(() => {
@@ -38,7 +32,10 @@ describe('api client mutating request headers and error parsing', () => {
           downloadUrl: 'https://example.org/ext.aix',
           sha256: 'a'.repeat(64),
           status: 'disabled',
-          jpProxyPolicy: 'never',
+          languages: ['en'],
+          contentRating: 'safe',
+          settings: {},
+          installed: true,
         });
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -48,7 +45,10 @@ describe('api client mutating request headers and error parsing', () => {
     await api.scanLibrary();
     await api.hydrateLibraryWork('work-1');
     await api.reinjectComicInfo('work-1');
-    await api.disableExtension('ext-1');
+    const disabled = await api.disableExtension('ext-1');
+
+    expect(disabled.allowedHosts).toBeUndefined();
+    expect(disabled.jpProxyPolicy).toBeUndefined();
 
     expect(fetchMock).toHaveBeenCalledTimes(5);
 

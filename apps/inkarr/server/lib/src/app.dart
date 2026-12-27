@@ -13,12 +13,13 @@ import 'clients/komga_notifier.dart';
 import 'clients/runner_rpc_client.dart';
 import 'config/inkarr_config.dart';
 import 'pipeline/cbz_packager.dart';
+import 'pipeline/library_scanner.dart';
 import 'routes/extension_settings_routes.dart';
 import 'routes/fulfillment_routes.dart';
-import 'routes/system_docs_routes.dart';
 import 'services/extension_service.dart';
 import 'services/fulfillment_service.dart';
 import 'services/job_worker.dart';
+import 'services/library_service.dart';
 import 'services/metadata_hydrator.dart';
 import 'storage/inkarr_database.dart';
 
@@ -33,9 +34,9 @@ final class InkarrApp {
     required this.extensionService,
     required this.runnerClient,
     required this.aniListClient,
-    required this.providerSession,
     required this.coverCacheService,
     required this.cbzPackager,
+    required this.libraryService,
     required this.metadataHydrator,
     required this.komgaNotifier,
     required this.webhookDispatcher,
@@ -46,7 +47,6 @@ final class InkarrApp {
     required this.jobWorker,
     required this.registeredRoutes,
     required this.handler,
-    required this._ownedHttpClients,
   });
 
   /// Constructs a wired [InkarrApp] with optional test doubles for every
@@ -58,7 +58,6 @@ final class InkarrApp {
     SecretRedactor? redactor,
     PasswordHasher? passwordHasher,
     BoundedRateLimiter? rateLimiter,
-    http.Client? providerHttpClient,
     http.Client? aniListHttpClient,
     http.Client? extensionHttpClient,
     http.Client? coverHttpClient,
@@ -79,14 +78,12 @@ final class InkarrApp {
     final effectiveLogger = logger ?? Logger('inkarr');
     final effectiveDatabase =
         database ?? InkarrDatabase.open(config.databasePath);
-    final ownedHttpClients = <http.Client>[];
 
     final mangaDirectory = Directory(config.mangaDir);
     final doujinshiDirectory = Directory(config.doujinshiDir);
     final dataDirectory = Directory(config.dataDir);
     final extensionsDirectory = Directory(config.extensionsDirectory);
     final coversDirectory = Directory(config.coversDirectory);
-    final providerCookiesDirectory = Directory(config.providerCookiesDirectory);
 
     final aniListClient = AniListClient(httpClient: aniListHttpClient);
 
@@ -183,19 +180,23 @@ final class InkarrApp {
       publicHttpClient: coverHttpClient,
     );
 
-    final providerSession = ProviderSession(
-      cookiesDirectory: providerCookiesDirectory,
-      httpClient: providerHttpClient,
-      clock: clock,
-      secretRedactor: effectiveRedactor,
-    );
-
     final cbzPackager = CbzPackager(
       mangaDirectory: mangaDirectory,
       doujinshiDirectory: doujinshiDirectory,
-      database: effectiveDatabase,
-      komgaNotifier: komgaNotifier,
       logger: effectiveLogger,
+    );
+
+    final libraryScanner = LibraryScanner(
+      mangaDirectory: mangaDirectory,
+      doujinshiDirectory: doujinshiDirectory,
+      logger: effectiveLogger,
+    );
+
+    final libraryService = LibraryService(
+      database: effectiveDatabase,
+      cbzPackager: cbzPackager,
+      libraryScanner: libraryScanner,
+      komgaNotifier: komgaNotifier,
     );
 
     final metadataHydrator = MetadataHydrator(
@@ -208,16 +209,14 @@ final class InkarrApp {
     );
 
     final fulfillmentService = FulfillmentService(
-      providerSession: providerSession,
       database: effectiveDatabase,
       extensionService: extensionService,
       runnerClient: runnerClient,
       aniListClient: aniListClient,
       coverCacheService: coverCacheService,
       prowlarrClient: prowlarrClient,
-      cbzPackager: cbzPackager,
+      libraryService: libraryService,
       metadataHydrator: metadataHydrator,
-      komgaNotifier: komgaNotifier,
       webhookDispatcher: webhookDispatcher,
       anilistEnabled: config.anilistEnabled,
     );
@@ -227,8 +226,7 @@ final class InkarrApp {
       dataDirectory: dataDirectory,
       extensionService: extensionService,
       runnerClient: runnerClient,
-      providerSession: providerSession,
-      cbzPackager: cbzPackager,
+      libraryService: libraryService,
       webhookDispatcher: webhookDispatcher,
       metadataHydrator: metadataHydrator,
       anilistEnabled: config.anilistEnabled,
@@ -251,21 +249,22 @@ final class InkarrApp {
       principalContextKey: 'inkarr.principal',
     );
 
-    registerSystemDocsRoutes(
+    registerArrSystemDocsRoutes(
+      appName: 'Inkarr',
       registry: registry,
-      config: config,
-      fulfillmentService: fulfillmentService,
+      systemStatusProvider: () async =>
+          (await fulfillmentService.getSystemStatus()).toJson(),
+      summaryProvider: config.toRedactedSummary,
+      staticDirectory: config.staticDir,
       openApiYamlOverride: openApiYamlOverride,
       openApiSpecPath: openApiSpecPath,
     );
     registerAuthRoutes(registry, authService);
     registerFulfillmentRoutes(
       registry: registry,
-      database: effectiveDatabase,
       fulfillmentService: fulfillmentService,
       coverCacheService: coverCacheService,
-      providerSession: providerSession,
-      cbzPackager: cbzPackager,
+      libraryService: libraryService,
     );
     registerExtensionAndSettingsRoutes(
       registry: registry,
@@ -304,9 +303,9 @@ final class InkarrApp {
       extensionService: extensionService,
       runnerClient: runnerClient,
       aniListClient: aniListClient,
-      providerSession: providerSession,
       coverCacheService: coverCacheService,
       cbzPackager: cbzPackager,
+      libraryService: libraryService,
       metadataHydrator: metadataHydrator,
       komgaNotifier: komgaNotifier,
       webhookDispatcher: webhookDispatcher,
@@ -317,7 +316,6 @@ final class InkarrApp {
       jobWorker: jobWorker,
       registeredRoutes: registry.routes,
       handler: handler,
-      ownedHttpClients: ownedHttpClients,
     );
   }
 
@@ -328,9 +326,9 @@ final class InkarrApp {
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
   final AniListClient aniListClient;
-  final ProviderSession providerSession;
   final CoverCacheService coverCacheService;
   final CbzPackager cbzPackager;
+  final LibraryService libraryService;
   final MetadataHydrator metadataHydrator;
   final KomgaNotifier komgaNotifier;
   final WebhookDispatcher webhookDispatcher;
@@ -341,7 +339,6 @@ final class InkarrApp {
   final JobWorker jobWorker;
   final List<RegisteredRoute> registeredRoutes;
   final shelf.Handler handler;
-  final List<http.Client> _ownedHttpClients;
 
   /// Stops background workers and closes database/HTTP resources.
   Future<void> close() async {
@@ -355,9 +352,6 @@ final class InkarrApp {
     qbittorrentClient?.close();
     extensionService.close();
     coverCacheService.close();
-    for (final client in _ownedHttpClients) {
-      client.close();
-    }
     database.close();
   }
 }

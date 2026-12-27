@@ -1,12 +1,23 @@
 import 'dart:io';
 
+import '../errors/domain_errors.dart';
+
 final RegExp _digitsOnly = RegExp(r'^\d+$');
 final RegExp _whitespacePattern = RegExp(r'\s');
 final RegExp _numericHostLabel = RegExp(r'^(?:0[xX][0-9a-fA-F]+|\d+)$');
+final RegExp _hostLabelPattern = RegExp(
+  r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
+);
+const List<String> _reservedInternalDomains = <String>[
+  'localhost',
+  'local',
+  'internal',
+  'home.arpa',
+];
 
 /// Returns `true` if [input] contains any ASCII control character (`< 0x20` or
 /// `0x7F`).
-bool _containsControlCharacters(String input) {
+bool containsControlCharacters(String input) {
   for (var index = 0; index < input.length; index++) {
     final codeUnit = input.codeUnitAt(index);
     if (codeUnit < 0x20 || codeUnit == 0x7f) {
@@ -18,7 +29,7 @@ bool _containsControlCharacters(String input) {
 
 /// Extracts the raw authority slice between `://` and the first `/`, `?`, or
 /// `#`. Returns `null` if the URL does not contain `://`.
-String? _extractRawAuthority(String rawUrl) {
+String? extractRawAuthority(String rawUrl) {
   final schemeSeparator = rawUrl.indexOf('://');
   if (schemeSeparator < 0) {
     return null;
@@ -34,9 +45,9 @@ String? _extractRawAuthority(String rawUrl) {
   return rawUrl.substring(start, end);
 }
 
-/// Validates and parses an explicit port in [rawAuthority] if present.
-/// Returns `(-1, false)` if malformed.
-(int?, bool) _parseExplicitPort(String rawAuthority) {
+/// Validates and parses an explicit optional port in [rawAuthority].
+/// Returns `(null, false)` if malformed.
+(int?, bool) parseOptionalAuthorityPort(String rawAuthority) {
   final hostPort = rawAuthority;
   if (hostPort.startsWith('[')) {
     final closeBracket = hostPort.indexOf(']');
@@ -78,6 +89,251 @@ String? _extractRawAuthority(String rawUrl) {
     return (null, false);
   }
   return (port, true);
+}
+
+/// Returns `true` when [domain] is single-label or matches a reserved internal
+/// domain (`localhost`, `.local`, `.internal`, `.home.arpa`).
+bool isReservedOrSingleLabelDomain(String domain) {
+  var normalized = domain.trim().toLowerCase();
+  while (normalized.endsWith('.')) {
+    normalized = normalized.substring(0, normalized.length - 1);
+  }
+  if (normalized.isEmpty) {
+    return true;
+  }
+  for (final reserved in _reservedInternalDomains) {
+    if (normalized == reserved || normalized.endsWith('.$reserved')) {
+      return true;
+    }
+  }
+  return !normalized.contains('.');
+}
+
+/// Returns `true` when [domain] is a syntactically valid multi-label public
+/// domain name outside reserved internal suffixes.
+bool isValidPublicDomainName(String domain) {
+  if (domain.length > 253 ||
+      domain.startsWith('.') ||
+      domain.endsWith('.') ||
+      domain.contains('..')) {
+    return false;
+  }
+  if (parseIpAddress(domain) != null || _isAllNumericHost(domain)) {
+    return false;
+  }
+  final labels = domain.split('.');
+  if (labels.length < 2) {
+    return false;
+  }
+  if (!labels.every(_hostLabelPattern.hasMatch)) {
+    return false;
+  }
+  if (_numericHostLabel.hasMatch(labels.last)) {
+    return false;
+  }
+  return !isReservedOrSingleLabelDomain(domain);
+}
+
+/// Validates that [rawUrl] is a strictly formed public HTTP(S) URL whose host
+/// is either a globally routable IP literal or a multi-label non-reserved
+/// domain name.
+///
+/// Rejects everything blocked by [validatePublicHttpUrl] plus single-label
+/// hostnames and reserved internal domains (`localhost`, `local`, `internal`,
+/// `home.arpa`, and subdomains thereof).
+Uri? validateStrictPublicHttpUrl(String rawUrl, {bool httpsOnly = false}) {
+  final validated = validatePublicHttpUrl(rawUrl, httpsOnly: httpsOnly);
+  if (validated == null) {
+    return null;
+  }
+  final ipAddress = parseIpAddress(validated.host);
+  if (ipAddress != null) {
+    return isPublicIpAddress(ipAddress) ? validated : null;
+  }
+  if (isReservedOrSingleLabelDomain(validated.host)) {
+    return null;
+  }
+  return validated;
+}
+
+/// Validates and normalizes a non-empty host allowlist preserving input order.
+///
+/// Rejects empty lists, blank entries, bare `*` wildcards, malformed wildcard
+/// patterns, trailing/leading dots, control characters, whitespace, path
+/// separators, ports, zone identifiers, single-label names, reserved internal
+/// domains, and non-public IP literals. Accepts exact domains, `*.example.com`
+/// subdomain patterns, and bracketed or unbracketed public IPv4/IPv6 literals.
+List<String> normalizeAllowedHosts(List<String> rawHosts) {
+  if (rawHosts.isEmpty) {
+    throw const ValidationError('allowedHosts must not be empty.');
+  }
+
+  final normalized = <String>[];
+  final seen = <String>{};
+  for (final rawHost in rawHosts) {
+    final candidate = _normalizeAllowedHostEntry(rawHost);
+    if (seen.add(candidate)) {
+      normalized.add(candidate);
+    }
+  }
+  return List<String>.unmodifiable(normalized);
+}
+
+/// Canonicalizes a host allowlist (trimmed, lowercase, trailing dot removed,
+/// deduplicated, sorted), skipping blank entries while rejecting bare `*`,
+/// malformed wildcards, single-label/reserved domains, and non-public IP
+/// literals.
+List<String> canonicalizeAllowedHosts(Iterable<String> rawHosts) {
+  final unique = <String>{};
+  for (final rawHost in rawHosts) {
+    if (rawHost.trim().isEmpty) {
+      continue;
+    }
+    unique.add(_normalizeAllowedHostEntry(rawHost));
+  }
+  final sorted = unique.toList(growable: false)..sort();
+  return List<String>.unmodifiable(sorted);
+}
+
+String _normalizeAllowedHostEntry(String rawEntry) {
+  var entry = rawEntry.trim().toLowerCase();
+  if (entry.isEmpty ||
+      _whitespacePattern.hasMatch(entry) ||
+      containsControlCharacters(entry) ||
+      entry.contains('/') ||
+      entry.contains(r'\') ||
+      entry.contains('@') ||
+      entry.contains('%')) {
+    throw ValidationError('Invalid allowedHosts entry: "$rawEntry".');
+  }
+
+  // Parse IP literals (including bracketed/unbracketed IPv6) before rejecting
+  // ':' so public IPv6 literals are allowed while host:port and [ipv6]:port
+  // entries are still rejected.
+  final directIp = parseIpAddress(entry);
+  if (directIp != null) {
+    if (!isPublicIpAddress(directIp)) {
+      throw ValidationError(
+        'Non-public IP literal is forbidden in allowedHosts: "$rawEntry".',
+      );
+    }
+    return _canonicalizeIpAddress(directIp);
+  }
+
+  if (entry.contains(':')) {
+    throw ValidationError('Invalid allowedHosts entry: "$rawEntry".');
+  }
+  final hadTrailingDot = entry.endsWith('.');
+  if (hadTrailingDot) {
+    entry = entry.substring(0, entry.length - 1);
+  }
+  if (entry.isEmpty || entry == '*') {
+    throw const ValidationError(
+      'Bare wildcard "*" is forbidden in allowedHosts.',
+    );
+  }
+  if (hadTrailingDot &&
+      (parseIpAddress(entry) != null || _isAllNumericHost(entry))) {
+    throw ValidationError('Invalid allowedHosts entry: "$rawEntry".');
+  }
+
+  if (entry.startsWith('*.')) {
+    final baseDomain = entry.substring(2);
+    if (baseDomain.isEmpty ||
+        baseDomain.contains('*') ||
+        parseIpAddress(baseDomain) != null ||
+        _isAllNumericHost(baseDomain) ||
+        !isValidPublicDomainName(baseDomain)) {
+      throw ValidationError('Invalid wildcard host pattern: "$rawEntry".');
+    }
+    return '*.$baseDomain';
+  }
+
+  if (entry.contains('*')) {
+    throw ValidationError('Invalid wildcard host pattern: "$rawEntry".');
+  }
+  if (!isValidPublicDomainName(entry)) {
+    throw ValidationError('Invalid host entry in allowedHosts: "$rawEntry".');
+  }
+  return entry;
+}
+
+/// Returns `true` when [host] is explicitly allowed by [allowedHosts].
+///
+/// Supports exact matches, public IPv4/IPv6 literals, and `*.example.com`
+/// subdomain wildcards. Never matches bare `*`, sibling suffix spoofs like
+/// `notexample.com`, or IP literals against wildcard patterns.
+bool isHostAllowedByPatterns(String host, List<String> allowedHosts) {
+  if (allowedHosts.isEmpty) {
+    return false;
+  }
+
+  var normalizedHost = host.trim().toLowerCase();
+  if (normalizedHost.isEmpty ||
+      containsControlCharacters(normalizedHost) ||
+      _whitespacePattern.hasMatch(normalizedHost) ||
+      normalizedHost.contains('%')) {
+    return false;
+  }
+  if (normalizedHost.endsWith('.') && !normalizedHost.contains(':')) {
+    normalizedHost = normalizedHost.substring(0, normalizedHost.length - 1);
+  }
+  if (normalizedHost.isEmpty || normalizedHost.contains('..')) {
+    return false;
+  }
+  final hostIp = parseIpAddress(normalizedHost);
+  if (hostIp != null || _isAllNumericHost(normalizedHost)) {
+    if (hostIp == null) {
+      return false;
+    }
+    final canonicalHostIp = unwrapIpv4MappedAddress(hostIp);
+    return allowedHosts.any((rawEntry) {
+      var entry = rawEntry.trim().toLowerCase();
+      if (entry.endsWith('.') && !entry.contains(':')) {
+        entry = entry.substring(0, entry.length - 1);
+      }
+      if (entry.isEmpty ||
+          entry == '*' ||
+          entry.startsWith('*.') ||
+          entry.contains('%')) {
+        return false;
+      }
+      final entryIp = parseIpAddress(entry);
+      return entryIp != null &&
+          unwrapIpv4MappedAddress(entryIp) == canonicalHostIp;
+    });
+  }
+
+  for (final rawEntry in allowedHosts) {
+    var entry = rawEntry.trim().toLowerCase();
+    if (entry.endsWith('.') && !entry.contains(':')) {
+      entry = entry.substring(0, entry.length - 1);
+    }
+    if (entry.isEmpty || entry == '*' || entry.contains('..')) {
+      continue;
+    }
+    if (entry.startsWith('*.')) {
+      final suffixDomain = entry.substring(2);
+      if (suffixDomain.isEmpty ||
+          suffixDomain.contains('*') ||
+          parseIpAddress(suffixDomain) != null ||
+          _isAllNumericHost(suffixDomain)) {
+        continue;
+      }
+      if (normalizedHost.endsWith('.$suffixDomain') &&
+          normalizedHost.length > suffixDomain.length + 1) {
+        return true;
+      }
+      continue;
+    }
+    if (entry.contains('*')) {
+      continue;
+    }
+    if (normalizedHost == entry) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// Parses an IPv4 or IPv6 literal (stripping optional square brackets and IPv6
@@ -125,6 +381,11 @@ InternetAddress unwrapIpv4MappedAddress(InternetAddress address) {
   }
   return address;
 }
+
+String _canonicalizeIpAddress(InternetAddress address) =>
+    InternetAddress.fromRawAddress(unwrapIpv4MappedAddress(address).rawAddress)
+        .address
+        .toLowerCase();
 
 bool _isAllNumericHost(String host) {
   final labels = host.split('.');
@@ -193,18 +454,27 @@ Uri? validatePublicHttpUrl(
     if (allowedHosts.isEmpty) {
       return null;
     }
+    final unwrappedHostIp = ipAddress == null
+        ? null
+        : unwrapIpv4MappedAddress(ipAddress);
     final matched = allowedHosts.any((rawEntry) {
       final entry = rawEntry.trim().toLowerCase();
-      final normalizedEntry = entry.endsWith('.')
+      final normalizedEntry = entry.endsWith('.') && !entry.contains(':')
           ? entry.substring(0, entry.length - 1)
           : entry;
       if (normalizedEntry.isEmpty ||
           normalizedEntry.startsWith('.') ||
           normalizedEntry.endsWith('.') ||
-          normalizedEntry.contains('..')) {
+          normalizedEntry.contains('..') ||
+          normalizedEntry.contains('%')) {
         return false;
       }
-      if (exactHostOnly || ipAddress != null) {
+      if (unwrappedHostIp != null) {
+        final entryIp = parseIpAddress(normalizedEntry);
+        return entryIp != null &&
+            unwrapIpv4MappedAddress(entryIp) == unwrappedHostIp;
+      }
+      if (exactHostOnly) {
         return host == normalizedEntry;
       }
       return host == normalizedEntry || host.endsWith('.$normalizedEntry');
@@ -219,18 +489,18 @@ Uri? validatePublicHttpUrl(
 
 (Uri, int?)? _parseStrictHttpUri(String rawUrl) {
   if (rawUrl.isEmpty ||
-      _containsControlCharacters(rawUrl) ||
+      containsControlCharacters(rawUrl) ||
       rawUrl.contains(r'\') ||
       _whitespacePattern.hasMatch(rawUrl)) {
     return null;
   }
-  final rawAuthority = _extractRawAuthority(rawUrl);
+  final rawAuthority = extractRawAuthority(rawUrl);
   if (rawAuthority == null ||
       rawAuthority.isEmpty ||
       rawAuthority.contains('@')) {
     return null;
   }
-  final (port, portValid) = _parseExplicitPort(rawAuthority);
+  final (port, portValid) = parseOptionalAuthorityPort(rawAuthority);
   if (!portValid) {
     return null;
   }

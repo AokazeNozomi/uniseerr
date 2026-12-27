@@ -200,11 +200,13 @@ List<ArchivePreflightEntry> parseSevenZipSltListing(
     if (fileCount > quotas.maxFiles) {
       throw UpstreamError(
         'Archive exceeds maximum file count limit (${quotas.maxFiles}).',
+        code: 'archive_quota_exceeded',
       );
     }
     if (entrySize > quotas.maxUncompressedBytes - totalBytes) {
       throw const UpstreamError(
         'Archive exceeds cumulative uncompressed size quota.',
+        code: 'archive_quota_exceeded',
       );
     }
     totalBytes += entrySize;
@@ -298,11 +300,13 @@ List<ArchivePreflightEntry> parseBsdtarVerboseListing(
     if (fileCount > quotas.maxFiles) {
       throw UpstreamError(
         'Archive exceeds maximum file count limit (${quotas.maxFiles}).',
+        code: 'archive_quota_exceeded',
       );
     }
     if (entrySize > quotas.maxUncompressedBytes - totalBytes) {
       throw const UpstreamError(
         'Archive exceeds cumulative uncompressed size quota.',
+        code: 'archive_quota_exceeded',
       );
     }
     totalBytes += entrySize;

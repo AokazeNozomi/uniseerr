@@ -1,8 +1,43 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+
+import '../services/auth_service.dart';
+
+/// Request context key populated by `UniseerrApp` when a custom
+/// `directHostResolver` is supplied.
+const String directHostContextKey = 'uniseerr.direct_host';
+
+/// Request context marker set to `true` when a custom `directHostResolver`
+/// ran for the request, so an explicit `null` return is preserved instead of
+/// falling back to `shelf.io.connection_info`.
+const String directHostResolvedContextKey = 'uniseerr.direct_host_resolved';
+
+/// Extracts a transport-neutral [AuthRequestContext] from a [shelf.Request].
+AuthRequestContext authRequestContextFromShelf(shelf.Request request) {
+  final resolverRan = request.context[directHostResolvedContextKey] == true;
+  final overrideHost = request.context[directHostContextKey];
+  String? remoteAddress;
+  if (resolverRan) {
+    remoteAddress = overrideHost is String ? overrideHost : null;
+  } else if (overrideHost is String) {
+    remoteAddress = overrideHost;
+  } else {
+    final info = request.context['shelf.io.connection_info'];
+    if (info is HttpConnectionInfo) {
+      remoteAddress = info.remoteAddress.address;
+    }
+  }
+  return AuthRequestContext(
+    uri: request.requestedUri,
+    headersAll: request.headersAll,
+    remoteAddress: remoteAddress,
+    queryParameters: request.url.queryParameters,
+  );
+}
 
 /// Registers `shelf_router` handlers while tracking every HTTP route for
 /// OpenAPI parity verification via [verifyOpenApiRouteCoverage].

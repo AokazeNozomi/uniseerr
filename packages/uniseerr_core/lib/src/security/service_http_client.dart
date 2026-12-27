@@ -6,8 +6,8 @@ import '../errors/domain_errors.dart';
 import 'host_pacer.dart';
 import 'public_http_client.dart';
 import 'secret_redactor.dart';
+import 'url_policy.dart';
 
-final RegExp _digitsOnly = RegExp(r'^\d+$');
 final RegExp _whitespacePattern = RegExp(r'\s');
 
 /// Shared HTTP transport helper for trusted internal service clients
@@ -51,7 +51,7 @@ class ServiceHttpClient {
   /// invalid ports, non-HTTP(S) schemes, and missing hosts.
   static Uri normalizeServiceBaseUri(String rawBaseUrl) {
     if (rawBaseUrl.isEmpty ||
-        _containsControlCharacters(rawBaseUrl) ||
+        containsControlCharacters(rawBaseUrl) ||
         rawBaseUrl.contains(r'\')) {
       throw ArgumentError.value(
         rawBaseUrl,
@@ -68,11 +68,11 @@ class ServiceHttpClient {
       );
     }
 
-    final rawAuthority = _extractRawAuthority(trimmed);
+    final rawAuthority = extractRawAuthority(trimmed);
     if (rawAuthority == null ||
         rawAuthority.isEmpty ||
         rawAuthority.contains('@') ||
-        !_hasValidOptionalPort(rawAuthority)) {
+        !parseOptionalAuthorityPort(rawAuthority).$2) {
       throw ArgumentError.value(
         rawBaseUrl,
         'baseUrl',
@@ -124,7 +124,7 @@ class ServiceHttpClient {
       if (segment.isEmpty ||
           segment == '.' ||
           segment == '..' ||
-          _containsControlCharacters(segment)) {
+          containsControlCharacters(segment)) {
         throw ValidationError('Invalid path segment for $serviceName request.');
       }
     }
@@ -152,7 +152,7 @@ class ServiceHttpClient {
       if (segment.isEmpty ||
           segment == '.' ||
           segment == '..' ||
-          _containsControlCharacters(segment)) {
+          containsControlCharacters(segment)) {
         throw const ValidationError('Invalid deep-link path segment.');
       }
     }
@@ -279,64 +279,5 @@ class ServiceHttpClient {
       }
     }
     return filtered.isEmpty ? null : filtered;
-  }
-
-  static bool _containsControlCharacters(String value) {
-    for (var index = 0; index < value.length; index++) {
-      final codeUnit = value.codeUnitAt(index);
-      if (codeUnit < 0x20 || codeUnit == 0x7F) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  static String? _extractRawAuthority(String rawUrl) {
-    final schemeSeparator = rawUrl.indexOf('://');
-    if (schemeSeparator < 0) {
-      return null;
-    }
-    final start = schemeSeparator + 3;
-    var end = rawUrl.length;
-    for (final delimiter in const <String>['/', '?', '#']) {
-      final index = rawUrl.indexOf(delimiter, start);
-      if (index >= 0 && index < end) {
-        end = index;
-      }
-    }
-    return rawUrl.substring(start, end);
-  }
-
-  static bool _hasValidOptionalPort(String rawAuthority) {
-    if (rawAuthority.startsWith('[')) {
-      final closeBracket = rawAuthority.indexOf(']');
-      if (closeBracket < 0) {
-        return false;
-      }
-      final remainder = rawAuthority.substring(closeBracket + 1);
-      if (remainder.isEmpty) {
-        return true;
-      }
-      if (!remainder.startsWith(':')) {
-        return false;
-      }
-      return _isValidPortText(remainder.substring(1));
-    }
-    final colonIndex = rawAuthority.indexOf(':');
-    if (colonIndex < 0) {
-      return true;
-    }
-    if (rawAuthority.indexOf(':', colonIndex + 1) >= 0) {
-      return false;
-    }
-    return _isValidPortText(rawAuthority.substring(colonIndex + 1));
-  }
-
-  static bool _isValidPortText(String portText) {
-    if (portText.isEmpty || !_digitsOnly.hasMatch(portText)) {
-      return false;
-    }
-    final port = int.tryParse(portText);
-    return port != null && port >= 1 && port <= 65535;
   }
 }

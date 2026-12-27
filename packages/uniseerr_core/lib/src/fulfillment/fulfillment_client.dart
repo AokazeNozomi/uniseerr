@@ -235,61 +235,6 @@ class FulfillmentClient {
     return FulfillmentActionResult.fromJson(json);
   }
 
-  List<String> _providerPath(int userId, String providerId, String action) {
-    if (userId < 1 ||
-        !RegExp(r'^[a-z0-9][a-z0-9_.-]{0,95}$').hasMatch(providerId)) {
-      throw const ValidationError('Invalid user or provider.');
-    }
-    return ['api', 'v1', 'users', '$userId', 'providers', providerId, action];
-  }
-
-  Future<Map<String, Object?>> providerSession(int userId, String providerId) =>
-      _sendJson('GET', _providerPath(userId, providerId, 'session'));
-
-  Future<List<Map<String, Object?>>> providerPurchases(
-    int userId,
-    String providerId, {
-    String? query,
-  }) async => _extractItemList(
-    await _sendRawJson(
-      'GET',
-      _providerPath(userId, providerId, 'purchases'),
-      queryParameters: {'query': ?query},
-    ),
-  );
-
-  Future<void> syncProviderSession({
-    required int userId,
-    required String providerId,
-    required Map<String, Object?> sessionPayload,
-  }) async {
-    final response = await _send(
-      _buildJsonRequest(
-        'PUT',
-        _providerPath(userId, providerId, 'session'),
-        body: sessionPayload,
-      ),
-    );
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw const UpstreamError('Provider session rejected.');
-    }
-  }
-
-  Future<void> clearProviderSession({
-    required int userId,
-    required String providerId,
-  }) async {
-    final response = await _send(
-      http.Request(
-        'DELETE',
-        _buildUri(_providerPath(userId, providerId, 'session')),
-      )..headers.addAll(_baseHeaders()),
-    );
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw const UpstreamError('Provider session revocation failed.');
-    }
-  }
-
   /// Releases underlying HTTP client resources if owned by this instance.
   void close() => _serviceClient.close();
 
@@ -374,19 +319,8 @@ class FulfillmentClient {
   Future<http.Response> _send(http.BaseRequest request) =>
       _serviceClient.send(request);
 
-  DomainError _mapHttpError(int statusCode, String rawBody) {
-    final summary = _serviceClient.formatHttpErrorMessage(statusCode, rawBody);
-    return switch (statusCode) {
-      400 => ValidationError(summary),
-      401 => UnauthorizedError(summary),
-      403 => ForbiddenError(summary),
-      404 => NotFoundError(summary),
-      409 => ConflictError(summary),
-      429 => RateLimitError(summary),
-      503 => ServiceUnavailableError(summary),
-      _ => UpstreamError(summary),
-    };
-  }
+  DomainError _mapHttpError(int statusCode, String rawBody) =>
+      _serviceClient.mapHttpError(statusCode, rawBody);
 
   static List<Map<String, Object?>> _extractItemList(Object? decoded) {
     final Object? rawList;

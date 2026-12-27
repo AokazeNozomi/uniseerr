@@ -219,6 +219,7 @@ final class PxExtensionRuntime {
     required List<Object?> arguments,
     required Map<String, Object?> settings,
   }) async {
+    _registerEphemeralSecretSettings(settings);
     final manifest = package.manifest;
     final cookieJar = _cookieJarsByExtension.putIfAbsent(
       extensionKey,
@@ -253,7 +254,63 @@ final class PxExtensionRuntime {
     }
   }
 
-  static const int maxSettingsNestingDepth = 32;
+  static const int maxSettingsNestingDepth = 16;
+
+  static bool _isSecretLikeSettingKey(String key) {
+    final lower = key.toLowerCase();
+    return lower.contains('secret') ||
+        lower.contains('password') ||
+        lower.contains('apikey') ||
+        lower.contains('api_key') ||
+        lower.contains('token') ||
+        lower.contains('cookie');
+  }
+
+  void _registerEphemeralSecretSettings(
+    Object? value, {
+    bool insideSecretKey = false,
+    int depth = 0,
+  }) {
+    if (value == null || depth > maxSettingsNestingDepth) {
+      return;
+    }
+    if (value is Map) {
+      if (depth == maxSettingsNestingDepth) {
+        return;
+      }
+      for (final entry in value.entries) {
+        final key = entry.key;
+        if (key is! String) {
+          continue;
+        }
+        _registerEphemeralSecretSettings(
+          entry.value,
+          insideSecretKey: insideSecretKey || _isSecretLikeSettingKey(key),
+          depth: depth + 1,
+        );
+      }
+      return;
+    }
+    if (value is List) {
+      if (depth == maxSettingsNestingDepth) {
+        return;
+      }
+      for (final item in value) {
+        _registerEphemeralSecretSettings(
+          item,
+          insideSecretKey: insideSecretKey,
+          depth: depth + 1,
+        );
+      }
+      return;
+    }
+    if (insideSecretKey &&
+        value is String &&
+        value.isNotEmpty &&
+        value != '[REDACTED]') {
+      _redactor.registerEphemeral(value);
+    }
+  }
 
   static void _assertMaxNestingDepth(Object? value, int depth) {
     if (depth > maxSettingsNestingDepth) {

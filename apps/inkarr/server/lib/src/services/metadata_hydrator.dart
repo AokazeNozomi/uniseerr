@@ -1,14 +1,16 @@
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/anilist_client.dart';
 import '../clients/komga_notifier.dart';
 import '../clients/runner_rpc_client.dart';
+import '../domain/inkarr_models.dart';
+import '../pipeline/cbz_archive.dart';
 import '../pipeline/cbz_packager.dart';
 import '../pipeline/comicinfo_builder.dart';
 import '../storage/inkarr_database.dart';
-import '../storage/inkarr_models.dart';
 import 'extension_service.dart';
 
 /// Result returned after hydrating a promoted work's metadata and re-injecting
@@ -56,13 +58,11 @@ final class MetadataHydrator {
   /// the work's stored title).
   Future<HydrationResult> hydrateFromAniList({
     required String externalId,
+    String? providerId,
     int? anilistId,
     String? query,
   }) async {
-    final existing = database.works.findByExternalId(externalId);
-    if (existing == null) {
-      throw NotFoundError('Library work "$externalId" was not found.');
-    }
+    final existing = _requireWork(externalId, providerId: providerId);
 
     final AniListMangaMetadata? metadata;
     if (anilistId != null) {
@@ -98,7 +98,7 @@ final class MetadataHydrator {
       isAdult: existing.isAdult || metadata.isAdult,
       hydratedSource: 'anilist',
       hydratedExternalId: '${metadata.id}',
-      updatedAt: DateTime.now().toUtc().toIso8601String(),
+      updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
     );
 
     final updatedPaths = await _rewriteComicInfoAcrossWork(
@@ -121,13 +121,11 @@ final class MetadataHydrator {
   /// identified by [targetProviderId] and [targetExternalId].
   Future<HydrationResult> hydrateFromTargetSource({
     required String externalId,
+    String? providerId,
     required String targetProviderId,
     required String targetExternalId,
   }) async {
-    final existing = database.works.findByExternalId(externalId);
-    if (existing == null) {
-      throw NotFoundError('Library work "$externalId" was not found.');
-    }
+    final existing = _requireWork(externalId, providerId: providerId);
     final normalizedProvider = targetProviderId.trim();
     final normalizedTargetId = targetExternalId.trim();
     if (normalizedProvider.isEmpty || normalizedTargetId.isEmpty) {
@@ -166,10 +164,10 @@ final class MetadataHydrator {
       authors: detail.creators.isNotEmpty ? detail.creators : existing.authors,
       tags: detail.tags.isNotEmpty ? detail.tags : existing.tags,
       language: detail.language ?? existing.language,
-      isAdult: existing.isAdult || _isAdultRating(detail.contentRating),
+      isAdult: existing.isAdult || isAdultContentRating(detail.contentRating),
       hydratedSource: normalizedProvider,
       hydratedExternalId: normalizedTargetId,
-      updatedAt: DateTime.now().toUtc().toIso8601String(),
+      updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
     );
 
     final updatedPaths = await _rewriteComicInfoAcrossWork(
@@ -190,11 +188,11 @@ final class MetadataHydrator {
 
   /// Rebuilds and atomically re-injects `ComicInfo.xml` for [externalId] from
   /// its current persisted database record.
-  Future<HydrationResult> reinjectComicInfo(String externalId) async {
-    final existing = database.works.findByExternalId(externalId);
-    if (existing == null) {
-      throw NotFoundError('Library work "$externalId" was not found.');
-    }
+  Future<HydrationResult> reinjectComicInfo(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final existing = _requireWork(externalId, providerId: providerId);
     final updatedPaths = await _rewriteComicInfoAcrossWork(work: existing);
     komgaNotifier.scheduleScan();
     return HydrationResult(
@@ -203,6 +201,18 @@ final class MetadataHydrator {
       source: existing.hydratedSource ?? existing.providerId,
       sourceExternalId: existing.hydratedExternalId ?? existing.externalId,
     );
+  }
+
+  MangaWorkRecord _requireWork(String externalId, {String? providerId}) {
+    final normalizedProvider = providerId?.trim();
+    final existing =
+        (normalizedProvider != null && normalizedProvider.isNotEmpty)
+        ? database.works.findByKey(normalizedProvider, externalId)
+        : database.works.findByExternalId(externalId);
+    if (existing == null) {
+      throw NotFoundError('Library work "$externalId" was not found.');
+    }
+    return existing;
   }
 
   Future<List<String>> _rewriteComicInfoAcrossWork({
@@ -254,6 +264,13 @@ final class MetadataHydrator {
     return updatedFileNames;
   }
 
+  static String _normalizeCanonicalKey(String rawKey) =>
+      switch (rawKey.trim().toLowerCase()) {
+        'myanimelist' => 'mal',
+        'mangaupdates' => 'mu',
+        final key => key,
+      };
+
   static String? _preserveNonCanonicalNotes(
     String? notes, {
     required Set<String> knownKeys,
@@ -262,7 +279,7 @@ final class MetadataHydrator {
       return null;
     }
     final canonicalEntry = RegExp(r'^([A-Za-z][A-Za-z0-9._-]{1,39}):');
-    final lowerKeys = knownKeys.map((key) => key.trim().toLowerCase()).toSet();
+    final normalizedKnownKeys = knownKeys.map(_normalizeCanonicalKey).toSet();
     final kept = <String>[];
     for (final segment in notes.split(';')) {
       final trimmed = segment.trim();
@@ -271,28 +288,13 @@ final class MetadataHydrator {
       }
       final match = canonicalEntry.firstMatch(trimmed);
       if (match != null) {
-        final key = match.group(1)!.toLowerCase();
-        final normalized = switch (key) {
-          'myanimelist' => 'mal',
-          'mangaupdates' => 'mu',
-          _ => key,
-        };
-        if (lowerKeys.contains(key) || lowerKeys.contains(normalized)) {
+        final key = _normalizeCanonicalKey(match.group(1)!);
+        if (normalizedKnownKeys.contains(key)) {
           continue;
         }
       }
       kept.add(trimmed);
     }
     return kept.isEmpty ? null : kept.join('; ');
-  }
-
-  static bool _isAdultRating(String rating) {
-    final normalized = rating.trim().toLowerCase();
-    return normalized == 'nsfw' ||
-        normalized == 'explicit' ||
-        normalized == 'erotica' ||
-        normalized == 'adult' ||
-        normalized == '18+' ||
-        normalized == 'r18';
   }
 }

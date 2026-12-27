@@ -9,20 +9,12 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/runner_rpc_client.dart';
+import '../domain/inkarr_models.dart';
 import '../pipeline/cbz_packager.dart';
 import '../storage/inkarr_database.dart';
-import '../storage/inkarr_models.dart';
 import 'extension_service.dart';
+import 'library_service.dart';
 import 'metadata_hydrator.dart';
-
-final class _TerminalJobError implements Exception {
-  const _TerminalJobError(this.message);
-
-  final String message;
-
-  @override
-  String toString() => message;
-}
 
 /// Persistent SQLite-backed background worker executing manga/doujinshi
 /// fulfillment, Prowlarr download polling, cumulative multi-archive extraction,
@@ -33,18 +25,17 @@ final class JobWorker {
     required this.dataDirectory,
     required this.extensionService,
     required this.runnerClient,
-    required this.providerSession,
-    required this.cbzPackager,
+    required this.libraryService,
     required this.webhookDispatcher,
     this.metadataHydrator,
     this.anilistEnabled = true,
-    this.prowlarrClient,
-    this.sabnzbdClient,
-    this.qbittorrentClient,
-    this.remotePathMapper,
+    ProwlarrClient? prowlarrClient,
+    SabnzbdClient? sabnzbdClient,
+    QbittorrentClient? qbittorrentClient,
+    RemotePathMapper? remotePathMapper,
     ArchiveExtractor? archiveExtractor,
     this.archiveQuotas = const ArchiveQuotas(),
-    this.maxArchiveCount = defaultMaxArchiveCount,
+    this.maxArchiveCount = ArchiveExtractionSession.defaultMaxArchiveCount,
     int maxConcurrentDownloads = 2,
     int maxConcurrentPackaging = 2,
     int? maxInFlightJobs,
@@ -58,12 +49,25 @@ final class JobWorker {
     this.maxPollAttempts = defaultMaxPollAttempts,
     SecretRedactor? redactor,
     Logger? logger,
-  }) : _archiveExtractor = archiveExtractor ?? const ArchiveExtractor(),
+  }) : _redactor = redactor ?? SecretRedactor(),
+       _downloadPoller = ArrDownloadPoller(
+         dataDirectory: dataDirectory,
+         category: 'manga',
+         prowlarrClient: prowlarrClient,
+         sabnzbdClient: sabnzbdClient,
+         qbittorrentClient: qbittorrentClient,
+         remotePathMapper: remotePathMapper,
+         redactor: redactor,
+       ),
+       _archiveSession = ArchiveExtractionSession(
+         archiveExtractor: archiveExtractor,
+         archiveQuotas: archiveQuotas,
+         maxArchiveCount: maxArchiveCount,
+       ),
        _downloadGate = ConcurrencyGate(maxConcurrentDownloads),
        _packageGate = ConcurrencyGate(maxConcurrentPackaging),
        _maxInFlightJobs =
            maxInFlightJobs ?? (maxConcurrentDownloads + maxConcurrentPackaging),
-       _redactor = redactor ?? SecretRedactor(),
        _logger = logger ?? Logger('inkarr.worker') {
     if (_maxInFlightJobs <= 0) {
       throw ArgumentError.value(
@@ -78,33 +82,17 @@ final class JobWorker {
   static const int defaultMaxPlanEntries = 2000;
   static const int defaultMaxTotalDownloadBytes = 8 * 1024 * 1024 * 1024;
   static const int defaultMaxPollAttempts = 180;
-  static const int defaultMaxArchiveCount = 32;
-  static const List<String> _supportedArchiveExtensions = <String>[
-    '.cbz',
-    '.zip',
-    '.7z',
-    '.rar',
-    '.tar',
-    '.tar.gz',
-    '.tgz',
-    '.tar.bz2',
-    '.tar.xz',
-  ];
 
   final InkarrDatabase database;
   final Directory dataDirectory;
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
-  final ProviderSession providerSession;
-  final CbzPackager cbzPackager;
+  final LibraryService libraryService;
   final WebhookDispatcher webhookDispatcher;
   final MetadataHydrator? metadataHydrator;
   final bool anilistEnabled;
-  final ProwlarrClient? prowlarrClient;
-  final SabnzbdClient? sabnzbdClient;
-  final QbittorrentClient? qbittorrentClient;
-  final RemotePathMapper? remotePathMapper;
-  final ArchiveExtractor _archiveExtractor;
+  final ArrDownloadPoller _downloadPoller;
+  final ArchiveExtractionSession _archiveSession;
   final ArchiveQuotas archiveQuotas;
   final int maxArchiveCount;
   final ConcurrencyGate _downloadGate;
@@ -267,13 +255,9 @@ final class JobWorker {
         }
       }
     } on Object catch (error) {
-      final isTerminal =
-          error is _TerminalJobError ||
-          error is UnauthorizedError ||
-          error is ForbiddenError ||
-          error is ConflictError;
+      final isTerminal = isTerminalJobError(error);
       final errorMessage = _redactor.redactString(
-        error is _TerminalJobError ? error.message : error.toString(),
+        error is TerminalJobError ? error.message : error.toString(),
       );
       _logger.warning(
         'Job #${job.id} (${job.jobType}) '
@@ -322,14 +306,19 @@ final class JobWorker {
     );
     final providerId = (request.providerId?.trim().isNotEmpty ?? false)
         ? request.providerId!.trim()
-        : await ProviderExtension.defaultStore() ?? 'local';
+        : 'local';
 
-    if (request.releaseOverride != null && prowlarrClient != null) {
+    if (request.releaseOverride != null) {
+      if (_downloadPoller.prowlarrClient == null) {
+        throw const TerminalJobError(
+          'Release override requires Prowlarr to be configured.',
+        );
+      }
       final grabbed = await _downloadGate.run(() async {
         if (_isRequestInactive(remoteRequestId)) {
           return false;
         }
-        await prowlarrClient!.grabRelease(
+        await _downloadPoller.grabRelease(
           guid: request.releaseOverride!.guid,
           indexerId: request.releaseOverride!.indexerId,
         );
@@ -346,6 +335,9 @@ final class JobWorker {
         message: 'Release grabbed from Prowlarr.',
         downloadClient: 'prowlarr',
       );
+      if (_isRequestInactive(remoteRequestId)) {
+        return;
+      }
       // Never store Prowlarr's guid as downloadId; match via releaseTitle / work code.
       database.jobs.enqueue(
         jobType: 'poll_download',
@@ -366,60 +358,7 @@ final class JobWorker {
     final workTempDir = Directory(
       path.join(dataDirectory.path, '.downloads', remoteRequestId),
     );
-    final checkSession = request.requestedByUserId == null
-        ? null
-        : providerSession.publicationGuard(
-            request.requestedByUserId!,
-            providerId,
-          );
-    void beforePublish() {
-      checkSession?.call();
-      if (_isRequestInactive(remoteRequestId)) {
-        throw const ConflictError('Request no longer active.');
-      }
-    }
-
     try {
-      if ((await ProviderExtension.stores()).containsKey(providerId)) {
-        if (request.requestedByUserId == null) {
-          throw const ForbiddenError(
-            'Purchased downloads require a user session.',
-          );
-        }
-        final downloaded = await _downloadGate.run(() async {
-          if (_isRequestInactive(remoteRequestId)) {
-            return false;
-          }
-          await workTempDir.create(recursive: true);
-          await _updateAndNotify(
-            remoteRequestId: remoteRequestId,
-            status: 'downloading',
-            progressPercent: 15,
-            stage: 'downloading',
-            message: 'Downloading purchased archive.',
-          );
-          final files = await providerSession.download(
-            request.requestedByUserId!,
-            providerId,
-            request.externalId,
-            workTempDir,
-          );
-          await _extractIfArchives(files, workTempDir);
-          return true;
-        });
-        if (!downloaded || _isRequestInactive(remoteRequestId)) {
-          return;
-        }
-        await _packageAndComplete(
-          beforePublish: beforePublish,
-          remoteRequestId: remoteRequestId,
-          request: request,
-          sourceDirectory: workTempDir,
-          isOneshot: true,
-        );
-        return;
-      }
-
       final extension = database.extensions.getExtension(providerId);
       if (extension == null || !extension.isApprovedAndMatched) {
         throw ForbiddenError(
@@ -466,19 +405,19 @@ final class JobWorker {
             (left, right) => left.sourceOrder.compareTo(right.sourceOrder),
           ));
     if (chapters.isEmpty) {
-      throw _TerminalJobError(
+      throw TerminalJobError(
         'No chapters found for "${request.externalId}" on "${extension.id}".',
       );
     }
 
+    // Never allow isOneshot on multi-chapter items to overwrite chapters 0..N-2.
     final explicitOneshot = request.options['isOneshot'];
-    final isOneshot = explicitOneshot is bool
-        ? explicitOneshot
-        : chapters.length == 1;
+    final isOneshot =
+        chapters.length == 1 &&
+        (explicitOneshot is bool ? explicitOneshot : true);
     final isAdult =
         request.options['isAdult'] == true ||
-        detailResult.detail.contentRating.toLowerCase() == 'nsfw' ||
-        detailResult.detail.contentRating.toLowerCase() == 'explicit';
+        isAdultContentRating(detailResult.detail.contentRating);
 
     var totalBytesDownloaded = 0;
     final warnings = <String>[];
@@ -525,7 +464,7 @@ final class JobWorker {
             ),
           );
           if (chapterPages.length > maxPlanEntries) {
-            throw _TerminalJobError(
+            throw TerminalJobError(
               'Chapter page count exceeded limit ($maxPlanEntries).',
             );
           }
@@ -544,7 +483,7 @@ final class JobWorker {
             final page = chapterPages[pageIndex];
             final remainingBytes = maxTotalDownloadBytes - totalBytesDownloaded;
             if (remainingBytes <= 0) {
-              throw _TerminalJobError(
+              throw TerminalJobError(
                 'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
               );
             }
@@ -554,19 +493,19 @@ final class JobWorker {
               try {
                 bytes = base64Decode(page.base64Data!);
               } on FormatException {
-                throw _TerminalJobError(
+                throw const TerminalJobError(
                   'Extension returned invalid base64 page payload.',
                 );
               }
               if (bytes.length > perPageLimit) {
-                throw _TerminalJobError(
+                throw TerminalJobError(
                   'Inline page exceeded size limit ($perPageLimit bytes).',
                 );
               }
             } else if (page.imageUrl != null && page.imageUrl!.isNotEmpty) {
               final validatedUri = validateStrictPublicHttpUrl(page.imageUrl!);
               if (validatedUri == null) {
-                throw _TerminalJobError(
+                throw const TerminalJobError(
                   'Blocked non-public page URL returned by extension.',
                 );
               }
@@ -576,6 +515,7 @@ final class JobWorker {
                   headers: page.headers,
                   allowedHosts: <String>[validatedUri.host],
                   maxBytes: perPageLimit,
+                  jpProxyPolicy: JpProxyPolicy.fallback403451,
                   requireRasterImage: true,
                 ),
               );
@@ -586,13 +526,13 @@ final class JobWorker {
             }
 
             if (bytes.length > remainingBytes) {
-              throw _TerminalJobError(
+              throw TerminalJobError(
                 'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
               );
             }
             final detected = detectRasterImage(bytes);
             if (detected == null) {
-              throw _TerminalJobError(
+              throw TerminalJobError(
                 'Page ${page.index} failed raster image magic-byte verification.',
               );
             }
@@ -613,7 +553,7 @@ final class JobWorker {
           return;
         }
         if (pages == 0) {
-          throw _TerminalJobError(
+          throw TerminalJobError(
             'Chapter "${chapter.chapterId}" yielded zero valid raster pages.',
           );
         }
@@ -632,12 +572,12 @@ final class JobWorker {
           }
         }
 
-        final result = await _packageGate.run<CbzPackageResult?>(() async {
+        final result = await _packageGate.run<RecordedCbzPackage?>(() async {
           if (_isRequestInactive(remoteRequestId)) {
             return null;
           }
           try {
-            return await cbzPackager.packageDirectory(
+            return await libraryService.packageAndRecord(
               CbzPackageRequest(
                 providerId: extension.id,
                 externalId: request.externalId,
@@ -672,9 +612,9 @@ final class JobWorker {
               ),
             );
           } on ValidationError catch (error) {
-            throw _TerminalJobError(error.message);
+            throw TerminalJobError(error.message);
           } on ForbiddenError catch (error) {
-            throw _TerminalJobError(error.message);
+            throw TerminalJobError(error.message);
           }
         });
         if (result != null) {
@@ -688,7 +628,11 @@ final class JobWorker {
     if (_isRequestInactive(remoteRequestId)) {
       return;
     }
-    await _maybeAutoHydrateAniList(request.externalId, warnings);
+    await _maybeAutoHydrateAniList(
+      providerId: extension.id,
+      externalId: request.externalId,
+      warnings: warnings,
+    );
     if (_isRequestInactive(remoteRequestId)) {
       return;
     }
@@ -708,7 +652,7 @@ final class JobWorker {
     final remoteRequestId = job.payload['remoteRequestId'];
     final rawRequest = job.payload['request'];
     if (remoteRequestId is! String || rawRequest is! Map) {
-      throw const _TerminalJobError('Malformed poll_download job payload.');
+      throw const TerminalJobError('Malformed poll_download job payload.');
     }
     if (_isRequestInactive(remoteRequestId)) {
       return false;
@@ -718,91 +662,42 @@ final class JobWorker {
     );
     final downloadId = job.payload['downloadId'] as String?;
     final releaseTitle = job.payload['releaseTitle'] as String?;
-    final candidateCodes = <String>{};
-    if (downloadId == null || downloadId.trim().isEmpty) {
-      for (final source in [request.externalId, releaseTitle]) {
-        if (source == null || source.isEmpty) continue;
-        final identity = await ProviderExtension.identify(source);
-        if (identity != null && identity.externalId.isNotEmpty) {
-          candidateCodes.add(identity.externalId);
-        }
-      }
-    }
     final rawPollCount = job.payload['pollCount'];
     final pollCount = rawPollCount is int && rawPollCount >= 0
         ? rawPollCount
         : 0;
 
-    final sabnzbd = sabnzbdClient;
-    if (sabnzbd != null) {
-      final history = await sabnzbd.getHistory(category: 'manga', limit: 50);
-      for (final item in history) {
-        final matches = _matchesDownload(
-          itemId: item.nzoId,
-          itemName: item.name,
-          downloadId: downloadId,
-          externalId: request.externalId,
-          releaseTitle: releaseTitle,
-          candidateCodes: candidateCodes,
-        );
-        if (!matches) {
-          continue;
-        }
-        if (item.status.toLowerCase() == 'failed') {
-          throw UpstreamError(
-            'SABnzbd download failed: '
-            '${_redactor.redactString(item.failMessage ?? "unknown error")}',
-          );
-        }
-        if (item.status.toLowerCase() == 'completed' &&
-            item.storagePath != null) {
-          final localPath = mapRemoteStoragePath('sabnzbd', item.storagePath!);
-          await _importCompletedDownload(
-            remoteRequestId: remoteRequestId,
-            request: request,
-            localPath: localPath,
-          );
-          return false;
-        }
-      }
-    }
-
-    final qbittorrent = qbittorrentClient;
-    if (qbittorrent != null) {
-      final torrents = await qbittorrent.listTorrents(category: 'manga');
-      for (final item in torrents) {
-        final matches = _matchesDownload(
-          itemId: item.hash,
-          itemName: item.name,
-          downloadId: downloadId,
-          externalId: request.externalId,
-          releaseTitle: releaseTitle,
-          candidateCodes: candidateCodes,
-        );
-        if (!matches) {
-          continue;
-        }
-        if (item.progressPercent >= 100 && item.contentPath.isNotEmpty) {
-          final localPath = mapRemoteStoragePath(
-            'qbittorrent',
-            item.contentPath,
-          );
-          await _importCompletedDownload(
-            remoteRequestId: remoteRequestId,
-            request: request,
-            localPath: localPath,
-          );
-          return false;
-        }
-        await _updateAndNotify(
+    final outcome = await _downloadPoller.poll(
+      externalId: request.externalId,
+      downloadId: downloadId,
+      releaseTitle: releaseTitle,
+    );
+    switch (outcome) {
+      case DownloadCompleted(:final localPath):
+        await _importCompletedDownload(
           remoteRequestId: remoteRequestId,
-          status: 'downloading',
-          progressPercent: 10 + (item.progressPercent * 0.6),
-          stage: 'downloading',
-          message: 'Downloading via qBittorrent.',
+          request: request,
+          localPath: localPath,
         );
+        return false;
+      case DownloadFailed(:final errorMessage):
+        throw TerminalJobError(errorMessage);
+      case DownloadProgress(:final progressPercent, :final message):
+        final current = database.requests.findById(remoteRequestId);
+        if (ArrDownloadPoller.shouldEmitProgressUpdate(
+          previousProgressPercent: current?.progressPercent,
+          nextProgressPercent: progressPercent,
+        )) {
+          await _updateAndNotify(
+            remoteRequestId: remoteRequestId,
+            status: 'downloading',
+            progressPercent: progressPercent,
+            stage: 'downloading',
+            message: message,
+          );
+        }
+      case DownloadPending():
         break;
-      }
     }
 
     if (_isRequestInactive(remoteRequestId)) {
@@ -810,7 +705,7 @@ final class JobWorker {
     }
     final nextPollCount = pollCount + 1;
     if (nextPollCount >= maxPollAttempts) {
-      throw _TerminalJobError(
+      throw TerminalJobError(
         'Download polling exceeded maximum attempts ($maxPollAttempts).',
       );
     }
@@ -834,12 +729,12 @@ final class JobWorker {
       followLinks: false,
     );
     if (entityType == FileSystemEntityType.link) {
-      throw _TerminalJobError(
+      throw TerminalJobError(
         'Refusing to import symlinked download path "$localPath".',
       );
     }
     if (entityType == FileSystemEntityType.notFound) {
-      throw _TerminalJobError(
+      throw TerminalJobError(
         'Completed download path "$localPath" does not exist.',
       );
     }
@@ -852,9 +747,8 @@ final class JobWorker {
     );
 
     if (entityType == FileSystemEntityType.file) {
-      final lower = localPath.toLowerCase();
-      if (!_isSupportedArchivePath(lower)) {
-        throw _TerminalJobError(
+      if (!ArchiveExtractionSession.isSupportedArchivePath(localPath)) {
+        throw TerminalJobError(
           'Completed download file "$localPath" is not a supported archive.',
         );
       }
@@ -865,6 +759,7 @@ final class JobWorker {
           <File>[File(localPath)],
           extractDir,
           deleteSourceArchives: false,
+          assertActive: () => _assertRequestActive(remoteRequestId),
         );
         await _packageAndComplete(
           remoteRequestId: remoteRequestId,
@@ -879,7 +774,7 @@ final class JobWorker {
     }
 
     if (entityType != FileSystemEntityType.directory) {
-      throw _TerminalJobError(
+      throw TerminalJobError(
         'Completed download path "$localPath" is not a file or directory.',
       );
     }
@@ -894,8 +789,7 @@ final class JobWorker {
       if (type != FileSystemEntityType.file) {
         continue;
       }
-      final lower = entity.path.toLowerCase();
-      if (_isSupportedArchivePath(lower)) {
+      if (ArchiveExtractionSession.isSupportedArchivePath(entity.path)) {
         archiveFiles.add(File(entity.path));
       }
     }
@@ -909,6 +803,7 @@ final class JobWorker {
           archiveFiles,
           extractDir,
           deleteSourceArchives: false,
+          assertActive: () => _assertRequestActive(remoteRequestId),
         );
         await _packageAndComplete(
           remoteRequestId: remoteRequestId,
@@ -937,7 +832,7 @@ final class JobWorker {
     if (remoteRequestId is! String ||
         sourcePath is! String ||
         rawRequest is! Map) {
-      throw const _TerminalJobError('Malformed import_directory job payload.');
+      throw const TerminalJobError('Malformed import_directory job payload.');
     }
     if (_isRequestInactive(remoteRequestId)) {
       return;
@@ -947,11 +842,6 @@ final class JobWorker {
     );
     final safePath = resolvePathWithinRoot(dataDirectory, sourcePath);
     await _packageAndComplete(
-      beforePublish: () {
-        if (_isRequestInactive(remoteRequestId)) {
-          throw const ConflictError('Request no longer active.');
-        }
-      },
       remoteRequestId: remoteRequestId,
       request: request,
       sourceDirectory: Directory(safePath),
@@ -960,7 +850,6 @@ final class JobWorker {
   }
 
   Future<void> _packageAndComplete({
-    void Function()? beforePublish,
     required String remoteRequestId,
     required FulfillmentRequestPayload request,
     required Directory sourceDirectory,
@@ -979,13 +868,13 @@ final class JobWorker {
     );
     final providerId = (request.providerId?.trim().isNotEmpty ?? false)
         ? request.providerId!.trim()
-        : await ProviderExtension.defaultStore() ?? 'local';
-    final result = await _packageGate.run<CbzPackageResult?>(() async {
+        : 'local';
+    final result = await _packageGate.run<RecordedCbzPackage?>(() async {
       if (_isRequestInactive(remoteRequestId)) {
         return null;
       }
       try {
-        return await cbzPackager.packageDirectory(
+        return await libraryService.packageAndRecord(
           CbzPackageRequest(
             providerId: providerId,
             externalId: request.externalId,
@@ -996,21 +885,25 @@ final class JobWorker {
             tags: request.tags,
             isAdult: request.options['isAdult'] == true,
             isOneshot: isOneshot,
-            beforePublish: beforePublish,
+            beforePublish: () => _assertRequestActive(remoteRequestId),
             sourceDirectory: sourceDirectory,
           ),
         );
       } on ValidationError catch (error) {
-        throw _TerminalJobError(error.message);
+        throw TerminalJobError(error.message);
       } on ForbiddenError catch (error) {
-        throw _TerminalJobError(error.message);
+        throw TerminalJobError(error.message);
       }
     });
     if (result == null || _isRequestInactive(remoteRequestId)) {
       return;
     }
     final warnings = List<String>.from(result.warnings);
-    await _maybeAutoHydrateAniList(result.workRecord.externalId, warnings);
+    await _maybeAutoHydrateAniList(
+      providerId: result.workRecord.providerId,
+      externalId: result.workRecord.externalId,
+      warnings: warnings,
+    );
     if (_isRequestInactive(remoteRequestId)) {
       return;
     }
@@ -1026,10 +919,11 @@ final class JobWorker {
     );
   }
 
-  Future<void> _maybeAutoHydrateAniList(
-    String externalId,
-    List<String> warnings,
-  ) async {
+  Future<void> _maybeAutoHydrateAniList({
+    required String providerId,
+    required String externalId,
+    required List<String> warnings,
+  }) async {
     final hydrator = metadataHydrator;
     if (!anilistEnabled ||
         hydrator == null ||
@@ -1037,7 +931,10 @@ final class JobWorker {
       return;
     }
     try {
-      await hydrator.hydrateFromAniList(externalId: externalId);
+      await hydrator.hydrateFromAniList(
+        providerId: providerId,
+        externalId: externalId,
+      );
     } on Object catch (error) {
       final message = _redactor.redactString(error.toString());
       _logger.warning(
@@ -1047,23 +944,6 @@ final class JobWorker {
     }
   }
 
-  Future<void> _extractIfArchives(
-    List<File> files,
-    Directory destinationDirectory,
-  ) async {
-    final archiveFiles = files
-        .where((file) => _isSupportedArchivePath(file.path))
-        .toList();
-    if (archiveFiles.isEmpty) {
-      return;
-    }
-    await extractArchivesWithQuotas(
-      archiveFiles,
-      destinationDirectory,
-      deleteSourceArchives: true,
-    );
-  }
-
   /// Extracts [archiveFiles] into numbered subdirectories under
   /// [extractionRoot] while enforcing cumulative file-count and uncompressed
   /// byte quotas and blocking any symlink entries.
@@ -1071,108 +951,23 @@ final class JobWorker {
     List<File> archiveFiles,
     Directory extractionRoot, {
     required bool deleteSourceArchives,
-  }) async {
-    if (archiveFiles.length > maxArchiveCount) {
-      throw _TerminalJobError(
-        'Download exceeded maximum archive count ($maxArchiveCount).',
-      );
-    }
-    var remainingFiles = archiveQuotas.maxFiles;
-    var remainingBytes = archiveQuotas.maxUncompressedBytes;
-
-    for (var index = 0; index < archiveFiles.length; index++) {
-      final archiveFile = archiveFiles[index];
-      if (remainingFiles <= 0 || remainingBytes <= 0) {
-        throw _TerminalJobError(
-          'Cumulative extracted archive quota exhausted before extracting '
-          '"${path.basename(archiveFile.path)}".',
-        );
-      }
-      final sanitizedStem = sanitizePathSegment(
-        _archiveStem(archiveFile.path),
-        fallback: 'archive',
-      );
-      final subdirectoryName =
-          '${index.toString().padLeft(3, '0')}_$sanitizedStem';
-      final targetSubdirectory = Directory(
-        resolvePathWithinRoot(extractionRoot, subdirectoryName),
-      );
-      await targetSubdirectory.create(recursive: true);
-
-      final remainingQuotas = ArchiveQuotas(
-        maxFiles: remainingFiles,
-        maxUncompressedBytes: remainingBytes,
-        listTimeout: archiveQuotas.listTimeout,
-        extractTimeout: archiveQuotas.extractTimeout,
-      );
-      try {
-        await _archiveExtractor.extract(
-          archiveFile,
-          targetSubdirectory,
-          quotas: remainingQuotas,
-        );
-      } on UpstreamError catch (error) {
-        if (_isArchiveQuotaError(error.message)) {
-          throw _TerminalJobError(error.message);
-        }
-        rethrow;
-      }
-
-      var extractedFiles = 0;
-      var extractedBytes = 0;
-      await for (final entity in targetSubdirectory.list(
-        recursive: true,
-        followLinks: false,
-      )) {
-        final entityType = await FileSystemEntity.type(
-          entity.path,
-          followLinks: false,
-        );
-        if (entityType == FileSystemEntityType.link) {
-          throw _TerminalJobError(
-            'Refusing to import symlink extracted from archive '
-            '"${path.basename(archiveFile.path)}".',
-          );
-        }
-        if (entityType != FileSystemEntityType.file) {
-          continue;
-        }
-        extractedFiles += 1;
-        if (extractedFiles > remainingFiles) {
-          throw _TerminalJobError(
-            'Cumulative extracted archive file count exceeded limit '
-            '(${archiveQuotas.maxFiles}).',
-          );
-        }
-        final fileLength = await File(entity.path).length();
-        if (fileLength > remainingBytes - extractedBytes) {
-          throw _TerminalJobError(
-            'Cumulative extracted archive size exceeded limit '
-            '(${archiveQuotas.maxUncompressedBytes} bytes).',
-          );
-        }
-        extractedBytes += fileLength;
-      }
-
-      remainingFiles -= extractedFiles;
-      remainingBytes -= extractedBytes;
-      if (deleteSourceArchives) {
-        await archiveFile.delete();
-      }
-    }
-  }
+    void Function()? assertActive,
+  }) => _archiveSession.extractAll(
+    archiveFiles,
+    extractionRoot,
+    deleteSourceArchives: deleteSourceArchives,
+    assertActive: assertActive,
+  );
 
   /// Resolves a download client path into [dataDirectory] or the configured
   /// [RemotePathMapper], rejecting symlink segments BEFORE symlink resolution.
-  String mapRemoteStoragePath(String host, String remotePath) {
-    final mapper = remotePathMapper;
-    if (mapper == null) {
-      return RemotePathMapper.resolveLocalPath(
-        root: dataDirectory,
-        candidatePath: remotePath,
-      );
+  String mapRemoteStoragePath(String host, String remotePath) =>
+      _downloadPoller.mapRemoteStoragePath(host, remotePath);
+
+  void _assertRequestActive(String remoteRequestId) {
+    if (_isRequestInactive(remoteRequestId)) {
+      throw const ConflictError('Request no longer active.');
     }
-    return mapper.mapPath(host: host, remotePath: remotePath);
   }
 
   Future<void> _updateAndNotify({
@@ -1229,66 +1024,6 @@ final class JobWorker {
         current.status == 'cancelled' ||
         current.status == 'completed' ||
         current.status == 'failed';
-  }
-
-  static bool _matchesDownload({
-    required Set<String> candidateCodes,
-    required String itemId,
-    required String itemName,
-    required String? downloadId,
-    required String externalId,
-    String? releaseTitle,
-  }) {
-    if (downloadId != null && downloadId.trim().isNotEmpty) {
-      return itemId.toLowerCase() == downloadId.trim().toLowerCase();
-    }
-    final normalizedItemName = itemName.trim().toLowerCase();
-    final normalizedReleaseTitle = releaseTitle?.trim().toLowerCase();
-    if (normalizedReleaseTitle != null &&
-        normalizedReleaseTitle.isNotEmpty &&
-        normalizedItemName == normalizedReleaseTitle) {
-      return true;
-    }
-    for (final code in candidateCodes) {
-      final codePattern = RegExp(
-        '(?<![A-Za-z0-9])${RegExp.escape(code)}(?![A-Za-z0-9])',
-        caseSensitive: false,
-      );
-      if (codePattern.hasMatch(itemName)) {
-        return true;
-      }
-    }
-    final trimmedExternalId = externalId.trim();
-    if (trimmedExternalId.length < 6) {
-      return false;
-    }
-    final boundaryPattern = RegExp(
-      '(?<![A-Za-z0-9])${RegExp.escape(trimmedExternalId)}(?![A-Za-z0-9])',
-      caseSensitive: false,
-    );
-    return boundaryPattern.hasMatch(itemName);
-  }
-
-  static String _archiveStem(String filePath) {
-    final baseName = path.basename(filePath);
-    final lower = baseName.toLowerCase();
-    for (final extension in _supportedArchiveExtensions) {
-      if (lower.endsWith(extension)) {
-        return baseName.substring(0, baseName.length - extension.length);
-      }
-    }
-    return path.basenameWithoutExtension(baseName);
-  }
-
-  static bool _isArchiveQuotaError(String message) {
-    final lower = message.toLowerCase();
-    return lower.contains('maximum file count limit') ||
-        lower.contains('uncompressed size quota');
-  }
-
-  static bool _isSupportedArchivePath(String filePath) {
-    final lower = filePath.toLowerCase();
-    return _supportedArchiveExtensions.any(lower.endsWith);
   }
 
   Future<void> _deleteDirectoryBestEffort(Directory directory) async {

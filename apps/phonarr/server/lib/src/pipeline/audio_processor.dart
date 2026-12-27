@@ -73,37 +73,28 @@ final class AudioProcessor {
       isDirectory: true,
     );
 
-    final temporaryFile = _siblingTempFile(flacFile, '.flac');
-    final outputPath = _validatedAbsolutePath(temporaryFile);
-    try {
-      await _gate.run(() async {
-        final result = await _runCommand(ffmpegExecutable, <String>[
-          '-nostdin',
-          '-protocol_whitelist',
-          'file',
-          '-f',
-          'wav',
-          '-i',
-          inputSpec,
-          '-c:a',
-          'flac',
-          '-compression_level',
-          '8',
-          '-y',
-          outputPath,
-        ], timeout: transcodeTimeout);
-        if (result.exitCode != 0) {
-          throw UpstreamError(
-            'ffmpeg WAV-to-FLAC transcode failed (exit ${result.exitCode}): '
-            '${_stderrSummary(result)}',
-          );
-        }
-      });
-      await _atomicReplace(temporaryFile, flacFile);
-    } catch (_) {
-      await _deleteQuietly(temporaryFile);
-      rethrow;
-    }
+    await _runAtomicTool(
+      targetFile: flacFile,
+      extension: '.flac',
+      executable: ffmpegExecutable,
+      errorLabel: 'ffmpeg WAV-to-FLAC transcode',
+      timeout: transcodeTimeout,
+      buildArguments: (outputPath) => <String>[
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-f',
+        'wav',
+        '-i',
+        inputSpec,
+        '-c:a',
+        'flac',
+        '-compression_level',
+        '8',
+        '-y',
+        outputPath,
+      ],
+    );
   }
 
   /// Writes tags according to container format:
@@ -114,40 +105,25 @@ final class AudioProcessor {
     await _rejectSymlinkAsync(audioFile.path);
     final extension = path.extension(audioFile.path).toLowerCase();
     if (extension == '.flac') {
-      final temporaryFile = _siblingTempFile(audioFile, '.flac');
-      final audioPath = _validatedAbsolutePath(temporaryFile);
-      final arguments = <String>['--remove-all-tags'];
-      _addMetaflacTag(arguments, 'TITLE', metadata.title);
-      _addMetaflacTag(arguments, 'ARTIST', metadata.artist);
-      _addMetaflacTag(arguments, 'ALBUM', metadata.album);
-      _addMetaflacTag(arguments, 'ALBUMARTIST', metadata.albumArtist);
+      final baseArguments = <String>['--remove-all-tags'];
+      _addMetaflacTag(baseArguments, 'TITLE', metadata.title);
+      _addMetaflacTag(baseArguments, 'ARTIST', metadata.artist);
+      _addMetaflacTag(baseArguments, 'ALBUM', metadata.album);
+      _addMetaflacTag(baseArguments, 'ALBUMARTIST', metadata.albumArtist);
       if (metadata.trackNumber != null) {
-        arguments.add('--set-tag=TRACKNUMBER=${metadata.trackNumber}');
+        baseArguments.add('--set-tag=TRACKNUMBER=${metadata.trackNumber}');
       }
-      arguments
-        ..add('--')
-        ..add(audioPath);
+      baseArguments.add('--');
 
-      try {
-        await audioFile.copy(temporaryFile.path);
-        await _gate.run(() async {
-          final result = await _runCommand(
-            metaflacExecutable,
-            arguments,
-            timeout: metadataTimeout,
-          );
-          if (result.exitCode != 0) {
-            throw UpstreamError(
-              'metaflac tagging failed (exit ${result.exitCode}): '
-              '${_stderrSummary(result)}',
-            );
-          }
-        });
-        await _atomicReplace(temporaryFile, audioFile);
-      } catch (_) {
-        await _deleteQuietly(temporaryFile);
-        rethrow;
-      }
+      await _runAtomicTool(
+        targetFile: audioFile,
+        extension: '.flac',
+        executable: metaflacExecutable,
+        errorLabel: 'metaflac tagging',
+        timeout: metadataTimeout,
+        copyInputToTemp: true,
+        buildArguments: (outputPath) => <String>[...baseArguments, outputPath],
+      );
       return;
     }
 
@@ -161,45 +137,30 @@ final class AudioProcessor {
     }
 
     final inputSpec = _formatFfmpegInput(audioFile);
-    final temporaryFile = _siblingTempFile(audioFile, extension);
-    final outputPath = _validatedAbsolutePath(temporaryFile);
-    final arguments = <String>[
-      '-nostdin',
-      '-protocol_whitelist',
-      'file',
-      '-i',
-      inputSpec,
-      '-map',
-      '0',
-      '-c',
-      'copy',
-      '-map_metadata',
-      '0',
-      if (extension == '.mp3') ...<String>['-id3v2_version', '3'],
-      ..._ffmpegMetadataFlags(metadata),
-      '-y',
-      outputPath,
-    ];
-
-    try {
-      await _gate.run(() async {
-        final result = await _runCommand(
-          ffmpegExecutable,
-          arguments,
-          timeout: metadataTimeout,
-        );
-        if (result.exitCode != 0) {
-          throw UpstreamError(
-            'ffmpeg tagging failed (exit ${result.exitCode}): '
-            '${_stderrSummary(result)}',
-          );
-        }
-      });
-      await _atomicReplace(temporaryFile, audioFile);
-    } catch (_) {
-      await _deleteQuietly(temporaryFile);
-      rethrow;
-    }
+    await _runAtomicTool(
+      targetFile: audioFile,
+      extension: extension,
+      executable: ffmpegExecutable,
+      errorLabel: 'ffmpeg tagging',
+      timeout: metadataTimeout,
+      buildArguments: (outputPath) => <String>[
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-i',
+        inputSpec,
+        '-map',
+        '0',
+        '-c',
+        'copy',
+        '-map_metadata',
+        '0',
+        if (extension == '.mp3') ...<String>['-id3v2_version', '3'],
+        ..._ffmpegMetadataFlags(metadata),
+        '-y',
+        outputPath,
+      ],
+    );
   }
 
   /// Re-encodes a single cover image frame into baseline RGB JPEG (`folder.jpg`)
@@ -221,7 +182,7 @@ final class AudioProcessor {
         'Cover image exceeds maximum size of $maxCoverInputBytes bytes.',
       );
     }
-    final header = await _readMagicHeader(sourceFile);
+    final header = await readMagicHeader(sourceFile);
     final detected = detectRasterImage(header);
     if (detected == null) {
       throw const UnsupportedMediaTypeError(
@@ -234,40 +195,66 @@ final class AudioProcessor {
       isDirectory: true,
     );
 
-    final temporaryFile = _siblingTempFile(targetFolderJpg, '.jpg');
+    await _runAtomicTool(
+      targetFile: targetFolderJpg,
+      extension: '.jpg',
+      executable: ffmpegExecutable,
+      errorLabel: 'ffmpeg cover sanitization',
+      timeout: metadataTimeout,
+      buildArguments: (outputPath) => <String>[
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        if (detected.extension == '.jpg' ||
+            detected.extension == '.png') ...<String>[
+          '-f',
+          'image2',
+          '-pattern_type',
+          'none',
+        ],
+        '-i',
+        inputSpec,
+        '-frames:v',
+        '1',
+        '-pix_fmt',
+        'yuvj420p',
+        '-f',
+        'mjpeg',
+        '-y',
+        outputPath,
+      ],
+    );
+  }
+
+  Future<void> _runAtomicTool({
+    required File targetFile,
+    required String extension,
+    required String executable,
+    required String errorLabel,
+    required Duration timeout,
+    required List<String> Function(String outputPath) buildArguments,
+    bool copyInputToTemp = false,
+  }) async {
+    final temporaryFile = _siblingTempFile(targetFile, extension);
     final outputPath = _validatedAbsolutePath(temporaryFile);
     try {
+      if (copyInputToTemp) {
+        await targetFile.copy(temporaryFile.path);
+      }
       await _gate.run(() async {
-        final result = await _runCommand(ffmpegExecutable, <String>[
-          '-nostdin',
-          '-protocol_whitelist',
-          'file',
-          if (detected.extension == '.jpg' ||
-              detected.extension == '.png') ...<String>[
-            '-f',
-            'image2',
-            '-pattern_type',
-            'none',
-          ],
-          '-i',
-          inputSpec,
-          '-frames:v',
-          '1',
-          '-pix_fmt',
-          'yuvj420p',
-          '-f',
-          'mjpeg',
-          '-y',
-          outputPath,
-        ], timeout: metadataTimeout);
+        final result = await _runCommand(
+          executable,
+          buildArguments(outputPath),
+          timeout: timeout,
+        );
         if (result.exitCode != 0) {
           throw UpstreamError(
-            'ffmpeg cover sanitization failed (exit ${result.exitCode}): '
+            '$errorLabel failed (exit ${result.exitCode}): '
             '${_stderrSummary(result)}',
           );
         }
       });
-      await _atomicReplace(temporaryFile, targetFolderJpg);
+      await _atomicReplace(temporaryFile, targetFile);
     } catch (_) {
       await _deleteQuietly(temporaryFile);
       rethrow;
@@ -341,17 +328,6 @@ final class AudioProcessor {
         buffer.add(chunk.sublist(0, remaining));
       }
     }
-  }
-
-  static Future<List<int>> _readMagicHeader(File file) async {
-    final bytes = <int>[];
-    await for (final chunk in file.openRead(0, 16)) {
-      bytes.addAll(chunk);
-      if (bytes.length >= 16) {
-        break;
-      }
-    }
-    return bytes;
   }
 
   static String _validatedAbsolutePath(File file) {

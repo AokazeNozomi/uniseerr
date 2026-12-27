@@ -4,7 +4,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'phonarr_models.dart';
+import '../domain/phonarr_models.dart';
 
 /// Versioned SQLite migrations for `Phonarr.db`.
 final List<DatabaseMigration> phonarrMigrations = <DatabaseMigration>[
@@ -12,31 +12,8 @@ final List<DatabaseMigration> phonarrMigrations = <DatabaseMigration>[
     version: 1,
     description: 'Initial Phonarr schema',
     up: (Database database) {
+      createArrCoreTables(database);
       database
-        ..execute('''
-          CREATE TABLE admin_account (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            username TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-        ''')
-        ..execute('''
-          CREATE TABLE admin_sessions (
-            token_hash TEXT PRIMARY KEY,
-            username TEXT NOT NULL,
-            expires_at TEXT NOT NULL,
-            created_at TEXT NOT NULL
-          );
-        ''')
-        ..execute('''
-          CREATE TABLE app_settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-        ''')
         ..execute('''
           CREATE TABLE extension_repos (
             id TEXT PRIMARY KEY,
@@ -86,46 +63,6 @@ final List<DatabaseMigration> phonarrMigrations = <DatabaseMigration>[
             PRIMARY KEY (provider_id, external_id)
           );
         ''')
-        ..execute('''
-          CREATE TABLE fulfillment_requests (
-            remote_request_id TEXT PRIMARY KEY,
-            uniseerr_request_id INTEGER,
-            provider_id TEXT NOT NULL,
-            external_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            requested_by TEXT NOT NULL,
-            requested_by_user_id INTEGER,
-            status TEXT NOT NULL,
-            progress_percent REAL NOT NULL DEFAULT 0,
-            stage TEXT NOT NULL,
-            message TEXT,
-            error TEXT,
-            library_external_id TEXT,
-            download_client TEXT,
-            download_id TEXT,
-            is_adult INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-        ''')
-        ..execute('''
-          CREATE TABLE job_queue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            job_type TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            status TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            max_attempts INTEGER NOT NULL DEFAULT 3,
-            next_run_at TEXT NOT NULL,
-            last_error TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-        ''')
-        ..execute(
-          'CREATE INDEX idx_job_queue_status_next_run '
-          'ON job_queue (status, next_run_at);',
-        )
         ..execute(
           'CREATE INDEX idx_asmr_works_external_id '
           'ON asmr_works (external_id);',
@@ -193,19 +130,7 @@ final class PhonarrDatabase {
 extension PhonarrSettingsRepositoryExtension on SettingsRepository {
   /// Returns the normalized persisted `defaultLrcMode` (`en-only` or
   /// `bilingual`), or `null` when unset or invalid.
-  String? getDefaultLrcMode() {
-    final raw = get('defaultLrcMode')?.trim().toLowerCase();
-    if (raw == null || raw.isEmpty) {
-      return null;
-    }
-    if (raw == 'en' || raw == 'en-only') {
-      return 'en-only';
-    }
-    if (raw == 'bilingual') {
-      return 'bilingual';
-    }
-    return null;
-  }
+  String? getDefaultLrcMode() => tryNormalizeLrcMode(get('defaultLrcMode'));
 }
 
 /// Repository for `extension_repos` and `installed_extensions` (TrustGate).
@@ -227,6 +152,18 @@ final class ExtensionRepositoryStore {
       'SELECT id, name, index_url, enabled, last_synced_at, created_at '
       'FROM extension_repos WHERE id = ? LIMIT 1;',
       <Object?>[id],
+    );
+    if (rows.isEmpty) {
+      return null;
+    }
+    return _mapRepository(rows.first);
+  }
+
+  ExtensionRepository? getRepositoryByIndexUrl(String indexUrl) {
+    final rows = _manager.database.select(
+      'SELECT id, name, index_url, enabled, last_synced_at, created_at '
+      'FROM extension_repos WHERE index_url = ? LIMIT 1;',
+      <Object?>[indexUrl],
     );
     if (rows.isEmpty) {
       return null;
@@ -408,6 +345,14 @@ final class ExtensionRepositoryStore {
     );
   }
 
+  void clearArtifactPath(String id) {
+    _manager.database.execute(
+      'UPDATE installed_extensions SET artifact_path = NULL, updated_at = ? '
+      'WHERE id = ?;',
+      <Object?>[_utcNowIso(), id],
+    );
+  }
+
   void approveExtension(String id, String verifiedSha256) {
     _manager.database.execute(
       'UPDATE installed_extensions SET '
@@ -529,10 +474,11 @@ final class AsmrWorkRepository {
     return _mapWork(rows.first);
   }
 
-  AsmrWorkRecord? findByKey(String providerId, String externalId) {
+  AsmrWorkRecord? findByRelativePath(String relativePath) {
     final rows = _manager.database.select(
-      'SELECT * FROM asmr_works WHERE provider_id = ? AND external_id = ? LIMIT 1;',
-      <Object?>[providerId, externalId],
+      'SELECT * FROM asmr_works WHERE relative_path = ? '
+      'ORDER BY updated_at DESC, provider_id ASC LIMIT 1;',
+      <Object?>[relativePath],
     );
     if (rows.isEmpty) {
       return null;
@@ -559,7 +505,7 @@ final class AsmrWorkRepository {
   );
 }
 
-String _utcNowIso() => DateTime.now().toUtc().toIso8601String();
+String _utcNowIso() => formatSqliteUtcTimestamp(DateTime.now());
 
 bool _sameStringList(List<String> left, List<String> right) {
   if (left.length != right.length) {

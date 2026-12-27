@@ -69,10 +69,10 @@ class QbittorrentClient {
     final cookiePair = _extractSidCookie(response.headers['set-cookie']);
     if (cookiePair != null) {
       _sessionCookie = cookiePair;
-      _serviceClient.redactor.register(cookiePair);
+      _serviceClient.redactor.registerEphemeral(cookiePair);
       final separatorIndex = cookiePair.indexOf('=');
       if (separatorIndex >= 0) {
-        _serviceClient.redactor.register(
+        _serviceClient.redactor.registerEphemeral(
           cookiePair.substring(separatorIndex + 1),
         );
       }

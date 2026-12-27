@@ -54,7 +54,7 @@ void registerDocsRoutes(
   });
 
   routes.get('/api-docs', (shelf.Request request) {
-    authService.requireAuth(request);
+    authService.requireAuth(authRequestContextFromShelf(request));
     return shelf.Response.ok(
       _swaggerHtml,
       headers: const <String, Object>{
@@ -65,7 +65,7 @@ void registerDocsRoutes(
   });
 
   routes.get('/api-docs/swagger-init.js', (shelf.Request request) {
-    authService.requireAuth(request);
+    authService.requireAuth(authRequestContextFromShelf(request));
     return shelf.Response.ok(
       _swaggerInitJs,
       headers: const <String, Object>{
@@ -76,7 +76,7 @@ void registerDocsRoutes(
   });
 
   routes.get('/api-docs/openapi.yaml', (shelf.Request request) async {
-    authService.requireAuth(request);
+    authService.requireAuth(authRequestContextFromShelf(request));
     final file = File(openApiPath);
     if (!await file.exists()) {
       throw const NotFoundError('OpenAPI specification file was not found.');
@@ -92,7 +92,7 @@ void registerDocsRoutes(
   });
 
   routes.get('/swagger-ui/<file>', (shelf.Request request, String file) async {
-    authService.requireAuth(request);
+    authService.requireAuth(authRequestContextFromShelf(request));
     final decoded = decodePathParam(file, 'file');
     if (!_allowedSwaggerUiFiles.contains(decoded)) {
       throw const NotFoundError('Swagger UI asset not found.');

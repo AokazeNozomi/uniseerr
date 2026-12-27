@@ -1,14 +1,8 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { jsonResponse } from '../test/http_fixtures';
 import { LibraryView } from './LibraryView';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 describe('LibraryView', () => {
   beforeEach(() => {
@@ -24,18 +18,20 @@ describe('LibraryView', () => {
           items: [
             {
               externalId: 'work-1',
-              providerId: 'dlsite',
-              canonicalIds: { dlsite: 'work-1', rj: 'RJ00012345' },
+              providerId: 'sample-audio',
+              canonicalIds: { 'sample-audio': 'work-1', workCode: 'RJ00012345' },
               title: 'Rainy Evening Café',
               subtitle: 'Sample Circle',
               isAdult: false,
+              mediaServerHint: 'jellyfin',
               capabilitiesState: {
                 trackCount: 6,
                 hasScripts: true,
+                hasExtras: true,
                 extrasCount: 3,
+                voiceActors: [],
                 tags: ['rain'],
-                subtitlesStatus: 'ready',
-                lrcMode: 'en-only',
+                relativePath: 'Sample Circle/work-1',
               },
               updatedAt: '2026-12-01T00:00:00Z',
             },
@@ -84,7 +80,7 @@ describe('LibraryView', () => {
     expect(await screen.findByText('Rainy Evening Café')).toBeInTheDocument();
     expect(screen.getByText('RJ00012345')).toBeInTheDocument();
     expect(screen.getByText('Scripts')).toBeInTheDocument();
-    expect(screen.getByText('KeigoSub: Ready')).toBeInTheDocument();
+    expect(screen.getByText('KeigoSub: Not Generated')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Generate Subs' }));
     expect(await screen.findByText('Subtitle job queued.')).toBeInTheDocument();

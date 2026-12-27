@@ -42,13 +42,6 @@ All `POST`, `PUT`, and `PATCH` requests should send `Content-Type: application/j
 - `/api/v1/requests/*` — create, list, approve, decline, cancel
 - `/api/v1/library/*` — unified ownership sync (`POST /api/v1/library/sync` is admin-only) & capability-gated fulfillment actions
 - `/api/v1/watch-rules/*` — automated watch rule CRUD
-- `/api/v1/users/me/providers`, `/api/v1/users/me/providers/{providerId}/login`, `/api/v1/users/me/providers/{providerId}/session`, `/api/v1/users/me/providers/{providerId}/purchases`, `/api/v1/users/me/api-keys` — per-user account endpoints
-  - Sign-in and verified sync require an interactive session. For providers
-    advertising `verifiedSync`, PUT `{"sync":true}` to the session endpoint
-    to share read-only purchase access with compatible instances. Send
-    `{"downloadInstanceId":"<instance-id>"}` as a separate JSON request to
-    grant one compatible receiver access to purchased originals. GET returns results
-    per instance. Repeat DELETE while `revocationPending` is true to retry
-    failed removals without resubmitting credentials.
+- `/api/v1/users/me/api-keys` — personal API key management (create, list, revoke)
 - `/api/v1/settings`, `/api/v1/instances/*`, `/api/v1/users/*` — admin configuration
 - `/api/v1/webhooks/fulfillment/{instanceId}` — HMAC-verified inbound fulfillment webhooks

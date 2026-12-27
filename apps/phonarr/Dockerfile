@@ -32,17 +32,11 @@ COPY apps/phonarr/runner/pubspec.yaml apps/phonarr/runner/pubspec.yaml
 RUN dart pub get
 COPY packages/uniseerr_core/ packages/uniseerr_core/
 COPY apps/phonarr/server/ apps/phonarr/server/
-RUN dart run uniseerr_core:copy_providers /providers phonarr
 RUN dart build cli --target=apps/phonarr/server/bin/phonarr.dart --output=/out
-
-FROM python:3.13-slim-trixie AS provider-python
-RUN python -m pip install --no-cache-dir --only-binary=:all: --target=/opt/provider-packages \
-    dlsite-async==1.1.0 curl-cffi==0.17.1 beautifulsoup4==4.15.0 certifi==2026.11.20 \
-    cffi==2.1.1 cryptography==51.0.1 lxml==6.2.1 pycparser==3.12 soupsieve==4.1.6 typing-extensions==4.16.0
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3 ca-certificates \
+      ca-certificates \
       libsqlite3-0 \
       libargon2-1 \
       ffmpeg \
@@ -56,10 +50,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R 1000:10000 /app /config /data
 
 WORKDIR /app
-COPY --from=dart-builder /providers/ /app/providers/
-COPY --from=provider-python /opt/provider-packages/ /usr/local/lib/python3.13/dist-packages/
-ENV PROVIDER_DIRECTORY=/app/providers PROVIDER_PYTHON=/usr/bin/python3
-RUN /usr/bin/python3 -I -B -c "from dlsite_async import DlsiteAPI, PlayAPI"
 COPY --from=dart-builder --chown=1000:10000 /out/bundle/ /app/
 COPY --from=frontend-builder --chown=1000:10000 /src/apps/phonarr/frontend/dist/ /app/static/
 COPY --chown=1000:10000 apps/phonarr/docs/api/openapi.yaml /app/docs/api/openapi.yaml

@@ -18,6 +18,7 @@ export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
   login,
   logout,
   renderLibrary,
+  renderBrowse,
   renderQueue,
   renderExtensions,
   renderSettings,
@@ -30,6 +31,7 @@ export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
   login: (credentials: { username: string; password: string }) => Promise<TStatus>;
   logout: () => Promise<void>;
   renderLibrary: () => ReactNode;
+  renderBrowse?: (username: string | null | undefined, openExtensions: () => void) => ReactNode;
   renderQueue: (username: string | null | undefined) => ReactNode;
   renderExtensions: () => ReactNode;
   renderSettings: () => ReactNode;
@@ -99,31 +101,13 @@ export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
     return <ExternalAuthScreen appName={appName} onRetry={() => void checkAuth()} />;
   }
 
-  if (!authStatus?.initialized) {
+  if (!authStatus?.initialized || !authStatus.authenticated) {
     return (
       <ArrAuthView
         appName={appName}
         libraryNoun={libraryNoun}
         AppIcon={AppIcon}
-        mode="setup"
-        onSubmitSetup={setup}
-        onSubmitLogin={login}
-        onAuthenticated={(next) => {
-          setAuthStatus(next);
-          setActiveTab('library');
-        }}
-        formatError={(caught) => (caught instanceof ApiError ? caught.message : 'Authentication failed.')}
-      />
-    );
-  }
-
-  if (!authStatus.authenticated) {
-    return (
-      <ArrAuthView
-        appName={appName}
-        libraryNoun={libraryNoun}
-        AppIcon={AppIcon}
-        mode="login"
+        mode={authStatus?.initialized ? 'login' : 'setup'}
         onSubmitSetup={setup}
         onSubmitLogin={login}
         onAuthenticated={(next) => {
@@ -144,6 +128,7 @@ export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
       username={authStatus.username}
       authMode={authStatus.authMode}
       onLogout={() => void handleLogout()}
+      showBrowse={Boolean(renderBrowse)}
     >
       {authError ? (
         <div className="mb-4">
@@ -151,6 +136,9 @@ export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
         </div>
       ) : null}
       {activeTab === 'library' ? renderLibrary() : null}
+      {activeTab === 'browse' && renderBrowse
+        ? renderBrowse(authStatus.username, () => setActiveTab('extensions'))
+        : null}
       {activeTab === 'queue' ? renderQueue(authStatus.username) : null}
       {activeTab === 'extensions' ? renderExtensions() : null}
       {activeTab === 'settings' ? renderSettings() : null}

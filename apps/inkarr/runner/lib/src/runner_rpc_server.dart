@@ -11,7 +11,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:unisource_api/unisource_api.dart';
 
 import 'artifact_stage_store.dart';
-import 'host/inkarr_unisource_host.dart';
+import 'inkarr_unisource_host.dart';
 
 /// Authenticated HTTP server exposing Inkarr Runner RPC v1 over `shelf`.
 final class RunnerRpcServer {
@@ -155,9 +155,34 @@ final class RunnerRpcServer {
     shelf.Request request,
     String stagedId,
   ) async {
-    await stageStore.delete(stagedId);
-    await unisourceHost.closeSession(stagedId);
-    unisourceHost.revokeStagedApproval(stagedId);
+    try {
+      await stageStore.delete(stagedId);
+    } finally {
+      try {
+        await unisourceHost.closeSession(stagedId);
+      } on Object catch (error) {
+        _logger?.warning(
+          'Failed to close session during artifact deletion for "$stagedId": '
+          '${_redactor.redactString(error.toString())}',
+        );
+      }
+      try {
+        unisourceHost.revokeStagedApproval(stagedId);
+      } on Object catch (error) {
+        _logger?.warning(
+          'Failed to revoke staged approval during artifact deletion for '
+          '"$stagedId": ${_redactor.redactString(error.toString())}',
+        );
+      }
+      try {
+        await unisourceHost.pruneArtifactCaches(stagedId);
+      } on Object catch (error) {
+        _logger?.warning(
+          'Failed to prune artifact caches during artifact deletion for '
+          '"$stagedId": ${_redactor.redactString(error.toString())}',
+        );
+      }
+    }
     return _jsonResponse(<String, Object?>{
       'deleted': true,
       'stagedId': stagedId,
@@ -178,6 +203,7 @@ final class RunnerRpcServer {
   Future<shelf.Response> _handleBrowse(shelf.Request request) async {
     final json = await _readJsonBody(request);
     final stagedId = _requireString(json, 'stagedId');
+    final query = _optionalString(json, 'query')?.trim();
     final rawMode = _optionalString(json, 'mode') ?? 'popular';
     final mode = _parseBrowseMode(rawMode);
     final listingId = _optionalString(json, 'listingId');
@@ -189,14 +215,18 @@ final class RunnerRpcServer {
       stagedId,
       settings: settings,
     );
-    final outcome = await session.browse(
-      BrowseRequest(
-        mode: mode,
-        listingId: listingId,
-        cursor: cursor,
-        filters: filters,
-      ),
-    );
+    final outcome = query != null && query.isNotEmpty
+        ? await session.search(
+            SearchRequest(query: query, cursor: cursor, filters: filters),
+          )
+        : await session.browse(
+            BrowseRequest(
+              mode: mode,
+              listingId: listingId,
+              cursor: cursor,
+              filters: filters,
+            ),
+          );
     return _jsonResponse(_serializeCatalogPage(_unwrapOutcome(outcome)));
   }
 

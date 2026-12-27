@@ -85,7 +85,7 @@ void main() {
                 'id': 'sample-audio',
                 'name': 'Sample Audio',
                 'version': '$activeVersion.0.0',
-                // Relative downloadUrl must resolve against indexUrl (H6).
+                // Relative downloadUrl must resolve against indexUrl.
                 'downloadUrl': './sample-v$activeVersion.px',
                 'sha256': sha,
                 'allowedHosts': const <String>['AUDIO.EXAMPLE.COM.'],
@@ -176,7 +176,7 @@ void main() {
       throwsA(isA<ForbiddenError>()),
     );
 
-    // Wrong expectedSha256 must fail with ConflictError (H2).
+    // Wrong expectedSha256 must fail with ConflictError.
     await expectLater(
       service.approveExtension('sample-audio', expectedSha256: shaV2),
       throwsA(isA<ConflictError>()),
@@ -193,7 +193,7 @@ void main() {
     expect(stagedCalls, <String>[shaV1]);
 
     // Digest change transitions to digest_changed, unstages old runner artifact,
-    // and deletes the old .px file on disk (M2).
+    // and deletes the old .px file on disk.
     activeVersion = 2;
     final syncedV2 = await service.syncRepository(repo.id);
     expect(syncedV2.single.status, ExtensionStatus.digestChanged);
@@ -226,13 +226,13 @@ void main() {
       throwsA(isA<ForbiddenError>()),
     );
 
-    // Deleting the repository removes the .px file on disk (M2).
+    // Deleting the repository removes the .px file on disk.
     expect(await File(v2FilePath).exists(), isTrue);
     await service.deleteRepository(repo.id);
     expect(await File(v2FilePath).exists(), isFalse);
   });
 
-  test('blocks cross-repo hijacking, policy escalation, and mismatched .px source.json (H1/H6)', () async {
+  test('blocks cross-repo hijacking, policy escalation, and mismatched .px source.json', () async {
     final db = PhonarrDatabase.inMemory();
     addTearDown(db.close);
 
@@ -388,7 +388,7 @@ void main() {
     expect(synced.single.status, ExtensionStatus.digestChanged);
     expect(synced.single.artifactPath, isNull);
 
-    // Backslash downloadUrl must be rejected (H6).
+    // Backslash downloadUrl must be rejected.
     repo1DownloadUrl = r'https://repo.example.com\bad.px';
     await expectLater(
       service.syncRepository(repo1.id),
@@ -431,7 +431,7 @@ void main() {
     );
   });
 
-  test('approve route requires matching expectedSha256 (H2)', () async {
+  test('approve route requires matching expectedSha256', () async {
     final db = PhonarrDatabase.inMemory();
     final bundle = _buildPxArchive(
       id: 'route-ext',
@@ -509,7 +509,7 @@ void main() {
     expect(ok.statusCode, 200);
   });
 
-  test('rejects reserved/single-label hosts, non-public IPs, and Darwin FIFO/symlink entries (H2)', () async {
+  test('rejects reserved/single-label hosts, non-public IPs, encrypted entries, and Darwin FIFO/symlink entries', () async {
     const disallowedHosts = <String>[
       'localhost',
       'prowlarr',
@@ -648,101 +648,416 @@ void main() {
       service.installExtension('darwin-ext'),
       throwsA(isA<ForbiddenError>()),
     );
+
+    // Encrypted .px entry must be rejected by shared ZIP preflight.
+    final encryptedBundle = _patchZipCentralDirectoryBitFlag(
+      _buildPxArchive(
+        id: 'darwin-ext',
+        allowedHosts: const <String>['audio.example.com'],
+      ),
+      flagMask: 0x1,
+    );
+    final encryptedSha = sha256.convert(encryptedBundle).toString();
+    final encryptedService = ExtensionService(
+      database: db,
+      extensionsDirectory: Directory('${tempDir.path}/extensions'),
+      runnerClient: RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8091',
+        token: 'runner-secret',
+        httpClient: MockClient((_) async => http.Response('{}', 200)),
+      ),
+      publicHttpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'darwin-ext',
+                  'name': 'Encrypted Ext',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/enc.px',
+                  'sha256': encryptedSha,
+                  'allowedHosts': const <String>['audio.example.com'],
+                  'jpProxyPolicy': 'never',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response.bytes(encryptedBundle, 200);
+      }),
+    );
+    addTearDown(encryptedService.close);
+    await encryptedService.syncRepository(repo.id);
+    await expectLater(
+      encryptedService.installExtension('darwin-ext'),
+      throwsA(isA<ForbiddenError>()),
+    );
+  });
+
+  test('clears artifactPath on disk-digest mismatch, rejects duplicate repo indexUrl with 409, and maps transport failures to UpstreamError', () async {
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+    final bundle = _buildPxArchive(
+      id: 'tamper-ext',
+      allowedHosts: const <String>['audio.example.com'],
+    );
+    final sha = sha256.convert(bundle).toString();
+    final extDir = Directory('${tempDir.path}/tamper_extensions');
+    await extDir.create(recursive: true);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8091',
+        token: 'runner-secret',
+        httpClient: MockClient((_) async => http.Response('{}', 200)),
+      ),
+      publicHttpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/transport-fail.json') {
+          throw const SocketException('connection refused');
+        }
+        if (request.url.path == '/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'tamper-ext',
+                  'name': 'Tamper Ext',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/tamper.px',
+                  'sha256': sha,
+                  'allowedHosts': const <String>['audio.example.com'],
+                  'jpProxyPolicy': 'never',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response.bytes(bundle, 200);
+      }),
+    );
+    addTearDown(service.close);
+
+    final repo = service.addRepository(
+      id: 'repo-primary',
+      name: 'Primary',
+      indexUrl: 'https://repo.example.com/index.json',
+    );
+    expect(
+      () => service.addRepository(
+        id: 'repo-duplicate',
+        name: 'Duplicate',
+        indexUrl: 'https://repo.example.com/index.json',
+      ),
+      throwsA(isA<ConflictError>()),
+    );
+
+    final failRepo = service.addRepository(
+      name: 'Offline Repo',
+      indexUrl: 'https://repo.example.com/transport-fail.json',
+    );
+    await expectLater(
+      service.syncRepository(failRepo.id),
+      throwsA(isA<UpstreamError>()),
+    );
+
+    await service.syncRepository(repo.id);
+    final installed = await service.installExtension('tamper-ext');
+    final artifactFile = File(installed.artifactPath!);
+    await artifactFile.writeAsString('tampered-before-approve');
+    await expectLater(
+      service.approveExtension('tamper-ext', expectedSha256: sha),
+      throwsA(isA<ConflictError>()),
+    );
+    final afterApproveFail = db.extensions.getExtension('tamper-ext')!;
+    expect(afterApproveFail.status, ExtensionStatus.digestChanged);
+    expect(afterApproveFail.artifactPath, isNull);
+    expect(await artifactFile.exists(), isFalse);
+
+    // Re-install, approve, then tamper on disk before ensureApprovedAndStage.
+    final reinstalled = await service.installExtension('tamper-ext');
+    await service.approveExtension('tamper-ext', expectedSha256: sha);
+    final reinstalledFile = File(reinstalled.artifactPath!);
+    await reinstalledFile.writeAsString('tampered-after-approve');
+    await expectLater(
+      service.ensureApprovedAndStage('tamper-ext'),
+      throwsA(isA<ForbiddenError>()),
+    );
+    final afterStageFail = db.extensions.getExtension('tamper-ext')!;
+    expect(afterStageFail.status, ExtensionStatus.digestChanged);
+    expect(afterStageFail.artifactPath, isNull);
+    expect(await reinstalledFile.exists(), isFalse);
+  });
+
+  test('RunnerRpcClient preserves error code, 409, 415, and redacts runner token and ephemeral setting secrets', () async {
+    final client = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8091',
+      token: 'super-secret-runner-token',
+      httpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/rpc/v1/sessions/browse') {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'error': <String, Object?>{
+                'code': 'digest_conflict',
+                'message': 'bad super-secret-runner-token and ext-api-secret-xyz and sid=secret123 and eyJ-access-token',
+              },
+            }),
+            409,
+          );
+        }
+        return http.Response(
+          jsonEncode(const <String, Object?>{
+            'error': <String, Object?>{
+              'code': 'bad_media',
+              'message': 'unsupported media',
+            },
+          }),
+          415,
+        );
+      }),
+    );
+    addTearDown(client.close);
+
+    await expectLater(
+      client.browse(
+        stagedId: 'st-1',
+        settings: const <String, Object?>{
+          'apiKey': 'ext-api-secret-xyz',
+          'cookies': <String>['sid=secret123'],
+          'authTokens': <String, Object?>{'access': 'eyJ-access-token'},
+        },
+      ),
+      throwsA(
+        isA<ConflictError>()
+            .having((e) => e.code, 'code', 'digest_conflict')
+            .having(
+              (e) => e.message,
+              'message',
+              allOf(
+                isNot(contains('super-secret-runner-token')),
+                isNot(contains('ext-api-secret-xyz')),
+                isNot(contains('sid=secret123')),
+                isNot(contains('eyJ-access-token')),
+                contains('[REDACTED]'),
+              ),
+            ),
+      ),
+    );
+
+    await expectLater(
+      client.search(stagedId: 'st-1', query: 'rain'),
+      throwsA(
+        isA<UnsupportedMediaTypeError>().having(
+          (e) => e.code,
+          'code',
+          'bad_media',
+        ),
+      ),
+    );
   });
 
   test(
-    'withStagedExtension re-stages once after runner restart 404 (M1)',
-    () async {
+    'ExtensionService redacts, merges, and registers nested secret settings',
+    () {
       final db = PhonarrDatabase.inMemory();
       addTearDown(db.close);
-      final bundle = _buildPxArchive(
-        id: 'restage-ext',
-        allowedHosts: const <String>['audio.example.com'],
-      );
-      final sha = sha256.convert(bundle).toString();
-      final extDir = Directory('${tempDir.path}/extensions');
-      await extDir.create(recursive: true);
-      final pxFile = File('${extDir.path}/restage-ext.px');
-      await pxFile.writeAsBytes(bundle);
-
       db.extensions.upsertDiscoveredExtension(
-        id: 'restage-ext',
+        id: 'nested-ext',
         repoId: 'repo-1',
-        name: 'Restage Ext',
+        name: 'Nested Ext',
         version: '1.0.0',
-        downloadUrl: 'https://repo.example.com/restage-ext.px',
-        sha256: sha,
+        downloadUrl: 'https://repo.example.com/nested-ext.px',
+        sha256: 'a' * 64,
         allowedHosts: const <String>['audio.example.com'],
         jpProxyPolicy: JpProxyPolicy.never,
         contentRating: 'safe',
         capabilities: const <String>['browse'],
       );
-      db.extensions.setArtifactPath('restage-ext', pxFile.path);
-      db.extensions.approveExtension('restage-ext', sha);
+      db.extensions.updateSettings('nested-ext', const <String, Object?>{
+        'cookies': <String>['sid=secret123'],
+        'authTokens': <String, Object?>{
+          'access': 'eyJ-old-access',
+          'refresh': 'eyJ-old-refresh',
+        },
+        'region': 'jp',
+      });
 
-      var stageCount = 0;
-      final usedStagedIds = <String>[];
+      final redactor = SecretRedactor();
       final runnerClient = RunnerRpcClient(
         baseUrl: 'http://runner.internal:8091',
         token: 'runner-secret',
-        httpClient: MockClient((http.Request request) async {
-          if (request.url.path == '/rpc/v1/artifacts/stage') {
-            stageCount += 1;
-            return http.Response(
-              jsonEncode(<String, Object?>{
-                'stagedId': 'staged-$stageCount',
-                'sha256': sha,
-                'sizeBytes': bundle.length,
-              }),
-              200,
-            );
-          }
-          if (request.url.path == '/rpc/v1/sessions/browse') {
-            final body = jsonDecode(request.body) as Map<String, Object?>;
-            final stagedId = body['stagedId'] as String;
-            usedStagedIds.add(stagedId);
-            if (stagedId == 'staged-1') {
-              return http.Response('{"error":"artifact missing"}', 404);
-            }
-            return http.Response(
-              jsonEncode(const <String, Object?>{
-                'items': <Map<String, Object?>>[
-                  <String, Object?>{
-                    'providerId': 'restage-ext',
-                    'externalId': 'work-1',
-                    'title': 'Recovered Work',
-                    'creators': <String>[],
-                    'tags': <String>[],
-                    'contentRating': 'safe',
-                    'metrics': <String, Object?>{},
-                  },
-                ],
-              }),
-              200,
-            );
-          }
-          return http.Response('unexpected', 404);
-        }),
+        httpClient: MockClient((_) async => http.Response('{}', 200)),
+        redactor: redactor,
       );
       addTearDown(runnerClient.close);
 
       final service = ExtensionService(
         database: db,
-        extensionsDirectory: extDir,
+        extensionsDirectory: Directory('${tempDir.path}/nested_ext'),
         runnerClient: runnerClient,
         publicHttpClient: MockClient((_) async => http.Response('{}', 200)),
+        secretRedactor: redactor,
       );
       addTearDown(service.close);
 
-      final items = await service.withStagedExtension(
-        'restage-ext',
-        (stagedId) => runnerClient.browse(stagedId: stagedId),
+      // Pre-existing nested secrets are registered on load.
+      expect(
+        redactor.redactString('sid=secret123 eyJ-old-access eyJ-old-refresh'),
+        '[REDACTED] [REDACTED] [REDACTED]',
       );
-      expect(stageCount, 2);
-      expect(usedStagedIds, <String>['staged-1', 'staged-2']);
-      expect(items.single.title, 'Recovered Work');
+
+      // Partial update using [REDACTED] preserves existing nested secrets.
+      final updated = service.updateSettings(
+        'nested-ext',
+        const <String, Object?>{
+          'cookies': <String>['[REDACTED]', 'sid=newcookie456'],
+          'authTokens': <String, Object?>{
+            'access': '[REDACTED]',
+            'refresh': 'eyJ-new-refresh',
+          },
+          'region': 'en',
+        },
+      );
+
+      expect(updated.settings, <String, Object?>{
+        'cookies': <String>['sid=secret123', 'sid=newcookie456'],
+        'authTokens': <String, Object?>{
+          'access': 'eyJ-old-access',
+          'refresh': 'eyJ-new-refresh',
+        },
+        'region': 'en',
+      });
+
+      // Serialized JSON recursively redacts nested secrets.
+      expect(updated.toJson()['settings'], <String, Object?>{
+        'cookies': <String>['[REDACTED]', '[REDACTED]'],
+        'authTokens': <String, Object?>{
+          'access': '[REDACTED]',
+          'refresh': '[REDACTED]',
+        },
+        'region': 'en',
+      });
+
+      // Newly saved nested secrets are registered with the redactor.
+      expect(
+        redactor.redactString('sid=newcookie456 eyJ-new-refresh'),
+        '[REDACTED] [REDACTED]',
+      );
     },
   );
+
+  test('withStagedExtension re-stages once after runner restart 404', () async {
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+    final bundle = _buildPxArchive(
+      id: 'restage-ext',
+      allowedHosts: const <String>['audio.example.com'],
+    );
+    final sha = sha256.convert(bundle).toString();
+    final extDir = Directory('${tempDir.path}/extensions');
+    await extDir.create(recursive: true);
+    final pxFile = File('${extDir.path}/restage-ext.px');
+    await pxFile.writeAsBytes(bundle);
+
+    db.extensions.upsertDiscoveredExtension(
+      id: 'restage-ext',
+      repoId: 'repo-1',
+      name: 'Restage Ext',
+      version: '1.0.0',
+      downloadUrl: 'https://repo.example.com/restage-ext.px',
+      sha256: sha,
+      allowedHosts: const <String>['audio.example.com'],
+      jpProxyPolicy: JpProxyPolicy.never,
+      contentRating: 'safe',
+      capabilities: const <String>['browse'],
+    );
+    db.extensions.setArtifactPath('restage-ext', pxFile.path);
+    db.extensions.approveExtension('restage-ext', sha);
+
+    var stageCount = 0;
+    final usedStagedIds = <String>[];
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8091',
+      token: 'runner-secret',
+      httpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/rpc/v1/artifacts/stage') {
+          stageCount += 1;
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'stagedId': 'staged-$stageCount',
+              'sha256': sha,
+              'sizeBytes': bundle.length,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/rpc/v1/sessions/browse') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          final stagedId = body['stagedId'] as String;
+          usedStagedIds.add(stagedId);
+          if (stagedId == 'staged-1') {
+            return http.Response('{"error":"artifact missing"}', 404);
+          }
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'items': <Map<String, Object?>>[
+                <String, Object?>{
+                  'providerId': 'restage-ext',
+                  'externalId': 'work-1',
+                  'title': 'Recovered Work',
+                  'creators': <String>[],
+                  'tags': <String>[],
+                  'contentRating': 'safe',
+                  'metrics': <String, Object?>{},
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('unexpected', 404);
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient((_) async => http.Response('{}', 200)),
+    );
+    addTearDown(service.close);
+
+    final page = await service.withStagedExtension(
+      'restage-ext',
+      (stagedId) => runnerClient.browse(stagedId: stagedId),
+    );
+    expect(stageCount, 2);
+    expect(usedStagedIds, <String>['staged-1', 'staged-2']);
+    expect(page.items.single.title, 'Recovered Work');
+  });
+}
+
+Uint8List _patchZipCentralDirectoryBitFlag(
+  Uint8List zipBytes, {
+  required int flagMask,
+}) {
+  final patched = Uint8List.fromList(zipBytes);
+  final data = ByteData.sublistView(patched);
+  var offset = 0;
+  while (offset + 46 <= patched.length) {
+    if (data.getUint32(offset, Endian.little) == 0x02014B50) {
+      final currentFlag = data.getUint16(offset + 8, Endian.little);
+      data.setUint16(offset + 8, currentFlag | flagMask, Endian.little);
+      return patched;
+    }
+    offset += 1;
+  }
+  throw StateError('No ZIP central directory entry found.');
 }
 
 Uint8List _patchZipCentralDirectoryEntry(

@@ -1,6 +1,6 @@
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../domain/media_identity.dart';
+import '../domain/adult_policy.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'discover_service.dart';
@@ -55,17 +55,9 @@ class WatchRuleService {
       'providerId',
     ).toLowerCase();
     final query = PortalSerializers.requireString(payload, 'query');
-    final rawMaxPages = payload['maxPages'];
-    final maxPages = rawMaxPages is int ? rawMaxPages : defaultMaxPages;
-    if (maxPages < 1 || maxPages > maximumAllowedPages) {
-      throw const ValidationError(
-        'maxPages must be between 1 and $maximumAllowedPages.',
-      );
-    }
-    final isAdult = payload['isAdult'] == true;
-    final enabled = payload['enabled'] is bool
-        ? payload['enabled'] as bool
-        : true;
+    final maxPages = _parseMaxPages(payload, fallback: defaultMaxPages);
+    final isAdult = _parseOptionalBool(payload, 'isAdult') ?? false;
+    final enabled = _parseOptionalBool(payload, 'enabled') ?? true;
 
     if (!AdultPolicy.canView(
       isAdult: isAdult,
@@ -108,15 +100,14 @@ class WatchRuleService {
       throw const ForbiddenError('You can only modify your own watch rules.');
     }
 
-    final nextIsAdult = payload['isAdult'] is bool
-        ? payload['isAdult'] as bool
-        : existing.isAdult;
-    final nextEnabled = payload['enabled'] is bool
-        ? payload['enabled'] as bool
-        : existing.enabled;
-    final nextAutoPaused = payload['autoPaused'] is bool
-        ? payload['autoPaused'] as bool
-        : (nextEnabled && existing.autoPaused ? false : existing.autoPaused);
+    final nextIsAdult =
+        _parseOptionalBool(payload, 'isAdult') ?? existing.isAdult;
+    final nextEnabled =
+        _parseOptionalBool(payload, 'enabled') ?? existing.enabled;
+    final parsedAutoPaused = _parseOptionalBool(payload, 'autoPaused');
+    final nextAutoPaused =
+        parsedAutoPaused ??
+        (nextEnabled && existing.autoPaused ? false : existing.autoPaused);
 
     if (nextIsAdult || existing.isAdult) {
       final owner = database.getUserById(existing.userId);
@@ -140,14 +131,7 @@ class WatchRuleService {
       }
     }
 
-    final nextMaxPages = payload['maxPages'] is int
-        ? payload['maxPages'] as int
-        : existing.maxPages;
-    if (nextMaxPages < 1 || nextMaxPages > maximumAllowedPages) {
-      throw const ValidationError(
-        'maxPages must be between 1 and $maximumAllowedPages.',
-      );
-    }
+    final nextMaxPages = _parseMaxPages(payload, fallback: existing.maxPages);
 
     final updated = database.updateWatchRule(
       ruleId,
@@ -283,10 +267,33 @@ class WatchRuleService {
     };
   }
 
-  /// Pauses all enabled adult watch rules belonging to [userId].
-  int pauseAdultRulesForUser(int userId) =>
-      database.pauseAdultRulesForUser(userId, now: _clock());
-
   /// Pauses all enabled adult watch rules globally.
   int pauseAllAdultRules() => database.pauseAllAdultRules(now: _clock());
+
+  static int _parseMaxPages(
+    Map<String, Object?> payload, {
+    required int fallback,
+  }) {
+    if (!payload.containsKey('maxPages')) {
+      return fallback;
+    }
+    final raw = payload['maxPages'];
+    if (raw is! int || raw < 1 || raw > maximumAllowedPages) {
+      throw const ValidationError(
+        'Field "maxPages" must be an integer between 1 and $maximumAllowedPages.',
+      );
+    }
+    return raw;
+  }
+
+  static bool? _parseOptionalBool(Map<String, Object?> payload, String key) {
+    if (!payload.containsKey(key)) {
+      return null;
+    }
+    final raw = payload[key];
+    if (raw is! bool) {
+      throw ValidationError('Field "$key" must be a boolean.');
+    }
+    return raw;
+  }
 }

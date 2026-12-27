@@ -247,6 +247,28 @@ void main() {
       );
     });
 
+    test('rejects encrypted entries in .px archive', () {
+      final zipBytes = buildPxZip(
+        manifest: sampleManifest(),
+        script: 'function browse() {}',
+      );
+      final patched = Uint8List.fromList(zipBytes);
+      final data = ByteData.sublistView(patched);
+      var offset = 0;
+      var patchedEntry = false;
+      while (offset + 46 <= patched.length) {
+        if (data.getUint32(offset, Endian.little) == 0x02014B50) {
+          final flags = data.getUint16(offset + 8, Endian.little);
+          data.setUint16(offset + 8, flags | 0x1, Endian.little);
+          patchedEntry = true;
+          break;
+        }
+        offset += 1;
+      }
+      expect(patchedEntry, isTrue);
+      expect(() => loader.loadBytes(patched), throwsA(isA<ForbiddenError>()));
+    });
+
     test('rejects archives exceeding max entry count', () {
       final extras = List<RawZipEntry>.generate(
         63,

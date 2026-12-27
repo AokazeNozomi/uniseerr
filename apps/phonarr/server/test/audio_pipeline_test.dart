@@ -304,7 +304,7 @@ void main() {
         ]),
       );
 
-      // Non-raster cover must fail before invoking ffmpeg (H3).
+      // Non-raster cover must fail before invoking ffmpeg.
       final badCover = File(path.join(tempDir.path, 'evil.svg'));
       await badCover.writeAsString('<svg></svg>');
       final callsBeforeBadCover = calls.length;
@@ -326,7 +326,7 @@ void main() {
       );
     });
 
-    test('enforces subprocess timeout in default runner (H3)', () async {
+    test('enforces subprocess timeout in default runner', () async {
       final scriptFile = File(
         path.join(tempDir.path, Platform.isWindows ? 'slow.cmd' : 'slow.sh'),
       );

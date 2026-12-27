@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { BookText, ExternalLink, FolderOpen, RefreshCw, Save } from 'lucide-react';
+import {
+  Badge,
+  ErrorBanner,
+  isAbortError,
+  NoticeBanner,
+  useLatestRequest,
+} from '@uniseerr/arr-ui';
 import { api, ApiError } from '../api/client';
 import type { InkarrSettings } from '../api/types';
-import { Badge, ErrorBanner, NoticeBanner } from '@uniseerr/arr-ui';
 
 const DOCS_URL = 'https://aokazenozomi.github.io/uniseerr/inkarr/';
 
@@ -12,19 +18,25 @@ export function SettingsView() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const loadRequest = useLatestRequest();
 
   const loadSettings = useCallback(async () => {
+    const handle = loadRequest.begin();
     setLoading(true);
     setError(null);
     try {
       const data = await api.getSettings();
+      if (!handle.isCurrent()) return;
       setSettings(data);
     } catch (caught) {
+      if (!handle.isCurrent() || isAbortError(caught)) return;
       setError(caught instanceof ApiError ? caught.message : 'Failed to load settings.');
     } finally {
-      setLoading(false);
+      if (handle.isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [loadRequest]);
 
   useEffect(() => {
     void loadSettings();
@@ -33,6 +45,7 @@ export function SettingsView() {
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!settings) return;
+    loadRequest.cancel();
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -80,7 +93,7 @@ export function SettingsView() {
           <button
             type="button"
             onClick={() => void loadSettings()}
-            disabled={loading}
+            disabled={loading || saving}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#232B40] bg-[#111520] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-[#192033] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -99,18 +112,11 @@ export function SettingsView() {
       ) : settings ? (
         <>
           <section className="rounded-xl border border-[#1F2638] bg-[#111520] p-5">
-            <div className="mb-4 flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold text-white">Integration Status</h2>
-                <p className="mt-0.5 text-xs text-slate-400">
-                  Read-only view of environment-configured service endpoints.
-                </p>
-              </div>
-              {typeof settings.runnerHealthy === 'boolean' ? (
-                <Badge tone={settings.runnerHealthy ? 'emerald' : 'rose'}>
-                  Runner: {settings.runnerHealthy ? 'Healthy' : 'Unreachable'}
-                </Badge>
-              ) : null}
+            <div className="mb-4">
+              <h2 className="text-base font-semibold text-white">Integration Status</h2>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Read-only view of environment-configured service endpoints.
+              </p>
             </div>
 
             {settings.integrations.length === 0 ? (
@@ -208,10 +214,15 @@ export function SettingsView() {
                 <input
                   type="checkbox"
                   checked={settings.autoHydrateAniList}
+                  disabled={saving}
                   onChange={(event) =>
-                    setSettings({ ...settings, autoHydrateAniList: event.target.checked })
+                    setSettings((current) =>
+                      current
+                        ? { ...current, autoHydrateAniList: event.target.checked }
+                        : current,
+                    )
                   }
-                  className="h-4 w-4 accent-indigo-500"
+                  className="h-4 w-4 accent-indigo-500 disabled:opacity-50"
                 />
               </label>
             </div>

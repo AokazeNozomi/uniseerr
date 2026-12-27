@@ -54,22 +54,44 @@ final class JvmArtifactStaticScanner {
   final int maxUncompressedBytes;
 
   /// Scans all `.class`, `.dex`, and nested `.jar` entries of a JAR/APK ZIP
-  /// archive and returns any forbidden API findings found.
+  /// archive while enforcing a cumulative entry and byte budget across nested
+  /// archives.
   List<JvmStaticScanFinding> scanZipBytes(Uint8List bytes, {int depth = 0}) {
+    final budget = _ScanBudget(
+      remainingEntries: maxEntries,
+      remainingBytes: maxUncompressedBytes,
+    );
+    return _scanZipBytesWithBudget(bytes, depth: depth, budget: budget);
+  }
+
+  List<JvmStaticScanFinding> _scanZipBytesWithBudget(
+    Uint8List bytes, {
+    required int depth,
+    required _ScanBudget budget,
+  }) {
     if (depth > 3) {
       throw const ValidationError(
         'JVM artifact nested JAR recursion exceeded maximum depth.',
       );
     }
+    if (budget.remainingEntries <= 0) {
+      throw ValidationError(
+        'JVM artifact exceeds maximum entry count ($maxEntries).',
+      );
+    }
+    if (budget.remainingBytes <= 0) {
+      throw ValidationError(
+        'JVM artifact decompressed content exceeds allowed byte quota.',
+      );
+    }
     preflightZipCentralDirectory(
       bytes,
-      maxEntries: maxEntries,
-      maxUncompressedBytes: maxUncompressedBytes,
+      maxEntries: budget.remainingEntries,
+      maxUncompressedBytes: budget.remainingBytes,
       label: 'JVM artifact',
     );
 
     final findings = <JvmStaticScanFinding>[];
-    var remainingBytes = maxUncompressedBytes;
 
     try {
       final archive = ZipDecoder().decodeStream(
@@ -90,6 +112,12 @@ final class JvmArtifactStaticScanner {
             'Blocked non-regular entry in JVM artifact archive: ${entry.name}',
           );
         }
+        budget.remainingEntries -= 1;
+        if (budget.remainingEntries < 0) {
+          throw ValidationError(
+            'JVM artifact exceeds maximum entry count ($maxEntries).',
+          );
+        }
         final normalizedPath = validateStrictRelativePath(
           entry.name,
           allowTrailingSlash: true,
@@ -104,17 +132,22 @@ final class JvmArtifactStaticScanner {
           continue;
         }
 
-        final output = _BoundedMemoryOutputStream(
-          remainingBytes: remainingBytes,
-          errorMessage:
-              'JVM artifact decompressed content exceeds allowed byte quota.',
+        final output = BoundedMemoryOutputStream(
+          remainingBytes: budget.remainingBytes,
+          label: 'JVM artifact',
         );
         entry.writeContent(output);
         final entryBytes = output.takeBytes();
-        remainingBytes -= entryBytes.length;
+        budget.remainingBytes -= entryBytes.length;
 
         if (lowerPath.endsWith('.jar')) {
-          findings.addAll(scanZipBytes(entryBytes, depth: depth + 1));
+          findings.addAll(
+            _scanZipBytesWithBudget(
+              entryBytes,
+              depth: depth + 1,
+              budget: budget,
+            ),
+          );
           continue;
         }
 
@@ -177,71 +210,9 @@ final class JvmArtifactStaticScanner {
   }
 }
 
-final class _BoundedMemoryOutputStream extends OutputStream {
-  _BoundedMemoryOutputStream({
-    required this.remainingBytes,
-    required this.errorMessage,
-  }) : super(byteOrder: ByteOrder.littleEndian);
+final class _ScanBudget {
+  _ScanBudget({required this.remainingEntries, required this.remainingBytes});
 
-  final int remainingBytes;
-  final String errorMessage;
-  final BytesBuilder _buffer = BytesBuilder(copy: false);
-  int _bytesWritten = 0;
-
-  void _reserve(int count) {
-    if (count < 0 || count > remainingBytes - _bytesWritten) {
-      throw ValidationError(errorMessage);
-    }
-    _bytesWritten += count;
-  }
-
-  Uint8List takeBytes() => _buffer.takeBytes();
-
-  @override
-  int get length => _bytesWritten;
-
-  @override
-  void clear() {
-    _buffer.clear();
-    _bytesWritten = 0;
-  }
-
-  @override
-  void flush() {}
-
-  @override
-  void writeByte(int value) {
-    _reserve(1);
-    _buffer.addByte(value);
-  }
-
-  @override
-  void writeBytes(List<int> bytes, {int? length}) {
-    final count = length ?? bytes.length;
-    _reserve(count);
-    if (count == bytes.length) {
-      _buffer.add(bytes);
-    } else {
-      _buffer.add(bytes.sublist(0, count));
-    }
-  }
-
-  @override
-  void writeRange(Uint8List bytes, int start, int end) {
-    final count = end - start;
-    _reserve(count);
-    _buffer.add(Uint8List.sublistView(bytes, start, end));
-  }
-
-  @override
-  void writeStream(InputStream stream) {
-    _reserve(stream.length);
-    _buffer.add(stream.toUint8List());
-  }
-
-  @override
-  Uint8List subset(int start, [int? end]) {
-    final snapshot = _buffer.toBytes();
-    return Uint8List.sublistView(snapshot, start, end);
-  }
+  int remainingEntries;
+  int remainingBytes;
 }

@@ -44,7 +44,7 @@ final class SettingsRepository {
   }
 
   void setMany(Map<String, String> values) {
-    final now = DateTime.now().toUtc().toIso8601String();
+    final now = formatSqliteUtcTimestamp(DateTime.now());
     _manager.runInImmediateTransaction((database) {
       for (final entry in values.entries) {
         database.execute(

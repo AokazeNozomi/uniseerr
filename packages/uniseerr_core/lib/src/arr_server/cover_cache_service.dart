@@ -146,7 +146,14 @@ final class CoverCacheService {
           'Cover URL is not allowed for direct server fetch.',
         );
       }
-      final response = await _publicHttpClient.get(validatedUri);
+      final http.Response response;
+      try {
+        response = await _publicHttpClient.get(validatedUri);
+      } on DomainError {
+        rethrow;
+      } catch (error) {
+        throw UpstreamError('Failed to fetch cover image: $error');
+      }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw UpstreamError(
           'Failed to fetch cover image (HTTP ${response.statusCode}).',

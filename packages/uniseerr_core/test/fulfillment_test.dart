@@ -213,9 +213,6 @@ void main() {
             200,
           );
         }
-        if (path == '/api/v1/users/7/providers/retail/session') {
-          return http.Response('', 204);
-        }
         return http.Response('secret-api-key leaked', 401);
       });
 
@@ -253,13 +250,6 @@ void main() {
         const <String, Object?>{'force': true},
       );
       expect(actionResult.ok, isTrue);
-
-      await client.syncProviderSession(
-        providerId: 'retail',
-        userId: 7,
-        sessionPayload: const <String, Object?>{'cookie': 'abc'},
-      );
-      await client.clearProviderSession(providerId: 'retail', userId: 7);
 
       // Verify secret redaction in HTTP error mapping.
       try {

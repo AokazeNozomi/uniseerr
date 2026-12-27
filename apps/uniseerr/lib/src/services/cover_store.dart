@@ -7,8 +7,9 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
-import 'package:uniseerr_core/uniseerr_core.dart' hide detectRasterImage;
+import 'package:uniseerr_core/uniseerr_core.dart';
 
+import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
@@ -86,6 +87,8 @@ final class _CoverMetadata {
 /// magic bytes with [detectRasterImage], and enforces [AdultPolicy] BEFORE
 /// fetching or returning image bytes.
 class CoverStore {
+  static const int defaultMaxImageBytes = 10 * 1024 * 1024;
+
   CoverStore({
     required String configDir,
     required this.database,
@@ -93,9 +96,10 @@ class CoverStore {
     http.Client? publicHttpClient,
     this._internalHttpClient,
     SecretRedactor? redactor,
-    this.maxImageBytes = 10 * 1024 * 1024,
+    this.maxImageBytes = defaultMaxImageBytes,
     this.maxTokens = 10000,
     this.indexSaveDebounce = const Duration(milliseconds: 250),
+    @visibleForTesting this.beforeReadCachedFile,
   }) : cacheDirectory = Directory(path.join(configDir, 'image_cache')),
        _publicHttpClient =
            publicHttpClient ??
@@ -103,6 +107,7 @@ class CoverStore {
              httpsOnly: true,
              maxRedirects: 0,
              exactHostOnly: true,
+             maxResponseBytes: maxImageBytes,
              timeout: const Duration(seconds: 20),
            ),
        _ownsPublicClient = publicHttpClient == null,
@@ -131,6 +136,8 @@ class CoverStore {
   final int maxImageBytes;
   final int maxTokens;
   final Duration indexSaveDebounce;
+  @visibleForTesting
+  final FutureOr<void> Function(File file)? beforeReadCachedFile;
 
   final Map<String, _CoverMetadata> _byToken = <String, _CoverMetadata>{};
   final Map<String, String> _tokenByCanonicalKey = <String, String>{};
@@ -341,7 +348,7 @@ class CoverStore {
     required bool isAdult,
     required Uint8List bytes,
   }) async {
-    final mimeType = detectRasterImage(bytes);
+    final mimeType = detectRasterImage(bytes)?.mimeType;
     if (mimeType == null) {
       throw const ValidationError('Cover bytes must be a valid raster image.');
     }
@@ -406,39 +413,44 @@ class CoverStore {
     _touchToken(normalized, activeMetadata);
 
     final cachedFile = _cacheFileForToken(normalized);
-    if (await cachedFile.exists()) {
-      final cachedBytes = await cachedFile.readAsBytes();
-      final mimeType = detectRasterImage(cachedBytes);
-      if (mimeType != null) {
-        final latestMetadata = _byToken[normalized] ?? activeMetadata;
-        final latestMediaId =
-            CanonicalMediaId.tryParse(latestMetadata.canonicalKey) ?? mediaId;
-        final postReadIsAdult =
-            effectiveIsAdult ||
-            _isMetadataDirectlyAdult(latestMetadata) ||
-            (latestMediaId != null && isCanonicalMediaAdult(latestMediaId));
-        if (postReadIsAdult) {
-          if (latestMediaId != null) {
-            ratchetCanonicalMediaAdult(latestMediaId);
-          } else if (!latestMetadata.isAdult) {
-            _byToken[normalized] = latestMetadata.withRatchetedAdult(true);
-            _tokenByCanonicalKey[latestMetadata.canonicalKey] = normalized;
-            _scheduleIndexSave();
+    try {
+      if (await cachedFile.exists()) {
+        await beforeReadCachedFile?.call(cachedFile);
+        final cachedBytes = await cachedFile.readAsBytes();
+        final mimeType = detectRasterImage(cachedBytes)?.mimeType;
+        if (mimeType != null) {
+          final latestMetadata = _byToken[normalized] ?? activeMetadata;
+          final latestMediaId =
+              CanonicalMediaId.tryParse(latestMetadata.canonicalKey) ?? mediaId;
+          final postReadIsAdult =
+              effectiveIsAdult ||
+              _isMetadataDirectlyAdult(latestMetadata) ||
+              (latestMediaId != null && isCanonicalMediaAdult(latestMediaId));
+          if (postReadIsAdult) {
+            if (latestMediaId != null) {
+              ratchetCanonicalMediaAdult(latestMediaId);
+            } else if (!latestMetadata.isAdult) {
+              _byToken[normalized] = latestMetadata.withRatchetedAdult(true);
+              _tokenByCanonicalKey[latestMetadata.canonicalKey] = normalized;
+              _scheduleIndexSave();
+            }
           }
+          if (!AdultPolicy.canView(
+            isAdult: postReadIsAdult,
+            serverAllowAdult: serverAllowAdult,
+            userAllowAdult: userAllowAdult,
+          )) {
+            throw const ForbiddenError(
+              'Adult content is disabled for this account.',
+              code: 'adult_policy_denied',
+            );
+          }
+          return ServedCover(bytes: cachedBytes, contentType: mimeType);
         }
-        if (!AdultPolicy.canView(
-          isAdult: postReadIsAdult,
-          serverAllowAdult: serverAllowAdult,
-          userAllowAdult: userAllowAdult,
-        )) {
-          throw const ForbiddenError(
-            'Adult content is disabled for this account.',
-            code: 'adult_policy_denied',
-          );
-        }
-        return ServedCover(bytes: cachedBytes, contentType: mimeType);
+        await cachedFile.delete();
       }
-      await cachedFile.delete();
+    } on PathNotFoundException {
+      // Async LRU eviction deleted the file mid-read; fall through to re-fetch.
     }
 
     final existingDownload = _inFlightDownloads[normalized];
@@ -456,7 +468,7 @@ class CoverStore {
         }
       }
     }
-    final mimeType = detectRasterImage(downloaded);
+    final mimeType = detectRasterImage(downloaded)?.mimeType;
     if (mimeType == null) {
       throw const UpstreamError('Upstream cover is not a valid raster image.');
     }
@@ -591,6 +603,7 @@ class CoverStore {
         serviceName: instance.name,
         httpClient: _internalHttpClient,
         redactor: redactor,
+        maxResponseBytes: maxImageBytes,
       );
       try {
         final request = http.Request('GET', Uri.parse(remoteUrl));

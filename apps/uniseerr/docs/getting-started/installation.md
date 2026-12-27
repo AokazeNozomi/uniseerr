@@ -1,6 +1,6 @@
 # Installation
 
-UniSeerr ships as a multi-arch (`linux/amd64` and `linux/arm64`) `debian:trixie-slim` container containing only the compiled Dart binary, static React bundle, OpenAPI spec, `ca-certificates`, `libsqlite3-0`, `libargon2-1`, and `python3` with the pinned `dlsite-async` and `curl-cffi` packages (zero download, archive-extraction, or transcoding binaries).
+UniSeerr ships as a multi-arch (`linux/amd64` and `linux/arm64`) `debian:trixie-slim` container containing only the compiled Dart binary, static React bundle, OpenAPI spec, `ca-certificates`, `libsqlite3-0`, `libargon2-1`, and the removable `tmdb.js` / `anilist.js` metadata extensions (zero Python, download, archive-extraction, or transcoding binaries).
 
 ## Docker Compose (Recommended)
 
@@ -49,7 +49,7 @@ The published `compose.yaml` runs with:
 | `EXTERNAL_ADMIN_USERS` | unset | Comma-separated `Remote-User` values granted the `admin` role in `external` mode |
 | `EXTERNAL_ADMIN_GROUPS` | unset | Comma-separated `Remote-Groups` values granted the `admin` role in `external` mode |
 
-UniSeerr isolates stored per-user cookie files under `/config` using POSIX `0600` file permissions (protect `/config` with host-level disk encryption or backups as appropriate). Optional regional egress proxies are configured on external runner sidecars such as `phonarr-runner` or `inkarr-runner`, not on UniSeerr.
+UniSeerr stores its SQLite database and encrypted/redacted integration settings under `/config` (protect `/config` with host-level disk encryption or backups as appropriate). Optional regional egress proxies are configured on external runner sidecars such as `phonarr-runner` or `inkarr-runner`, not on UniSeerr.
 
 ## Health Check
 

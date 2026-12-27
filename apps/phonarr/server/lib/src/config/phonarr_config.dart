@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:meta/meta.dart';
@@ -40,8 +39,8 @@ final class PhonarrConfig implements ArrAuthConfig {
     this.webhookInstanceId = 'phonarr',
     this.staticDir,
   }) : trustedProxyPolicy = TrustedProxyPolicy.parse(trustedProxies),
-       remotePathMappings = List<RemotePathMapping>.unmodifiable(
-         _parseRemotePathMappings(remotePathMappingsJson),
+       remotePathMappings = RemotePathMapping.parseJsonList(
+         remotePathMappingsJson,
        ) {
     if (port < 1 || port > 65535) {
       throw ArgumentError.value(port, 'port', 'Must be between 1 and 65535.');
@@ -150,14 +149,9 @@ final class PhonarrConfig implements ArrAuthConfig {
   String get databasePath => path.join(configDir, 'Phonarr.db');
   String get extensionsDirectory => path.join(configDir, 'extensions');
   String get coversDirectory => path.join(configDir, 'covers');
-  String get providerCookiesDirectory =>
-      path.join(configDir, 'provider_sessions');
 
   @override
-  bool get hasValidTrustedProxyPolicy =>
-      trustedProxyPolicy.isConfigured &&
-      trustedProxyPolicy.invalidEntries.isEmpty &&
-      trustedProxyPolicy.networks.isNotEmpty;
+  bool get hasValidTrustedProxyPolicy => trustedProxyPolicy.isValid;
 
   /// Registers every configured credential value with [redactor].
   void registerSecrets(SecretRedactor redactor) {
@@ -216,31 +210,4 @@ final class PhonarrConfig implements ArrAuthConfig {
   }
 
   static bool _isSet(String? value) => value != null && value.isNotEmpty;
-
-  static List<RemotePathMapping> _parseRemotePathMappings(String? rawJson) {
-    if (rawJson == null || rawJson.trim().isEmpty) {
-      return const <RemotePathMapping>[];
-    }
-    final decoded = jsonDecode(rawJson);
-    if (decoded is! List) {
-      throw const FormatException(
-        'REMOTE_PATH_MAPPINGS_JSON must be a JSON array.',
-      );
-    }
-    final result = <RemotePathMapping>[];
-    for (final entry in decoded) {
-      if (entry is! Map) {
-        throw const FormatException(
-          'Each entry in REMOTE_PATH_MAPPINGS_JSON must be an object.',
-        );
-      }
-      result.add(
-        RemotePathMapping.fromJson(<String, Object?>{
-          for (final item in entry.entries)
-            if (item.key is String) item.key as String: item.value,
-        }),
-      );
-    }
-    return result;
-  }
 }

@@ -10,6 +10,7 @@ import 'package:uniseerr_core/src/indexers/prowlarr_client.dart';
 import 'package:uniseerr_core/src/indexers/qbittorrent_client.dart';
 import 'package:uniseerr_core/src/indexers/remote_path_mapper.dart';
 import 'package:uniseerr_core/src/indexers/sabnzbd_client.dart';
+import 'package:uniseerr_core/src/security/secret_redactor.dart';
 
 void main() {
   group('ProwlarrClient', () {
@@ -222,6 +223,46 @@ void main() {
         expect(torrents.single.contentPath, '/downloads/sample');
       },
     );
+
+    test(
+      'registers rotating SID cookies ephemerally so old cookies evict',
+      () async {
+        final redactor = SecretRedactor();
+        var counter = 0;
+        final mockClient = MockClient((request) async {
+          counter += 1;
+          return http.Response(
+            'Ok.',
+            200,
+            headers: <String, String>{
+              'set-cookie': 'SID=ephemeral-cookie-$counter; HttpOnly; Path=/',
+            },
+          );
+        });
+        final client = QbittorrentClient(
+          baseUrl: 'http://qbt.local:8080',
+          username: 'admin',
+          password: 'super-secret-password',
+          httpClient: mockClient,
+          redactor: redactor,
+        );
+        addTearDown(client.close);
+
+        for (var index = 0; index < 300; index++) {
+          await client.login();
+        }
+        // Latest cookie is redacted; the earliest cookie has been evicted from the
+        // 512-entry FIFO cache (each login registers cookiePair + cookieValue).
+        expect(
+          redactor.redactString('leaked ephemeral-cookie-300'),
+          'leaked [REDACTED]',
+        );
+        expect(
+          redactor.redactString('old ephemeral-cookie-1'),
+          'old ephemeral-cookie-1',
+        );
+      },
+    );
   });
 
   group('RemotePathMapper', () {
@@ -293,6 +334,36 @@ void main() {
         ),
         throwsA(isA<ForbiddenError>()),
       );
+
+      // Exact prefix match where localPrefix == allowedLocalRoot resolves to root.
+      final rootMapper = RemotePathMapper(
+        allowedLocalRoot: allowedRoot,
+        mappings: <RemotePathMapping>[
+          RemotePathMapping(
+            host: 'qbt.local',
+            remotePrefix: '/data',
+            localPrefix: allowedRoot.path,
+          ),
+        ],
+      );
+      expect(
+        rootMapper
+            .mapPath(host: 'qbt.local', remotePath: '/data')
+            .toLowerCase(),
+        allowedRoot.resolveSymbolicLinksSync().toLowerCase(),
+      );
+
+      final parsedMappings = RemotePathMapping.parseJsonList(
+        jsonEncode(<Map<String, String>>[
+          <String, String>{
+            'host': 'qbt.local',
+            'remotePrefix': '/data',
+            'localPrefix': allowedRoot.path,
+          },
+        ]),
+      );
+      expect(parsedMappings, hasLength(1));
+      expect(parsedMappings.single.host, 'qbt.local');
     });
   });
 

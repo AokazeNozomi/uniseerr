@@ -1,10 +1,7 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AuthGate } from '../../app/AuthGate';
-import { ToastProvider } from '../../core/ui/ToastProvider';
+import { makeAuthStatus, renderWithAuth } from '../../test/renderWithAuth';
 import { RequestsPage } from './RequestsPage';
 
 describe('RequestsPage', () => {
@@ -17,25 +14,7 @@ describe('RequestsPage', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.endsWith('/api/v1/auth/status')) {
-        return new Response(
-          JSON.stringify({
-            initialized: true,
-            authMode: 'local',
-            authenticated: true,
-            oidcEnabled: false,
-            user: {
-              id: 'a1',
-              username: 'admin',
-              role: 'admin',
-              allowAdult: false,
-              autoApprove: true,
-              quotaLimit: 0,
-              enabled: true,
-            },
-            effectiveAllowAdult: false,
-          }),
-          { status: 200 },
-        );
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
       }
       if (url.endsWith('/api/v1/requests')) {
         return new Response(
@@ -67,18 +46,7 @@ describe('RequestsPage', () => {
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     });
 
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <ToastProvider>
-          <MemoryRouter>
-            <AuthGate>
-              <RequestsPage />
-            </AuthGate>
-          </MemoryRouter>
-        </ToastProvider>
-      </QueryClientProvider>,
-    );
+    renderWithAuth(<RequestsPage />);
 
     expect(await screen.findByText('Pending Movie')).toBeInTheDocument();
     const cancelButtons = screen.getAllByRole('button', { name: 'Cancel' });
@@ -102,22 +70,7 @@ describe('RequestsPage', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.endsWith('/api/v1/auth/status')) {
-        return Response.json({
-          initialized: true,
-          authMode: 'local',
-          authenticated: true,
-          oidcEnabled: false,
-          user: {
-            id: 'u1',
-            username: 'member',
-            role: 'user',
-            allowAdult: false,
-            autoApprove: false,
-            quotaLimit: 5,
-            enabled: true,
-          },
-          effectiveAllowAdult: false,
-        });
+        return Response.json(makeAuthStatus({ id: 'u1', username: 'member', quotaLimit: 5 }));
       }
       return Response.json(
         { error: { code: 'upstream_error', message: 'Backend unreachable' } },
@@ -125,18 +78,7 @@ describe('RequestsPage', () => {
       );
     });
 
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <ToastProvider>
-          <MemoryRouter>
-            <AuthGate>
-              <RequestsPage />
-            </AuthGate>
-          </MemoryRouter>
-        </ToastProvider>
-      </QueryClientProvider>,
-    );
+    renderWithAuth(<RequestsPage />);
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Backend unreachable');
     expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();

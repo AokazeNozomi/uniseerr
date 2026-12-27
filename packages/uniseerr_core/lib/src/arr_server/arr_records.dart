@@ -98,3 +98,47 @@ final class JobRecord {
     'updatedAt': updatedAt,
   };
 }
+
+final RegExp _workCodePattern = RegExp(r'\b[RBV]J\d{6,8}\b');
+
+/// Extracts an uppercase `RJ`/`BJ`/`VJ` work code from [input], if present.
+String? extractWorkCode(String input) =>
+    _workCodePattern.firstMatch(input.toUpperCase())?.group(0);
+
+/// TrustGate lifecycle state for an installed extension artifact shared by
+/// Inkarr and Phonarr.
+enum ExtensionStatus {
+  pendingApproval('pending_approval'),
+  approved('approved'),
+  digestChanged('digest_changed'),
+  disabled('disabled');
+
+  const ExtensionStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire-format extension status, throwing [FormatException] on
+  /// unknown values.
+  static ExtensionStatus fromWireValue(String raw) {
+    for (final status in ExtensionStatus.values) {
+      if (status.wireValue == raw) {
+        return status;
+      }
+    }
+    throw FormatException('Unknown ExtensionStatus: "$raw".');
+  }
+}
+
+const Set<String> _adultContentRatings = <String>{
+  'nsfw',
+  'explicit',
+  'erotica',
+  'adult',
+  '18+',
+  'r18',
+  'mature',
+};
+
+/// Returns `true` when [rating] indicates adult or explicit content.
+bool isAdultContentRating(String rating) =>
+    _adultContentRatings.contains(rating.trim().toLowerCase());

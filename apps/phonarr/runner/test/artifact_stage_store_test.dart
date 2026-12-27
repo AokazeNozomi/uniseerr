@@ -171,6 +171,34 @@ void main() {
     },
   );
 
+  test('re-verifies staged SHA-256 on load and reuses cached package when unchanged', () async {
+    final store = ArtifactStageStore(stageDirectory: tempDirectory);
+    final bytes = buildPxZip(
+      manifest: sampleManifest(),
+      script: 'function browse() { return { items: [], hasMore: false }; }',
+    );
+    final digest = sha256.convert(bytes).toString();
+
+    final response = await store.stage(
+      StageArtifactRequest(
+        ecosystem: 'phonarr',
+        artifactId: 'cache.audio',
+        expectedSha256: digest,
+        base64Bytes: base64Encode(bytes),
+      ),
+    );
+    final first = await store.loadPackage(response.stagedId);
+    final second = await store.loadPackage(response.stagedId);
+    expect(identical(first, second), isTrue);
+
+    final stagedFile = File('${tempDirectory.path}/${response.stagedId}.px');
+    await stagedFile.writeAsString('tampered');
+    await expectLater(
+      store.loadPackage(response.stagedId),
+      throwsA(isA<ForbiddenError>()),
+    );
+  });
+
   test('rejects traversal stagedId on load and delete', () async {
     final store = ArtifactStageStore(stageDirectory: tempDirectory);
     await expectLater(

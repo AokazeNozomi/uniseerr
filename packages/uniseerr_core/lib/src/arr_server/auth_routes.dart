@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:shelf/shelf.dart' as shelf;
 
-import '../../uniseerr_core.dart';
+import '../errors/domain_errors.dart';
 import 'auth_service.dart';
 import 'http_json.dart';
 import 'route_registry.dart';

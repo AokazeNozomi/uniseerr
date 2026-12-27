@@ -21,29 +21,7 @@ final List<int> _jpegBytes = <int>[
 ];
 
 Future<void> main() async {
-  final providersDir = await Directory.systemTemp.createTemp(
-    'inkarr_test_providers_',
-  );
-  final packResult = await Process.run(Platform.resolvedExecutable, [
-    'run',
-    'uniseerr_core:copy_providers',
-    providersDir.path,
-    'inkarr',
-  ]);
-  if (packResult.exitCode != 0) {
-    throw StateError(
-      'copy_providers failed: ${packResult.stdout}\n${packResult.stderr}',
-    );
-  }
-  ProviderExtension.setDirectoryOverride(providersDir);
-  tearDownAll(() async {
-    ProviderExtension.setDirectoryOverride(null);
-    if (await providersDir.exists()) {
-      await providersDir.delete(recursive: true);
-    }
-  });
-  final store = (await ProviderExtension.stores()).entries.single;
-  final coverHost = (store.value['covers']! as List).first as String;
+  const coverHost = 's4.anilist.co';
 
   late Directory tempDir;
 
@@ -57,57 +35,7 @@ Future<void> main() async {
     }
   });
 
-  if (store.value['accountUnavailable'] != null) {
-    test(
-      'catalog-only bundle refuses account writes and purchased jobs',
-      () async {
-        final app = InkarrApp.create(
-          config: InkarrConfig(
-            configDir: tempDir.path,
-            dataDir: tempDir.path,
-            apiKey: 'fixture-api-key',
-          ),
-          database: InkarrDatabase.inMemory(),
-        );
-        addTearDown(app.close);
-        Future<int> send(String method, String path, [Object? input]) async {
-          final response = await app.handler(
-            shelf.Request(
-              method,
-              Uri.parse('http://localhost/api/v1/$path'),
-              headers: {
-                'x-api-key': 'fixture-api-key',
-                'content-type': 'application/json',
-              },
-              body: input == null ? null : jsonEncode(input),
-            ),
-          );
-          expect(await response.readAsString(), isNot(contains('test-cookie')));
-          return response.statusCode;
-        }
-
-        final base = 'users/1/providers/${store.key}';
-        expect(
-          await send('PUT', '$base/session', {'cookies': 'sid=test-cookie'}),
-          503,
-        );
-        expect(await send('GET', '$base/purchases'), 503);
-        expect(
-          await send('POST', 'requests', {
-            'providerId': store.key,
-            'externalId': 'fixture',
-            'title': 'Example',
-            'requestedBy': 'fixture',
-            'requestedByUserId': 1,
-          }),
-          503,
-        );
-        expect(await send('DELETE', '$base/session'), 200);
-      },
-    );
-  }
-
-  test('Fulfillment v1 routes, Prowlarr [7000, 7030], KomgaNotifier, Retail session, sandbox CSP, and OpenAPI parity', () async {
+  test('Fulfillment v1 routes, Prowlarr [7000, 7030], KomgaNotifier, sandbox CSP, and OpenAPI parity', () async {
     final prowlarrQueries = <Uri>[];
     final komgaCalls = <String>[];
     final mangaDir = Directory(
@@ -200,9 +128,9 @@ Future<void> main() async {
     addTearDown(app.close);
 
     // Seed one packaged CBZ work in library.
-    await app.cbzPackager.packageDirectory(
+    await app.libraryService.packageAndRecord(
       CbzPackageRequest(
-        providerId: 'retail',
+        providerId: 'local',
         externalId: 'RJ01234567',
         title: 'Test Doujin',
         authors: const <String>['Author A'],
@@ -361,7 +289,6 @@ Future<void> main() async {
         'catalog',
         'requests',
         'library',
-        'provider_session',
         'hydrate',
         'releases',
       ]),
@@ -381,7 +308,7 @@ Future<void> main() async {
       400,
     );
     final coverToken = app.coverCacheService.registerCover(
-      providerId: 'retail',
+      providerId: 'anilist',
       url: 'https://$coverHost/sample.jpg',
       useRunner: false,
     );
@@ -482,7 +409,7 @@ Future<void> main() async {
       db.requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: terminalId,
-          providerId: 'retail',
+          providerId: 'local',
           externalId: 'RJ01234567',
           title: 'Terminal',
           requestedBy: 'uniseerr',
@@ -559,95 +486,46 @@ Future<void> main() async {
     );
     expect(reinjectResponse.statusCode, 200);
 
-    // Retail receiver session endpoints (verified-v1 / originals-v1).
-    final getInitialSession = await app.handler(
-      shelf.Request(
-        'GET',
-        Uri.parse(
-          'http://localhost:8092/api/v1/users/7/providers/${store.key}/session',
-        ),
-        headers: authHeaders,
-      ),
-    );
-    expect(getInitialSession.statusCode, 200);
-    final initialStatus = jsonDecode(
-      await getInitialSession.readAsString(),
-    ) as Map<String, Object?>;
-    expect(initialStatus['sessionProtocol'], 'verified-v1');
-    expect(initialStatus['downloadProtocol'], 'originals-v1');
-    expect(initialStatus['downloads'], isFalse);
-    expect(initialStatus['revision'], matches(RegExp(r'^[A-Za-z0-9_-]{32}$')));
-
-    final rawPutSession = await app.handler(
-      shelf.Request(
-        'PUT',
-        Uri.parse(
-          'http://localhost:8092/api/v1/users/7/providers/${store.key}/session',
-        ),
-        headers: <String, String>{
-          ...authHeaders,
-          'content-type': 'application/json',
-        },
-        body: jsonEncode(const <String, Object?>{
-          'cookies': '__Retail_SID=abc123; adultchecked=1',
-        }),
-      ),
-    );
-    expect(rawPutSession.statusCode, 400);
-
-    final stalePutSession = await app.handler(
-      shelf.Request(
-        'PUT',
-        Uri.parse(
-          'http://localhost:8092/api/v1/users/7/providers/${store.key}/session',
-        ),
-        headers: <String, String>{
-          ...authHeaders,
-          'content-type': 'application/json',
-        },
-        body: jsonEncode(const <String, Object?>{
-          'sessionProtocol': 'verified-v1',
-          'revision': 'stale-revision',
-          'cookies': <Object?>[],
-        }),
-      ),
-    );
-    expect(stalePutSession.statusCode, 409);
-
-    final unauthorizedRequest = await app.handler(
+    // Non-numeric anilistId fails with 400 ValidationError.
+    final badAnilistId = await app.handler(
       shelf.Request(
         'POST',
-        Uri.parse('http://localhost:8092/api/v1/requests'),
+        Uri.parse(
+          'http://localhost:8092/api/v1/library/RJ01234567/actions/hydrate',
+        ),
         headers: <String, String>{
           ...authHeaders,
           'content-type': 'application/json',
         },
-        body: jsonEncode(<String, Object?>{
-          'providerId': store.key,
-          'externalId': 'RJ01234567',
-          'title': 'Unauthorized Original',
-          'requestedBy': 'tester',
-          'requestedByUserId': 7,
-        }),
+        body: jsonEncode(const <String, Object?>{'anilistId': 'not-a-number'}),
       ),
     );
-    expect(unauthorizedRequest.statusCode, 403);
+    expect(badAnilistId.statusCode, 400);
 
-    final deleteAlias = await app.handler(
-      shelf.Request(
-        'DELETE',
-        Uri.parse(
-          'http://localhost:8092/api/v1/users/7/providers/${store.key}/session',
+    // Catalog browse/search return hasMore.
+    final emptyBrowse = jsonDecode(
+      await (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8092/api/v1/catalog/browse'),
+          headers: authHeaders,
         ),
-        headers: authHeaders,
-      ),
-    );
-    expect(deleteAlias.statusCode, 200);
-    expect(
-      (jsonDecode(await deleteAlias.readAsString())
-          as Map<String, Object?>)['configured'],
-      isFalse,
-    );
+      )).readAsString(),
+    ) as Map<String, Object?>;
+    expect(emptyBrowse['items'], isEmpty);
+    expect(emptyBrowse['hasMore'], isFalse);
+
+    final emptySearch = jsonDecode(
+      await (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8092/api/v1/catalog/search?query=test'),
+          headers: authHeaders,
+        ),
+      )).readAsString(),
+    ) as Map<String, Object?>;
+    expect(emptySearch['items'], isEmpty);
+    expect(emptySearch['hasMore'], isFalse);
   });
 
   test('KomgaNotifier supports HTTP Basic auth and redacts password', () async {
@@ -701,9 +579,9 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    await app.cbzPackager.packageDirectory(
+    await app.libraryService.packageAndRecord(
       CbzPackageRequest(
-        providerId: 'retail',
+        providerId: 'local',
         externalId: 'RJ01234567',
         title: 'Test Doujin',
         isAdult: true,
@@ -758,5 +636,128 @@ Future<void> main() async {
       )).statusCode,
       503,
     );
+  });
+
+  test('library hydrate and reinject_comicinfo forward providerId to disambiguate shared externalIds', () async {
+    final mangaDir = Directory(
+      path.join(tempDir.path, 'data_provider_id', 'media', 'manga'),
+    );
+    final doujinshiDir = Directory(
+      path.join(tempDir.path, 'data_provider_id', 'doujinshi'),
+    );
+    final sourceA = Directory(path.join(tempDir.path, 'src_a'));
+    final sourceB = Directory(path.join(tempDir.path, 'src_b'));
+    await sourceA.create(recursive: true);
+    await sourceB.create(recursive: true);
+    await File(path.join(sourceA.path, '0001.jpg')).writeAsBytes(_jpegBytes);
+    await File(path.join(sourceB.path, '0001.jpg')).writeAsBytes(_jpegBytes);
+
+    final db = InkarrDatabase.inMemory();
+    final config = InkarrConfig(
+      configDir: path.join(tempDir.path, 'config_provider_id'),
+      dataDir: path.join(tempDir.path, 'data_provider_id'),
+      mangaDir: mangaDir.path,
+      doujinshiDir: doujinshiDir.path,
+      apiKey: 'inkarr-api-key-test',
+    );
+    final app = InkarrApp.create(
+      config: config,
+      database: db,
+      aniListHttpClient: MockClient((http.Request request) async {
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'data': <String, Object?>{
+              'Media': <String, Object?>{
+                'id': 888,
+                'isAdult': false,
+                'siteUrl': 'https://anilist.co/manga/888',
+                'countryOfOrigin': 'JP',
+                'title': const <String, Object?>{'english': 'Targeted Hydrate'},
+                'genres': const <String>['Drama'],
+              },
+            },
+          }),
+          200,
+        );
+      }),
+    );
+    addTearDown(app.close);
+
+    final packA = await app.libraryService.packageAndRecord(
+      CbzPackageRequest(
+        providerId: 'provider-a',
+        externalId: 'SHARED-LIB-1',
+        title: 'Work A',
+        isAdult: false,
+        isOneshot: true,
+        sourceDirectory: sourceA,
+      ),
+    );
+    final packB = await app.libraryService.packageAndRecord(
+      CbzPackageRequest(
+        providerId: 'provider-b',
+        externalId: 'SHARED-LIB-1',
+        title: 'Work B',
+        isAdult: false,
+        isOneshot: true,
+        sourceDirectory: sourceB,
+      ),
+    );
+    // Ensure provider-b is strictly newer so un-scoped findByExternalId would pick B.
+    db.works.upsert(
+      packA.workRecord.copyWith(updatedAt: '2026-01-01T00:00:00.000000Z'),
+    );
+    db.works.upsert(
+      packB.workRecord.copyWith(updatedAt: '2026-01-02T00:00:00.000000Z'),
+    );
+
+    const authHeaders = <String, String>{
+      'x-api-key': 'inkarr-api-key-test',
+      'content-type': 'application/json',
+    };
+    final hydrateResp = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8092/api/v1/library/SHARED-LIB-1/actions/hydrate',
+        ),
+        headers: authHeaders,
+        body: jsonEncode(const <String, Object?>{
+          'providerId': 'provider-a',
+          'anilistId': 888,
+        }),
+      ),
+    );
+    expect(hydrateResp.statusCode, 200);
+    expect(
+      db.works.findByKey('provider-a', 'SHARED-LIB-1')!.canonicalIds['anilist'],
+      '888',
+    );
+    expect(
+      db.works.findByKey('provider-b', 'SHARED-LIB-1')!.canonicalIds['anilist'],
+      isNull,
+    );
+
+    final reinjectResp = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8092/api/v1/library/SHARED-LIB-1/actions/reinject_comicinfo',
+        ),
+        headers: authHeaders,
+        body: jsonEncode(const <String, Object?>{'providerId': 'provider-a'}),
+      ),
+    );
+    expect(reinjectResp.statusCode, 200);
+    final reinjectJson =
+        jsonDecode(await reinjectResp.readAsString()) as Map<String, Object?>;
+    expect(
+      (reinjectJson['data'] as Map<String, Object?>)['updatedCbzFiles'],
+      <String>[path.basename(packA.cbzFile.path)],
+    );
+    final inspectedA = await inspectCbzFile(packA.cbzFile);
+    expect(inspectedA.comicInfo?.title, 'Targeted Hydrate');
+    final inspectedB = await inspectCbzFile(packB.cbzFile);
+    expect(inspectedB.comicInfo?.title, 'Work B');
   });
 }

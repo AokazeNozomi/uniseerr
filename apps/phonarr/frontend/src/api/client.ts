@@ -1,47 +1,28 @@
 import {
   ApiError,
+  buildCommonIntegrations,
+  createArrBaseApi,
   formatBytes,
   formatShortSha,
   isSafeHttpOrRelativeUrl,
   parseBooleanSetting,
   requestJson,
+  type ArrIntegrationSummary,
+  type RawSystemSummaryBase,
 } from '@uniseerr/arr-ui';
 import type {
   ActionResult,
-  AuthStatus,
-  CredentialsInput,
-  ExtensionBundle,
-  ExtensionRepo,
-  ExtensionTrustStatus,
   ExtraItem,
   ExtraKind,
-  IntegrationSummary,
   KeigoSubStatus,
   LibraryWork,
   LrcMode,
-  MediaRequest,
   PhonarrSettings,
-  QueueJob,
-  ReleaseSearchResult,
   UpdateSettingsInput,
   WorkExtrasResponse,
 } from './types';
 
 export { ApiError, formatBytes, formatShortSha, isSafeHttpOrRelativeUrl };
-
-interface RawAuthStatus {
-  authMode?: string;
-  setupRequired: boolean;
-  authenticated: boolean;
-  username?: string;
-  authKind?: string;
-}
-
-interface RawAuthSession {
-  authenticated: boolean;
-  username?: string;
-  expiresAt?: string;
-}
 
 interface RawLibraryItem {
   externalId: string;
@@ -69,95 +50,12 @@ interface RawExtraFileEntry {
   contentType: string;
 }
 
-interface RawJobRecord {
-  id: number | string;
-  jobType: string;
-  payload?: Record<string, unknown>;
-  status: string;
-  attempts?: number;
-  maxAttempts?: number;
-  nextRunAt?: string;
-  lastError?: string;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-interface RawRequestStatus {
-  remoteRequestId: string;
-  status: string;
-  progressPercent?: number;
-  stage?: string;
-  message?: string;
-  error?: string;
-  libraryExternalId?: string;
-  updatedAt?: string;
-}
-
-interface RawReleaseCandidate {
-  guid: string;
-  indexerId: number;
-  indexerName?: string;
-  title: string;
-  sizeBytes: number;
-  protocol: string;
-  seeders?: number;
-  ageDays?: number;
-  downloadUrl?: string;
-  infoUrl?: string;
-}
-
-interface RawExtensionRepository {
-  id: string;
-  name: string;
-  indexUrl: string;
-  enabled: boolean;
-  lastSyncedAt?: string;
-  createdAt?: string;
-}
-
-interface RawInstalledExtension {
-  id: string;
-  repoId: string;
-  name: string;
-  version: string;
-  downloadUrl: string;
-  sha256: string;
-  approvedSha256?: string;
-  status: ExtensionTrustStatus;
-  allowedHosts?: string[];
-  jpProxyPolicy: string;
-  contentRating?: string;
-  capabilities?: string[];
-  settings?: Record<string, unknown>;
-  installed?: boolean;
-  updatedAt?: string;
-}
-
-interface RawSystemSummary {
-  configDir?: string;
-  dataDir?: string;
+interface RawSystemSummary extends RawSystemSummaryBase {
   asmrDir?: string;
-  doujinshiDir?: string;
-  authMode?: string;
-  runnerUrl?: string | null;
-  runnerTokenConfigured?: boolean;
   jellyfinUrl?: string | null;
   jellyfinApiKeyConfigured?: boolean;
   keigosubUrl?: string | null;
   keigosubApiKeyConfigured?: boolean;
-  prowlarrUrl?: string | null;
-  prowlarrApiKeyConfigured?: boolean;
-  sabnzbdUrl?: string | null;
-  sabnzbdApiKeyConfigured?: boolean;
-  qbittorrentUrl?: string | null;
-  qbittorrentUsernameConfigured?: boolean;
-  qbittorrentPasswordConfigured?: boolean;
-  webhookUrl?: string | null;
-  webhookSecretConfigured?: boolean;
-}
-
-interface RawSettingsResponse {
-  settings?: Record<string, string>;
 }
 
 function normalizeLrcMode(raw: unknown): LrcMode {
@@ -194,12 +92,11 @@ function mapLibraryItem(raw: RawLibraryItem): LibraryWork {
     id: raw.externalId,
     title: raw.title,
     circle: raw.subtitle ?? null,
-    workCode: raw.canonicalIds?.workCode ?? raw.canonicalIds?.rj ?? null,
+    workCode: raw.canonicalIds?.workCode ?? null,
     trackCount: typeof cap.trackCount === 'number' ? cap.trackCount : 0,
     hasScripts: Boolean(cap.hasScripts),
     extrasCount: typeof cap.extrasCount === 'number' ? cap.extrasCount : 0,
     format: typeof cap.format === 'string' ? cap.format : null,
-    coverUrl: null,
     lrcMode: normalizeLrcMode(cap.lrcMode),
     keigoSubStatus: normalizeKeigoSubStatus(cap.subtitlesStatus),
     keigoSubError: typeof cap.subtitlesError === 'string' ? cap.subtitlesError : null,
@@ -241,140 +138,10 @@ function mapExtraEntry(workId: string, entry: RawExtraFileEntry): ExtraItem {
   };
 }
 
-function mapJobRecord(raw: RawJobRecord): QueueJob {
-  const payload = raw.payload ?? {};
-  const nestedRequest =
-    payload.request && typeof payload.request === 'object'
-      ? (payload.request as Record<string, unknown>)
-      : null;
-  const title =
-    (typeof nestedRequest?.title === 'string' && nestedRequest.title.trim()) ||
-    (typeof payload.remoteRequestId === 'string' && payload.remoteRequestId.trim()) ||
-    raw.jobType;
-  const attemptsMessage =
-    typeof raw.attempts === 'number' && raw.attempts > 0 && typeof raw.maxAttempts === 'number'
-      ? `Attempt ${raw.attempts}/${raw.maxAttempts}`
-      : null;
-
-  return {
-    id: String(raw.id),
-    title,
-    kind: raw.jobType,
-    status: raw.status,
-    progress: typeof payload.progressPercent === 'number' ? payload.progressPercent : null,
-    message: raw.lastError ?? attemptsMessage,
-    createdAt: raw.createdAt ?? null,
-    updatedAt: raw.updatedAt ?? null,
-  };
-}
-
-function mapRequestStatus(raw: RawRequestStatus): MediaRequest {
-  return {
-    id: raw.remoteRequestId,
-    title: raw.libraryExternalId ?? raw.remoteRequestId,
-    source: raw.stage ?? null,
-    workCode: raw.libraryExternalId ?? null,
-    status: raw.status,
-    progressPercent: typeof raw.progressPercent === 'number' ? raw.progressPercent : null,
-    stage: raw.stage ?? null,
-    message: raw.message ?? null,
-    error: raw.error ?? null,
-    updatedAt: raw.updatedAt ?? null,
-  };
-}
-
-function mapReleaseCandidate(raw: RawReleaseCandidate): ReleaseSearchResult {
-  return {
-    id: raw.guid,
-    indexerId: raw.indexerId,
-    title: raw.title,
-    indexer: raw.indexerName ?? `Indexer #${raw.indexerId}`,
-    protocol: raw.protocol,
-    sizeBytes: raw.sizeBytes,
-    seeders: raw.seeders ?? null,
-    downloadUrl: raw.downloadUrl ?? null,
-    infoUrl: raw.infoUrl ?? null,
-  };
-}
-
-function mapExtensionRepo(raw: RawExtensionRepository): ExtensionRepo {
-  return {
-    id: raw.id,
-    name: raw.name,
-    indexUrl: raw.indexUrl,
-    enabled: raw.enabled,
-    lastSyncedAt: raw.lastSyncedAt ?? null,
-    createdAt: raw.createdAt ?? null,
-  };
-}
-
-function mapExtension(raw: RawInstalledExtension): ExtensionBundle {
-  return {
-    id: raw.id,
-    repoId: raw.repoId,
-    name: raw.name,
-    version: raw.version,
-    description: null,
-    sha256: raw.sha256,
-    previousSha256: raw.approvedSha256 ?? null,
-    allowedHosts: raw.allowedHosts ?? [],
-    jpProxyPolicy: raw.jpProxyPolicy,
-    trustStatus: raw.status,
-    bundleUrl: raw.downloadUrl,
-    installed: Boolean(raw.installed),
-    enabled: raw.status === 'approved',
-    contentRating: raw.contentRating ?? null,
-    capabilities: raw.capabilities ?? [],
-    updatedAt: raw.updatedAt ?? null,
-  };
-}
-
-function buildIntegrations(summary: RawSystemSummary): IntegrationSummary[] {
-  return [
-    {
-      id: 'runner',
-      name: 'Extension Runner',
-      envVar: 'RUNNER_URL',
-      configured: Boolean(summary.runnerUrl),
-      enabled: Boolean(summary.runnerUrl && summary.runnerTokenConfigured),
-      endpoint: summary.runnerUrl ?? null,
-      note: summary.runnerUrl && !summary.runnerTokenConfigured ? 'RUNNER_TOKEN missing' : null,
-    },
-    {
-      id: 'prowlarr',
-      name: 'Prowlarr',
-      envVar: 'PROWLARR_URL',
-      configured: Boolean(summary.prowlarrUrl),
-      enabled: Boolean(summary.prowlarrUrl && summary.prowlarrApiKeyConfigured),
-      endpoint: summary.prowlarrUrl ?? null,
-      note: summary.prowlarrUrl && !summary.prowlarrApiKeyConfigured ? 'PROWLARR_API_KEY missing' : null,
-    },
-    {
-      id: 'sabnzbd',
-      name: 'SABnzbd',
-      envVar: 'SABNZBD_URL',
-      configured: Boolean(summary.sabnzbdUrl),
-      enabled: Boolean(summary.sabnzbdUrl && summary.sabnzbdApiKeyConfigured),
-      endpoint: summary.sabnzbdUrl ?? null,
-      note: summary.sabnzbdUrl && !summary.sabnzbdApiKeyConfigured ? 'SABNZBD_API_KEY missing' : null,
-    },
-    {
-      id: 'qbittorrent',
-      name: 'qBittorrent',
-      envVar: 'QBITTORRENT_URL',
-      configured: Boolean(summary.qbittorrentUrl),
-      enabled: Boolean(
-        summary.qbittorrentUrl &&
-          summary.qbittorrentUsernameConfigured &&
-          summary.qbittorrentPasswordConfigured,
-      ),
-      endpoint: summary.qbittorrentUrl ?? null,
-      note:
-        summary.qbittorrentUrl &&
-        !(summary.qbittorrentUsernameConfigured && summary.qbittorrentPasswordConfigured)
-          ? 'QBITTORRENT credentials missing'
-          : null,
-    },
+function buildIntegrations(summary: RawSystemSummary): ArrIntegrationSummary[] {
+  const common = buildCommonIntegrations(summary);
+  const webhookIndex = common.findIndex((item) => item.id === 'uniseerr-webhook');
+  const phonarrOnly: ArrIntegrationSummary[] = [
     {
       id: 'jellyfin',
       name: 'Jellyfin',
@@ -382,7 +149,8 @@ function buildIntegrations(summary: RawSystemSummary): IntegrationSummary[] {
       configured: Boolean(summary.jellyfinUrl),
       enabled: Boolean(summary.jellyfinUrl && summary.jellyfinApiKeyConfigured),
       endpoint: summary.jellyfinUrl ?? null,
-      note: summary.jellyfinUrl && !summary.jellyfinApiKeyConfigured ? 'JELLYFIN_API_KEY missing' : null,
+      note:
+        summary.jellyfinUrl && !summary.jellyfinApiKeyConfigured ? 'JELLYFIN_API_KEY missing' : null,
     },
     {
       id: 'keigosub',
@@ -396,16 +164,11 @@ function buildIntegrations(summary: RawSystemSummary): IntegrationSummary[] {
           ? 'Optional KEIGOSUB_API_KEY not set'
           : null,
     },
-    {
-      id: 'uniseerr-webhook',
-      name: 'UniSeerr Webhook',
-      envVar: 'WEBHOOK_URL',
-      configured: Boolean(summary.webhookUrl),
-      enabled: Boolean(summary.webhookUrl && summary.webhookSecretConfigured),
-      endpoint: summary.webhookUrl ?? null,
-      note: summary.webhookUrl && !summary.webhookSecretConfigured ? 'WEBHOOK_SECRET missing' : null,
-    },
   ];
+  if (webhookIndex === -1) {
+    return [...common, ...phonarrOnly];
+  }
+  return [...common.slice(0, webhookIndex), ...phonarrOnly, ...common.slice(webhookIndex)];
 }
 
 function mapSettings(summary: RawSystemSummary, settings: Record<string, string>): PhonarrSettings {
@@ -421,7 +184,6 @@ function mapSettings(summary: RawSystemSummary, settings: Record<string, string>
     preferLossless: parseBooleanSetting(settings.preferLossless, true),
     transcodeWavToFlac: parseBooleanSetting(settings.transcodeWavToFlac, true),
     defaultLrcMode,
-    runnerHealthy: null,
     integrations: buildIntegrations(summary),
   };
 }
@@ -440,45 +202,10 @@ function serializeSettingsInput(input: UpdateSettingsInput): Record<string, stri
   return serialized;
 }
 
+const baseApi = createArrBaseApi();
+
 export const api = {
-  async getAuthStatus(): Promise<AuthStatus> {
-    const raw = await requestJson<RawAuthStatus>('/api/v1/auth/status');
-    return {
-      initialized: !raw.setupRequired,
-      authenticated: Boolean(raw.authenticated),
-      username: raw.username ?? null,
-      authMode: raw.authMode ?? null,
-      authKind: raw.authKind ?? null,
-    };
-  },
-
-  async setup(credentials: CredentialsInput): Promise<AuthStatus> {
-    const raw = await requestJson<RawAuthSession>('/api/v1/auth/setup', {
-      method: 'POST',
-      body: JSON.stringify(credentials),
-    });
-    return {
-      initialized: true,
-      authenticated: Boolean(raw.authenticated),
-      username: raw.username ?? credentials.username,
-    };
-  },
-
-  async login(credentials: CredentialsInput): Promise<AuthStatus> {
-    const raw = await requestJson<RawAuthSession>('/api/v1/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(credentials),
-    });
-    return {
-      initialized: true,
-      authenticated: Boolean(raw.authenticated),
-      username: raw.username ?? credentials.username,
-    };
-  },
-
-  async logout(): Promise<void> {
-    await requestJson<{ authenticated: boolean }>('/api/v1/auth/logout', { method: 'POST' });
-  },
+  ...baseApi,
 
   async getLibrary(): Promise<LibraryWork[]> {
     const payload = await requestJson<{ items?: RawLibraryItem[] }>('/api/v1/library');
@@ -540,134 +267,17 @@ export const api = {
     };
   },
 
-  async getQueue(): Promise<QueueJob[]> {
-    const payload = await requestJson<{ items?: RawJobRecord[] }>('/api/v1/queue');
-    return (payload.items ?? []).map(mapJobRecord);
-  },
-
-  async getRequests(): Promise<MediaRequest[]> {
-    const payload = await requestJson<{ items?: RawRequestStatus[] }>('/api/v1/requests');
-    return (payload.items ?? []).map(mapRequestStatus);
-  },
-
-  async cancelRequest(requestId: string): Promise<MediaRequest> {
-    const raw = await requestJson<RawRequestStatus>(
-      `/api/v1/requests/${encodeURIComponent(requestId)}`,
-      { method: 'DELETE' },
-    );
-    return mapRequestStatus(raw);
-  },
-
-  async createRequest(input: {
-    externalId: string;
-    title: string;
-    requestedBy: string;
-    providerId?: string;
-    sourceUrl?: string | null;
-    releaseOverride?: { guid: string; indexerId: number };
-    options?: Record<string, unknown>;
-  }): Promise<MediaRequest> {
-    const body: Record<string, unknown> = {
-      externalId: input.externalId,
-      title: input.title,
-      requestedBy: input.requestedBy,
-    };
-    if (input.providerId) body.providerId = input.providerId;
-    if (input.sourceUrl) body.sourceUrl = input.sourceUrl;
-    if (input.releaseOverride) body.releaseOverride = input.releaseOverride;
-    if (input.options) body.options = input.options;
-
-    const raw = await requestJson<RawRequestStatus>('/api/v1/requests', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-    return mapRequestStatus(raw);
-  },
-
-  async searchReleases(query: string): Promise<ReleaseSearchResult[]> {
-    const params = new URLSearchParams({ query });
-    const payload = await requestJson<{ items?: RawReleaseCandidate[] }>(
-      `/api/v1/releases/search?${params.toString()}`,
-    );
-    return (payload.items ?? []).map(mapReleaseCandidate);
-  },
-
-  async getExtensionRepos(): Promise<ExtensionRepo[]> {
-    const payload = await requestJson<{ items?: RawExtensionRepository[] }>(
-      '/api/v1/extensions/repos',
-    );
-    return (payload.items ?? []).map(mapExtensionRepo);
-  },
-
-  async addExtensionRepo(input: { name: string; indexUrl: string }): Promise<ExtensionRepo> {
-    const raw = await requestJson<RawExtensionRepository>('/api/v1/extensions/repos', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
-    return mapExtensionRepo(raw);
-  },
-
-  async deleteExtensionRepo(repoId: string): Promise<void> {
-    await requestJson<{ ok: boolean }>(
-      `/api/v1/extensions/repos/${encodeURIComponent(repoId)}`,
-      { method: 'DELETE' },
-    );
-  },
-
-  async syncExtensionRepo(repoId: string): Promise<ExtensionBundle[]> {
-    const payload = await requestJson<{ items?: RawInstalledExtension[] }>(
-      `/api/v1/extensions/repos/${encodeURIComponent(repoId)}/sync`,
-      { method: 'POST' },
-    );
-    return (payload.items ?? []).map(mapExtension);
-  },
-
-  async getExtensions(): Promise<ExtensionBundle[]> {
-    const payload = await requestJson<{ items?: RawInstalledExtension[] }>('/api/v1/extensions');
-    return (payload.items ?? []).map(mapExtension);
-  },
-
-  async installExtension(extensionId: string): Promise<ExtensionBundle> {
-    const raw = await requestJson<RawInstalledExtension>(
-      `/api/v1/extensions/${encodeURIComponent(extensionId)}/install`,
-      { method: 'POST' },
-    );
-    return mapExtension(raw);
-  },
-
-  async approveExtension(extensionId: string, expectedSha256: string): Promise<ExtensionBundle> {
-    const raw = await requestJson<RawInstalledExtension>(
-      `/api/v1/extensions/${encodeURIComponent(extensionId)}/approve`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ expectedSha256 }),
-      },
-    );
-    return mapExtension(raw);
-  },
-
-  async disableExtension(extensionId: string): Promise<ExtensionBundle> {
-    const raw = await requestJson<RawInstalledExtension>(
-      `/api/v1/extensions/${encodeURIComponent(extensionId)}/disable`,
-      { method: 'POST' },
-    );
-    return mapExtension(raw);
-  },
-
   async getSettings(): Promise<PhonarrSettings> {
-    const [summary, settingsResponse] = await Promise.all([
-      requestJson<RawSystemSummary>('/api/v1/system/summary'),
-      requestJson<RawSettingsResponse>('/api/v1/settings'),
+    const [summary, settings] = await Promise.all([
+      baseApi.getSystemSummary<RawSystemSummary>(),
+      baseApi.getRawSettings(),
     ]);
-    return mapSettings(summary, settingsResponse.settings ?? {});
+    return mapSettings(summary, settings);
   },
 
   async updateSettings(input: UpdateSettingsInput): Promise<PhonarrSettings> {
-    const payload = await requestJson<RawSettingsResponse>('/api/v1/settings', {
-      method: 'PUT',
-      body: JSON.stringify({ settings: serializeSettingsInput(input) }),
-    });
-    const summary = await requestJson<RawSystemSummary>('/api/v1/system/summary');
-    return mapSettings(summary, payload.settings ?? {});
+    const settings = await baseApi.updateRawSettings(serializeSettingsInput(input));
+    const summary = await baseApi.getSystemSummary<RawSystemSummary>();
+    return mapSettings(summary, settings);
   },
 };

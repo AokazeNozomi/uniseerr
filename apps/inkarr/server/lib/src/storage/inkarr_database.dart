@@ -1,10 +1,37 @@
 import 'dart:convert';
 
+import 'package:meta/meta.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'inkarr_models.dart';
+import '../domain/inkarr_models.dart';
+
+/// Validated catalog extension record staged for transactional repository sync.
+@immutable
+final class DiscoveredExtensionInput {
+  const DiscoveredExtensionInput({
+    required this.id,
+    required this.ecosystem,
+    required this.name,
+    required this.version,
+    required this.downloadUrl,
+    required this.sha256,
+    required this.languages,
+    required this.contentRating,
+    this.apiFamily,
+  });
+
+  final String id;
+  final ExtensionEcosystem ecosystem;
+  final String name;
+  final String version;
+  final String downloadUrl;
+  final String sha256;
+  final List<String> languages;
+  final String contentRating;
+  final String? apiFamily;
+}
 
 /// Versioned SQLite migrations for `Inkarr.db`.
 final List<DatabaseMigration> inkarrMigrations = <DatabaseMigration>[
@@ -12,31 +39,8 @@ final List<DatabaseMigration> inkarrMigrations = <DatabaseMigration>[
     version: 1,
     description: 'Initial Inkarr schema',
     up: (Database database) {
+      createArrCoreTables(database);
       database
-        ..execute('''
-          CREATE TABLE admin_account (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            username TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-        ''')
-        ..execute('''
-          CREATE TABLE admin_sessions (
-            token_hash TEXT PRIMARY KEY,
-            username TEXT NOT NULL,
-            expires_at TEXT NOT NULL,
-            created_at TEXT NOT NULL
-          );
-        ''')
-        ..execute('''
-          CREATE TABLE app_settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-        ''')
         ..execute('''
           CREATE TABLE extension_repos (
             id TEXT PRIMARY KEY,
@@ -90,46 +94,6 @@ final List<DatabaseMigration> inkarrMigrations = <DatabaseMigration>[
             PRIMARY KEY (provider_id, external_id)
           );
         ''')
-        ..execute('''
-          CREATE TABLE fulfillment_requests (
-            remote_request_id TEXT PRIMARY KEY,
-            uniseerr_request_id INTEGER,
-            provider_id TEXT NOT NULL,
-            external_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            requested_by TEXT NOT NULL,
-            requested_by_user_id INTEGER,
-            status TEXT NOT NULL,
-            progress_percent REAL NOT NULL DEFAULT 0,
-            stage TEXT NOT NULL,
-            message TEXT,
-            error TEXT,
-            library_external_id TEXT,
-            download_client TEXT,
-            download_id TEXT,
-            is_adult INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-        ''')
-        ..execute('''
-          CREATE TABLE job_queue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            job_type TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            status TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            max_attempts INTEGER NOT NULL DEFAULT 3,
-            next_run_at TEXT NOT NULL,
-            last_error TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-        ''')
-        ..execute(
-          'CREATE INDEX idx_job_queue_status_next_run '
-          'ON job_queue (status, next_run_at);',
-        )
         ..execute(
           'CREATE INDEX idx_manga_works_external_id '
           'ON manga_works (external_id);',
@@ -293,98 +257,190 @@ final class ExtensionRepositoryStore {
   }) {
     final normalizedDigest = sha256.trim().toLowerCase();
     final now = _utcNowIso();
+    return _manager.runInImmediateTransaction(
+      (database) => _upsertDiscoveredExtensionInTransaction(
+        database,
+        repoId: repoId,
+        id: id,
+        ecosystem: ecosystem,
+        name: name,
+        version: version,
+        downloadUrl: downloadUrl,
+        normalizedDigest: normalizedDigest,
+        languages: languages,
+        contentRating: contentRating,
+        apiFamily: apiFamily,
+        now: now,
+      ).saved,
+    );
+  }
+
+  /// Atomically checks cross-repository conflicts for all [entries], upserts
+  /// every entry, and updates `extension_repos.last_synced_at` in one
+  /// `BEGIN IMMEDIATE` transaction.
+  List<({InstalledExtension? prior, InstalledExtension saved})>
+  syncRepositoryBatch({
+    required String repoId,
+    required List<DiscoveredExtensionInput> entries,
+  }) {
+    final now = _utcNowIso();
     return _manager.runInImmediateTransaction((database) {
-      final existingRows = database.select(
-        'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
-        <Object?>[id],
+      final repoRows = database.select(
+        'SELECT 1 FROM extension_repos WHERE id = ? LIMIT 1;',
+        <Object?>[repoId],
       );
-      if (existingRows.isEmpty) {
-        database.execute(
-          'INSERT INTO installed_extensions ('
-          '  id, repo_id, ecosystem, name, version, download_url, sha256, '
-          '  approved_sha256, status, languages_json, content_rating, '
-          '  api_family, settings_json, artifact_path, updated_at'
-          ') VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?);',
-          <Object?>[
-            id,
-            repoId,
-            ecosystem.wireValue,
-            name,
-            version,
-            downloadUrl,
-            normalizedDigest,
-            ExtensionStatus.pendingApproval.wireValue,
-            jsonEncode(languages),
-            contentRating,
-            apiFamily,
-            '{}',
-            now,
-          ],
+      if (repoRows.isEmpty) {
+        throw NotFoundError('Extension repository "$repoId" was not found.');
+      }
+      for (final entry in entries) {
+        final existingRows = database.select(
+          'SELECT repo_id FROM installed_extensions WHERE id = ? LIMIT 1;',
+          <Object?>[entry.id],
         );
-      } else {
-        final existing = _mapExtension(existingRows.first);
-        if (existing.repoId != repoId) {
-          throw ConflictError(
-            'Extension "$id" is already owned by repository "${existing.repoId}" '
-            'and cannot be overwritten by "$repoId".',
-          );
+        if (existingRows.isNotEmpty) {
+          final existingRepoId = existingRows.first['repo_id'] as String;
+          if (existingRepoId != repoId) {
+            throw ConflictError(
+              'Extension "${entry.id}" is already owned by repository '
+              '"$existingRepoId" and cannot be overwritten by "$repoId".',
+            );
+          }
         }
-        final incomingDigestChanged =
-            normalizedDigest.isNotEmpty &&
-            (existing.sha256 != normalizedDigest ||
-                (existing.approvedSha256 != null &&
-                    existing.approvedSha256 != normalizedDigest));
-        final versionChangedWithoutDigest =
-            normalizedDigest.isEmpty && existing.version != version;
-        final trustChanged =
-            incomingDigestChanged ||
-            versionChangedWithoutDigest ||
-            existing.ecosystem != ecosystem ||
-            existing.downloadUrl != downloadUrl ||
-            (apiFamily != null &&
-                existing.apiFamily != null &&
-                existing.apiFamily != apiFamily);
-        final nextDigest = (trustChanged && normalizedDigest.isEmpty)
-            ? ''
-            : (normalizedDigest.isNotEmpty
-                  ? normalizedDigest
-                  : existing.sha256);
-        final nextStatus = trustChanged
-            ? ((existing.status == ExtensionStatus.approved ||
-                      existing.approvedSha256 != null)
-                  ? ExtensionStatus.digestChanged
-                  : ExtensionStatus.pendingApproval)
-            : existing.status;
-        final nextArtifactPath = trustChanged ? null : existing.artifactPath;
-        database.execute(
-          'UPDATE installed_extensions SET '
-          '  repo_id = ?, ecosystem = ?, name = ?, version = ?, download_url = ?, '
-          '  sha256 = ?, status = ?, languages_json = ?, content_rating = ?, '
-          '  api_family = ?, artifact_path = ?, updated_at = ? '
-          'WHERE id = ?;',
-          <Object?>[
-            repoId,
-            ecosystem.wireValue,
-            name,
-            version,
-            downloadUrl,
-            nextDigest,
-            nextStatus.wireValue,
-            jsonEncode(languages),
-            contentRating,
-            apiFamily ?? existing.apiFamily,
-            nextArtifactPath,
-            now,
-            id,
-          ],
+      }
+      final results =
+          <({InstalledExtension? prior, InstalledExtension saved})>[];
+      for (final entry in entries) {
+        results.add(
+          _upsertDiscoveredExtensionInTransaction(
+            database,
+            repoId: repoId,
+            id: entry.id,
+            ecosystem: entry.ecosystem,
+            name: entry.name,
+            version: entry.version,
+            downloadUrl: entry.downloadUrl,
+            normalizedDigest: entry.sha256.trim().toLowerCase(),
+            languages: entry.languages,
+            contentRating: entry.contentRating,
+            apiFamily: entry.apiFamily,
+            now: now,
+          ),
         );
       }
-      final savedRows = database.select(
-        'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
-        <Object?>[id],
+      database.execute(
+        'UPDATE extension_repos SET last_synced_at = ? WHERE id = ?;',
+        <Object?>[now, repoId],
       );
-      return _mapExtension(savedRows.first);
+      return results;
     });
+  }
+
+  ({InstalledExtension? prior, InstalledExtension saved})
+  _upsertDiscoveredExtensionInTransaction(
+    Database database, {
+    required String repoId,
+    required String id,
+    required ExtensionEcosystem ecosystem,
+    required String name,
+    required String version,
+    required String downloadUrl,
+    required String normalizedDigest,
+    required List<String> languages,
+    required String contentRating,
+    String? apiFamily,
+    required String now,
+  }) {
+    final existingRows = database.select(
+      'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
+      <Object?>[id],
+    );
+    final InstalledExtension? prior;
+    if (existingRows.isEmpty) {
+      prior = null;
+      database.execute(
+        'INSERT INTO installed_extensions ('
+        '  id, repo_id, ecosystem, name, version, download_url, sha256, '
+        '  approved_sha256, status, languages_json, content_rating, '
+        '  api_family, settings_json, artifact_path, updated_at'
+        ') VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?);',
+        <Object?>[
+          id,
+          repoId,
+          ecosystem.wireValue,
+          name,
+          version,
+          downloadUrl,
+          normalizedDigest,
+          ExtensionStatus.pendingApproval.wireValue,
+          jsonEncode(languages),
+          contentRating,
+          apiFamily,
+          '{}',
+          now,
+        ],
+      );
+    } else {
+      final existing = _mapExtension(existingRows.first);
+      prior = existing;
+      if (existing.repoId != repoId) {
+        throw ConflictError(
+          'Extension "$id" is already owned by repository "${existing.repoId}" '
+          'and cannot be overwritten by "$repoId".',
+        );
+      }
+      final incomingDigestChanged =
+          normalizedDigest.isNotEmpty &&
+          (existing.sha256 != normalizedDigest ||
+              (existing.approvedSha256 != null &&
+                  existing.approvedSha256 != normalizedDigest));
+      final versionChangedWithoutDigest =
+          normalizedDigest.isEmpty && existing.version != version;
+      final trustChanged =
+          incomingDigestChanged ||
+          versionChangedWithoutDigest ||
+          existing.ecosystem != ecosystem ||
+          existing.downloadUrl != downloadUrl ||
+          (apiFamily != null &&
+              existing.apiFamily != null &&
+              existing.apiFamily != apiFamily);
+      final nextDigest = (trustChanged && normalizedDigest.isEmpty)
+          ? ''
+          : (normalizedDigest.isNotEmpty ? normalizedDigest : existing.sha256);
+      final nextStatus = trustChanged
+          ? ((existing.status == ExtensionStatus.approved ||
+                    existing.approvedSha256 != null)
+                ? ExtensionStatus.digestChanged
+                : ExtensionStatus.pendingApproval)
+          : existing.status;
+      final nextArtifactPath = trustChanged ? null : existing.artifactPath;
+      database.execute(
+        'UPDATE installed_extensions SET '
+        '  repo_id = ?, ecosystem = ?, name = ?, version = ?, download_url = ?, '
+        '  sha256 = ?, status = ?, languages_json = ?, content_rating = ?, '
+        '  api_family = ?, artifact_path = ?, updated_at = ? '
+        'WHERE id = ?;',
+        <Object?>[
+          repoId,
+          ecosystem.wireValue,
+          name,
+          version,
+          downloadUrl,
+          nextDigest,
+          nextStatus.wireValue,
+          jsonEncode(languages),
+          contentRating,
+          apiFamily ?? existing.apiFamily,
+          nextArtifactPath,
+          now,
+          id,
+        ],
+      );
+    }
+    final savedRows = database.select(
+      'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
+      <Object?>[id],
+    );
+    return (prior: prior, saved: _mapExtension(savedRows.first));
   }
 
   /// Stores the downloaded artifact path and computed SHA-256 digest (for
@@ -583,7 +639,7 @@ final class MangaWorkRepository {
   );
 }
 
-String _utcNowIso() => DateTime.now().toUtc().toIso8601String();
+String _utcNowIso() => formatSqliteUtcTimestamp(DateTime.now());
 
 List<String> _decodeStringList(String raw) {
   final decoded = jsonDecode(raw);

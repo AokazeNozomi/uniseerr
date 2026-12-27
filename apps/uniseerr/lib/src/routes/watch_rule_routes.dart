@@ -11,7 +11,7 @@ void registerWatchRuleRoutes(
   required WatchRuleService watchRuleService,
 }) {
   routes.get('/api/v1/watch-rules', (shelf.Request request) {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final items = watchRuleService.listRules(
       viewer: auth.user,
       serverAllowAdult: auth.serverAllowAdult,
@@ -20,7 +20,7 @@ void registerWatchRuleRoutes(
   });
 
   routes.post('/api/v1/watch-rules', (shelf.Request request) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final body = await readJsonObject(request);
     final created = watchRuleService.createRule(
       owner: auth.user,
@@ -34,7 +34,7 @@ void registerWatchRuleRoutes(
     shelf.Request request,
     String id,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final ruleId = parsePositiveIntParam(id, 'id');
     final body = await readJsonObject(request);
     final updated = watchRuleService.updateRule(
@@ -47,7 +47,7 @@ void registerWatchRuleRoutes(
   });
 
   routes.delete('/api/v1/watch-rules/<id>', (shelf.Request request, String id) {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final ruleId = parsePositiveIntParam(id, 'id');
     watchRuleService.deleteRule(
       actor: auth.user,
@@ -61,7 +61,7 @@ void registerWatchRuleRoutes(
     shelf.Request request,
     String id,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final ruleId = parsePositiveIntParam(id, 'id');
     final result = await watchRuleService.runRule(
       actor: auth.user,

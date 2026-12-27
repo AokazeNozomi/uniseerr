@@ -1,8 +1,7 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ToastProvider } from '../../core/ui/ToastProvider';
+import { renderWithProviders } from '../../test/renderWithAuth';
 import { InstancesSection } from './InstancesSection';
 
 afterEach(() => {
@@ -11,8 +10,14 @@ afterEach(() => {
 
 function setup(apiKeySet: boolean, ok = true) {
   const instance = {
-    id: 'anime', name: 'Anime', kind: 'scryer', baseUrl: 'https://anime.example.com',
-    enabled: true, isDefault: false, apiKeySet,
+    id: 'anime',
+    name: 'Anime',
+    kind: 'scryer',
+    baseUrl: 'https://anime.example.com',
+    enabled: true,
+    isDefault: false,
+    apiKeySet,
+    webhookSecretSet: true,
     lastTestStatus: ok ? 'ok' : 'error',
     lastTestMessage: ok ? 'Connected to Scryer.' : 'Server unavailable',
   };
@@ -26,11 +31,7 @@ function setup(apiKeySet: boolean, ok = true) {
     }
     return Response.json({ items: [instance] });
   });
-  render(
-    <QueryClientProvider client={new QueryClient()}>
-      <ToastProvider><InstancesSection /></ToastProvider>
-    </QueryClientProvider>,
-  );
+  renderWithProviders(<InstancesSection />);
   return userEvent.setup();
 }
 
@@ -67,4 +68,70 @@ it('shows saved and live failures alongside the missing-key warning', async () =
   await user.click(await screen.findByText('Test Connection'));
   await waitFor(() => expect(screen.getAllByText('Server unavailable')).toHaveLength(2));
   expect(screen.getByText('API key missing')).toBeVisible();
+});
+
+it('switches webhook secret placeholder on origin change, preserves new edit target mid-save, and disables delete while pending', async () => {
+  const user = userEvent.setup();
+  let resolvePatch!: (response: Response) => void;
+  let resolveDelete!: (response: Response) => void;
+  const items = [
+    {
+      id: 'first',
+      name: 'First Instance',
+      kind: 'inkarr',
+      baseUrl: 'http://first-old:8080',
+      enabled: true,
+      isDefault: false,
+      apiKeySet: true,
+      webhookSecretSet: true,
+    },
+    {
+      id: 'second',
+      name: 'Second Instance',
+      kind: 'phonarr',
+      baseUrl: 'http://second:8080',
+      enabled: true,
+      isDefault: false,
+      apiKeySet: false,
+      webhookSecretSet: false,
+    },
+  ];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    if (init?.method === 'PATCH') {
+      return new Promise<Response>((resolve) => {
+        resolvePatch = resolve;
+      });
+    }
+    if (init?.method === 'DELETE') {
+      return new Promise<Response>((resolve) => {
+        resolveDelete = resolve;
+      });
+    }
+    return Response.json({ items });
+  });
+
+  renderWithProviders(<InstancesSection />);
+  await user.click(await screen.findByRole('button', { name: 'Edit First Instance' }));
+  const webhookField = screen.getByLabelText('Webhook Secret (write-only)');
+  expect(webhookField).toHaveAttribute('placeholder', 'Stored — leave blank to keep');
+
+  const baseUrlField = screen.getByLabelText('Base URL');
+  await user.clear(baseUrlField);
+  await user.type(baseUrlField, 'http://first-new:8080');
+  expect(webhookField).toHaveAttribute('placeholder', 'Optional HMAC secret');
+
+  await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+  await user.click(screen.getByRole('button', { name: 'Edit Second Instance' }));
+  resolvePatch(Response.json(items[0]));
+  await waitFor(() =>
+    expect(screen.getByText('Edit Instance: Second Instance')).toBeVisible(),
+  );
+
+  await user.click(screen.getByRole('button', { name: 'Delete First Instance' }));
+  expect(screen.getByRole('button', { name: 'Delete First Instance' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Delete Second Instance' })).toBeDisabled();
+  resolveDelete(new Response(null, { status: 204 }));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Delete Second Instance' })).toBeEnabled(),
+  );
 });

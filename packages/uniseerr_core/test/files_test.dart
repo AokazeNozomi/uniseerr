@@ -7,6 +7,8 @@ import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/src/errors/domain_errors.dart';
 import 'package:uniseerr_core/src/files/archive_extractor.dart';
+import 'package:uniseerr_core/src/files/archive_preflight.dart';
+import 'package:uniseerr_core/src/files/image_magic.dart';
 import 'package:uniseerr_core/src/files/path_safety.dart';
 
 void main() {
@@ -966,6 +968,190 @@ Size = 9223372036854775807
         throwsA(isA<UpstreamError>()),
       );
     });
+
+    test('readMagicHeader reads only requested leading bytes', () async {
+      final pngFile = File(path.join(tempDirectory.path, 'sample.png'))
+        ..writeAsBytesSync(<int>[
+          0x89,
+          0x50,
+          0x4E,
+          0x47,
+          0x0D,
+          0x0A,
+          0x1A,
+          0x0A,
+          ...List<int>.filled(64, 0x42),
+        ]);
+      final header = await readMagicHeader(pngFile, length: 12);
+      expect(header, hasLength(12));
+      expect(detectRasterImage(header)?.mimeType, 'image/png');
+
+      for (final shortLength in <int>[2, 3, 4, 5]) {
+        expect(
+          detectRasterImage(<int>[
+            0x42,
+            0x4D,
+            ...List.filled(shortLength - 2, 0),
+          ]),
+          isNull,
+          reason: 'BMP header of length $shortLength should be rejected',
+        );
+      }
+      expect(
+        detectRasterImage(const <int>[0x42, 0x4D, 0x36, 0x00, 0x00, 0x00])
+            ?.mimeType,
+        'image/bmp',
+      );
+    });
+
+    test('extractZipArchive accepts Windows backslash and dot-slash entries while blocking unsafe duplicates', () async {
+      final windowsZip = File(path.join(tempDirectory.path, 'windows.zip'))
+        ..writeAsBytesSync(
+          _buildSyntheticZip(<_SyntheticZipEntry>[
+            const _SyntheticZipEntry(
+              filename: r'Vol1\',
+              payload: <int>[],
+              uncompressedSize: 0,
+              externalFileAttributes: 0,
+            ),
+            const _SyntheticZipEntry(
+              filename: r'Vol1\001.jpg',
+              payload: <int>[1, 2, 3],
+              uncompressedSize: 3,
+              externalFileAttributes: 0,
+            ),
+            const _SyntheticZipEntry(
+              filename: './002.jpg',
+              payload: <int>[4, 5, 6],
+              uncompressedSize: 3,
+              externalFileAttributes: 0,
+            ),
+          ]),
+        );
+      final windowsOut = Directory(path.join(tempDirectory.path, 'out_win'));
+      await extractor.extractZipArchive(windowsZip, windowsOut);
+      expect(
+        File(path.join(windowsOut.path, 'Vol1', '001.jpg')).readAsBytesSync(),
+        const <int>[1, 2, 3],
+      );
+      expect(
+        File(path.join(windowsOut.path, '002.jpg')).readAsBytesSync(),
+        const <int>[4, 5, 6],
+      );
+
+      final normalizedDupZip =
+          File(path.join(tempDirectory.path, 'norm_dup.zip'))..writeAsBytesSync(
+            _buildSyntheticZip(<_SyntheticZipEntry>[
+              const _SyntheticZipEntry(
+                filename: r'Vol1\001.jpg',
+                payload: <int>[1],
+                uncompressedSize: 1,
+                externalFileAttributes: 0,
+              ),
+              const _SyntheticZipEntry(
+                filename: 'vol1/001.jpg',
+                payload: <int>[2],
+                uncompressedSize: 1,
+                externalFileAttributes: 0,
+              ),
+            ]),
+          );
+      await expectLater(
+        extractor.extractZipArchive(
+          normalizedDupZip,
+          Directory(path.join(tempDirectory.path, 'out_norm_dup')),
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+    });
+
+    test('extractZipArchive rejects encrypted, non-regular, and duplicate case-insensitive entries and tags quota errors', () async {
+      final encryptedZip = File(path.join(tempDirectory.path, 'encrypted.zip'))
+        ..writeAsBytesSync(
+          _buildSyntheticZip(<_SyntheticZipEntry>[
+            const _SyntheticZipEntry(
+              filename: 'secret.txt',
+              payload: <int>[1, 2],
+              uncompressedSize: 2,
+              generalPurposeBitFlag: 0x1,
+            ),
+          ]),
+        );
+      await expectLater(
+        extractor.extractZipArchive(
+          encryptedZip,
+          Directory(path.join(tempDirectory.path, 'out_encrypted')),
+        ),
+        throwsA(isA<ForbiddenError>()),
+      );
+
+      final fifoZip = File(path.join(tempDirectory.path, 'fifo.zip'))
+        ..writeAsBytesSync(
+          _buildSyntheticZip(<_SyntheticZipEntry>[
+            const _SyntheticZipEntry(
+              filename: 'pipe',
+              payload: <int>[],
+              uncompressedSize: 0,
+              externalFileAttributes: 0x11A40000,
+            ),
+          ]),
+        );
+      await expectLater(
+        extractor.extractZipArchive(
+          fifoZip,
+          Directory(path.join(tempDirectory.path, 'out_fifo')),
+        ),
+        throwsA(isA<ForbiddenError>()),
+      );
+
+      final duplicateZip = File(path.join(tempDirectory.path, 'dup.zip'))
+        ..writeAsBytesSync(
+          _buildSyntheticZip(<_SyntheticZipEntry>[
+            const _SyntheticZipEntry(
+              filename: 'Page.png',
+              payload: <int>[1],
+              uncompressedSize: 1,
+            ),
+            const _SyntheticZipEntry(
+              filename: 'page.png',
+              payload: <int>[2],
+              uncompressedSize: 1,
+            ),
+          ]),
+        );
+      await expectLater(
+        extractor.extractZipArchive(
+          duplicateZip,
+          Directory(path.join(tempDirectory.path, 'out_dup')),
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+
+      final quotaZip = File(path.join(tempDirectory.path, 'quota_code.zip'))
+        ..writeAsBytesSync(
+          _buildSyntheticZip(<_SyntheticZipEntry>[
+            const _SyntheticZipEntry(
+              filename: 'a.bin',
+              payload: <int>[1, 2],
+              uncompressedSize: 500,
+            ),
+          ]),
+        );
+      await expectLater(
+        extractor.extractZipArchive(
+          quotaZip,
+          Directory(path.join(tempDirectory.path, 'out_quota_code')),
+          quotas: const ArchiveQuotas(maxUncompressedBytes: 100),
+        ),
+        throwsA(
+          isA<UpstreamError>().having(
+            (error) => error.code,
+            'code',
+            'archive_quota_exceeded',
+          ),
+        ),
+      );
+    });
   });
 }
 
@@ -975,6 +1161,7 @@ final class _SyntheticZipEntry {
     required this.payload,
     required this.uncompressedSize,
     this.compressionMethod = 0,
+    this.generalPurposeBitFlag = 0,
     this.versionMadeBy = 0x0314,
     this.externalFileAttributes = 0x81A40000,
   });
@@ -983,6 +1170,7 @@ final class _SyntheticZipEntry {
   final List<int> payload;
   final int uncompressedSize;
   final int compressionMethod;
+  final int generalPurposeBitFlag;
   final int versionMadeBy;
   final int externalFileAttributes;
 }
@@ -993,16 +1181,17 @@ Uint8List _buildSyntheticZip(List<_SyntheticZipEntry> entries) {
 
   for (final entry in entries) {
     final nameBytes = utf8.encode(entry.filename);
+    final crc32 = getCrc32(entry.payload);
     final localOffset = buffer.length;
 
     final localHeader = ByteData(30)
       ..setUint32(0, 0x04034B50, Endian.little)
       ..setUint16(4, 20, Endian.little)
-      ..setUint16(6, 0, Endian.little)
+      ..setUint16(6, entry.generalPurposeBitFlag, Endian.little)
       ..setUint16(8, entry.compressionMethod, Endian.little)
       ..setUint16(10, 0, Endian.little)
       ..setUint16(12, 0, Endian.little)
-      ..setUint32(14, 0, Endian.little)
+      ..setUint32(14, crc32, Endian.little)
       ..setUint32(18, entry.payload.length, Endian.little)
       ..setUint32(22, entry.uncompressedSize, Endian.little)
       ..setUint16(26, nameBytes.length, Endian.little)
@@ -1015,11 +1204,11 @@ Uint8List _buildSyntheticZip(List<_SyntheticZipEntry> entries) {
       ..setUint32(0, 0x02014B50, Endian.little)
       ..setUint16(4, entry.versionMadeBy, Endian.little)
       ..setUint16(6, 20, Endian.little)
-      ..setUint16(8, 0, Endian.little)
+      ..setUint16(8, entry.generalPurposeBitFlag, Endian.little)
       ..setUint16(10, entry.compressionMethod, Endian.little)
       ..setUint16(12, 0, Endian.little)
       ..setUint16(14, 0, Endian.little)
-      ..setUint32(16, 0, Endian.little)
+      ..setUint32(16, crc32, Endian.little)
       ..setUint32(20, entry.payload.length, Endian.little)
       ..setUint32(24, entry.uncompressedSize, Endian.little)
       ..setUint16(28, nameBytes.length, Endian.little)

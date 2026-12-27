@@ -36,14 +36,9 @@ COPY apps/uniseerr/lib/ apps/uniseerr/lib/
 RUN dart run uniseerr_core:copy_providers /providers uniseerr
 RUN dart build cli --target=apps/uniseerr/bin/uniseerr.dart --output=/out
 
-FROM python:3.13-slim-trixie AS provider-python
-RUN python -m pip install --no-cache-dir --only-binary=:all: --target=/opt/provider-packages \
-    dlsite-async==1.1.0 curl-cffi==0.17.1 beautifulsoup4==4.15.0 certifi==2026.11.20 \
-    cffi==2.1.1 cryptography==51.0.1 lxml==6.2.1 pycparser==3.12 soupsieve==4.1.6 typing-extensions==4.16.0
-
 FROM debian:trixie-slim AS runtime
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 ca-certificates libsqlite3-0 libargon2-1 \
+  && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 libargon2-1 \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --gid 10000 uniseerr \
   && useradd --uid 1000 --gid 10000 --home-dir /config --no-create-home --shell /usr/sbin/nologin uniseerr \
@@ -52,9 +47,7 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=dart-builder /providers/ /app/providers/
-COPY --from=provider-python /opt/provider-packages/ /usr/local/lib/python3.13/dist-packages/
-ENV PROVIDER_DIRECTORY=/app/providers PROVIDER_PYTHON=/usr/bin/python3
-RUN /usr/bin/python3 -I -B -c "from dlsite_async import DlsiteAPI, PlayAPI"
+ENV PROVIDER_DIRECTORY=/app/providers
 COPY --from=dart-builder --chown=1000:10000 /out/bundle/ /app/
 COPY --from=frontend-builder --chown=1000:10000 /src/apps/uniseerr/frontend/dist/ /app/static/
 COPY --chown=1000:10000 apps/uniseerr/docs/api/openapi.yaml /app/docs/api/openapi.yaml

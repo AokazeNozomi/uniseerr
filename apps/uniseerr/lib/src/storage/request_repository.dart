@@ -4,6 +4,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
+import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 
 /// SQLite repository for media requests and rolling quota usage events.
@@ -71,16 +72,16 @@ final class RequestRepository {
           mediaId.mediaType.wireValue,
           mediaId.providerId,
           mediaId.externalId,
-          _requireText(title, 'title'),
+          requireNonEmptyText(title, 'title'),
           isAdult ? 1 : 0,
           requestedByUserId,
           status.wireValue,
-          _normalizeOptional(fulfillmentInstanceId),
-          _normalizeOptional(remoteRequestId),
+          normalizeOptionalText(fulfillmentInstanceId),
+          normalizeOptionalText(remoteRequestId),
           progressPercent,
           stage,
-          _normalizeOptional(message),
-          _normalizeOptional(error),
+          normalizeOptionalText(message),
+          normalizeOptionalText(error),
           releaseOverride != null ? jsonEncode(releaseOverride) : null,
           jsonEncode(options),
           timestamp,
@@ -110,7 +111,7 @@ final class RequestRepository {
     int requestId, {
     DateTime? now,
   }) {
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     return _manager.runInImmediateTransaction((database) {
       final existing = _selectById(database, requestId);
       if (existing == null) {
@@ -154,7 +155,7 @@ final class RequestRepository {
     Map<String, Object?> options = const <String, Object?>{},
     DateTime? now,
   }) {
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     _database.execute(
       '''
       INSERT INTO media_requests (
@@ -168,16 +169,16 @@ final class RequestRepository {
         mediaId.mediaType.wireValue,
         mediaId.providerId,
         mediaId.externalId,
-        _requireText(title, 'title'),
+        requireNonEmptyText(title, 'title'),
         isAdult ? 1 : 0,
         requestedByUserId,
         status.wireValue,
-        _normalizeOptional(fulfillmentInstanceId),
-        _normalizeOptional(remoteRequestId),
+        normalizeOptionalText(fulfillmentInstanceId),
+        normalizeOptionalText(remoteRequestId),
         progressPercent,
         stage,
-        _normalizeOptional(message),
-        _normalizeOptional(error),
+        normalizeOptionalText(message),
+        normalizeOptionalText(error),
         releaseOverride != null ? jsonEncode(releaseOverride) : null,
         jsonEncode(options),
         timestamp,
@@ -257,14 +258,14 @@ final class RequestRepository {
       SET is_adult = 1, updated_at = ?
       WHERE id = ?;
       ''',
-      <Object?>[_isoNow(now), requestId],
+      <Object?>[sqliteUtcNow(now), requestId],
     );
   }
 
   /// Permanently marks all library items and media requests associated with
   /// [instanceId] as adult (`is_adult = 1`).
   void ratchetInstanceAdultData(String instanceId, {DateTime? now}) {
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     _manager.runInImmediateTransaction((database) {
       database.execute(
         '''
@@ -329,42 +330,114 @@ final class RequestRepository {
     bool clearError = false,
     DateTime? now,
   }) {
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     return _manager.runInImmediateTransaction((database) {
       final existing = _selectById(database, requestId);
       if (existing == null) {
         throw NotFoundError('Media request $requestId was not found.');
       }
-      database.execute(
-        '''
-        UPDATE media_requests SET
-          status = ?,
-          fulfillment_instance_id = ?,
-          remote_request_id = ?,
-          progress_percent = ?,
-          stage = ?,
-          message = ?,
-          error = ?,
-          updated_at = ?
-        WHERE id = ?;
-        ''',
-        <Object?>[
-          (status ?? existing.status).wireValue,
-          _normalizeOptional(fulfillmentInstanceId) ??
-              existing.fulfillmentInstanceId,
-          _normalizeOptional(remoteRequestId) ?? existing.remoteRequestId,
-          progressPercent ?? existing.progressPercent,
-          stage ?? existing.stage,
-          clearMessage
-              ? null
-              : (_normalizeOptional(message) ?? existing.message),
-          clearError ? null : (_normalizeOptional(error) ?? existing.error),
-          timestamp,
-          requestId,
-        ],
+      return _applyUpdate(
+        database,
+        existing,
+        status: status,
+        fulfillmentInstanceId: fulfillmentInstanceId,
+        remoteRequestId: remoteRequestId,
+        progressPercent: progressPercent,
+        stage: stage,
+        message: message,
+        clearMessage: clearMessage,
+        error: error,
+        clearError: clearError,
+        timestamp: timestamp,
       );
-      return _selectById(database, requestId)!;
     });
+  }
+
+  /// Atomically updates request [requestId] inside an `IMMEDIATE` transaction
+  /// only when [predicate] returns `true` for the current stored record.
+  ///
+  /// Returns the updated record, or `null` when the row is missing or rejected
+  /// by [predicate].
+  MediaRequestRecord? transitionIfAccepted(
+    int requestId, {
+    required bool Function(MediaRequestRecord current) predicate,
+    RequestStatus? status,
+    String? fulfillmentInstanceId,
+    String? remoteRequestId,
+    double? progressPercent,
+    String? stage,
+    String? message,
+    bool clearMessage = false,
+    String? error,
+    bool clearError = false,
+    DateTime? now,
+  }) {
+    final timestamp = sqliteUtcNow(now);
+    return _manager.runInImmediateTransaction((database) {
+      final existing = _selectById(database, requestId);
+      if (existing == null || !predicate(existing)) {
+        return null;
+      }
+      return _applyUpdate(
+        database,
+        existing,
+        status: status,
+        fulfillmentInstanceId: fulfillmentInstanceId,
+        remoteRequestId: remoteRequestId,
+        progressPercent: progressPercent,
+        stage: stage,
+        message: message,
+        clearMessage: clearMessage,
+        error: error,
+        clearError: clearError,
+        timestamp: timestamp,
+      );
+    });
+  }
+
+  static MediaRequestRecord _applyUpdate(
+    Database database,
+    MediaRequestRecord existing, {
+    RequestStatus? status,
+    String? fulfillmentInstanceId,
+    String? remoteRequestId,
+    double? progressPercent,
+    String? stage,
+    String? message,
+    bool clearMessage = false,
+    String? error,
+    bool clearError = false,
+    required String timestamp,
+  }) {
+    database.execute(
+      '''
+      UPDATE media_requests SET
+        status = ?,
+        fulfillment_instance_id = ?,
+        remote_request_id = ?,
+        progress_percent = ?,
+        stage = ?,
+        message = ?,
+        error = ?,
+        updated_at = ?
+      WHERE id = ?;
+      ''',
+      <Object?>[
+        (status ?? existing.status).wireValue,
+        normalizeOptionalText(fulfillmentInstanceId) ??
+            existing.fulfillmentInstanceId,
+        normalizeOptionalText(remoteRequestId) ?? existing.remoteRequestId,
+        progressPercent ?? existing.progressPercent,
+        stage ?? existing.stage,
+        clearMessage
+            ? null
+            : (normalizeOptionalText(message) ?? existing.message),
+        clearError ? null : (normalizeOptionalText(error) ?? existing.error),
+        timestamp,
+        existing.id,
+      ],
+    );
+    return _selectById(database, existing.id)!;
   }
 
   QuotaUsageEventRecord recordQuotaEvent({
@@ -412,24 +485,5 @@ final class RequestRepository {
       <Object?>[requestId],
     );
     return rows.isEmpty ? null : MediaRequestRecord.fromRow(rows.first);
-  }
-
-  static String _isoNow([DateTime? timestamp]) =>
-      formatSqliteUtcTimestamp(timestamp ?? DateTime.now());
-
-  static String _requireText(String value, String fieldName) {
-    final trimmed = value.trim();
-    if (trimmed.isEmpty) {
-      throw ValidationError('$fieldName must not be empty.');
-    }
-    return trimmed;
-  }
-
-  static String? _normalizeOptional(String? value) {
-    if (value == null) {
-      return null;
-    }
-    final trimmed = value.trim();
-    return trimmed.isEmpty ? null : trimmed;
   }
 }

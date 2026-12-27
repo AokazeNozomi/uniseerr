@@ -1,3 +1,6 @@
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:meta/meta.dart';
 
 /// Verified raster image format detected purely from magic bytes.
@@ -55,10 +58,23 @@ DetectedRasterImage? detectRasterImage(List<int> bytes) {
     // a
     return const DetectedRasterImage(mimeType: 'image/gif', extension: '.gif');
   }
-  if (bytes.length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+  if (bytes.length >= 6 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
     return const DetectedRasterImage(mimeType: 'image/bmp', extension: '.bmp');
   }
   return null;
+}
+
+/// Reads up to [length] leading magic bytes from [file].
+Future<Uint8List> readMagicHeader(File file, {int length = 16}) async {
+  if (length <= 0) {
+    throw ArgumentError.value(length, 'length', 'Must be > 0.');
+  }
+  final handle = await file.open();
+  try {
+    return await handle.read(length);
+  } finally {
+    await handle.close();
+  }
 }
 
 /// Set of lowercase raster image extensions accepted inside CBZ archives.

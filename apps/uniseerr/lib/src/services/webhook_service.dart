@@ -146,27 +146,21 @@ class WebhookService {
     }
 
     final nextStatus = RequestService.parseFulfillmentStatus(event.status);
-    if (!RequestService.acceptsFulfillmentUpdate(
-          target,
-          nextStatus,
-          event.progressPercent,
-        ) ||
-        (target.remoteRequestId == event.remoteRequestId &&
-            target.status == nextStatus &&
-            target.progressPercent == event.progressPercent &&
-            target.stage == event.stage)) {
-      return <String, Object?>{
-        'ok': true,
-        'ignored': true,
-        'requestId': '${target.id}',
-        'status': target.status.wireValue,
-        'progressPercent': target.progressPercent,
-        'stage': target.stage,
-      };
-    }
-
-    final updated = database.updateMediaRequest(
+    final updated = database.transitionIfAccepted(
       target.id,
+      predicate: (current) =>
+          current.fulfillmentInstanceId == instanceId &&
+          (current.remoteRequestId == null ||
+              current.remoteRequestId == event.remoteRequestId) &&
+          RequestService.acceptsFulfillmentUpdate(
+            current,
+            nextStatus,
+            event.progressPercent,
+          ) &&
+          !(current.remoteRequestId == event.remoteRequestId &&
+              current.status == nextStatus &&
+              current.progressPercent == event.progressPercent &&
+              current.stage == event.stage),
       status: nextStatus,
       remoteRequestId: event.remoteRequestId,
       progressPercent: event.progressPercent,
@@ -176,6 +170,32 @@ class WebhookService {
       clearError: event.error == null,
       now: _clock(),
     );
+    if (updated == null) {
+      final latest = database.getMediaRequestById(target.id);
+      if (latest == null) {
+        throw const NotFoundError('Referenced media request was not found.');
+      }
+      if (latest.fulfillmentInstanceId != instanceId) {
+        throw const ForbiddenError(
+          'Webhook instance does not own the referenced media request.',
+          code: 'webhook_cross_instance_forbidden',
+        );
+      }
+      if (latest.remoteRequestId != null &&
+          latest.remoteRequestId != event.remoteRequestId) {
+        throw const ForbiddenError(
+          'Webhook refers to a different fulfillment job.',
+        );
+      }
+      return <String, Object?>{
+        'ok': true,
+        'ignored': true,
+        'requestId': '${latest.id}',
+        'status': latest.status.wireValue,
+        'progressPercent': latest.progressPercent,
+        'stage': latest.stage,
+      };
+    }
 
     if (nextStatus == RequestStatus.available &&
         event.libraryExternalId != null &&

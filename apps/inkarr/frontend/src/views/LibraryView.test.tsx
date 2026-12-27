@@ -1,14 +1,8 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { LibraryView } from './LibraryView';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
+import { jsonResponse } from '../test/http_fixtures';
 
 describe('LibraryView', () => {
   beforeEach(() => {
@@ -83,10 +77,24 @@ describe('LibraryView', () => {
     await user.click(screen.getByRole('button', { name: 'Hydrate Metadata' }));
     expect(await screen.findByText('AniList metadata hydrated.')).toBeInTheDocument();
     expect(screen.getByText('Hydrated')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/library/manga-1/actions/hydrate',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ providerId: 'local' }),
+      }),
+    );
 
     await user.click(screen.getByRole('button', { name: 'Re-inject ComicInfo' }));
     expect(await screen.findByText('ComicInfo.xml re-injected.')).toBeInTheDocument();
     expect(screen.getByText('ComicInfo.xml')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/library/manga-1/actions/reinject_comicinfo',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ providerId: 'local' }),
+      }),
+    );
 
     await user.click(screen.getByRole('button', { name: 'Rescan Library' }));
     await waitFor(() => {
@@ -137,5 +145,70 @@ describe('LibraryView', () => {
     expect(screen.getByText('Author One, Author Two')).toBeInTheDocument();
     expect(screen.getByText('Hydrated')).toBeInTheDocument();
     expect(screen.getByText('ComicInfo.xml')).toBeInTheDocument();
+  });
+
+  it('keys works by providerId:externalId so busy state does not collide across providers', async () => {
+    const user = userEvent.setup();
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let resolveHydrate!: (value: Response) => void;
+    const hydratePromise = new Promise<Response>((resolve) => {
+      resolveHydrate = resolve;
+    });
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library') {
+        return jsonResponse({
+          items: [
+            {
+              externalId: 'shared-100',
+              providerId: 'provider-a',
+              canonicalIds: {},
+              title: 'Work From Provider A',
+              capabilitiesState: { chapterCount: 1, pageCount: 20 },
+            },
+            {
+              externalId: 'shared-100',
+              providerId: 'provider-b',
+              canonicalIds: {},
+              title: 'Work From Provider B',
+              capabilitiesState: { chapterCount: 2, pageCount: 40 },
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/library/shared-100/actions/hydrate' && init?.method === 'POST') {
+        return hydratePromise;
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<LibraryView />);
+
+    const cardA = (await screen.findByText('Work From Provider A')).closest('article')!;
+    const cardB = screen.getByText('Work From Provider B').closest('article')!;
+
+    await user.click(within(cardA).getByRole('button', { name: 'Hydrate Metadata' }));
+
+    expect(within(cardA).getByRole('button', { name: 'Hydrate Metadata' })).toBeDisabled();
+    expect(within(cardA).getByRole('button', { name: 'Re-inject ComicInfo' })).toBeDisabled();
+    expect(within(cardB).getByRole('button', { name: 'Hydrate Metadata' })).toBeEnabled();
+    expect(within(cardB).getByRole('button', { name: 'Re-inject ComicInfo' })).toBeEnabled();
+
+    resolveHydrate(jsonResponse({ ok: true, message: 'Hydrated A.' }));
+
+    expect(await screen.findByText('Hydrated A.')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/library/shared-100/actions/hydrate',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ providerId: 'provider-a' }),
+      }),
+    );
+    expect(within(cardA).getByRole('button', { name: 'Hydrate Metadata' })).toBeEnabled();
+    expect(consoleError).not.toHaveBeenCalledWith(
+      expect.stringContaining('two children with the same key'),
+      expect.anything(),
+    );
   });
 });

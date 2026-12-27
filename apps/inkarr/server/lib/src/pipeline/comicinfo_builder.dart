@@ -1,8 +1,6 @@
 import 'package:meta/meta.dart';
 import 'package:xml/xml.dart';
 
-export 'cbz_archive.dart';
-
 /// Maximum entry count allowed during CBZ preflight inspection.
 const int defaultMaxCbzFiles = 5000;
 

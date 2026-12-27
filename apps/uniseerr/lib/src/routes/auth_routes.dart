@@ -10,30 +10,22 @@ void registerAuthRoutes(
   required AuthService authService,
 }) {
   routes.get('/api/v1/auth/status', (shelf.Request request) {
-    return jsonResponse(authService.buildAuthStatus(request));
+    return jsonResponse(
+      authService.buildAuthStatus(authRequestContextFromShelf(request)),
+    );
   });
 
   routes.post('/api/v1/auth/setup', (shelf.Request request) async {
     final body = await readJsonObject(request);
     final issued = await authService.setupInitialAdmin(
-      request: request,
+      request: authRequestContextFromShelf(request),
       username: PortalSerializers.requireString(body, 'username'),
       password: PortalSerializers.requireString(body, 'password'),
       displayName: PortalSerializers.optionalString(body, 'displayName'),
       email: PortalSerializers.optionalString(body, 'email'),
     );
-    final defaultQuota = PortalSerializers.readDefaultQuota(
-      authService.database,
-    );
     return jsonResponse(
-      <String, Object?>{
-        'user': PortalSerializers.userProfile(
-          issued.user,
-          quotaUsed: 0,
-          defaultQuota: defaultQuota,
-        ),
-        'effectiveAllowAdult': issued.effectiveAllowAdult,
-      },
+      authService.buildSessionPayload(issued, quotaUsed: 0),
       statusCode: 201,
       extraHeaders: <String, Object>{'set-cookie': issued.sessionCookie},
     );
@@ -42,29 +34,20 @@ void registerAuthRoutes(
   routes.post('/api/v1/auth/login', (shelf.Request request) async {
     final body = await readJsonObject(request);
     final issued = await authService.loginLocal(
-      request: request,
+      request: authRequestContextFromShelf(request),
       username: PortalSerializers.requireString(body, 'username'),
       password: PortalSerializers.requireString(body, 'password'),
     );
-    final defaultQuota = PortalSerializers.readDefaultQuota(
-      authService.database,
-    );
     return jsonResponse(
-      <String, Object?>{
-        'user': PortalSerializers.userProfile(
-          issued.user,
-          quotaUsed: authService.countUserQuotaUsed(issued.user),
-          defaultQuota: defaultQuota,
-        ),
-        'effectiveAllowAdult': issued.effectiveAllowAdult,
-      },
+      authService.buildSessionPayload(issued),
       extraHeaders: <String, Object>{'set-cookie': issued.sessionCookie},
     );
   });
 
   routes.post('/api/v1/auth/logout', (shelf.Request request) {
-    authService.requireAuth(request);
-    final clearCookie = authService.logout(request);
+    final context = authRequestContextFromShelf(request);
+    authService.requireAuth(context);
+    final clearCookie = authService.logout(context);
     return noContentResponse(
       extraHeaders: <String, Object>{'set-cookie': clearCookie},
     );
@@ -72,7 +55,7 @@ void registerAuthRoutes(
 
   routes.get('/api/v1/auth/oidc/login', (shelf.Request request) async {
     final redirect = await authService.startOidcLogin(
-      request: request,
+      request: authRequestContextFromShelf(request),
       redirectPath: request.url.queryParameters['redirect'],
     );
     return shelf.Response.found(
@@ -87,7 +70,7 @@ void registerAuthRoutes(
   routes.get('/api/v1/auth/oidc/callback', (shelf.Request request) async {
     final query = request.url.queryParameters;
     final result = await authService.handleOidcCallback(
-      request: request,
+      request: authRequestContextFromShelf(request),
       code: query['code'],
       state: query['state'],
       error: query['error'],
@@ -105,14 +88,18 @@ void registerAuthRoutes(
   });
 
   routes.get('/api/v1/users/me/api-keys', (shelf.Request request) {
-    final auth = authService.requireInteractiveAuth(request);
+    final auth = authService.requireInteractiveAuth(
+      authRequestContextFromShelf(request),
+    );
     return jsonResponse(<String, Object?>{
       'items': authService.listPersonalApiKeys(auth.user),
     });
   });
 
   routes.post('/api/v1/users/me/api-keys', (shelf.Request request) async {
-    final auth = authService.requireInteractiveAuth(request);
+    final auth = authService.requireInteractiveAuth(
+      authRequestContextFromShelf(request),
+    );
     final body = await readJsonObject(request);
     final created = authService.createPersonalApiKey(
       user: auth.user,
@@ -125,7 +112,9 @@ void registerAuthRoutes(
     shelf.Request request,
     String id,
   ) {
-    final auth = authService.requireInteractiveAuth(request);
+    final auth = authService.requireInteractiveAuth(
+      authRequestContextFromShelf(request),
+    );
     final apiKeyId = parsePositiveIntParam(id, 'id');
     authService.deletePersonalApiKey(user: auth.user, apiKeyId: apiKeyId);
     return noContentResponse();

@@ -1247,4 +1247,125 @@ void main() {
       );
     });
   });
+
+  group('OidcClient issuer error mapping', () {
+    test(
+      'throws typed DomainError instead of ArgumentError for invalid issuers',
+      () async {
+        expect(
+          () =>
+              OidcClient(issuerUrl: 'http://issuer.example.com', clientId: 'c'),
+          throwsA(isA<ValidationError>()),
+        );
+        expect(
+          () =>
+              OidcClient(issuerUrl: 'https://issuer.example.com', clientId: ''),
+          throwsA(isA<ValidationError>()),
+        );
+
+        final badDiscoveryClient = OidcClient(
+          issuerUrl: 'https://issuer.example.com',
+          clientId: 'client-1',
+          httpClient: MockClient((request) async {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'issuer': 'http://malformed.local',
+                'authorization_endpoint': 'https://issuer.example.com/auth',
+                'token_endpoint': 'https://issuer.example.com/token',
+                'jwks_uri': 'https://issuer.example.com/jwks',
+              }),
+              200,
+            );
+          }),
+        );
+        await expectLater(
+          badDiscoveryClient.discover,
+          throwsA(isA<UpstreamError>()),
+        );
+
+        final ecPair = _generateEcKeyPair();
+        final point = ecPair.publicKey.Q!;
+        final now = DateTime.utc(2026, 5, 1, 12);
+        final header = _b64Url(
+          utf8.encode(
+            jsonEncode(<String, Object?>{'alg': 'ES256', 'kid': 'k1'}),
+          ),
+        );
+        final payload = _b64Url(
+          utf8.encode(
+            jsonEncode(<String, Object?>{
+              'iss': 'http://bad-issuer.local',
+              'aud': 'client-1',
+              'sub': 'u1',
+              'nonce': 'n1',
+              'exp': (now.millisecondsSinceEpoch ~/ 1000) + 300,
+              'iat': now.millisecondsSinceEpoch ~/ 1000,
+            }),
+          ),
+        );
+        final signingInput = Uint8List.fromList(
+          ascii.encode('$header.$payload'),
+        );
+        final signer = ECDSASigner(SHA256Digest())
+          ..init(
+            true,
+            ParametersWithRandom(
+              PrivateKeyParameter<ECPrivateKey>(ecPair.privateKey),
+              _deterministicRandom(),
+            ),
+          );
+        final sig = signer.generateSignature(signingInput) as ECSignature;
+        final rawSig = Uint8List(64)
+          ..setRange(0, 32, _bigIntToFixedBytes(sig.r, 32))
+          ..setRange(32, 64, _bigIntToFixedBytes(sig.s, 32));
+        final token = '$header.$payload.${_b64Url(rawSig)}';
+
+        final badClaimClient = OidcClient(
+          issuerUrl: 'https://issuer.example.com',
+          clientId: 'client-1',
+          clock: () => now,
+          httpClient: MockClient((request) async {
+            if (request.url.path.endsWith(
+              '/.well-known/openid-configuration',
+            )) {
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'issuer': 'https://issuer.example.com',
+                  'authorization_endpoint': 'https://issuer.example.com/auth',
+                  'token_endpoint': 'https://issuer.example.com/token',
+                  'jwks_uri': 'https://issuer.example.com/jwks',
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'keys': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'kty': 'EC',
+                    'crv': 'P-256',
+                    'use': 'sig',
+                    'alg': 'ES256',
+                    'kid': 'k1',
+                    'x': _b64Url(
+                      _bigIntToFixedBytes(point.x!.toBigInteger()!, 32),
+                    ),
+                    'y': _b64Url(
+                      _bigIntToFixedBytes(point.y!.toBigInteger()!, 32),
+                    ),
+                  },
+                ],
+              }),
+              200,
+            );
+          }),
+        );
+        await expectLater(
+          () =>
+              badClaimClient.verifyIdToken(idToken: token, expectedNonce: 'n1'),
+          throwsA(isA<UnauthorizedError>()),
+        );
+      },
+    );
+  });
 }

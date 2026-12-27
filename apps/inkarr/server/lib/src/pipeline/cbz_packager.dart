@@ -8,9 +8,8 @@ import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../clients/komga_notifier.dart';
-import '../storage/inkarr_database.dart';
-import '../storage/inkarr_models.dart';
+import '../domain/inkarr_models.dart';
+import 'cbz_archive.dart';
 import 'comicinfo_builder.dart';
 import 'library_scanner.dart';
 
@@ -62,31 +61,33 @@ final class CbzPackageRequest {
   final Directory sourceDirectory;
 }
 
-/// Result emitted after atomically promoting a packaged `.cbz` file.
+/// Pure filesystem result emitted after atomically promoting a `.cbz` file.
 @immutable
 final class CbzPackageResult {
   const CbzPackageResult({
-    required this.workRecord,
     required this.cbzFile,
+    required this.relativePath,
     required this.pageCount,
+    required this.totalPages,
+    required this.totalChapters,
     this.warnings = const <String>[],
   });
 
-  final MangaWorkRecord workRecord;
   final File cbzFile;
+  final String relativePath;
   final int pageCount;
+  final int totalPages;
+  final int totalChapters;
   final List<String> warnings;
 }
 
 /// Packages magic-byte-verified raster page sets into deterministic `.cbz`
-/// archives with embedded `ComicInfo.xml`, promotes them atomically with
-/// container-compatible `0664`/`0775` permissions, and indexes existing CBZs.
+/// archives with embedded `ComicInfo.xml` and promotes them atomically with
+/// container-compatible `0664`/`0775` permissions.
 final class CbzPackager {
   CbzPackager({
     required this.mangaDirectory,
     required this.doujinshiDirectory,
-    required this.database,
-    required this.komgaNotifier,
     Logger? logger,
   }) : _logger = logger ?? Logger('inkarr.packager');
 
@@ -103,20 +104,13 @@ final class CbzPackager {
 
   final Directory mangaDirectory;
   final Directory doujinshiDirectory;
-  final InkarrDatabase database;
-  final KomgaNotifier komgaNotifier;
   final Logger _logger;
-  final Map<String, ({int modifiedMillis, int sizeBytes, int pageCount})>
+  final TtlCache<String, ({int modifiedMillis, int sizeBytes, int pageCount})>
   _siblingPageCountCache =
-      <String, ({int modifiedMillis, int sizeBytes, int pageCount})>{};
-
-  late final LibraryScanner _scanner = LibraryScanner(
-    mangaDirectory: mangaDirectory,
-    doujinshiDirectory: doujinshiDirectory,
-    database: database,
-    komgaNotifier: komgaNotifier,
-    logger: _logger,
-  );
+      TtlCache<String, ({int modifiedMillis, int sizeBytes, int pageCount})>(
+        maxEntries: 2048,
+        defaultTtl: const Duration(hours: 6),
+      );
 
   /// Collects, magic-byte validates, naturally sorts, and packages raster pages
   /// from [request.sourceDirectory] into a deterministic `.cbz` archive.
@@ -159,7 +153,7 @@ final class CbzPackager {
       }
 
       final file = File(entity.path);
-      final headerBytes = await _readLeadingBytes(file, 16);
+      final headerBytes = await readMagicHeader(file);
       final detected = detectRasterImage(headerBytes);
       if (detected == null) {
         if (rasterImageExtensions.contains(extension)) {
@@ -294,10 +288,6 @@ final class CbzPackager {
           .replaceAll(r'\', '/');
       final storedRelative = '$relativePrefix/$innerRelative';
 
-      final existing = database.works.findByKey(
-        request.providerId,
-        request.externalId,
-      );
       var totalPages = discoveredPages.length;
       var totalChapters = 1;
       if (!request.isOneshot) {
@@ -322,11 +312,11 @@ final class CbzPackager {
           final normalizedSiblingPath = path.normalize(entity.path);
           if (normalizedSiblingPath == path.normalize(promoted.path)) {
             final promotedStat = await promoted.stat();
-            _siblingPageCountCache[normalizedSiblingPath] = (
+            _siblingPageCountCache.set(normalizedSiblingPath, (
               modifiedMillis: promotedStat.modified.millisecondsSinceEpoch,
               sizeBytes: promotedStat.size,
               pageCount: discoveredPages.length,
-            );
+            ));
             totalChapters += 1;
             totalPages += discoveredPages.length;
             continue;
@@ -335,7 +325,7 @@ final class CbzPackager {
             final siblingFile = File(entity.path);
             final siblingStat = await siblingFile.stat();
             final modifiedMillis = siblingStat.modified.millisecondsSinceEpoch;
-            final cached = _siblingPageCountCache[normalizedSiblingPath];
+            final cached = _siblingPageCountCache.get(normalizedSiblingPath);
             final int pageCount;
             if (cached != null &&
                 cached.modifiedMillis == modifiedMillis &&
@@ -344,11 +334,11 @@ final class CbzPackager {
             } else {
               final summary = await inspectCbzFile(siblingFile);
               pageCount = summary.imagePageCount;
-              _siblingPageCountCache[normalizedSiblingPath] = (
+              _siblingPageCountCache.set(normalizedSiblingPath, (
                 modifiedMillis: modifiedMillis,
                 sizeBytes: siblingStat.size,
                 pageCount: pageCount,
-              );
+              ));
             }
             totalChapters += 1;
             totalPages += pageCount;
@@ -363,43 +353,12 @@ final class CbzPackager {
           ? storedRelative
           : '$relativePrefix/${path.basename(parentDir.path)}';
 
-      final record = MangaWorkRecord(
-        externalId: request.externalId,
-        providerId: request.providerId,
-        canonicalIds: <String, String>{
-          ...?existing?.canonicalIds,
-          request.providerId: request.externalId,
-          ...request.canonicalIds,
-        },
-        title: request.title,
-        subtitle: request.subtitle ?? existing?.subtitle,
-        authors: request.authors.isNotEmpty
-            ? request.authors
-            : (existing?.authors ?? const <String>[]),
-        artists: request.artists.isNotEmpty
-            ? request.artists
-            : (existing?.artists ?? const <String>[]),
-        tags: request.tags.isNotEmpty
-            ? request.tags
-            : (existing?.tags ?? const <String>[]),
-        language: request.language ?? existing?.language,
-        isAdult: request.isAdult,
-        relativePath: recordRelativePath,
-        pageCount: totalPages,
-        chapterCount: totalChapters,
-        komgaBookId: existing?.komgaBookId,
-        komgaSeriesId: existing?.komgaSeriesId,
-        hydratedSource: existing?.hydratedSource,
-        hydratedExternalId: existing?.hydratedExternalId,
-        updatedAt: DateTime.now().toUtc().toIso8601String(),
-      );
-      database.works.upsert(record);
-      komgaNotifier.scheduleScan();
-
       return CbzPackageResult(
-        workRecord: record,
         cbzFile: promoted,
+        relativePath: recordRelativePath,
         pageCount: discoveredPages.length,
+        totalPages: totalPages,
+        totalChapters: totalChapters,
         warnings: warnings,
       );
     } catch (_) {
@@ -414,13 +373,8 @@ final class CbzPackager {
     }
   }
 
-  /// Scans both `DOUJINSHI_DIR` and `MANGA_DIR` for existing `.cbz` archives
-  /// (including `-ID <id>.cbz` and `[RJxxxxxx]` patterns) and indexes them into
-  /// `manga_works`.
-  Future<int> scanLibrary() => _scanner.scanLibrary();
-
   /// Resolves the promoted `.cbz` file(s) belonging to [work] safely within
-  /// `DOUJINSHI_DIR` or `MANGA_DIR`.
+  /// `DOUJINSHI_DIR` or `MANGA_DIR`, skipping hidden dotfiles.
   Future<List<File>> resolveWorkCbzFiles(MangaWorkRecord work) async {
     final relative = work.relativePath.replaceAll(r'\', '/');
     final Directory root;
@@ -452,9 +406,13 @@ final class CbzPackager {
       await for (final entity in Directory(
         resolved,
       ).list(recursive: false, followLinks: false)) {
+        final baseName = path.basename(entity.path);
+        if (baseName.startsWith('.') ||
+            !baseName.toLowerCase().endsWith('.cbz')) {
+          continue;
+        }
         if (await FileSystemEntity.type(entity.path, followLinks: false) ==
-                FileSystemEntityType.file &&
-            entity.path.toLowerCase().endsWith('.cbz')) {
+            FileSystemEntityType.file) {
           files.add(File(entity.path));
         }
       }
@@ -498,15 +456,6 @@ final class CbzPackager {
       path.posix.join(safeSeries, chapterName),
     );
     return File(resolvedPath);
-  }
-
-  static Future<List<int>> _readLeadingBytes(File file, int count) async {
-    final randomAccessFile = await file.open();
-    try {
-      return await randomAccessFile.read(count);
-    } finally {
-      await randomAccessFile.close();
-    }
   }
 
   static String _randomHexToken() {

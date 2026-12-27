@@ -11,9 +11,12 @@ Future<void> main() async {
   final logger = Logger('phonarr_runner');
   Logger.root.onRecord.listen((record) {
     final safeMessage = redactor.redactString(record.message);
+    final errorSuffix = record.error == null
+        ? ''
+        : ' (${redactor.redactString(record.error.toString())})';
     stderr.writeln(
       '${record.time.toUtc().toIso8601String()} '
-      '[${record.level.name}] ${record.loggerName}: $safeMessage',
+      '[${record.level.name}] ${record.loggerName}: $safeMessage$errorSuffix',
     );
   });
 

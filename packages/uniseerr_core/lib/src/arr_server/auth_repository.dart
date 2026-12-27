@@ -1,8 +1,9 @@
 import 'package:meta/meta.dart';
 
-import '../../uniseerr_core.dart';
+import '../errors/domain_errors.dart';
+import '../storage/sqlite_helpers.dart';
 
-String _utcNowIso() => DateTime.now().toUtc().toIso8601String();
+String _utcNowIso() => formatSqliteUtcTimestamp(DateTime.now());
 
 /// Single persisted local administrator account record.
 @immutable
@@ -90,7 +91,7 @@ final class AuthRepository {
       <Object?>[
         tokenHash,
         username,
-        expiresAt.toUtc().toIso8601String(),
+        formatSqliteUtcTimestamp(expiresAt),
         _utcNowIso(),
       ],
     );
@@ -128,7 +129,7 @@ final class AuthRepository {
   }
 
   int pruneExpiredSessions({DateTime? now}) {
-    final reference = (now ?? DateTime.now()).toUtc().toIso8601String();
+    final reference = formatSqliteUtcTimestamp(now ?? DateTime.now());
     _manager.database.execute(
       'DELETE FROM admin_sessions WHERE julianday(expires_at) <= julianday(?);',
       <Object?>[reference],

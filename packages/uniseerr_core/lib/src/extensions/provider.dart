@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -7,13 +6,14 @@ import 'package:meta/meta.dart';
 
 import '../errors/domain_errors.dart';
 import 'provider_pool.dart';
-import 'python_host.dart';
 
-/// Read-only distribution scripts. Community artifacts stay in runners.
+/// Read-only built-in JavaScript metadata extensions (TMDB, AniList).
+///
+/// Content and store sources are user-installed extensions managed from
+/// external repositories through the isolated runner sidecars.
 final class ProviderExtension {
-  ProviderExtension._(this.id, this._script, {this.pythonManifest});
-  final Map<String, Object?>? pythonManifest;
-  bool get isPython => pythonManifest != null;
+  ProviderExtension._(this.id, this._script);
+
   final String id;
   final String _script;
 
@@ -34,55 +34,37 @@ final class ProviderExtension {
     _descriptors.clear();
   }
 
-  static Future<Directory> directory() async {
+  static Future<Directory?> _tryDirectory() async {
     if (_directoryOverride case final Directory override) return override;
     final configured = Platform.environment['PROVIDER_DIRECTORY'];
     if (configured != null && configured.trim().isNotEmpty) {
       return Directory(configured.trim());
     }
-    final uri = await Isolate.resolvePackageUri(
-      Uri.parse('package:uniseerr_core/providers/'),
-    );
-    if (uri == null) {
-      throw const NotFoundError('Provider directory unavailable.');
+    final Uri? uri;
+    try {
+      uri = await Isolate.resolvePackageUri(
+        Uri.parse('package:uniseerr_core/providers/'),
+      );
+    } on UnsupportedError {
+      return null;
     }
-    return Directory.fromUri(uri);
+    return uri != null && uri.scheme == 'file' ? Directory.fromUri(uri) : null;
   }
 
-  static Future<ProviderExtension> load(
-    String id, {
-    bool download = false,
-  }) async {
+  static Future<Directory> directory() async {
+    final resolved = await _tryDirectory();
+    if (resolved == null) {
+      throw const NotFoundError('Provider directory unavailable.');
+    }
+    return resolved;
+  }
+
+  static Future<ProviderExtension> load(String id) async {
     if (!RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$').hasMatch(id)) {
       throw const ValidationError('Invalid provider ID.');
     }
     final root = await directory();
-    final manifest = File.fromUri(root.uri.resolve('$id.provider.json'));
-    if (await FileSystemEntity.type(manifest.path, followLinks: false) ==
-        FileSystemEntityType.file) {
-      final data =
-          jsonDecode(await manifest.readAsString()) as Map<String, Object?>;
-      if (const {'worker', 'provider_errors'}.contains(id) ||
-          data['runtime'] != 'python' ||
-          data['capabilities'] is! List ||
-          data['apps'] is! List ||
-          await File.fromUri(root.uri.resolve('$id.js')).exists()) {
-        throw const ValidationError(
-          'Invalid or duplicate provider registration.',
-        );
-      }
-      final module = root.uri
-          .resolve(download ? 'downloads/$id.py' : '$id.py')
-          .toFilePath();
-      if (await FileSystemEntity.type(module, followLinks: false) !=
-          FileSystemEntityType.file) {
-        throw NotFoundError('Provider "$id" implementation is missing.');
-      }
-      return ProviderExtension._(id, '', pythonManifest: data);
-    }
-    final file = File.fromUri(
-      root.uri.resolve(download ? 'downloads/$id.js' : '$id.js'),
-    );
+    final file = File.fromUri(root.uri.resolve('$id.js'));
     if (await FileSystemEntity.type(file.path, followLinks: false) !=
         FileSystemEntityType.file) {
       throw NotFoundError('Provider "$id" is not installed.');
@@ -96,21 +78,19 @@ final class ProviderExtension {
       <String, Future<Map<String, Map<String, Object?>>>>{};
 
   static Future<List<ProviderExtension>> installed() async {
-    final root = await directory();
+    final root = await _tryDirectory();
+    if (root == null) return <ProviderExtension>[];
     final key = root.path;
     final cached = _installedByDirectory[key];
     if (cached != null) return List<ProviderExtension>.of(await cached);
     final future = () async {
+      if (!await root.exists()) {
+        return <ProviderExtension>[];
+      }
       final result = <ProviderExtension>[];
       await for (final file in root.list(followLinks: false)) {
         final name = file.uri.pathSegments.last;
-        if (file is File && name.endsWith('.provider.json')) {
-          result.add(
-            await load(
-              name.substring(0, name.length - '.provider.json'.length),
-            ),
-          );
-        } else if (file is File && name.endsWith('.js')) {
+        if (file is File && name.endsWith('.js')) {
           result.add(await load(name.substring(0, name.length - 3)));
         }
       }
@@ -128,7 +108,8 @@ final class ProviderExtension {
   }
 
   static Future<Map<String, Map<String, Object?>>> manifests() async {
-    final root = await directory();
+    final root = await _tryDirectory();
+    if (root == null) return <String, Map<String, Object?>>{};
     final key = root.path;
     final cached = _manifestsByDirectory[key];
     if (cached != null) {
@@ -156,31 +137,6 @@ final class ProviderExtension {
     }
   }
 
-  static Future<Map<String, Map<String, Object?>>> stores() async {
-    final entries = await manifests();
-    entries.removeWhere((_, data) => data['cookieDomain'] is! String);
-    return entries;
-  }
-
-  static Future<({String providerId, String externalId})?> identify(
-    String name,
-  ) async {
-    for (final entry in (await stores()).entries) {
-      if (!(entry.value['capabilities'] as List).contains('identify')) continue;
-      final id = entry.key;
-      final data = await (await load(id)).invoke('identify', {'name': name});
-      if (data['externalId'] case final String externalId) {
-        return (providerId: id, externalId: externalId);
-      }
-    }
-    return null;
-  }
-
-  static Future<String?> defaultStore() async {
-    final stores = await ProviderExtension.stores();
-    return stores.length == 1 ? stores.keys.single : null;
-  }
-
   static Future<Set<String>> coverHosts() async => {
     for (final item in (await manifests()).values)
       ...?(item['covers'] as List<Object?>?)?.cast<String>(),
@@ -190,15 +146,17 @@ final class ProviderExtension {
       <String, ({String script, Future<Map<String, Object?>> result})>{};
 
   Future<Map<String, Object?>> describe() async {
-    if (isPython) return pythonManifest!;
     final cached = _descriptors[id];
     if (cached != null && cached.script == _script) return cached.result;
     final result = invoke('manifest', {});
-    _descriptors[id] = (script: _script, result: result);
+    final entry = (script: _script, result: result);
+    _descriptors[id] = entry;
     try {
       return await result;
     } catch (_) {
-      _descriptors.remove(id);
+      if (identical(_descriptors[id]?.result, result)) {
+        _descriptors.remove(id);
+      }
       rethrow;
     }
   }
@@ -209,25 +167,10 @@ final class ProviderExtension {
   /// graceful shutdown).
   static void closePool() => _pool.close();
 
-  /// A new realm isolates each call, including overlapping requests to the same store.
+  /// Runs [operation] in a fresh realm isolated from other calls.
   Future<Map<String, Object?>> invoke(
     String operation,
     Map<String, Object?> input, {
     Future<Map<String, Object?>> Function(Map<String, Object?>)? request,
-  }) async {
-    if (!isPython) {
-      return _pool.invoke(id, _script, operation, input, request: request);
-    }
-    if (operation == 'manifest') return pythonManifest!;
-    if (!(pythonManifest!['capabilities']! as List).contains(operation)) {
-      throw const ForbiddenError('Unsupported Python provider operation.');
-    }
-    return PythonHost.invoke(
-      await directory(),
-      id,
-      {'operation': operation, 'input': input},
-      request ??
-          (_) => throw const ForbiddenError('Provider capability unavailable.'),
-    );
-  }
+  }) => _pool.invoke(id, _script, operation, input, request: request);
 }

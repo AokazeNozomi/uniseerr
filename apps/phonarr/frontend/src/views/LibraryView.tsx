@@ -14,7 +14,15 @@ import {
 } from 'lucide-react';
 import { api, ApiError, formatBytes, isSafeHttpOrRelativeUrl } from '../api/client';
 import type { KeigoSubStatus, LibraryWork, WorkExtrasResponse } from '../api/types';
-import { Badge, ErrorBanner, Modal, NoticeBanner, type BadgeTone } from '@uniseerr/arr-ui';
+import {
+  Badge,
+  ErrorBanner,
+  isAbortError,
+  Modal,
+  NoticeBanner,
+  useLatestRequest,
+  type BadgeTone,
+} from '@uniseerr/arr-ui';
 
 function keigoSubBadge(status: KeigoSubStatus): { label: string; tone: BadgeTone } {
   switch (status) {
@@ -41,6 +49,7 @@ export function LibraryView() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyWorkIds, setBusyWorkIds] = useState<Set<string>>(() => new Set());
+  const loadRequest = useLatestRequest();
   const extrasRequestIdRef = useRef(0);
 
   function setWorkBusy(workId: string, busy: boolean) {
@@ -62,17 +71,22 @@ export function LibraryView() {
   const [savingCbz, setSavingCbz] = useState(false);
 
   const loadLibrary = useCallback(async () => {
+    const handle = loadRequest.begin();
     setLoading(true);
     setError(null);
     try {
       const items = await api.getLibrary();
+      if (!handle.isCurrent()) return;
       setWorks(items);
     } catch (caught) {
+      if (!handle.isCurrent() || isAbortError(caught)) return;
       setError(caught instanceof ApiError ? caught.message : 'Failed to load library.');
     } finally {
-      setLoading(false);
+      if (handle.isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [loadRequest]);
 
   useEffect(() => {
     void loadLibrary();
@@ -231,7 +245,6 @@ export function LibraryView() {
             const subtitleBadgeInfo = keigoSubBadge(work.keigoSubStatus);
             const busy = busyWorkIds.has(work.id);
             const nextLrcLabel = work.lrcMode === 'bilingual' ? 'Switch to EN LRC' : 'Switch to Bilingual LRC';
-            const safeCover = isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
 
             return (
               <article
@@ -240,11 +253,7 @@ export function LibraryView() {
               >
                 <div className="flex gap-4">
                   <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#232B40] bg-[#0B0D14]">
-                    {safeCover ? (
-                      <img src={safeCover} alt={work.title} className="h-full w-full object-cover" />
-                    ) : (
-                      <Music className="h-7 w-7 text-indigo-400/70" />
-                    )}
+                    <Music className="h-7 w-7 text-indigo-400/70" />
                   </div>
 
                   <div className="min-w-0 flex-1">

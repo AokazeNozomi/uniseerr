@@ -1,17 +1,48 @@
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:meta/meta.dart';
-import 'package:shelf/shelf.dart' as shelf;
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/oidc_client.dart';
 import '../config/uniseerr_config.dart';
-import '../domain/media_identity.dart';
+import '../domain/adult_policy.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'portal_serializers.dart';
+
+/// Transport-neutral HTTP request snapshot consumed by [AuthService].
+@immutable
+final class AuthRequestContext {
+  AuthRequestContext({
+    required this.uri,
+    Map<String, List<String>> headersAll = const <String, List<String>>{},
+    this.remoteAddress,
+    Map<String, String>? queryParameters,
+  }) : headersAll = _mergeHeaders(headersAll),
+       queryParameters = Map<String, String>.unmodifiable(
+         queryParameters ?? uri.queryParameters,
+       );
+
+  final Uri uri;
+  final Map<String, List<String>> headersAll;
+  final String? remoteAddress;
+  final Map<String, String> queryParameters;
+
+  static Map<String, List<String>> _mergeHeaders(
+    Map<String, List<String>> rawHeaders,
+  ) {
+    final merged = <String, List<String>>{};
+    for (final entry in rawHeaders.entries) {
+      final key = entry.key.toLowerCase();
+      merged.putIfAbsent(key, () => <String>[]).addAll(entry.value);
+    }
+    return Map<String, List<String>>.unmodifiable(<String, List<String>>{
+      for (final entry in merged.entries)
+        entry.key: List<String>.unmodifiable(entry.value),
+    });
+  }
+}
 
 /// Authenticated caller context resolved strictly from API key, trusted
 /// reverse-proxy header, or session cookie.
@@ -89,7 +120,7 @@ class AuthService {
     this.oidcStateDuration = const Duration(minutes: 10),
     SecretRedactor? redactor,
     DateTime Function()? clock,
-    this.directHostResolver,
+    @visibleForTesting this.beforeCreateExternalUser,
   }) : passwordHasher = passwordHasher ?? Argon2FfiHasher(),
        loginRateLimiter =
            loginRateLimiter ??
@@ -126,7 +157,24 @@ class AuthService {
   final Duration oidcStateDuration;
   final SecretRedactor redactor;
   final DateTime Function() _clock;
-  final String? Function(shelf.Request request)? directHostResolver;
+  @visibleForTesting
+  final void Function(String username, int attempt)? beforeCreateExternalUser;
+
+  /// Reads the configured default weekly request quota.
+  int get defaultQuota => PortalSerializers.readDefaultQuota(database);
+
+  /// Formats the JSON response envelope returned by local setup/login.
+  Map<String, Object?> buildSessionPayload(
+    IssuedSession issued, {
+    int? quotaUsed,
+  }) => <String, Object?>{
+    'user': PortalSerializers.userProfile(
+      issued.user,
+      quotaUsed: quotaUsed ?? countUserQuotaUsed(issued.user),
+      defaultQuota: defaultQuota,
+    ),
+    'effectiveAllowAdult': issued.effectiveAllowAdult,
+  };
 
   /// Computes `effectiveAllowAdult` strictly via [AdultPolicy].
   bool computeEffectiveAllowAdult(UserRecord user) {
@@ -146,8 +194,8 @@ class AuthService {
   /// Throws [UnauthorizedError] (never falling back to session cookies) when:
   /// - Query-string authentication parameters are supplied.
   /// - `X-Api-Key` or `Authorization: Bearer` headers are present and invalid.
-  AuthContext? resolveOptionalAuth(shelf.Request request) {
-    for (final key in request.url.queryParameters.keys) {
+  AuthContext? resolveOptionalAuth(AuthRequestContext request) {
+    for (final key in request.queryParameters.keys) {
       if (_forbiddenQueryAuthParams.contains(key.toLowerCase())) {
         throw const UnauthorizedError(
           'API keys and tokens are not accepted in query parameters.',
@@ -197,7 +245,7 @@ class AuthService {
 
   /// Requires an authenticated caller for [request] or throws
   /// [UnauthorizedError].
-  AuthContext requireAuth(shelf.Request request) {
+  AuthContext requireAuth(AuthRequestContext request) {
     final context = resolveOptionalAuth(request);
     if (context == null) {
       throw const UnauthorizedError('Authentication required.');
@@ -207,7 +255,7 @@ class AuthService {
 
   /// Requires an authenticated administrator caller or throws
   /// [UnauthorizedError]/[ForbiddenError].
-  AuthContext requireAdmin(shelf.Request request) {
+  AuthContext requireAdmin(AuthRequestContext request) {
     final context = requireAuth(request);
     if (!context.isAdmin) {
       throw const ForbiddenError('Administrator privileges required.');
@@ -217,7 +265,10 @@ class AuthService {
 
   /// Requires an authenticated interactive browser session (session cookie or
   /// trusted reverse-proxy header), rejecting machine API keys with `403`.
-  AuthContext requireInteractiveAuth(shelf.Request request, {String? message}) {
+  AuthContext requireInteractiveAuth(
+    AuthRequestContext request, {
+    String? message,
+  }) {
     final context = requireAuth(request);
     if (context.authMethod == 'api_key') {
       throw ForbiddenError(
@@ -230,7 +281,7 @@ class AuthService {
   }
 
   /// Returns the status envelope consumed by `AuthGate.tsx`.
-  Map<String, Object?> buildAuthStatus(shelf.Request request) {
+  Map<String, Object?> buildAuthStatus(AuthRequestContext request) {
     AuthContext? context;
     try {
       context = resolveOptionalAuth(request);
@@ -275,7 +326,7 @@ class AuthService {
   /// Atomically creates the initial administrator account during first-run
   /// setup and returns an active session cookie.
   Future<IssuedSession> setupInitialAdmin({
-    required shelf.Request request,
+    required AuthRequestContext request,
     required String username,
     required String password,
     String? displayName,
@@ -315,7 +366,7 @@ class AuthService {
   /// Authenticates a local username/password account using Argon2id and
   /// rate-limiting with constant-cost dummy verification on unknown accounts.
   Future<IssuedSession> loginLocal({
-    required shelf.Request request,
+    required AuthRequestContext request,
     required String username,
     required String password,
   }) async {
@@ -348,7 +399,7 @@ class AuthService {
 
   /// Revokes the active session cookie if present and returns a clearing cookie
   /// header value.
-  String logout(shelf.Request request) {
+  String logout(AuthRequestContext request) {
     final sessionToken = _extractCookie(request, sessionCookieName);
     if (sessionToken != null && sessionToken.isNotEmpty) {
       database.deleteSession(sha256Hex(sessionToken));
@@ -365,7 +416,7 @@ class AuthService {
   /// Starts an OIDC Authorization Code + PKCE S256 login flow with a
   /// SHA-256-bound `HttpOnly` browser cookie.
   Future<OidcLoginRedirect> startOidcLogin({
-    required shelf.Request request,
+    required AuthRequestContext request,
     String? redirectPath,
   }) async {
     final client = oidcClient;
@@ -421,7 +472,7 @@ class AuthService {
   /// verifying the `browser_binding` cookie in constant time to prevent login
   /// CSRF.
   Future<OidcCallbackResult> handleOidcCallback({
-    required shelf.Request request,
+    required AuthRequestContext request,
     required String? code,
     required String? state,
     required String? error,
@@ -560,15 +611,14 @@ class AuthService {
   }
 
   /// Computes whether `Set-Cookie` should emit the `Secure` attribute.
-  bool _shouldUseSecureCookies(shelf.Request request) {
+  bool _shouldUseSecureCookies(AuthRequestContext request) {
     final publicUrl = config.publicBaseUrl;
     if (publicUrl != null && publicUrl.toLowerCase().startsWith('https://')) {
       return true;
     }
-    final directHost = _resolveDirectHost(request);
     final expectedOrigin = extractRequestOrigin(
-      requestUri: request.requestedUri,
-      directHost: directHost,
+      requestUri: request.uri,
+      directHost: request.remoteAddress,
       forwardedHostLines:
           request.headersAll['x-forwarded-host'] ?? const <String>[],
       forwardedProtocolLines:
@@ -606,8 +656,8 @@ class AuthService {
     );
   }
 
-  AuthContext? _authenticateExternalProxy(shelf.Request request) {
-    final directHost = _resolveDirectHost(request);
+  AuthContext? _authenticateExternalProxy(AuthRequestContext request) {
+    final directHost = request.remoteAddress;
     if (!config.trustedProxies.isTrusted(directHost)) {
       return null;
     }
@@ -625,48 +675,13 @@ class AuthService {
         config.externalAdminUsers.contains(remoteUser.toLowerCase()) ||
         remoteGroups.intersection(config.externalAdminGroups).isNotEmpty;
 
-    var user = database.getUserByUsername(remoteUser);
-    if (user == null) {
-      final isFirstUser = database.countUsers() == 0;
-      user = !hasExplicitAdminPolicy && isFirstUser
-          ? database.createInitialAdmin(
-              username: remoteUser,
-              displayName: remoteName ?? remoteUser,
-              email: remoteEmail,
-              allowAdult: false,
-              now: _clock(),
-            )
-          : database.createUser(
-              username: remoteUser,
-              displayName: remoteName ?? remoteUser,
-              email: remoteEmail,
-              role: isExternalAdmin ? UserRole.admin : UserRole.user,
-              autoApprove: isExternalAdmin,
-              allowAdult: false,
-              quotaLimit: PortalSerializers.readDefaultQuota(database),
-              now: _clock(),
-            );
-    } else if (!user.isActive) {
-      throw const UnauthorizedError('Account is disabled.');
-    } else {
-      final nextRole = hasExplicitAdminPolicy
-          ? (isExternalAdmin ? UserRole.admin : UserRole.user)
-          : user.role;
-      final demotedToUser =
-          user.role == UserRole.admin && nextRole == UserRole.user;
-      if ((remoteName != null && remoteName != user.displayName) ||
-          (remoteEmail != null && remoteEmail != user.email) ||
-          nextRole != user.role) {
-        user = database.updateUser(
-          user.id,
-          displayName: remoteName,
-          email: remoteEmail,
-          role: nextRole,
-          autoApprove: demotedToUser ? false : null,
-          now: _clock(),
-        );
-      }
-    }
+    final user = _resolveOrCreateExternalUser(
+      remoteUser: remoteUser,
+      remoteName: remoteName,
+      remoteEmail: remoteEmail,
+      hasExplicitAdminPolicy: hasExplicitAdminPolicy,
+      isExternalAdmin: isExternalAdmin,
+    );
 
     final serverAllowAdult = PortalSerializers.readServerAllowAdult(
       database,
@@ -683,63 +698,137 @@ class AuthService {
     );
   }
 
+  UserRecord _resolveOrCreateExternalUser({
+    required String remoteUser,
+    required String? remoteName,
+    required String? remoteEmail,
+    required bool hasExplicitAdminPolicy,
+    required bool isExternalAdmin,
+  }) {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final existing = database.getUserByUsername(remoteUser);
+      if (existing != null) {
+        if (!existing.isActive) {
+          throw const UnauthorizedError('Account is disabled.');
+        }
+        final nextRole = hasExplicitAdminPolicy
+            ? (isExternalAdmin ? UserRole.admin : UserRole.user)
+            : existing.role;
+        final demotedToUser =
+            existing.role == UserRole.admin && nextRole == UserRole.user;
+        if ((remoteName != null && remoteName != existing.displayName) ||
+            (remoteEmail != null && remoteEmail != existing.email) ||
+            nextRole != existing.role) {
+          return database.updateUser(
+            existing.id,
+            displayName: remoteName,
+            email: remoteEmail,
+            role: nextRole,
+            autoApprove: demotedToUser ? false : null,
+            now: _clock(),
+          );
+        }
+        return existing;
+      }
+
+      try {
+        beforeCreateExternalUser?.call(remoteUser, attempt);
+        final isFirstUser = database.countUsers() == 0;
+        return !hasExplicitAdminPolicy && isFirstUser
+            ? database.createInitialAdmin(
+                username: remoteUser,
+                displayName: remoteName ?? remoteUser,
+                email: remoteEmail,
+                allowAdult: false,
+                now: _clock(),
+              )
+            : database.createUser(
+                username: remoteUser,
+                displayName: remoteName ?? remoteUser,
+                email: remoteEmail,
+                role: isExternalAdmin ? UserRole.admin : UserRole.user,
+                autoApprove: isExternalAdmin,
+                allowAdult: false,
+                quotaLimit: defaultQuota,
+                now: _clock(),
+              );
+      } on ConflictError {
+        if (attempt == 2) {
+          rethrow;
+        }
+      }
+    }
+    throw const ConflictError('Unable to provision external user.');
+  }
+
   UserRecord _provisionOrUpdateOidcUser({
     required OidcClaims claims,
     required bool hasAdminGroup,
     required bool hasAdultGroup,
   }) {
-    final existing = database.getUserByOidcIdentity(
-      issuer: claims.issuer,
-      subject: claims.subject,
-    );
-    if (existing != null) {
-      if (!existing.isActive) {
-        throw const UnauthorizedError('Account is disabled.');
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final existing = database.getUserByOidcIdentity(
+        issuer: claims.issuer,
+        subject: claims.subject,
+      );
+      if (existing != null) {
+        if (!existing.isActive) {
+          throw const UnauthorizedError('Account is disabled.');
+        }
+        final nextRole = config.oidcAdminGroups.isNotEmpty
+            ? (hasAdminGroup ? UserRole.admin : UserRole.user)
+            : existing.role;
+        final demotedToUser =
+            existing.role == UserRole.admin && nextRole == UserRole.user;
+        final nextAllowAdult = config.oidcAdultGroups.isNotEmpty
+            ? hasAdultGroup
+            : existing.allowAdult;
+        return database.updateUser(
+          existing.id,
+          displayName: claims.displayName ?? existing.displayName,
+          email: claims.email,
+          role: nextRole,
+          autoApprove: demotedToUser ? false : null,
+          allowAdult: nextAllowAdult,
+          now: _clock(),
+        );
       }
-      final nextRole = config.oidcAdminGroups.isNotEmpty
-          ? (hasAdminGroup ? UserRole.admin : UserRole.user)
-          : existing.role;
-      final demotedToUser =
-          existing.role == UserRole.admin && nextRole == UserRole.user;
-      final nextAllowAdult = config.oidcAdultGroups.isNotEmpty
-          ? hasAdultGroup
-          : existing.allowAdult;
-      return database.updateUser(
-        existing.id,
-        displayName: claims.displayName ?? existing.displayName,
-        email: claims.email,
-        role: nextRole,
-        autoApprove: demotedToUser ? false : null,
-        allowAdult: nextAllowAdult,
-        now: _clock(),
-      );
-    }
 
-    final isFirstUser = database.countUsers() == 0;
-    final desiredUsername = _allocateUniqueUsername(claims.username);
-    if (isFirstUser && config.oidcAdminGroups.isEmpty) {
-      return database.createInitialAdmin(
-        username: desiredUsername,
-        displayName: claims.displayName ?? claims.username,
-        email: claims.email,
-        allowAdult: config.oidcAdultGroups.isNotEmpty ? hasAdultGroup : false,
-        oidcIssuer: claims.issuer,
-        oidcSubject: claims.subject,
-        now: _clock(),
-      );
+      try {
+        final isFirstUser = database.countUsers() == 0;
+        final desiredUsername = _allocateUniqueUsername(claims.username);
+        if (isFirstUser && config.oidcAdminGroups.isEmpty) {
+          return database.createInitialAdmin(
+            username: desiredUsername,
+            displayName: claims.displayName ?? claims.username,
+            email: claims.email,
+            allowAdult: config.oidcAdultGroups.isNotEmpty
+                ? hasAdultGroup
+                : false,
+            oidcIssuer: claims.issuer,
+            oidcSubject: claims.subject,
+            now: _clock(),
+          );
+        }
+        return database.createUser(
+          username: desiredUsername,
+          displayName: claims.displayName ?? claims.username,
+          email: claims.email,
+          role: hasAdminGroup ? UserRole.admin : UserRole.user,
+          autoApprove: hasAdminGroup,
+          allowAdult: config.oidcAdultGroups.isNotEmpty ? hasAdultGroup : false,
+          oidcIssuer: claims.issuer,
+          oidcSubject: claims.subject,
+          quotaLimit: defaultQuota,
+          now: _clock(),
+        );
+      } on ConflictError {
+        if (attempt == 2) {
+          rethrow;
+        }
+      }
     }
-    return database.createUser(
-      username: desiredUsername,
-      displayName: claims.displayName ?? claims.username,
-      email: claims.email,
-      role: hasAdminGroup ? UserRole.admin : UserRole.user,
-      autoApprove: hasAdminGroup,
-      allowAdult: config.oidcAdultGroups.isNotEmpty ? hasAdultGroup : false,
-      oidcIssuer: claims.issuer,
-      oidcSubject: claims.subject,
-      quotaLimit: PortalSerializers.readDefaultQuota(database),
-      now: _clock(),
-    );
+    throw const ConflictError('Unable to provision OIDC user.');
   }
 
   String _allocateUniqueUsername(String baseUsername) {
@@ -758,7 +847,7 @@ class AuthService {
     return '$candidate-${_generateRandomToken(4)}';
   }
 
-  IssuedSession _issueSession(UserRecord user, shelf.Request request) {
+  IssuedSession _issueSession(UserRecord user, AuthRequestContext request) {
     final rawToken = _generateRandomToken(32);
     final now = _clock().toUtc();
     database.deleteExpiredSessions(now: now);
@@ -782,12 +871,12 @@ class AuthService {
     );
   }
 
-  String _buildOidcCallbackUri(shelf.Request request) {
+  String _buildOidcCallbackUri(AuthRequestContext request) {
     final origin =
         config.publicBaseUrl ??
         extractRequestOrigin(
-          requestUri: request.requestedUri,
-          directHost: _resolveDirectHost(request),
+          requestUri: request.uri,
+          directHost: request.remoteAddress,
           forwardedHostLines:
               request.headersAll['x-forwarded-host'] ?? const <String>[],
           forwardedProtocolLines:
@@ -803,21 +892,9 @@ class AuthService {
     return '$origin$oidcCallbackPath';
   }
 
-  String? _resolveDirectHost(shelf.Request request) {
-    final override = directHostResolver;
-    if (override != null) {
-      return override(request);
-    }
-    final info = request.context['shelf.io.connection_info'];
-    if (info is HttpConnectionInfo) {
-      return info.remoteAddress.address;
-    }
-    return null;
-  }
-
-  String _resolveClientIp(shelf.Request request) {
+  String _resolveClientIp(AuthRequestContext request) {
     return extractClientIp(
-      directHost: _resolveDirectHost(request),
+      directHost: request.remoteAddress,
       forwardedForHeaderLines:
           request.headersAll['x-forwarded-for'] ?? const <String>[],
       policy: config.trustedProxies,
@@ -833,7 +910,7 @@ class AuthService {
     }
   }
 
-  static String? _extractMachineApiKey(shelf.Request request) {
+  static String? _extractMachineApiKey(AuthRequestContext request) {
     final apiKeyHeaders = request.headersAll['x-api-key'];
     if (apiKeyHeaders != null && apiKeyHeaders.isNotEmpty) {
       if (apiKeyHeaders.length != 1) {
@@ -867,7 +944,7 @@ class AuthService {
   }
 
   static String? _extractSingleStrictHeader(
-    shelf.Request request,
+    AuthRequestContext request,
     String headerName,
   ) {
     final values = request.headersAll[headerName];
@@ -884,7 +961,7 @@ class AuthService {
   }
 
   static String? _extractSingleOptionalHeader(
-    shelf.Request request,
+    AuthRequestContext request,
     String headerName,
   ) {
     final values = request.headersAll[headerName];
@@ -898,7 +975,7 @@ class AuthService {
     return candidate;
   }
 
-  static Set<String> _extractRemoteGroups(shelf.Request request) {
+  static Set<String> _extractRemoteGroups(AuthRequestContext request) {
     final values = request.headersAll['remote-groups'];
     if (values == null || values.isEmpty) {
       return const <String>{};
@@ -918,7 +995,7 @@ class AuthService {
     return groups;
   }
 
-  static String? _extractCookie(shelf.Request request, String cookieName) {
+  static String? _extractCookie(AuthRequestContext request, String cookieName) {
     final cookieHeaders = request.headersAll['cookie'];
     if (cookieHeaders == null || cookieHeaders.isEmpty) {
       return null;

@@ -1,15 +1,14 @@
-export interface AuthStatus {
-  initialized: boolean;
-  authenticated: boolean;
-  username?: string | null;
-  authMode?: string | null;
-  authKind?: string | null;
-}
-
-export interface CredentialsInput {
-  username: string;
-  password: string;
-}
+export type {
+  ArrAuthStatus as AuthStatus,
+  ArrBaseMediaRequest as MediaRequest,
+  ArrBaseQueueJob as QueueJob,
+  ArrBaseReleaseSearchResult as ReleaseSearchResult,
+  ArrCredentialsInput as CredentialsInput,
+  ArrExtensionBundle as ExtensionBundle,
+  ArrExtensionRepo as ExtensionRepo,
+  ArrExtensionTrustStatus as ExtensionTrustStatus,
+  ArrIntegrationSummary as IntegrationSummary,
+} from '@uniseerr/arr-ui';
 
 export type KeigoSubStatus =
   | 'none'
@@ -30,7 +29,6 @@ export interface LibraryWork {
   hasScripts: boolean;
   extrasCount: number;
   format?: string | null;
-  coverUrl?: string | null;
   lrcMode: LrcMode;
   keigoSubStatus: KeigoSubStatus;
   keigoSubError?: string | null;
@@ -65,91 +63,6 @@ export interface ActionResult {
   fileName?: string | null;
 }
 
-export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-
-export interface QueueJob {
-  id: string;
-  title: string;
-  kind: string;
-  status: JobStatus | string;
-  progress?: number | null;
-  message?: string | null;
-  createdAt?: string | null;
-  updatedAt?: string | null;
-}
-
-export interface MediaRequest {
-  id: string;
-  title: string;
-  source?: string | null;
-  workCode?: string | null;
-  status: string;
-  progressPercent?: number | null;
-  stage?: string | null;
-  message?: string | null;
-  error?: string | null;
-  updatedAt?: string | null;
-}
-
-export interface ReleaseSearchResult {
-  id: string;
-  indexerId: number;
-  title: string;
-  indexer: string;
-  protocol: string;
-  sizeBytes: number;
-  seeders?: number | null;
-  downloadUrl?: string | null;
-  infoUrl?: string | null;
-}
-
-export interface ExtensionRepo {
-  id: string;
-  name: string;
-  indexUrl: string;
-  enabled: boolean;
-  lastSyncedAt?: string | null;
-  createdAt?: string | null;
-}
-
-export type ExtensionTrustStatus =
-  | 'pending_approval'
-  | 'digest_changed'
-  | 'approved'
-  | 'disabled';
-
-export type JpProxyPolicy = 'never' | 'fallback_403_451' | 'always';
-
-export interface ExtensionBundle {
-  id: string;
-  repoId: string;
-  name: string;
-  version: string;
-  description?: string | null;
-  sha256: string;
-  previousSha256?: string | null;
-  allowedHosts: string[];
-  jpProxyPolicy: JpProxyPolicy | string;
-  trustStatus: ExtensionTrustStatus;
-  bundleUrl: string;
-  installed: boolean;
-  enabled: boolean;
-  contentRating?: string | null;
-  capabilities: string[];
-  updatedAt?: string | null;
-}
-
-export interface IntegrationSummary {
-  id: string;
-  name: string;
-  envVar?: string | null;
-  configured: boolean;
-  enabled: boolean;
-  endpoint?: string | null;
-  status?: string | null;
-  note?: string | null;
-}
-
 export interface PhonarrSettings {
   libraryPath: string;
   downloadsPath: string;
@@ -157,8 +70,7 @@ export interface PhonarrSettings {
   preferLossless: boolean;
   transcodeWavToFlac: boolean;
   defaultLrcMode: 'en-only' | 'bilingual';
-  runnerHealthy?: boolean | null;
-  integrations: IntegrationSummary[];
+  integrations: import('@uniseerr/arr-ui').ArrIntegrationSummary[];
 }
 
 export interface UpdateSettingsInput {

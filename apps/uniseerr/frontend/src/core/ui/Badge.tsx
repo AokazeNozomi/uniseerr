@@ -37,8 +37,6 @@ export function AvailabilityBadge({ status }: { status?: AvailabilityStatus }) {
       return <Badge tone="indigo">Requested</Badge>;
     case 'pending':
       return <Badge tone="amber">Pending</Badge>;
-    case 'partial':
-      return <Badge tone="sky">Partial</Badge>;
     default:
       return null;
   }

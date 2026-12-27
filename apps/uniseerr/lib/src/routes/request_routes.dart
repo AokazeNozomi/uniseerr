@@ -12,7 +12,7 @@ void registerRequestRoutes(
   required RequestService requestService,
 }) {
   routes.get('/api/v1/requests', (shelf.Request request) {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final rawStatus = request.url.queryParameters['status'];
     final statusFilter = rawStatus != null && rawStatus.trim().isNotEmpty
         ? PortalSerializers.parseRequestStatusFilter(rawStatus)
@@ -26,7 +26,7 @@ void registerRequestRoutes(
   });
 
   routes.post('/api/v1/requests', (shelf.Request request) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final body = await readJsonObject(request);
     final created = await requestService.createRequest(
       requester: auth.user,
@@ -40,7 +40,7 @@ void registerRequestRoutes(
     shelf.Request request,
     String id,
   ) async {
-    final auth = authService.requireAdmin(request);
+    final auth = authService.requireAdmin(authRequestContextFromShelf(request));
     final requestId = parsePositiveIntParam(id, 'id');
     final updated = await requestService.approveRequest(
       admin: auth.user,
@@ -54,7 +54,7 @@ void registerRequestRoutes(
     shelf.Request request,
     String id,
   ) async {
-    final auth = authService.requireAdmin(request);
+    final auth = authService.requireAdmin(authRequestContextFromShelf(request));
     final requestId = parsePositiveIntParam(id, 'id');
     final updated = await requestService.declineRequest(
       admin: auth.user,
@@ -68,7 +68,7 @@ void registerRequestRoutes(
     shelf.Request request,
     String id,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final requestId = parsePositiveIntParam(id, 'id');
     final updated = await requestService.cancelRequest(
       actor: auth.user,

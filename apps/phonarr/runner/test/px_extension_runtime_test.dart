@@ -1294,10 +1294,10 @@ async function search(query) {
   });
 
   test(
-    'PxExtensionRuntime rejects settings nested deeper than 32 levels',
+    'PxExtensionRuntime rejects settings nested deeper than 16 levels',
     () async {
       Map<String, Object?> nested = <String, Object?>{'leaf': 'ok'};
-      for (var depth = 0; depth < 35; depth++) {
+      for (var depth = 0; depth < 18; depth++) {
         nested = <String, Object?>{'child': nested};
       }
       final executor = OutboundHttpExecutor();
@@ -1319,4 +1319,61 @@ async function search(query) {
       );
     },
   );
+
+  test('PxExtensionRuntime registers secret-like settings as ephemeral redacted values', () async {
+    final redactor = SecretRedactor();
+    final executor = OutboundHttpExecutor();
+    addTearDown(executor.close);
+    final runtime = PxExtensionRuntime(
+      httpExecutor: executor,
+      redactor: redactor,
+    );
+    final archive = const PxPackageLoader().loadBytes(
+      buildPxZip(
+        manifest: sampleManifest(id: 'redact-test'),
+        script: r'''
+function browse() {
+  const s = phonarrHost.getSettings();
+  throw new Error(
+    'leak ' +
+      s.apiKey +
+      ' and ' +
+      s.nested.sessionCookie +
+      ' and ' +
+      s.cookies[0] +
+      ' and ' +
+      s.authTokens.access
+  );
+}
+''',
+      ),
+    );
+    await expectLater(
+      runtime.browse(
+        extensionKey: 'redact-test',
+        package: archive,
+        settings: const <String, Object?>{
+          'apiKey': 'ephemeral-api-key-12345',
+          'nested': <String, Object?>{
+            'sessionCookie': 'ephemeral-cookie-value-98765',
+          },
+          'cookies': <String>['sid=secret123'],
+          'authTokens': <String, Object?>{'access': 'eyJ-nested-token-value'},
+        },
+      ),
+      throwsA(
+        isA<UpstreamError>().having(
+          (error) => error.message,
+          'message',
+          allOf(
+            isNot(contains('ephemeral-api-key-12345')),
+            isNot(contains('ephemeral-cookie-value-98765')),
+            isNot(contains('sid=secret123')),
+            isNot(contains('eyJ-nested-token-value')),
+            contains('[REDACTED]'),
+          ),
+        ),
+      ),
+    );
+  });
 }

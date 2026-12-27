@@ -439,7 +439,7 @@ void main() {
         expect(loginHttp.statusCode, 200);
         expect(loginHttp.headers['set-cookie'], isNot(contains('Secure')));
 
-        // Without x-forwarded-proto, an HTTPS PUBLIC_BASE_URL marks cookie Secure (L1).
+        // Without x-forwarded-proto, an HTTPS PUBLIC_BASE_URL marks cookie Secure.
         final loginNoProtoHeader = await app.handler(
           shelf.Request(
             'POST',

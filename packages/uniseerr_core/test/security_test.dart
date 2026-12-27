@@ -404,6 +404,104 @@ void main() {
         );
         expect(normalizeOrigin('https://example.com./'), 'https://example.com');
         expect(normalizeOrigin('https://./'), isNull);
+
+        // Trailing-dot, shorthand numeric, and numeric TLD rejections.
+        for (final invalidDomain in <String>[
+          '127.0.0.1',
+          '1.1.1.1',
+          '2606:4700:4700::1111',
+          '127.1',
+          '0177.0.0.1',
+          '0x7f.0.0.1',
+          'foo.123',
+          'foo.0x1',
+        ]) {
+          expect(
+            isValidPublicDomainName(invalidDomain),
+            isFalse,
+            reason: '$invalidDomain should not be a valid public domain',
+          );
+        }
+        for (final blockedEntry in <String>[
+          '127.0.0.1.',
+          '169.254.169.254.',
+          '10.0.0.1.',
+          '192.168.1.1.',
+          '100.64.0.1.',
+          '1.1.1.1.',
+          '127.1',
+          '0177.0.0.1',
+          '0x7f.0.0.1',
+          '*.127.1',
+          '*.127.0.0.1.',
+        ]) {
+          expect(
+            () => normalizeAllowedHosts(<String>[blockedEntry]),
+            throwsA(isA<ValidationError>()),
+            reason: 'normalizeAllowedHosts should reject "$blockedEntry"',
+          );
+        }
+        expect(
+          isHostAllowedByPatterns('127.0.0.1.', const <String>['*.0.0.1']),
+          isFalse,
+        );
+        expect(
+          isHostAllowedByPatterns('127.1', const <String>['*.1']),
+          isFalse,
+        );
+
+        // Canonical IPv6 and IPv4-mapped IPv6 matching and deduplication.
+        const expandedIpv6 = '2606:4700:4700:0:0:0:0:1111';
+        const compressedIpv6 = '2606:4700:4700::1111';
+        expect(
+          normalizeAllowedHosts(const <String>[
+            expandedIpv6,
+            '[$compressedIpv6]',
+            '::ffff:1.1.1.1',
+            '1.1.1.1',
+          ]),
+          <String>[compressedIpv6, '1.1.1.1'],
+        );
+        expect(
+          canonicalizeAllowedHosts(const <String>[
+            expandedIpv6,
+            '[$compressedIpv6]',
+            '::ffff:1.1.1.1',
+            '1.1.1.1',
+          ]),
+          <String>['1.1.1.1', compressedIpv6],
+        );
+        expect(
+          isHostAllowedByPatterns('[$expandedIpv6]', const <String>[
+            compressedIpv6,
+          ]),
+          isTrue,
+        );
+        expect(
+          isHostAllowedByPatterns('::ffff:1.1.1.1', const <String>['1.1.1.1']),
+          isTrue,
+        );
+        expect(
+          validatePublicHttpUrl(
+            'https://[$expandedIpv6]/',
+            allowedHosts: const <String>{'[$compressedIpv6]'},
+          ),
+          isNotNull,
+        );
+        expect(
+          validatePublicHttpUrl(
+            'https://[::ffff:1.1.1.1]/',
+            allowedHosts: const <String>{'1.1.1.1'},
+          ),
+          isNotNull,
+        );
+        expect(
+          validatePublicHttpUrl(
+            'https://1.1.1.1/',
+            allowedHosts: const <String>{'[::ffff:1.1.1.1]'},
+          ),
+          isNotNull,
+        );
       },
     );
   });

@@ -26,15 +26,15 @@ final class CatalogExtension {
              maxRedirects: 0,
              timeout: timeout,
            ),
-       _owns = client == null,
-       _redactor = redactor ?? SecretRedactor() {
-    if (querySecret != null) _redactor.register(querySecret!);
+       _owns = client == null {
+    if (querySecret != null) {
+      redactor?.register(querySecret);
+    }
   }
   final String id;
   final String host;
   final String? querySecret;
   final http.Client _client;
-  final SecretRedactor _redactor;
   final bool _owns;
   void close() {
     if (_owns) _client.close();
@@ -88,7 +88,12 @@ final class CatalogExtension {
             '$id request failed (HTTP ${response.statusCode}).',
           );
         }
-        final raw = utf8.decode(response.bodyBytes);
+        final String raw;
+        try {
+          raw = utf8.decode(response.bodyBytes);
+        } on FormatException {
+          throw UpstreamError('$id returned invalid UTF-8 response.');
+        }
         if (querySecret != null && raw.contains(querySecret!)) {
           throw const UpstreamError('Unexpected credential in response.');
         }

@@ -2,6 +2,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
+import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 
 /// SQLite repository for automated watch rules and adult-revocation pausing.
@@ -26,7 +27,7 @@ final class WatchRuleRepository {
     if (maxPages < 1) {
       throw const ValidationError('maxPages must be at least 1.');
     }
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     _database.execute(
       '''
       INSERT INTO watch_rules (
@@ -36,10 +37,10 @@ final class WatchRuleRepository {
       ''',
       <Object?>[
         userId,
-        _requireText(name, 'name'),
+        requireNonEmptyText(name, 'name'),
         mediaType.wireValue,
-        _requireText(providerId, 'providerId').toLowerCase(),
-        _requireText(query, 'query'),
+        requireNonEmptyText(providerId, 'providerId').toLowerCase(),
+        requireNonEmptyText(query, 'query'),
         maxPages,
         isAdult ? 1 : 0,
         enabled ? 1 : 0,
@@ -73,7 +74,7 @@ final class WatchRuleRepository {
     if (maxPages != null && maxPages < 1) {
       throw const ValidationError('maxPages must be at least 1.');
     }
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     return _manager.runInImmediateTransaction((database) {
       final rows = database.select(
         'SELECT * FROM watch_rules WHERE id = ? LIMIT 1;',
@@ -96,8 +97,8 @@ final class WatchRuleRepository {
         WHERE id = ?;
         ''',
         <Object?>[
-          name != null ? _requireText(name, 'name') : existing.name,
-          query != null ? _requireText(query, 'query') : existing.query,
+          name != null ? requireNonEmptyText(name, 'name') : existing.name,
+          query != null ? requireNonEmptyText(query, 'query') : existing.query,
           maxPages ?? existing.maxPages,
           (isAdult ?? existing.isAdult) ? 1 : 0,
           (enabled ?? existing.enabled) ? 1 : 0,
@@ -116,7 +117,7 @@ final class WatchRuleRepository {
 
   /// Updates `last_checked_at` and `updated_at` on watch rule [id].
   void touchWatchRuleChecked(int id, DateTime checkedAt) {
-    final timestamp = checkedAt.toUtc().toIso8601String();
+    final timestamp = formatSqliteUtcTimestamp(checkedAt);
     _database.execute(
       '''
       UPDATE watch_rules
@@ -154,7 +155,7 @@ final class WatchRuleRepository {
 
   /// Disables and flags all enabled adult watch rules belonging to [userId].
   int pauseAdultRulesForUser(int userId, {DateTime? now}) {
-    return pauseAdultRulesInTransaction(_database, userId, _isoNow(now));
+    return pauseAdultRulesInTransaction(_database, userId, sqliteUtcNow(now));
   }
 
   /// Transaction helper pausing enabled adult watch rules for [userId].
@@ -183,7 +184,7 @@ final class WatchRuleRepository {
       SET enabled = 0, auto_paused = 1, updated_at = ?
       WHERE is_adult = 1 AND enabled = 1;
       ''',
-      <Object?>[_isoNow(now)],
+      <Object?>[sqliteUtcNow(now)],
     );
     return _database.updatedRows;
   }
@@ -200,16 +201,5 @@ final class WatchRuleRepository {
       ]);
     }
     return _database.updatedRows > 0;
-  }
-
-  static String _isoNow([DateTime? timestamp]) =>
-      (timestamp ?? DateTime.now()).toUtc().toIso8601String();
-
-  static String _requireText(String value, String fieldName) {
-    final trimmed = value.trim();
-    if (trimmed.isEmpty) {
-      throw ValidationError('$fieldName must not be empty.');
-    }
-    return trimmed;
   }
 }

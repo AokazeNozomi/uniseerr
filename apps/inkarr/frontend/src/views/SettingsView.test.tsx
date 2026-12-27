@@ -2,13 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsView } from './SettingsView';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
+import { jsonResponse } from '../test/http_fixtures';
 
 describe('SettingsView', () => {
   beforeEach(() => {
@@ -163,5 +157,98 @@ describe('SettingsView', () => {
 
     expect(await screen.findByText('Connected')).toBeInTheDocument();
     expect(screen.queryByText(/KOMGA_LIBRARY_ID missing/)).not.toBeInTheDocument();
+  });
+
+  it('disables the auto-hydrate toggle and Refresh button while saving', async () => {
+    const user = userEvent.setup();
+    let resolveSave!: (value: Response) => void;
+    const savePromise = new Promise<Response>((resolve) => {
+      resolveSave = resolve;
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/system/summary') {
+        return jsonResponse({
+          configDir: '/config',
+          dataDir: '/data',
+          mangaDir: '/data/media/manga',
+          doujinshiDir: '/data/doujinshi',
+        });
+      }
+      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+        return jsonResponse({ settings: { autoHydrateAniList: 'false' } });
+      }
+      if (url === '/api/v1/settings' && init?.method === 'PUT') {
+        return savePromise;
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<SettingsView />);
+
+    const checkbox = await screen.findByLabelText('Auto-hydrate AniList metadata');
+    const refreshButton = screen.getByRole('button', { name: 'Refresh' });
+    await user.click(checkbox);
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    expect(checkbox).toBeDisabled();
+    expect(refreshButton).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled();
+
+    resolveSave(jsonResponse({ settings: { autoHydrateAniList: 'true' } }));
+
+    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(checkbox).toBeEnabled();
+    expect(refreshButton).toBeEnabled();
+  });
+
+  it('cancels stale in-flight refresh when saving so saved settings are not overwritten', async () => {
+    const user = userEvent.setup();
+    let settingsGetCount = 0;
+    let resolveStaleRefresh!: (value: Response) => void;
+    const staleRefreshPromise = new Promise<Response>((resolve) => {
+      resolveStaleRefresh = resolve;
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/system/summary') {
+        return jsonResponse({
+          configDir: '/config',
+          dataDir: '/data',
+          mangaDir: '/data/media/manga',
+          doujinshiDir: '/data/doujinshi',
+        });
+      }
+      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+        settingsGetCount += 1;
+        if (settingsGetCount === 1) {
+          return jsonResponse({ settings: { autoHydrateAniList: 'false' } });
+        }
+        return staleRefreshPromise;
+      }
+      if (url === '/api/v1/settings' && init?.method === 'PUT') {
+        return jsonResponse({ settings: { autoHydrateAniList: 'true' } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<SettingsView />);
+
+    const checkbox = await screen.findByLabelText('Auto-hydrate AniList metadata');
+    expect(checkbox).not.toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await user.click(checkbox);
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(checkbox).toBeChecked();
+
+    resolveStaleRefresh(jsonResponse({ settings: { autoHydrateAniList: 'false' } }));
+    await staleRefreshPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(checkbox).toBeChecked();
   });
 });

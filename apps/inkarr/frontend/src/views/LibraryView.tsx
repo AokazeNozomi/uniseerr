@@ -8,9 +8,17 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react';
+import {
+  Badge,
+  ErrorBanner,
+  isAbortError,
+  NoticeBanner,
+  useBusyIds,
+  useLatestRequest,
+  type BadgeTone,
+} from '@uniseerr/arr-ui';
 import { api, ApiError, isSafeHttpOrRelativeUrl } from '../api/client';
 import type { HydrationStatus, LibraryWork } from '../api/types';
-import { Badge, ErrorBanner, NoticeBanner, type BadgeTone } from '@uniseerr/arr-ui';
 
 function hydrationBadge(status: HydrationStatus): { label: string; tone: BadgeTone } {
   switch (status) {
@@ -28,6 +36,10 @@ function hydrationBadge(status: HydrationStatus): { label: string; tone: BadgeTo
   }
 }
 
+function workCompositeKey(work: LibraryWork): string {
+  return `${work.providerId}:${work.id}`;
+}
+
 export function LibraryView() {
   const [works, setWorks] = useState<LibraryWork[]>([]);
   const [query, setQuery] = useState('');
@@ -35,32 +47,26 @@ export function LibraryView() {
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [busyWorkIds, setBusyWorkIds] = useState<Set<string>>(() => new Set());
-
-  function setWorkBusy(workId: string, busy: boolean) {
-    setBusyWorkIds((current) => {
-      const next = new Set(current);
-      if (busy) {
-        next.add(workId);
-      } else {
-        next.delete(workId);
-      }
-      return next;
-    });
-  }
+  const { addBusyId, removeBusyId, isBusy } = useBusyIds();
+  const loadRequest = useLatestRequest();
 
   const loadLibrary = useCallback(async () => {
+    const handle = loadRequest.begin();
     setLoading(true);
     setError(null);
     try {
       const items = await api.getLibrary();
+      if (!handle.isCurrent()) return;
       setWorks(items);
     } catch (caught) {
+      if (!handle.isCurrent() || isAbortError(caught)) return;
       setError(caught instanceof ApiError ? caught.message : 'Failed to load library.');
     } finally {
-      setLoading(false);
+      if (handle.isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [loadRequest]);
 
   useEffect(() => {
     void loadLibrary();
@@ -86,32 +92,34 @@ export function LibraryView() {
   }
 
   async function handleHydrate(work: LibraryWork) {
-    setWorkBusy(work.id, true);
+    const key = workCompositeKey(work);
+    addBusyId(key);
     setError(null);
     setNotice(null);
     try {
-      const result = await api.hydrateLibraryWork(work.id);
+      const result = await api.hydrateLibraryWork(work.id, work.providerId);
       setNotice(result.message ?? `Hydrated metadata for "${work.title}".`);
       await loadLibrary();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to hydrate metadata.');
     } finally {
-      setWorkBusy(work.id, false);
+      removeBusyId(key);
     }
   }
 
   async function handleReinjectComicInfo(work: LibraryWork) {
-    setWorkBusy(work.id, true);
+    const key = workCompositeKey(work);
+    addBusyId(key);
     setError(null);
     setNotice(null);
     try {
-      const result = await api.reinjectComicInfo(work.id);
+      const result = await api.reinjectComicInfo(work.id, work.providerId);
       setNotice(result.message ?? `Re-injected ComicInfo.xml for "${work.title}".`);
       await loadLibrary();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to re-inject ComicInfo.xml.');
     } finally {
-      setWorkBusy(work.id, false);
+      removeBusyId(key);
     }
   }
 
@@ -191,13 +199,14 @@ export function LibraryView() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {filteredWorks.map((work) => {
             const hydrationBadgeInfo = hydrationBadge(work.hydrationStatus);
-            const busy = busyWorkIds.has(work.id);
+            const workKey = workCompositeKey(work);
+            const busy = isBusy(workKey);
             const safeCover = isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
             const canonicalEntries = Object.entries(work.canonicalIds);
 
             return (
               <article
-                key={work.id}
+                key={workKey}
                 className="flex flex-col justify-between gap-4 rounded-xl border border-[#1F2638] bg-[#111520] p-5 transition hover:border-[#2C3754]"
               >
                 <div className="flex gap-4">

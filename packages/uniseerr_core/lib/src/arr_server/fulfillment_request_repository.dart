@@ -84,7 +84,7 @@ final class FulfillmentRequestRepository {
     String? downloadClient,
     String? downloadId,
   }) {
-    final now = DateTime.now().toUtc().toIso8601String();
+    final now = formatSqliteUtcTimestamp(DateTime.now());
     _manager.database.execute(
       'UPDATE fulfillment_requests SET '
       '  status = ?, progress_percent = ?, stage = ?, '

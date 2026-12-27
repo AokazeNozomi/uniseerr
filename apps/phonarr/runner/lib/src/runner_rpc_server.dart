@@ -145,8 +145,11 @@ final class RunnerRpcServer {
     shelf.Request request,
     String stagedId,
   ) async {
-    await stageStore.delete(stagedId);
-    extensionRuntime.clearCookies(stagedId);
+    try {
+      await stageStore.delete(stagedId);
+    } finally {
+      extensionRuntime.clearCookies(stagedId);
+    }
     return _jsonResponse(<String, Object?>{
       'deleted': true,
       'stagedId': stagedId,

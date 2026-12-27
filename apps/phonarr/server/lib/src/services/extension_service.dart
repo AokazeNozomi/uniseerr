@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
@@ -10,8 +9,8 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/runner_rpc_client.dart';
+import '../domain/phonarr_models.dart';
 import '../storage/phonarr_database.dart';
-import '../storage/phonarr_models.dart';
 
 /// Manages external `.px` extension repositories, artifact downloads, the
 /// SQLite SHA-256 TrustGate, and staging into `phonarr-runner`.
@@ -26,7 +25,11 @@ final class ExtensionService {
     this.maxPxEntries = defaultMaxPxEntries,
     this.maxPxUncompressedBytes = defaultMaxPxUncompressedBytes,
   }) : _publicHttpClient =
-           publicHttpClient ?? PublicHttpClient(httpsOnly: httpsOnly),
+           publicHttpClient ??
+           PublicHttpClient(
+             httpsOnly: httpsOnly,
+             maxResponseBytes: maxPxUncompressedBytes,
+           ),
        _ownsHttpClient = publicHttpClient == null,
        _secretRedactor = secretRedactor ?? SecretRedactor() {
     registerStoredSecrets();
@@ -39,11 +42,6 @@ final class ExtensionService {
 
   static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
   static final RegExp _safeIdPattern = RegExp(r'^[A-Za-z0-9._-]{1,80}$');
-  static final RegExp _windowsDrivePrefix = RegExp(r'^[A-Za-z]:');
-  static final RegExp _whitespacePattern = RegExp(r'\s');
-  static final RegExp _hostLabelPattern = RegExp(
-    r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
-  );
 
   final PhonarrDatabase database;
   final Directory extensionsDirectory;
@@ -52,6 +50,11 @@ final class ExtensionService {
   final bool _ownsHttpClient;
   final SecretRedactor _secretRedactor;
   final bool httpsOnly;
+  final int maxPxEntries;
+  final int maxPxUncompressedBytes;
+
+  /// Cached mapping from `extensionId@sha256` to staged runner artifact ID.
+  final Map<String, String> _stagedIds = <String, String>{};
 
   /// Registers all existing non-empty secret-like per-extension setting values
   /// with the injected [SecretRedactor].
@@ -60,12 +63,6 @@ final class ExtensionService {
       _registerExtensionSecrets(extension);
     }
   }
-
-  final int maxPxEntries;
-  final int maxPxUncompressedBytes;
-
-  /// Cached mapping from `extensionId@sha256` to staged runner artifact ID.
-  final Map<String, String> _stagedIds = <String, String>{};
 
   List<ExtensionRepository> listRepositories() =>
       database.extensions.listRepositories();
@@ -91,17 +88,28 @@ final class ExtensionService {
         'Repository indexUrl must be a valid public HTTPS URL.',
       );
     }
+    final normalizedUrl = validatedUri.toString();
     final repoId =
         (id != null && id.trim().isNotEmpty ? id.trim() : null) ??
-        sha256Hex(validatedUri.toString()).substring(0, 16);
+        sha256Hex(normalizedUrl).substring(0, 16);
     _validateIdentifier(repoId, 'repository id');
+
+    final existingByUrl = database.extensions.getRepositoryByIndexUrl(
+      normalizedUrl,
+    );
+    if (existingByUrl != null && existingByUrl.id != repoId) {
+      throw ConflictError(
+        'Extension repository indexUrl "$normalizedUrl" is already registered '
+        'under "${existingByUrl.id}".',
+      );
+    }
 
     final repository = ExtensionRepository(
       id: repoId,
       name: trimmedName,
-      indexUrl: validatedUri.toString(),
+      indexUrl: normalizedUrl,
       enabled: true,
-      createdAt: DateTime.now().toUtc().toIso8601String(),
+      createdAt: formatSqliteUtcTimestamp(DateTime.now()),
     );
     database.extensions.upsertRepository(repository);
     return repository;
@@ -142,9 +150,10 @@ final class ExtensionService {
       );
     }
 
-    final response = await _publicHttpClient.get(
+    final response = await _httpGet(
       validatedUri,
       headers: const <String, String>{'accept': 'application/json'},
+      operation: 'fetch extension repository index',
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw UpstreamError(
@@ -202,7 +211,7 @@ final class ExtensionService {
         rawDownloadUrl: downloadUrl,
         extensionId: id,
       );
-      final allowedHosts = _validateAndNormalizeAllowedHosts(
+      final allowedHosts = _validateAllowedHostsList(
         entry['allowedHosts'] ?? entry['allowed_hosts'],
         fieldLabel: 'Extension "$id" allowedHosts',
       );
@@ -277,7 +286,10 @@ final class ExtensionService {
       );
     }
 
-    final response = await _publicHttpClient.get(validatedDownload);
+    final response = await _httpGet(
+      validatedDownload,
+      operation: 'download extension "$extensionId"',
+    );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw UpstreamError(
         'Failed to download extension "$extensionId" (HTTP ${response.statusCode}).',
@@ -336,6 +348,8 @@ final class ExtensionService {
     if (!constantTimeEqualsString(actualSha, extension.sha256) ||
         !constantTimeEqualsString(actualSha, normalizedExpected)) {
       database.extensions.setStatus(extensionId, ExtensionStatus.digestChanged);
+      database.extensions.clearArtifactPath(extensionId);
+      await _deleteArtifactFileQuietly(extension.artifactPath);
       throw ConflictError(
         'Extension "$extensionId" artifact digest changed on disk; cannot approve.',
       );
@@ -358,19 +372,9 @@ final class ExtensionService {
     Map<String, Object?> rawUpdates,
   ) {
     final existing = _requireExtension(extensionId);
-    final merged = Map<String, Object?>.from(existing.settings);
-    for (final entry in rawUpdates.entries) {
-      if (isSecretLikeSettingKey(entry.key) &&
-          entry.value == redactedSettingSentinel) {
-        continue;
-      }
-      merged[entry.key] = entry.value;
-      if (isSecretLikeSettingKey(entry.key) && entry.value is String) {
-        final secretValue = entry.value as String;
-        if (secretValue.isNotEmpty) {
-          _secretRedactor.register(secretValue);
-        }
-      }
+    final merged = mergeExtensionSettings(existing.settings, rawUpdates);
+    for (final secretValue in collectSecretSettingValues(merged)) {
+      _secretRedactor.register(secretValue);
     }
     database.extensions.updateSettings(extensionId, merged);
     return _requireExtension(extensionId);
@@ -395,6 +399,7 @@ final class ExtensionService {
     }
     final approvedSha = extension.approvedSha256;
     if (approvedSha == null ||
+        approvedSha.isEmpty ||
         !constantTimeEqualsString(approvedSha, extension.sha256)) {
       database.extensions.setStatus(extensionId, ExtensionStatus.digestChanged);
       throw ForbiddenError(
@@ -406,7 +411,9 @@ final class ExtensionService {
     final actualSha = sha256.convert(bytes).toString().toLowerCase();
     if (!constantTimeEqualsString(actualSha, approvedSha)) {
       database.extensions.setStatus(extensionId, ExtensionStatus.digestChanged);
+      database.extensions.clearArtifactPath(extensionId);
       await _unstageQuietly(extensionId, approvedSha);
+      await _deleteArtifactFileQuietly(extension.artifactPath);
       throw ForbiddenError(
         'Extension "$extensionId" artifact bytes no longer match approved SHA-256.',
       );
@@ -462,6 +469,22 @@ final class ExtensionService {
     }
   }
 
+  Future<http.Response> _httpGet(
+    Uri uri, {
+    Map<String, String>? headers,
+    required String operation,
+  }) async {
+    try {
+      return await _publicHttpClient.get(uri, headers: headers);
+    } on DomainError {
+      rethrow;
+    } on Object catch (error) {
+      throw UpstreamError(
+        'Failed to $operation: ${_secretRedactor.redactString(error.toString())}',
+      );
+    }
+  }
+
   InstalledExtension _requireExtension(String extensionId) {
     final extension = database.extensions.getExtension(extensionId);
     if (extension == null) {
@@ -472,13 +495,8 @@ final class ExtensionService {
   }
 
   void _registerExtensionSecrets(InstalledExtension extension) {
-    for (final entry in extension.settings.entries) {
-      if (isSecretLikeSettingKey(entry.key) && entry.value is String) {
-        final secretValue = entry.value as String;
-        if (secretValue.isNotEmpty) {
-          _secretRedactor.register(secretValue);
-        }
-      }
+    for (final secretValue in collectSecretSettingValues(extension.settings)) {
+      _secretRedactor.register(secretValue);
     }
   }
 
@@ -507,7 +525,7 @@ final class ExtensionService {
         'Extension "${extension.id}" artifact file is missing on disk.',
       );
     }
-    final canonicalRoot = await pathNormalizeRoot(extensionsDirectory);
+    final canonicalRoot = await _pathNormalizeRoot(extensionsDirectory);
     final canonicalArtifactPath = path.normalize(
       await artifactFile.resolveSymbolicLinks(),
     );
@@ -533,7 +551,7 @@ final class ExtensionService {
         'Extension "${extension.id}" package source.json id does not match repository record.',
       );
     }
-    final manifestHosts = _validateAndNormalizeAllowedHosts(
+    final manifestHosts = _validateAllowedHostsList(
       manifestJson['allowedHosts'],
       fieldLabel: 'Package source.json allowedHosts',
     );
@@ -576,156 +594,55 @@ final class ExtensionService {
         'Extension package exceeds maximum size of $maxPxUncompressedBytes bytes.',
       );
     }
-    try {
-      final directory = ZipDirectory();
-      final seenPaths = <String>{};
-      var entryCount = 0;
-      var totalUncompressedBytes = 0;
-      var hasManifest = false;
-
-      for (final header in directory.headers(
-        InputMemoryStream(archiveBytes),
-        verify: true,
-        files: false,
-      )) {
-        final rawName = header.filename;
-        final unixMode = header.externalFileAttributes >> 16;
-        final fileType = unixMode & 0xF000;
-        if (fileType == 0xA000) {
-          throw ForbiddenError(
-            'Blocked symlink entry in .px archive: $rawName',
-          );
-        }
-        if (unixMode != 0 &&
-            fileType != 0 &&
-            fileType != 0x8000 &&
-            fileType != 0x4000) {
-          throw ForbiddenError(
-            'Blocked non-regular entry in .px archive: $rawName',
-          );
-        }
-
-        entryCount += 1;
-        if (entryCount > maxPxEntries) {
-          throw ValidationError(
-            'Extension package exceeds maximum entry count ($maxPxEntries).',
-          );
-        }
-
-        final normalizedPath = _validateStrictArchiveEntryPath(
-          rawName,
-          allowTrailingSlash: true,
-        );
-        if (!seenPaths.add(normalizedPath.toLowerCase())) {
-          throw ValidationError(
-            'Duplicate entry path in .px archive: $normalizedPath',
-          );
-        }
-
-        final isDirectory =
-            rawName.endsWith('/') ||
-            ((header.versionMadeBy >> 8) == 0 &&
-                (header.externalFileAttributes & 0x10) != 0) ||
-            (unixMode != 0 && fileType == 0x4000);
-        if (isDirectory) {
-          continue;
-        }
-        if (header.uncompressedSize < 0 ||
-            header.uncompressedSize >
-                maxPxUncompressedBytes - totalUncompressedBytes) {
-          throw ValidationError(
-            'Extension package exceeds maximum uncompressed size of $maxPxUncompressedBytes bytes.',
-          );
-        }
-        totalUncompressedBytes += header.uncompressedSize;
-        if (normalizedPath == _manifestEntryPath) {
-          hasManifest = true;
-        }
-      }
-
-      if (directory.filePosition < 0) {
-        throw const ValidationError(
-          'Extension package is not a valid ZIP archive.',
-        );
-      }
-      if (!hasManifest) {
-        throw const ValidationError(
-          'Extension package is missing required Payload/source.json.',
-        );
-      }
-
-      final archive = ZipDecoder().decodeStream(
-        InputMemoryStream(archiveBytes),
-        verify: true,
+    final entries = extractZipEntriesBounded(
+      archiveBytes,
+      maxEntries: maxPxEntries,
+      maxUncompressedBytes: maxPxUncompressedBytes,
+      label: '.px',
+    );
+    final manifestBytes = entries[_manifestEntryPath];
+    if (manifestBytes == null) {
+      throw const ValidationError(
+        'Extension package is missing required Payload/source.json.',
       );
-      var remainingBytes = maxPxUncompressedBytes;
-      String? manifestText;
-      for (final entry in archive.files) {
-        if (entry.isSymbolicLink ||
-            entry.isHardLink ||
-            (entry.mode & 0xF000) == 0xA000) {
-          throw ForbiddenError(
-            'Blocked link entry in .px archive: ${entry.name}',
-          );
-        }
-        final normalizedPath = _validateStrictArchiveEntryPath(
-          entry.name,
-          allowTrailingSlash: true,
-        );
-        if (entry.isDirectory || entry.name.endsWith('/')) {
-          continue;
-        }
-        final entryBudget = normalizedPath == _manifestEntryPath
-            ? (remainingBytes < _maxManifestBytes
-                  ? remainingBytes
-                  : _maxManifestBytes)
-            : remainingBytes;
-        final output = _BoundedArchiveOutputStream(maxBytes: entryBudget);
-        entry.writeContent(output);
-        final entryBytes = output.takeBytes();
-        remainingBytes -= entryBytes.length;
-        if (normalizedPath == _manifestEntryPath) {
-          try {
-            manifestText = utf8.decode(entryBytes);
-          } on FormatException {
-            throw const ValidationError(
-              'Entry "Payload/source.json" must be valid UTF-8 text.',
-            );
-          }
-        }
-      }
-
-      if (manifestText == null) {
-        throw const ValidationError(
-          'Extension package is missing required Payload/source.json.',
-        );
-      }
-      final Object? decoded;
-      try {
-        decoded = jsonDecode(manifestText);
-      } on FormatException {
-        throw const ValidationError(
-          'Entry "Payload/source.json" is not valid JSON.',
-        );
-      }
-      if (decoded is! Map) {
-        throw const ValidationError(
-          'Entry "Payload/source.json" must be a JSON object.',
-        );
-      }
-      final result = <String, Object?>{};
-      for (final item in decoded.entries) {
-        if (item.key is! String) {
-          throw const ValidationError(
-            'Entry "Payload/source.json" must contain only string keys.',
-          );
-        }
-        result[item.key as String] = item.value;
-      }
-      return result;
-    } on ArchiveException catch (error) {
-      throw ValidationError('Invalid .px ZIP archive: ${error.message}');
     }
+    if (manifestBytes.length > _maxManifestBytes) {
+      throw ValidationError(
+        'Entry "$_manifestEntryPath" exceeds maximum allowed size of '
+        '$_maxManifestBytes bytes.',
+      );
+    }
+    final String manifestText;
+    try {
+      manifestText = utf8.decode(manifestBytes);
+    } on FormatException {
+      throw const ValidationError(
+        'Entry "Payload/source.json" must be valid UTF-8 text.',
+      );
+    }
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(manifestText);
+    } on FormatException {
+      throw const ValidationError(
+        'Entry "Payload/source.json" is not valid JSON.',
+      );
+    }
+    if (decoded is! Map) {
+      throw const ValidationError(
+        'Entry "Payload/source.json" must be a JSON object.',
+      );
+    }
+    final result = <String, Object?>{};
+    for (final item in decoded.entries) {
+      if (item.key is! String) {
+        throw const ValidationError(
+          'Entry "Payload/source.json" must contain only string keys.',
+        );
+      }
+      result[item.key as String] = item.value;
+    }
+    return result;
   }
 
   Uri _resolveAndValidateDownloadUrl({
@@ -734,7 +651,7 @@ final class ExtensionService {
     required String extensionId,
   }) {
     if (rawDownloadUrl.isEmpty ||
-        _containsControlCharacters(rawDownloadUrl) ||
+        containsControlCharacters(rawDownloadUrl) ||
         rawDownloadUrl.contains(r'\')) {
       throw ValidationError(
         'Extension "$extensionId" declares a disallowed downloadUrl.',
@@ -766,7 +683,7 @@ final class ExtensionService {
     return validated;
   }
 
-  static Future<Directory> pathNormalizeRoot(Directory directory) async {
+  static Future<Directory> _pathNormalizeRoot(Directory directory) async {
     if (await directory.exists()) {
       return Directory(await directory.resolveSymbolicLinks());
     }
@@ -805,7 +722,7 @@ final class ExtensionService {
       if (entityType != FileSystemEntityType.file) {
         return;
       }
-      final canonicalRoot = await pathNormalizeRoot(extensionsDirectory);
+      final canonicalRoot = await _pathNormalizeRoot(extensionsDirectory);
       final file = File(artifactPath);
       final canonicalArtifactPath = path.normalize(
         await file.resolveSymbolicLinks(),
@@ -823,123 +740,21 @@ final class ExtensionService {
     }
   }
 
-  static String _validateStrictArchiveEntryPath(
-    String rawPath, {
-    bool allowTrailingSlash = false,
-  }) {
-    if (rawPath.isEmpty || _containsControlCharacters(rawPath)) {
-      throw ForbiddenError('Invalid relative path in .px archive: "$rawPath".');
-    }
-    if (rawPath.contains(r'\')) {
-      throw ForbiddenError(
-        'Backslashes are forbidden in .px archive path: "$rawPath".',
-      );
-    }
-    if (rawPath.startsWith('/') || _windowsDrivePrefix.hasMatch(rawPath)) {
-      throw ForbiddenError(
-        'Absolute paths are forbidden in .px archive: "$rawPath".',
-      );
-    }
-    var candidate = rawPath;
-    if (allowTrailingSlash && candidate.endsWith('/')) {
-      candidate = candidate.substring(0, candidate.length - 1);
-      if (candidate.isEmpty) {
-        throw ForbiddenError(
-          'Invalid empty relative path in .px archive: "$rawPath".',
-        );
-      }
-    }
-    for (final segment in candidate.split('/')) {
-      if (segment.isEmpty || segment == '.' || segment == '..') {
-        throw ForbiddenError('Unsafe path segment in .px archive: "$rawPath".');
-      }
-    }
-    return candidate;
-  }
-
-  static List<String> _validateAndNormalizeAllowedHosts(
+  static List<String> _validateAllowedHostsList(
     Object? raw, {
     required String fieldLabel,
   }) {
     if (raw is! List || raw.isEmpty) {
       throw ValidationError('$fieldLabel must be a non-empty list of strings.');
     }
-    final normalized = <String>[];
+    final entries = <String>[];
     for (final item in raw) {
       if (item is! String) {
         throw ValidationError('$fieldLabel must contain only strings.');
       }
-      var entry = item.trim().toLowerCase();
-      if (entry.isEmpty ||
-          _whitespacePattern.hasMatch(entry) ||
-          _containsControlCharacters(entry) ||
-          entry.contains('/') ||
-          entry.contains(r'\') ||
-          entry.contains('@') ||
-          entry.contains(':')) {
-        throw ValidationError('Invalid $fieldLabel entry: "$item".');
-      }
-      if (entry.endsWith('.')) {
-        entry = entry.substring(0, entry.length - 1);
-      }
-      if (entry.isEmpty || entry == '*') {
-        throw ValidationError('Bare wildcard "*" is forbidden in $fieldLabel.');
-      }
-      if (entry.startsWith('*.')) {
-        final baseDomain = entry.substring(2);
-        if (baseDomain.isEmpty ||
-            baseDomain.contains('*') ||
-            !_isValidDomainName(baseDomain) ||
-            parseIpAddress(baseDomain) != null) {
-          throw ValidationError(
-            'Invalid wildcard host in $fieldLabel: "$item".',
-          );
-        }
-        normalized.add('*.$baseDomain');
-        continue;
-      }
-      if (entry.contains('*')) {
-        throw ValidationError('Invalid wildcard host in $fieldLabel: "$item".');
-      }
-      final ipAddress = parseIpAddress(entry);
-      if (ipAddress != null) {
-        if (!isPublicIpAddress(ipAddress)) {
-          throw ValidationError(
-            'Non-public IP literal is forbidden in $fieldLabel: "$item".',
-          );
-        }
-        normalized.add(ipAddress.address.toLowerCase());
-      } else if (_isValidDomainName(entry)) {
-        normalized.add(entry);
-      } else {
-        throw ValidationError('Invalid host entry in $fieldLabel: "$item".');
-      }
+      entries.add(item);
     }
-    return canonicalizeAllowedHosts(normalized);
-  }
-
-  static bool _isValidDomainName(String domain) {
-    if (domain.length > 253 ||
-        domain.startsWith('.') ||
-        domain.endsWith('.') ||
-        domain.contains('..')) {
-      return false;
-    }
-    final labels = domain.split('.');
-    if (labels.length < 2) {
-      return false;
-    }
-    return labels.every(_hostLabelPattern.hasMatch);
-  }
-
-  static bool _containsControlCharacters(String value) {
-    for (var index = 0; index < value.length; index++) {
-      final codeUnit = value.codeUnitAt(index);
-      if (codeUnit < 0x20 || codeUnit == 0x7F) {
-        return true;
-      }
-    }
-    return false;
+    return canonicalizeAllowedHosts(normalizeAllowedHosts(entries));
   }
 
   static bool _sameStringList(List<String> left, List<String> right) {
@@ -965,73 +780,5 @@ final class ExtensionService {
       return const <String>[];
     }
     return raw.whereType<String>().toList(growable: false);
-  }
-}
-
-final class _BoundedArchiveOutputStream extends OutputStream {
-  _BoundedArchiveOutputStream({required this.maxBytes})
-    : super(byteOrder: ByteOrder.littleEndian);
-
-  final int maxBytes;
-  final BytesBuilder _buffer = BytesBuilder(copy: false);
-  int _bytesWritten = 0;
-
-  void _reserve(int count) {
-    if (count < 0 || count > maxBytes - _bytesWritten) {
-      throw const ValidationError(
-        'Extension package decompressed content exceeds allowed byte quota.',
-      );
-    }
-    _bytesWritten += count;
-  }
-
-  Uint8List takeBytes() => _buffer.takeBytes();
-
-  @override
-  int get length => _bytesWritten;
-
-  @override
-  void clear() {
-    _buffer.clear();
-    _bytesWritten = 0;
-  }
-
-  @override
-  void flush() {}
-
-  @override
-  void writeByte(int value) {
-    _reserve(1);
-    _buffer.addByte(value);
-  }
-
-  @override
-  void writeBytes(List<int> bytes, {int? length}) {
-    final count = length ?? bytes.length;
-    _reserve(count);
-    if (count == bytes.length) {
-      _buffer.add(bytes);
-    } else {
-      _buffer.add(bytes.sublist(0, count));
-    }
-  }
-
-  @override
-  void writeRange(Uint8List bytes, int start, int end) {
-    final count = end - start;
-    _reserve(count);
-    _buffer.add(Uint8List.sublistView(bytes, start, end));
-  }
-
-  @override
-  void writeStream(InputStream stream) {
-    _reserve(stream.length);
-    _buffer.add(stream.toUint8List());
-  }
-
-  @override
-  Uint8List subset(int start, [int? end]) {
-    final snapshot = _buffer.toBytes();
-    return Uint8List.sublistView(snapshot, start, end);
   }
 }

@@ -121,12 +121,17 @@ final class _FakePublicHttpClient extends http.BaseClient
 }
 
 final class _FakeUnisourceSession implements UnisourceSession {
-  _FakeUnisourceSession({required this.identity, this.browseError});
+  _FakeUnisourceSession({
+    required this.identity,
+    this.browseError,
+    this.closeError,
+  });
 
   @override
   final SourceIdentity identity;
 
   final Object? browseError;
+  final Object? closeError;
 
   @override
   final String displayName = 'Fake Manga Source';
@@ -280,6 +285,10 @@ final class _FakeUnisourceSession implements UnisourceSession {
   @override
   Future<void> close() async {
     closed = true;
+    final error = closeError;
+    if (error != null) {
+      throw error;
+    }
   }
 }
 
@@ -638,7 +647,7 @@ void main() {
       );
     });
 
-    test('H1: derives safe external IDs for Paperback repo#sourceId entries and resolves back', () async {
+    test('derives safe external IDs for Paperback repo#sourceId entries and resolves back', () async {
       const repoBase = 'https://repo.example.com/pb/';
       const sourceId = 'MangaDex';
       const originalId = '$repoBase#$sourceId';
@@ -723,7 +732,7 @@ void main() {
       );
     });
 
-    test('H1: sanitizes non-alphanumeric, .., and overly long sourceIds deterministically', () async {
+    test('sanitizes non-alphanumeric, .., and overly long sourceIds deterministically', () async {
       const repoBase = 'https://repo.example.com/pb/';
       final longSourceId = 'a' * 120;
       final versioningJson = jsonEncode(<String, Object?>{
@@ -759,7 +768,7 @@ void main() {
       expect(longId.length, equals(96 + 1 + 12));
     });
 
-    test('H2: recordStagedApproval approves and revokes fallback Paperback fragment trust key', () async {
+    test('recordStagedApproval approves and revokes fallback Paperback fragment trust key', () async {
       final trustGate = DigestPinnedTrustGate();
       final stageStore = ArtifactStageStore(
         stageDirectory: tempDirectory,
@@ -1231,7 +1240,7 @@ void main() {
     );
 
     test(
-      'M1: redacts secret-like extension settings from RPC error responses',
+      'redacts secret-like extension settings from RPC error responses',
       () async {
         const extSecret = 'ext-auth-token-super-secret-987654';
         final (server, host, _, executor) = buildServer();
@@ -1303,5 +1312,377 @@ void main() {
         expect(bodyText, contains(SecretRedactor.replacement));
       },
     );
+
+    test('falls back through JP_PROXY_URL executor on 403/451 while rejecting internal hosts pre-DNS', () async {
+      var proxyCalls = 0;
+      final executor = OutboundHttpExecutor(
+        jpProxyUri: Uri.parse('https://proxy.example.com:8443'),
+        proxyClient: MockClient((http.Request request) async {
+          proxyCalls += 1;
+          expect(request.url.toString(), 'https://manga.example.com/page.png');
+          return http.Response('proxied-ok', 200);
+        }),
+        dnsLookup: (host) async => <InternetAddress>[
+          InternetAddress('93.184.216.34'),
+        ],
+      );
+      addTearDown(executor.close);
+
+      final directClient = _FakePublicHttpClient(
+        (_) async => http.Response('geo-blocked', 403),
+      );
+      final host = InkarrUnisourceHost(
+        cacheRootDirectory: tempDirectory,
+        publicClient: directClient,
+        httpExecutor: executor,
+      );
+      addTearDown(host.close);
+
+      final ok = await host.publicClient.get(
+        Uri.parse('https://manga.example.com/page.png'),
+      );
+      expect(ok.statusCode, 200);
+      expect(ok.body, 'proxied-ok');
+      expect(proxyCalls, 1);
+
+      await expectLater(
+        host.publicClient.get(Uri.parse('http://localhost/internal')),
+        throwsA(isA<ForbiddenError>()),
+      );
+      expect(proxyCalls, 1);
+    });
+
+    test('JP_PROXY_URL 403/451 fallback matches direct redirect policy for followRedirects true/false', () async {
+      final executor = OutboundHttpExecutor(
+        jpProxyUri: Uri.parse('https://proxy.example.com:8443'),
+        proxyClient: MockClient((http.Request request) async {
+          return http.Response(
+            '',
+            302,
+            headers: const <String, String>{
+              'location': 'https://cdn.other.example.com/final.png',
+            },
+          );
+        }),
+        dnsLookup: (host) async => <InternetAddress>[
+          InternetAddress('93.184.216.34'),
+        ],
+      );
+      addTearDown(executor.close);
+
+      final directClient = _FakePublicHttpClient(
+        (_) async => http.Response('unavailable', 451),
+      );
+      final host = InkarrUnisourceHost(
+        cacheRootDirectory: tempDirectory,
+        publicClient: directClient,
+        httpExecutor: executor,
+      );
+      addTearDown(host.close);
+
+      final noRedirectRequest = http.Request(
+        'GET',
+        Uri.parse('https://manga.example.com/page.png'),
+      )..followRedirects = false;
+      final noRedirectResponse = await host.publicClient.send(
+        noRedirectRequest,
+      );
+      expect(noRedirectResponse.statusCode, 302);
+      expect(
+        noRedirectResponse.headers['location'],
+        'https://cdn.other.example.com/final.png',
+      );
+      await noRedirectResponse.stream.drain<void>();
+
+      final followRedirectRequest = http.Request(
+        'GET',
+        Uri.parse('https://manga.example.com/page.png'),
+      )..followRedirects = true;
+      await expectLater(
+        host.publicClient.send(followRedirectRequest),
+        throwsA(
+          isA<UpstreamError>().having(
+            (error) => error.message,
+            'message',
+            'Too many redirects.',
+          ),
+        ),
+      );
+    });
+
+    test('delete artifact isolates closeSession failure and preserves 404 from stageStore', () async {
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.close-fail');
+      final digest = sha256.convert(aixBytes).toString();
+      final stageResponse = await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/artifacts/stage',
+        body: StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.close-fail',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(aixBytes),
+        ).toJson(),
+      );
+      final staged = StageArtifactResponse.fromJson(
+        jsonDecode(await stageResponse.readAsString()) as Map<String, Object?>,
+      );
+      final failingSession = _FakeUnisourceSession(
+        identity: SourceIdentity(
+          ecosystem: 'aidoku',
+          packageId: 'demo.close-fail',
+          sourceId: 'demo.close-fail',
+          artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+        ),
+        closeError: StateError('close boom'),
+      );
+      host.registerSession(staged.stagedId, failingSession);
+
+      final objectDir = Directory(
+        '${host.ephemeralCache.root.path}${Platform.pathSeparator}objects${Platform.pathSeparator}profileClose',
+      );
+      await objectDir.create(recursive: true);
+      final objectFile = File(
+        '${objectDir.path}${Platform.pathSeparator}$digest.bin',
+      );
+      await objectFile.writeAsBytes(aixBytes);
+      await stageStore.delete(staged.stagedId);
+
+      final deleteMissing = await sendRequest(
+        server,
+        method: 'DELETE',
+        path: '/rpc/v1/artifacts/${staged.stagedId}',
+        contentType: null,
+      );
+      expect(deleteMissing.statusCode, 404);
+      expect(failingSession.closed, isTrue);
+      expect(
+        await host.trustGate.check(
+          'aidoku',
+          stagedArtifactTrustKey('aidoku', 'demo.close-fail'),
+          digest,
+        ),
+        isA<TrustFailure>(),
+      );
+      expect(await objectFile.exists(), isFalse);
+    });
+
+    test('pruneArtifactCaches preserves shared sha256 objects and revokeStagedApproval/close handle throws', () async {
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final sharedBytes = buildSampleAixZip(id: 'demo.shared');
+      final digest = sha256.convert(sharedBytes).toString();
+      final reqA = StageArtifactRequest(
+        ecosystem: 'aidoku',
+        artifactId: 'demo.shared',
+        expectedSha256: digest,
+        base64Bytes: base64Encode(sharedBytes),
+      );
+      final stagedA = await stageStore.stage(reqA);
+      host.recordStagedApproval(stagedA.stagedId, reqA, digest);
+      host.recordStagedApproval('secondary-staged-id', reqA, digest);
+
+      final objectDir = Directory(
+        '${host.ephemeralCache.root.path}${Platform.pathSeparator}objects${Platform.pathSeparator}profileShared',
+      );
+      await objectDir.create(recursive: true);
+      final objectFile = File(
+        '${objectDir.path}${Platform.pathSeparator}$digest.bin',
+      );
+      await objectFile.writeAsBytes(sharedBytes);
+
+      await host.pruneArtifactCaches(stagedA.stagedId);
+      expect(await objectFile.exists(), isTrue);
+
+      await host.pruneArtifactCaches('secondary-staged-id');
+      expect(await objectFile.exists(), isFalse);
+
+      // revokeStagedApproval clears and closes active session safely even on error.
+      final sessionRevoke = _FakeUnisourceSession(
+        identity: SourceIdentity(
+          ecosystem: 'aidoku',
+          packageId: 'demo.shared',
+          sourceId: 'demo.shared',
+          artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+        ),
+        closeError: StateError('revoke close boom'),
+      );
+      host.registerSession(stagedA.stagedId, sessionRevoke);
+      host.revokeStagedApproval(stagedA.stagedId);
+      expect(sessionRevoke.closed, isTrue);
+
+      // host.close() closes every remaining session even when one throws.
+      final throwingSession = _FakeUnisourceSession(
+        identity: SourceIdentity(
+          ecosystem: 'aidoku',
+          packageId: 'demo.shared',
+          sourceId: 'demo.shared',
+          artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+        ),
+        closeError: StateError('first close boom'),
+      );
+      final trailingSession = _FakeUnisourceSession(
+        identity: SourceIdentity(
+          ecosystem: 'aidoku',
+          packageId: 'demo.shared',
+          sourceId: 'demo.shared',
+          artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+        ),
+      );
+      host
+        ..registerSession('slot-1', throwingSession)
+        ..registerSession('slot-2', trailingSession);
+      await host.close();
+      expect(throwingSession.closed, isTrue);
+      expect(trailingSession.closed, isTrue);
+      expect(server.handler, isNotNull);
+    });
+
+    test('browse delegates non-empty query to session search and delete tears down state on NotFoundError', () async {
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.teardown');
+      final digest = sha256.convert(aixBytes).toString();
+      final stageResponse = await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/artifacts/stage',
+        body: StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.teardown',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(aixBytes),
+        ).toJson(),
+      );
+      final staged = StageArtifactResponse.fromJson(
+        jsonDecode(await stageResponse.readAsString()) as Map<String, Object?>,
+      );
+      final fakeSession = _FakeUnisourceSession(
+        identity: SourceIdentity(
+          ecosystem: 'aidoku',
+          packageId: 'demo.teardown',
+          sourceId: 'demo.teardown',
+          artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+        ),
+      );
+      host.registerSession(staged.stagedId, fakeSession);
+
+      // Browse with non-empty query delegates to search().
+      final queryBrowse = await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/browse',
+        body: <String, Object?>{
+          'stagedId': staged.stagedId,
+          'query': 'berserk',
+        },
+      );
+      expect(queryBrowse.statusCode, 200);
+      final browseJson =
+          jsonDecode(await queryBrowse.readAsString()) as Map<String, Object?>;
+      expect(browseJson['hasMore'], isFalse);
+      final items = browseJson['items']! as List<Object?>;
+      expect(
+        FulfillmentCatalogItem.fromJson(items.single! as Map<String, Object?>)
+            .title,
+        'Found: berserk',
+      );
+
+      // Seed fake object file & remove stage store entry so delete throws 404.
+      final objectDir = Directory(
+        '${host.ephemeralCache.root.path}${Platform.pathSeparator}objects${Platform.pathSeparator}profileA',
+      );
+      await objectDir.create(recursive: true);
+      final objectFile = File(
+        '${objectDir.path}${Platform.pathSeparator}$digest.bin',
+      );
+      await objectFile.writeAsBytes(aixBytes);
+      await stageStore.delete(staged.stagedId);
+
+      final deleteMissing = await sendRequest(
+        server,
+        method: 'DELETE',
+        path: '/rpc/v1/artifacts/${staged.stagedId}',
+        contentType: null,
+      );
+      expect(deleteMissing.statusCode, 404);
+      expect(fakeSession.closed, isTrue);
+      expect(
+        await host.trustGate.check(
+          'aidoku',
+          stagedArtifactTrustKey('aidoku', 'demo.teardown'),
+          digest,
+        ),
+        isA<TrustFailure>(),
+      );
+      expect(await objectFile.exists(), isFalse);
+    });
+
+    test('concurrent resolveSession with different settings closes superseded runtime without leaking', () async {
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.slots');
+      final digest = sha256.convert(aixBytes).toString();
+      final stageRequest = StageArtifactRequest(
+        ecosystem: 'aidoku',
+        artifactId: 'demo.slots',
+        expectedSha256: digest,
+        base64Bytes: base64Encode(aixBytes),
+      );
+      final staged = await stageStore.stage(stageRequest);
+      host.recordStagedApproval(staged.stagedId, stageRequest, staged.sha256);
+
+      final firstSession = _FakeUnisourceSession(
+        identity: SourceIdentity(
+          ecosystem: 'aidoku',
+          packageId: 'demo.slots',
+          sourceId: 'demo.slots',
+          artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+        ),
+      );
+      host.registerSession(
+        staged.stagedId,
+        firstSession,
+        settings: const <String, Object?>{'lang': 'en'},
+      );
+
+      // Opening with two different settings concurrently supersedes firstSession.
+      final futures = <Future<Object>>[
+        host
+            .resolveSession(
+              staged.stagedId,
+              settings: const <String, Object?>{'lang': 'ja'},
+            )
+            .then<Object>((s) => s, onError: (Object e) => e),
+        host
+            .resolveSession(
+              staged.stagedId,
+              settings: const <String, Object?>{'lang': 'fr'},
+            )
+            .then<Object>((s) => s, onError: (Object e) => e),
+      ];
+      await Future.wait(futures);
+      expect(firstSession.closed, isTrue);
+      // Wait so compiler sees server used cleanly.
+      expect(server.handler, isNotNull);
+    });
   });
 }

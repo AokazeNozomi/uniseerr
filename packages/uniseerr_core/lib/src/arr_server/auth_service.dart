@@ -4,7 +4,12 @@ import 'dart:math';
 import 'package:meta/meta.dart';
 import 'package:shelf/shelf.dart' as shelf;
 
-import '../../uniseerr_core.dart';
+import '../errors/domain_errors.dart';
+import '../security/argon2_ffi.dart';
+import '../security/constant_time.dart';
+import '../security/proxy_trust.dart';
+import '../security/rate_limiter.dart';
+import '../security/url_policy.dart';
 import 'auth_config.dart';
 import 'auth_repository.dart';
 
@@ -111,7 +116,7 @@ final class AuthService {
     final trimmedUsername = username.trim();
     if (trimmedUsername.isEmpty ||
         trimmedUsername.length > 64 ||
-        _containsControlCharacters(trimmedUsername)) {
+        containsControlCharacters(trimmedUsername)) {
       throw const ValidationError(
         'Username must be between 1 and 64 printable characters.',
       );
@@ -249,7 +254,7 @@ final class AuthService {
     }
     final rawRemoteUser = remoteUserValues.single;
     if (rawRemoteUser.contains(',') ||
-        _containsControlCharacters(rawRemoteUser)) {
+        containsControlCharacters(rawRemoteUser)) {
       throw const UnauthorizedError(
         'Invalid Remote-User header from trusted reverse proxy.',
       );
@@ -391,15 +396,5 @@ final class AuthService {
       if (secure) 'Secure',
     ];
     return parts.join('; ');
-  }
-
-  static bool _containsControlCharacters(String value) {
-    for (var index = 0; index < value.length; index++) {
-      final codeUnit = value.codeUnitAt(index);
-      if (codeUnit < 0x20 || codeUnit == 0x7F) {
-        return true;
-      }
-    }
-    return false;
   }
 }

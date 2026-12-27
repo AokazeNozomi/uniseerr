@@ -491,5 +491,51 @@ void main() {
       expect(await store.purgeAll(), greaterThan(0));
       expect(await store.listStagedIds(), isEmpty);
     });
+
+    test('enforces cumulative entry and byte quotas across nested JARs', () {
+      final scanner = JvmArtifactStaticScanner(
+        maxEntries: 3,
+        maxUncompressedBytes: 64,
+      );
+      final innerJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(
+          name: 'inner/A.class',
+          data: Uint8List.fromList(utf8.encode('java/lang/Object')),
+        ),
+        RawZipEntry(
+          name: 'inner/B.class',
+          data: Uint8List.fromList(utf8.encode('java/lang/Object')),
+        ),
+        RawZipEntry(
+          name: 'inner/C.class',
+          data: Uint8List.fromList(utf8.encode('java/lang/Object')),
+        ),
+      ]);
+      final outerEntryQuotaJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(name: 'libs/inner.jar', data: innerJar),
+      ]);
+      expect(
+        () => scanner.scanZipBytes(outerEntryQuotaJar),
+        throwsA(isA<ValidationError>()),
+      );
+
+      final byteScanner = JvmArtifactStaticScanner(
+        maxEntries: 20,
+        maxUncompressedBytes: 400,
+      );
+      final innerBig = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(
+          name: 'inner/Large.class',
+          data: Uint8List.fromList(List<int>.filled(300, 0x41)),
+        ),
+      ]);
+      final outerBigJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(name: 'libs/inner.jar', data: innerBig),
+      ]);
+      expect(
+        () => byteScanner.scanZipBytes(outerBigJar),
+        throwsA(isA<ValidationError>()),
+      );
+    });
   });
 }

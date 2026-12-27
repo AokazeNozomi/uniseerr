@@ -17,7 +17,7 @@ void registerDiscoverRoutes(
   required CoverStore coverStore,
 }) {
   routes.get('/api/v1/discover', (shelf.Request request) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final query = request.url.queryParameters;
     final page = _parsePage(query['page']);
     final result = await discoverService.discover(
@@ -37,7 +37,9 @@ void registerDiscoverRoutes(
       String providerId,
       String externalId,
     ) async {
-      final auth = authService.requireAuth(request);
+      final auth = authService.requireAuth(
+        authRequestContextFromShelf(request),
+      );
       final parsedType = PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
       );
@@ -62,7 +64,7 @@ void registerDiscoverRoutes(
     String providerId,
     String externalId,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final mediaId = CanonicalMediaId(
       mediaType: PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
@@ -79,7 +81,7 @@ void registerDiscoverRoutes(
   });
 
   routes.get('/api/v1/search', (shelf.Request request) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final query = request.url.queryParameters;
     final result = await discoverService.search(
       providerId: query['providerId'],
@@ -93,7 +95,7 @@ void registerDiscoverRoutes(
   });
 
   routes.get('/api/v1/catalog/browse', (shelf.Request request) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final query = request.url.queryParameters;
     final limit = int.tryParse(query['limit'] ?? '24') ?? 24;
     final result = await discoverService.browseCatalog(
@@ -114,7 +116,7 @@ void registerDiscoverRoutes(
     String providerId,
     String externalId,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final mediaId = CanonicalMediaId(
       mediaType: PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),
@@ -131,7 +133,7 @@ void registerDiscoverRoutes(
   });
 
   routes.get('/api/v1/releases/search', (shelf.Request request) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final query = request.url.queryParameters;
     final rawMediaType = query['mediaType']?.trim();
     final mediaType = rawMediaType != null && rawMediaType.isNotEmpty
@@ -155,7 +157,7 @@ void registerDiscoverRoutes(
     shelf.Request request,
     String token,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final cover = await coverStore.fetchByToken(
       token: token,
       serverAllowAdult: auth.serverAllowAdult,
@@ -178,7 +180,7 @@ void registerDiscoverRoutes(
     String providerId,
     String externalId,
   ) async {
-    final auth = authService.requireAuth(request);
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final mediaId = CanonicalMediaId(
       mediaType: PortalSerializers.parseMediaType(
         decodePathParam(mediaType, 'mediaType'),

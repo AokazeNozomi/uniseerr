@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:meta/meta.dart';
@@ -40,6 +41,34 @@ final class RemotePathMapping {
     'remotePrefix': remotePrefix,
     'localPrefix': localPrefix,
   };
+
+  /// Parses a JSON array of remote path mappings (returning an empty list when
+  /// [rawJson] is `null` or blank).
+  static List<RemotePathMapping> parseJsonList(
+    String? rawJson, {
+    String fieldName = 'REMOTE_PATH_MAPPINGS_JSON',
+  }) {
+    if (rawJson == null || rawJson.trim().isEmpty) {
+      return const <RemotePathMapping>[];
+    }
+    final decoded = jsonDecode(rawJson);
+    if (decoded is! List) {
+      throw FormatException('$fieldName must be a JSON array.');
+    }
+    final result = <RemotePathMapping>[];
+    for (final entry in decoded) {
+      if (entry is! Map) {
+        throw FormatException('Each entry in $fieldName must be an object.');
+      }
+      result.add(
+        RemotePathMapping.fromJson(<String, Object?>{
+          for (final item in entry.entries)
+            if (item.key is String) item.key as String: item.value,
+        }),
+      );
+    }
+    return List<RemotePathMapping>.unmodifiable(result);
+  }
 }
 
 /// Maps remote download client paths into local container paths while enforcing
@@ -192,7 +221,7 @@ class RemotePathMapper {
     );
 
     final combinedRelative = matchedRemainder.isEmpty
-        ? candidateLocalBase
+        ? (candidateLocalBase.isEmpty ? '.' : candidateLocalBase)
         : (candidateLocalBase.isEmpty
               ? matchedRemainder
               : '$candidateLocalBase/$matchedRemainder');

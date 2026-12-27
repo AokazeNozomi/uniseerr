@@ -2,9 +2,9 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import '../domain/inkarr_models.dart';
 import '../services/extension_service.dart';
 import '../storage/inkarr_database.dart';
-import '../storage/inkarr_models.dart';
 
 /// Registers multi-ecosystem extension repository, SHA-256 TrustGate, and
 /// non-secret app settings routes.
@@ -53,7 +53,7 @@ void registerExtensionAndSettingsRoutes({
     shelf.Request request,
     String repoId,
   ) async {
-    await extensionService.deleteRepository(_decodeParam(repoId, 'repoId'));
+    await extensionService.deleteRepository(decodeRouteParam(repoId, 'repoId'));
     return jsonResponse(200, const <String, Object?>{'ok': true});
   });
 
@@ -62,7 +62,7 @@ void registerExtensionAndSettingsRoutes({
     String repoId,
   ) async {
     final extensions = await extensionService.syncRepository(
-      _decodeParam(repoId, 'repoId'),
+      decodeRouteParam(repoId, 'repoId'),
     );
     return jsonResponse(200, <String, Object?>{
       'items': extensions
@@ -85,7 +85,7 @@ void registerExtensionAndSettingsRoutes({
     String extensionId,
   ) async {
     final extension = await extensionService.installExtension(
-      _decodeParam(extensionId, 'extensionId'),
+      decodeRouteParam(extensionId, 'extensionId'),
     );
     return jsonResponse(200, extension.toJson());
   });
@@ -100,7 +100,7 @@ void registerExtensionAndSettingsRoutes({
       throw const ValidationError('Field "expectedSha256" is required.');
     }
     final extension = await extensionService.approveExtension(
-      _decodeParam(extensionId, 'extensionId'),
+      decodeRouteParam(extensionId, 'extensionId'),
       expectedSha256: expectedSha256,
     );
     return jsonResponse(200, extension.toJson());
@@ -111,7 +111,7 @@ void registerExtensionAndSettingsRoutes({
     String extensionId,
   ) async {
     final extension = await extensionService.disableExtension(
-      _decodeParam(extensionId, 'extensionId'),
+      decodeRouteParam(extensionId, 'extensionId'),
     );
     return jsonResponse(200, extension.toJson());
   });
@@ -122,7 +122,7 @@ void registerExtensionAndSettingsRoutes({
   ) async {
     final body = await readJsonObject(request);
     final extension = extensionService.updateSettings(
-      _decodeParam(extensionId, 'extensionId'),
+      decodeRouteParam(extensionId, 'extensionId'),
       body,
     );
     return jsonResponse(200, extension.toJson());
@@ -163,14 +163,4 @@ void registerExtensionAndSettingsRoutes({
       'settings': database.settings.getAll(),
     });
   });
-}
-
-String _decodeParam(String raw, String name) {
-  try {
-    return Uri.decodeComponent(raw);
-  } on ArgumentError {
-    throw ValidationError('Invalid URL encoding in "$name".');
-  } on FormatException {
-    throw ValidationError('Invalid URL encoding in "$name".');
-  }
 }

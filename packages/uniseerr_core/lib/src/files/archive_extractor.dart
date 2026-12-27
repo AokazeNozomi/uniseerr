@@ -12,8 +12,7 @@ import 'package:path/path.dart' as path;
 import '../errors/domain_errors.dart';
 import 'archive_preflight.dart';
 import 'path_safety.dart';
-
-export 'archive_preflight.dart';
+import 'zip_preflight.dart';
 
 const int _unixFileTypeMask = 0xF000;
 const int _unixSymlinkMode = 0xA000;
@@ -98,9 +97,13 @@ class ArchiveExtractor {
     );
   }
 
-  /// Extracts a `.zip` or `.cbz` archive in a worker isolate using
-  /// `package:archive` while rejecting symlinks, path traversal, and
-  /// uncompressed size/file bombs.
+  static final Map<String, Future<String?>> _executableCache =
+      <String, Future<String?>>{};
+
+  /// Extracts a `.zip` or `.cbz` archive in a killable worker isolate using
+  /// `package:archive` while rejecting encrypted entries, symlinks,
+  /// non-regular POSIX modes, duplicate case-insensitive paths, path traversal,
+  /// and uncompressed size/file bombs.
   Future<void> extractZipArchive(
     File archiveFile,
     Directory targetDirectory, {
@@ -111,18 +114,16 @@ class ArchiveExtractor {
     final maxFiles = quotas.maxFiles;
     final maxUncompressedBytes = quotas.maxUncompressedBytes;
 
-    try {
-      await Isolate.run(
-        () => _extractZipArchiveSync(
-          archivePath: archivePath,
-          targetDirectoryPath: targetPath,
-          maxFiles: maxFiles,
-          maxUncompressedBytes: maxUncompressedBytes,
-        ),
-      ).timeout(quotas.extractTimeout);
-    } on TimeoutException {
-      throw const UpstreamError('ZIP archive extraction timed out.');
-    }
+    await _runInKillableIsolate(
+      () => _extractZipArchiveSync(
+        archivePath: archivePath,
+        targetDirectoryPath: targetPath,
+        maxFiles: maxFiles,
+        maxUncompressedBytes: maxUncompressedBytes,
+      ),
+      timeout: quotas.extractTimeout,
+      timeoutMessage: 'ZIP archive extraction timed out.',
+    );
   }
 
   /// Extracts an external archive (`.7z`, `.rar`, `.tar*`, etc.).
@@ -217,16 +218,19 @@ class ArchiveExtractor {
     final targetPath = targetDirectory.path;
     final maxFiles = quotas.maxFiles;
     final maxUncompressedBytes = quotas.maxUncompressedBytes;
-    await Isolate.run(
+    await _runInKillableIsolate(
       () => _verifyExtractedTreeSync(
         targetDirectoryPath: targetPath,
         maxFiles: maxFiles,
         maxUncompressedBytes: maxUncompressedBytes,
       ),
+      timeout: quotas.extractTimeout,
+      timeoutMessage: 'Extracted archive verification timed out.',
     );
   }
 
-  /// Verifies an already-extracted directory tree inside a worker isolate.
+  /// Verifies an already-extracted directory tree inside a killable worker
+  /// isolate.
   @visibleForTesting
   static Future<void> verifyExtractedTreeForTesting(
     Directory targetDirectory, {
@@ -235,12 +239,14 @@ class ArchiveExtractor {
     final targetPath = targetDirectory.path;
     final maxFiles = quotas.maxFiles;
     final maxUncompressedBytes = quotas.maxUncompressedBytes;
-    return Isolate.run(
+    return _runInKillableIsolate(
       () => _verifyExtractedTreeSync(
         targetDirectoryPath: targetPath,
         maxFiles: maxFiles,
         maxUncompressedBytes: maxUncompressedBytes,
       ),
+      timeout: quotas.extractTimeout,
+      timeoutMessage: 'Extracted archive verification timed out.',
     );
   }
 
@@ -287,8 +293,22 @@ class ArchiveExtractor {
   }
 
   static Future<String?> _findExecutable(List<String> candidates) async {
-    final lookupCommand = Platform.isWindows ? 'where' : 'which';
     for (final candidate in candidates) {
+      final resolved = await _resolveExecutable(candidate);
+      if (resolved != null) {
+        return resolved;
+      }
+    }
+    return null;
+  }
+
+  static Future<String?> _resolveExecutable(String candidate) {
+    final cached = _executableCache[candidate];
+    if (cached != null) {
+      return cached;
+    }
+    final lookupCommand = Platform.isWindows ? 'where' : 'which';
+    final future = () async {
       try {
         final result = await Process.run(lookupCommand, <String>[candidate]);
         if (result.exitCode == 0) {
@@ -301,10 +321,12 @@ class ArchiveExtractor {
           }
         }
       } on ProcessException {
-        continue;
+        return null;
       }
-    }
-    return null;
+      return null;
+    }();
+    _executableCache[candidate] = future;
+    return future;
   }
 
   static Future<String> _runCommandWithTimeout(
@@ -315,6 +337,9 @@ class ArchiveExtractor {
     int maxOutputBytes = _maxCommandOutputBytes,
   }) async {
     final process = await Process.start(executable, arguments);
+    // Close stdin immediately so tools like bsdtar/7zz cannot block waiting
+    // for interactive password prompts on encrypted archives.
+    unawaited(process.stdin.close().catchError((Object _) {}));
     final stdoutBytes = BytesBuilder(copy: false);
     final stderrBytes = BytesBuilder(copy: false);
     final stdoutDone = Completer<void>();
@@ -465,51 +490,20 @@ void _extractZipArchiveSync({
 
   final inputStream = InputFileStream(archivePath);
   try {
-    // Pre-scan the central directory without creating ZipFile readers so
-    // symlink entries, unsafe paths, and quota bombs are rejected before
-    // ZipDecoder ever calls readBytes() on an entry body.
-    final preScanDirectory = ZipDirectory();
-    var preScanFileCount = 0;
-    var preScanTotalBytes = 0;
-    for (final header in preScanDirectory.headers(
+    // Reuse centralized ZIP central-directory preflight so encrypted entries,
+    // non-regular POSIX modes, duplicate case-insensitive paths, unsafe paths,
+    // symlinks, and quota bombs are rejected uniformly before decoding bodies.
+    preflightZipCentralDirectoryStream(
       inputStream,
-      verify: true,
-      files: false,
-    )) {
-      final unixMode =
-          (header.externalFileAttributes >> 16) & _unixFileTypeMask;
-      if (unixMode == _unixSymlinkMode) {
-        throw ForbiddenError(
-          'Blocked symlink entry in ZIP: ${header.filename}',
-        );
-      }
-
-      ArchiveExtractor.validateEntryPath(header.filename);
-
-      final isDirectory =
-          header.filename.endsWith('/') ||
-          header.filename.endsWith(r'\') ||
-          (header.versionMadeBy >> 8 == 0 &&
-              (header.externalFileAttributes & 0x10) != 0) ||
-          (header.versionMadeBy >> 8 == 3 && unixMode == 0x4000);
-      if (isDirectory) {
-        continue;
-      }
-
-      preScanFileCount += 1;
-      if (preScanFileCount > maxFiles) {
-        throw UpstreamError(
-          'Archive exceeds maximum file count limit ($maxFiles).',
-        );
-      }
-      if (header.uncompressedSize < 0 ||
-          header.uncompressedSize > maxUncompressedBytes - preScanTotalBytes) {
-        throw const UpstreamError(
-          'Archive exceeds cumulative uncompressed size quota.',
-        );
-      }
-      preScanTotalBytes += header.uncompressedSize;
-    }
+      maxEntries: maxFiles <= 1000000000 ? (maxFiles * 2 + 1024) : null,
+      maxFiles: maxFiles,
+      maxUncompressedBytes: maxUncompressedBytes,
+      label: 'ZIP',
+      onQuotaExceeded: (message) =>
+          UpstreamError(message, code: 'archive_quota_exceeded'),
+      normalizeEntryPath: ArchiveExtractor.validateEntryPath,
+      allowBackslashDirectories: true,
+    );
 
     inputStream.setPosition(0);
     final decoder = ZipDecoder();
@@ -546,11 +540,13 @@ void _extractZipArchiveSync({
       if (fileCount > maxFiles) {
         throw UpstreamError(
           'Archive exceeds maximum file count limit ($maxFiles).',
+          code: 'archive_quota_exceeded',
         );
       }
       if (entry.size > maxUncompressedBytes) {
         throw const UpstreamError(
           'Archive entry exceeds uncompressed size quota.',
+          code: 'archive_quota_exceeded',
         );
       }
 
@@ -664,6 +660,7 @@ void _verifyExtractedTreeSync({
       if (fileCount > maxFiles) {
         throw UpstreamError(
           'Extracted archive exceeds maximum file count limit ($maxFiles).',
+          code: 'archive_quota_exceeded',
         );
       }
       final fileSize = File(entity.path).lengthSync();
@@ -671,6 +668,7 @@ void _verifyExtractedTreeSync({
       if (totalBytes > maxUncompressedBytes) {
         throw const UpstreamError(
           'Extracted archive exceeds cumulative uncompressed size quota.',
+          code: 'archive_quota_exceeded',
         );
       }
       filePaths.add(entity.path);
@@ -798,6 +796,7 @@ final class _QuotaCountingOutputStream extends OutputStream {
     if (bytesWritten > remainingBytes) {
       throw const UpstreamError(
         'Archive exceeds cumulative uncompressed size quota.',
+        code: 'archive_quota_exceeded',
       );
     }
   }
@@ -859,4 +858,86 @@ final class _QuotaCountingOutputStream extends OutputStream {
 
   @override
   Uint8List subset(int start, [int? end]) => _inner.subset(start, end);
+}
+
+Future<void> _runInKillableIsolate(
+  void Function() action, {
+  required Duration timeout,
+  required String timeoutMessage,
+}) async {
+  final resultPort = ReceivePort();
+  final completer = Completer<void>();
+  Isolate? spawned;
+  Timer? timer;
+
+  void finishError(Object error) {
+    if (!completer.isCompleted) {
+      completer.completeError(error);
+    }
+  }
+
+  resultPort.listen((Object? message) {
+    if (message == null) {
+      finishError(
+        const UpstreamError('Archive worker isolate exited unexpectedly.'),
+      );
+      return;
+    }
+    if (message is List && message.isNotEmpty) {
+      final tag = message.first;
+      if (tag == 'ok') {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+        return;
+      }
+      if (tag == 'err' && message.length >= 2) {
+        finishError(
+          message[1] as Object? ??
+              const UpstreamError('Archive worker isolate failed.'),
+        );
+        return;
+      }
+      if (tag is String) {
+        finishError(UpstreamError(tag));
+        return;
+      }
+    }
+    finishError(
+      const UpstreamError('Unexpected message from archive worker isolate.'),
+    );
+  });
+
+  try {
+    spawned = await Isolate.spawn<(SendPort, void Function())>(
+      _isolateWorkerEntrypoint,
+      (resultPort.sendPort, action),
+      onExit: resultPort.sendPort,
+      onError: resultPort.sendPort,
+      errorsAreFatal: true,
+    );
+    timer = Timer(timeout, () {
+      spawned?.kill(priority: Isolate.immediate);
+      finishError(UpstreamError(timeoutMessage));
+    });
+    await completer.future;
+  } finally {
+    timer?.cancel();
+    spawned?.kill(priority: Isolate.immediate);
+    resultPort.close();
+  }
+}
+
+void _isolateWorkerEntrypoint((SendPort, void Function()) payload) {
+  final (sendPort, action) = payload;
+  try {
+    action();
+    sendPort.send(const <Object?>['ok']);
+  } on Object catch (error) {
+    try {
+      sendPort.send(<Object?>['err', error]);
+    } on ArgumentError {
+      sendPort.send(<Object?>['err', UpstreamError(error.toString())]);
+    }
+  }
 }

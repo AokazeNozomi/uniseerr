@@ -1,6 +1,7 @@
 import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 import 'watch_rule_repository.dart';
 
@@ -29,9 +30,9 @@ final class UserRepository {
     String? oidcSubject,
     DateTime? now,
   }) {
-    final cleanUsername = _requireText(username, 'username');
-    final cleanDisplayName = _requireText(displayName, 'displayName');
-    final timestamp = _isoNow(now);
+    final cleanUsername = requireNonEmptyText(username, 'username');
+    final cleanDisplayName = requireNonEmptyText(displayName, 'displayName');
+    final timestamp = sqliteUtcNow(now);
     return _manager.runInImmediateTransaction((database) {
       final existing = database.select('SELECT COUNT(*) AS count FROM users;');
       if ((existing.first['count'] as int) > 0) {
@@ -51,11 +52,11 @@ final class UserRepository {
         <Object?>[
           cleanUsername,
           cleanDisplayName,
-          _normalizeOptional(email),
+          normalizeOptionalText(email),
           passwordHash,
           allowAdult ? 1 : 0,
-          _normalizeOptional(oidcIssuer),
-          _normalizeOptional(oidcSubject),
+          normalizeOptionalText(oidcIssuer),
+          normalizeOptionalText(oidcSubject),
           timestamp,
           timestamp,
         ],
@@ -80,15 +81,15 @@ final class UserRepository {
     bool isActive = true,
     DateTime? now,
   }) {
-    final cleanUsername = _requireText(username, 'username');
-    final cleanDisplayName = _requireText(displayName, 'displayName');
+    final cleanUsername = requireNonEmptyText(username, 'username');
+    final cleanDisplayName = requireNonEmptyText(displayName, 'displayName');
     if (quotaLimit != null && quotaLimit < 0) {
       throw const ValidationError('quotaLimit must be non-negative.');
     }
     if (quotaWindowDays < 1) {
       throw const ValidationError('quotaWindowDays must be at least 1.');
     }
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     try {
       _database.execute(
         '''
@@ -101,12 +102,12 @@ final class UserRepository {
         <Object?>[
           cleanUsername,
           cleanDisplayName,
-          _normalizeOptional(email),
+          normalizeOptionalText(email),
           passwordHash,
           role.wireValue,
           allowAdult ? 1 : 0,
-          _normalizeOptional(oidcIssuer),
-          _normalizeOptional(oidcSubject),
+          normalizeOptionalText(oidcIssuer),
+          normalizeOptionalText(oidcSubject),
           autoApprove ? 1 : 0,
           quotaLimit,
           quotaWindowDays,
@@ -175,7 +176,7 @@ final class UserRepository {
     if (quotaWindowDays != null && quotaWindowDays < 1) {
       throw const ValidationError('quotaWindowDays must be at least 1.');
     }
-    final timestamp = _isoNow(now);
+    final timestamp = sqliteUtcNow(now);
     return _manager.runInImmediateTransaction((database) {
       final existing = _selectById(database, userId);
       if (existing == null) {
@@ -199,9 +200,9 @@ final class UserRepository {
         ''',
         <Object?>[
           displayName != null
-              ? _requireText(displayName, 'displayName')
+              ? requireNonEmptyText(displayName, 'displayName')
               : existing.displayName,
-          clearEmail ? null : (_normalizeOptional(email) ?? existing.email),
+          clearEmail ? null : (normalizeOptionalText(email) ?? existing.email),
           passwordHash ?? existing.passwordHash,
           (role ?? existing.role).wireValue,
           nextAllowAdult ? 1 : 0,
@@ -230,24 +231,5 @@ final class UserRepository {
       <Object?>[userId],
     );
     return rows.isEmpty ? null : UserRecord.fromRow(rows.first);
-  }
-
-  static String _isoNow([DateTime? timestamp]) =>
-      (timestamp ?? DateTime.now()).toUtc().toIso8601String();
-
-  static String _requireText(String value, String fieldName) {
-    final trimmed = value.trim();
-    if (trimmed.isEmpty) {
-      throw ValidationError('$fieldName must not be empty.');
-    }
-    return trimmed;
-  }
-
-  static String? _normalizeOptional(String? value) {
-    if (value == null) {
-      return null;
-    }
-    final trimmed = value.trim();
-    return trimmed.isEmpty ? null : trimmed;
   }
 }

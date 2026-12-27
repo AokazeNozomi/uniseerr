@@ -169,8 +169,8 @@ class SqliteDatabaseManager {
         'Nested runInImmediateTransaction calls are not supported.',
       );
     }
-    _inTransaction = true;
     database.execute('BEGIN IMMEDIATE;');
+    _inTransaction = true;
     try {
       final result = action(database);
       database.execute('COMMIT;');

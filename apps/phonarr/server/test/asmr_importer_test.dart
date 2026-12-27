@@ -44,7 +44,7 @@ void main() {
     }
   });
 
-  group('AsmrImporter & ExtrasService', () {
+  group('AsmrImporter, LibraryPromotionService & ExtrasService', () {
     test(
       'imports work atomically and treats KeigoSub failure as non-fatal',
       () async {
@@ -105,15 +105,18 @@ void main() {
         final doujinshiDir = Directory(path.join(tempDir.path, 'doujinshi'));
         final importer = AsmrImporter(
           asmrDirectory: asmrDir,
-          database: db,
           audioProcessor: processor,
+        );
+        final promotionService = LibraryPromotionService(
+          database: db,
+          asmrImporter: importer,
           jellyfinNotifier: jellyfinNotifier,
           keigoSubClient: keigoSubClient,
         );
 
-        final result = await importer.importWork(
+        final result = await promotionService.importWork(
           AsmrImportRequest(
-            providerId: 'retail',
+            providerId: 'extension',
             externalId: 'RJ01234567',
             workCode: 'RJ01234567',
             title: 'Starlight Whisper',
@@ -148,7 +151,6 @@ void main() {
           isFalse,
         );
 
-        // ExtrasService safety checks
         final extrasService = ExtrasService(
           asmrDirectory: asmrDir,
           doujinshiDirectory: doujinshiDir,
@@ -164,7 +166,7 @@ void main() {
         expect(card.toHeaders()['x-content-type-options'], 'nosniff');
         expect(
           card.toHeaders()['content-security-policy'],
-          "default-src 'none'; sandbox",
+          sandboxAssetContentSecurityPolicy,
         );
 
         final svg = await extrasService.readExtraFile(
@@ -188,7 +190,6 @@ void main() {
           throwsA(isA<ForbiddenError>()),
         );
 
-        // CBZ export includes only verified raster images.
         final cbzBytes = await extrasService.buildExtrasCbzBytes('RJ01234567');
         final decodedArchive = ZipDecoder().decodeBytes(cbzBytes);
         expect(decodedArchive.files.map((file) => file.name).toList(), <String>[
@@ -201,7 +202,7 @@ void main() {
         expect(await savedCbz.exists(), isTrue);
         expect(savedCbz.path.endsWith('.cbz'), isTrue);
 
-        // Pre-read byte quota in buildExtrasCbzBytes (M7).
+        // Pre-read byte quota in buildExtrasCbzBytes.
         final cappedExtras = ExtrasService(
           asmrDirectory: asmrDir,
           doujinshiDirectory: doujinshiDir,
@@ -215,34 +216,101 @@ void main() {
       },
     );
 
-    test('honors preferLossless, transcodeWavToFlac, and defaultLrcMode settings (L3)', () async {
+    test(
+      'honors preferLossless, transcodeWavToFlac, and defaultLrcMode settings',
+      () async {
+        final db = PhonarrDatabase.inMemory();
+        addTearDown(db.close);
+        db.settings.setMany(const <String, String>{
+          'preferLossless': 'false',
+          'transcodeWavToFlac': 'false',
+          'defaultLrcMode': 'en-only',
+        });
+
+        final sourceDir = Directory(path.join(tempDir.path, 'source_prefs'));
+        await Directory(path.join(sourceDir.path, 'wav'))
+            .create(recursive: true);
+        await Directory(path.join(sourceDir.path, 'mp3'))
+            .create(recursive: true);
+        await File(path.join(sourceDir.path, 'wav', '01_track.wav'))
+            .writeAsBytes(<int>[1, 2]);
+        await File(path.join(sourceDir.path, 'mp3', '01_track.mp3'))
+            .writeAsBytes(<int>[3, 4]);
+
+        final invokedCommands = <String>[];
+        String? submittedLrcMode;
+        final processor = AudioProcessor(
+          commandRunner: (executable, arguments) async {
+            invokedCommands.add('$executable ${arguments.join(' ')}');
+            if (executable == 'ffmpeg') {
+              await File(arguments.last).writeAsBytes(<int>[1, 2, 3]);
+            }
+            return ProcessResult(0, 0, '', '');
+          },
+        );
+        final jellyfinNotifier = JellyfinNotifier(baseUrl: null, apiKey: null);
+        addTearDown(jellyfinNotifier.dispose);
+        final keigoSubClient = KeigoSubClient(
+          baseUrl: 'http://keigosub.local:8080',
+          apiKey: 'ks-key',
+          httpClient: MockClient((http.Request request) async {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            submittedLrcMode = body['lrc_mode'] as String?;
+            return http.Response(
+              jsonEncode(const <String, Object?>{'status': 'queued'}),
+              202,
+            );
+          }),
+        );
+        addTearDown(keigoSubClient.close);
+
+        final promotionService = LibraryPromotionService(
+          database: db,
+          asmrImporter: AsmrImporter(
+            asmrDirectory: Directory(path.join(tempDir.path, 'asmr_prefs')),
+            audioProcessor: processor,
+          ),
+          jellyfinNotifier: jellyfinNotifier,
+          keigoSubClient: keigoSubClient,
+        );
+        final result = await promotionService.importWork(
+          AsmrImportRequest(
+            providerId: 'extension',
+            externalId: 'RJ11111111',
+            workCode: 'RJ11111111',
+            title: 'Prefs Work',
+            sourceDirectory: sourceDir,
+          ),
+        );
+        expect(result.workRecord.trackCount, 2);
+        expect(
+          await File(path.join(result.targetDirectory.path, '01_track.wav'))
+              .exists(),
+          isTrue,
+        );
+        expect(
+          await File(path.join(result.targetDirectory.path, '01_track.mp3'))
+              .exists(),
+          isTrue,
+        );
+        expect(
+          invokedCommands.any((cmd) => cmd.contains('-compression_level 8')),
+          isFalse,
+        );
+        expect(submittedLrcMode, 'en-only');
+      },
+    );
+
+    test('defaults unset lrcMode to bilingual, normalizes en to en-only, and rejects invalid values', () async {
       final db = PhonarrDatabase.inMemory();
       addTearDown(db.close);
-      db.settings.setMany(const <String, String>{
-        'preferLossless': 'false',
-        'transcodeWavToFlac': 'false',
-        'defaultLrcMode': 'en-only',
-      });
 
-      final sourceDir = Directory(path.join(tempDir.path, 'source_prefs'));
-      await Directory(path.join(sourceDir.path, 'wav')).create(recursive: true);
-      await Directory(path.join(sourceDir.path, 'mp3')).create(recursive: true);
-      await File(path.join(sourceDir.path, 'wav', '01_track.wav'))
-          .writeAsBytes(<int>[1, 2]);
-      await File(path.join(sourceDir.path, 'mp3', '01_track.mp3'))
-          .writeAsBytes(<int>[3, 4]);
+      final sourceDir = Directory(path.join(tempDir.path, 'source_lrc'));
+      await sourceDir.create(recursive: true);
+      await File(path.join(sourceDir.path, '01_track.flac'))
+          .writeAsBytes(<int>[1, 2, 3]);
 
-      final invokedCommands = <String>[];
-      String? submittedLrcMode;
-      final processor = AudioProcessor(
-        commandRunner: (executable, arguments) async {
-          invokedCommands.add('$executable ${arguments.join(' ')}');
-          if (executable == 'ffmpeg') {
-            await File(arguments.last).writeAsBytes(<int>[1, 2, 3]);
-          }
-          return ProcessResult(0, 0, '', '');
-        },
-      );
+      final submittedModes = <String?>[];
       final jellyfinNotifier = JellyfinNotifier(baseUrl: null, apiKey: null);
       addTearDown(jellyfinNotifier.dispose);
       final keigoSubClient = KeigoSubClient(
@@ -250,7 +318,7 @@ void main() {
         apiKey: 'ks-key',
         httpClient: MockClient((http.Request request) async {
           final body = jsonDecode(request.body) as Map<String, Object?>;
-          submittedLrcMode = body['lrc_mode'] as String?;
+          submittedModes.add(body['lrc_mode'] as String?);
           return http.Response(
             jsonEncode(const <String, Object?>{'status': 'queued'}),
             202,
@@ -259,38 +327,104 @@ void main() {
       );
       addTearDown(keigoSubClient.close);
 
-      final importer = AsmrImporter(
-        asmrDirectory: Directory(path.join(tempDir.path, 'asmr_prefs')),
+      final promotionService = LibraryPromotionService(
         database: db,
-        audioProcessor: processor,
+        asmrImporter: AsmrImporter(
+          asmrDirectory: Directory(path.join(tempDir.path, 'asmr_lrc')),
+          audioProcessor: AudioProcessor(
+            commandRunner: (_, _) async => ProcessResult(0, 0, '', ''),
+          ),
+        ),
         jellyfinNotifier: jellyfinNotifier,
         keigoSubClient: keigoSubClient,
       );
-      final result = await importer.importWork(
+
+      await promotionService.importWork(
         AsmrImportRequest(
-          providerId: 'retail',
-          externalId: 'RJ11111111',
-          workCode: 'RJ11111111',
-          title: 'Prefs Work',
+          providerId: 'extension',
+          externalId: 'RJ22222222',
+          workCode: 'RJ22222222',
+          title: 'Default Mode Work',
           sourceDirectory: sourceDir,
         ),
       );
-      expect(result.workRecord.trackCount, 2);
-      expect(
-        await File(path.join(result.targetDirectory.path, '01_track.wav'))
-            .exists(),
-        isTrue,
+      await promotionService.importWork(
+        AsmrImportRequest(
+          providerId: 'extension',
+          externalId: 'RJ33333333',
+          workCode: 'RJ33333333',
+          title: 'Normalized Mode Work',
+          sourceDirectory: sourceDir,
+          lrcMode: ' EN ',
+        ),
       );
-      expect(
-        await File(path.join(result.targetDirectory.path, '01_track.mp3'))
-            .exists(),
-        isTrue,
+      expect(submittedModes, <String?>['bilingual', 'en-only']);
+
+      await expectLater(
+        promotionService.importWork(
+          AsmrImportRequest(
+            providerId: 'extension',
+            externalId: 'RJ44444444',
+            workCode: 'RJ44444444',
+            title: 'Invalid Mode Work',
+            sourceDirectory: sourceDir,
+            lrcMode: 'jp-only',
+          ),
+        ),
+        throwsA(isA<ValidationError>()),
       );
-      expect(
-        invokedCommands.any((cmd) => cmd.contains('-compression_level 8')),
-        isFalse,
-      );
-      expect(submittedLrcMode, 'en-only');
     });
+
+    test(
+      'scanLibrary deduplicates extension-imported works by relative_path',
+      () async {
+        final db = PhonarrDatabase.inMemory();
+        addTearDown(db.close);
+        final asmrDir = Directory(path.join(tempDir.path, 'asmr_dedup'));
+        final sourceDir = Directory(path.join(tempDir.path, 'src_dedup'));
+        await sourceDir.create(recursive: true);
+        await File(path.join(sourceDir.path, '01_track.flac'))
+            .writeAsBytes(<int>[1, 2, 3]);
+
+        final jellyfinNotifier = JellyfinNotifier(baseUrl: null, apiKey: null);
+        addTearDown(jellyfinNotifier.dispose);
+        final keigoSubClient = KeigoSubClient(baseUrl: null, apiKey: null);
+        addTearDown(keigoSubClient.close);
+
+        final promotionService = LibraryPromotionService(
+          database: db,
+          asmrImporter: AsmrImporter(
+            asmrDirectory: asmrDir,
+            audioProcessor: AudioProcessor(
+              commandRunner: (_, _) async => ProcessResult(0, 0, '', ''),
+            ),
+          ),
+          jellyfinNotifier: jellyfinNotifier,
+          keigoSubClient: keigoSubClient,
+        );
+
+        final imported = await promotionService.importWork(
+          AsmrImportRequest(
+            providerId: 'audio-ext',
+            externalId: 'custom-provider-slug-42',
+            title: 'Evening Rain',
+            circle: 'Rain Circle',
+            sourceDirectory: sourceDir,
+          ),
+        );
+        expect(imported.workRecord.externalId, 'custom-provider-slug-42');
+        expect(imported.workRecord.providerId, 'audio-ext');
+
+        final scannedCount = await promotionService.scanLibrary();
+        expect(scannedCount, 1);
+
+        final allWorks = db.works.list();
+        expect(allWorks, hasLength(1));
+        expect(allWorks.single.providerId, 'audio-ext');
+        expect(allWorks.single.externalId, 'custom-provider-slug-42');
+        expect(allWorks.single.circle, 'Rain Circle');
+        expect(allWorks.single.trackCount, 1);
+      },
+    );
   });
 }

@@ -29,25 +29,6 @@ once. This also applies to paired folders such as `wav(no_se)` and
 - [Extensions & `UnisourceTrustGate`](configuration/extensions.md)
 - [API Overview & Self-Hosted Swagger UI](api/overview.md)
 
-## Built-in provider runtime
+## Integrations & extensions
 
-Prowlarr, SABnzbd, qBittorrent, Jellyfin, KeigoSub, and Fulfillment webhook integrations use direct Dart `ServiceHttpClient` clients. The only bundled external provider is the removable DLsite Python extension. Third-party `.px` JavaScript community extensions run in the isolated `phonarr-runner` QuickJS-ng sidecar.
-
-### Python provider runtime
-
-Docker bundles Python 3.13, `dlsite-async==1.1.0` and `curl-cffi==0.17.1`. The DLsite extension runs in a shared Python worker. Python makes native HTTPS connections. Dart checks destinations, pins public addresses and scopes credentials. Browser verification may still require user interaction.
-
-For local development, install the pinned packages in a virtual environment and set `PROVIDER_PYTHON` to its absolute Python executable path. Without this setting the app looks for Python on PATH. There is no JavaScript fallback for a missing Python runtime. Only install trusted distribution providers. Python runs with the application's filesystem permissions.
-
-### Bundled DLsite provider (`dlsite-async` + `curl-cffi`)
-
-The bundled provider uses the unmodified `dlsite-async` PyPI client for public
-work-code lookups. The app checks the destination address and paces requests.
-The library owns the TLS connection. Public lookups carry no personal session.
-Sign in on UniSeerr and choose **Sync purchase access**. Configure an API key
-and HTTPS or loopback. The receiver verifies each scoped session before saving
-it. Disconnect in UniSeerr to revoke it. Choose **Allow downloads** on this
-instance in UniSeerr to authorize original archive transfers, or **Switch to
-read-only** to revoke download access. Only purchased works with compatible
-archives are eligible. Interactive receiver sign-in and manual session imports
-are unavailable.
+Prowlarr, SABnzbd, qBittorrent, Jellyfin, KeigoSub, and Fulfillment webhook integrations use direct Dart `ServiceHttpClient` clients. Phonarr bundles zero store adapters and zero Python runtime. All catalog and store sources are installed from user-added `.px` repositories under **Extensions**, gated by SHA-256 `TrustGate` verification inside the isolated `phonarr-runner` QuickJS-ng sidecar. Configure per-extension settings (including redacted secret credentials) in the **Extension Settings** modal, then discover and queue works from the **Browse** tab.

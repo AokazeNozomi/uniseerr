@@ -1,14 +1,8 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { jsonResponse } from '../test/http_fixtures';
 import { SettingsView } from './SettingsView';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
 
 describe('SettingsView', () => {
   beforeEach(() => {
@@ -118,5 +112,75 @@ describe('SettingsView', () => {
 
     const transcodeCheckbox = await screen.findByLabelText('Transcode WAV to FLAC');
     expect(transcodeCheckbox).toBeChecked();
+  });
+
+  it('cancels an in-flight refresh when saving so stale responses cannot overwrite saved state', async () => {
+    const user = userEvent.setup();
+    let getCount = 0;
+    let resolveStaleRefresh!: (value: Response) => void;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/system/summary') {
+        return jsonResponse({
+          configDir: '/config',
+          dataDir: '/data',
+          asmrDir: '/data/media/asmr',
+          doujinshiDir: '/data/doujinshi',
+        });
+      }
+      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+        getCount += 1;
+        if (getCount === 1) {
+          return jsonResponse({
+            settings: {
+              preferLossless: 'true',
+              transcodeWavToFlac: 'true',
+              defaultLrcMode: 'bilingual',
+            },
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveStaleRefresh = resolve;
+        });
+      }
+      if (url === '/api/v1/settings' && init?.method === 'PUT') {
+        return jsonResponse({
+          settings: {
+            preferLossless: 'true',
+            transcodeWavToFlac: 'true',
+            defaultLrcMode: 'en-only',
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<SettingsView />);
+    const modeSelect = await screen.findByLabelText('Default LRC Mode');
+    expect(modeSelect).toHaveValue('bilingual');
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await user.selectOptions(modeSelect, 'en-only');
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(modeSelect).toHaveValue('en-only');
+
+    resolveStaleRefresh(
+      jsonResponse({
+        settings: {
+          preferLossless: 'false',
+          transcodeWavToFlac: 'false',
+          defaultLrcMode: 'bilingual',
+        },
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Default LRC Mode')).toHaveValue('en-only');
+      expect(screen.getByLabelText('Prefer lossless releases')).toBeChecked();
+      expect(screen.getByLabelText('Transcode WAV to FLAC')).toBeChecked();
+    });
   });
 });

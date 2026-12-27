@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:path/path.dart' as path;
 
 import '../errors/domain_errors.dart';
+import '../security/url_policy.dart';
 
 /// Default POSIX permission mode for promoted media directories (`0775`).
 const int containerDirectoryMode = 0x1FD; // 0o775
@@ -632,4 +633,60 @@ String _truncateUtf8(String value, int maxBytes) {
 String _randomToken() {
   final bytes = List<int>.generate(8, (_) => _secureRandom.nextInt(256));
   return bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+}
+
+/// Validates a relative path inside an archive or staged tree.
+///
+/// Rejects empty paths, null bytes, control characters, backslashes, leading
+/// `/`, Windows drive prefixes, `..` traversal segments, `.` segments, and
+/// empty interior segments.
+String validateStrictRelativePath(
+  String rawPath, {
+  bool allowTrailingSlash = false,
+}) {
+  if (rawPath.isEmpty || containsControlCharacters(rawPath)) {
+    throw ForbiddenError('Invalid relative path: "$rawPath".');
+  }
+  if (rawPath.contains(r'\')) {
+    throw ForbiddenError('Backslashes are forbidden in path: "$rawPath".');
+  }
+  if (rawPath.startsWith('/') || _windowsDrivePrefix.hasMatch(rawPath)) {
+    throw ForbiddenError('Absolute paths are forbidden: "$rawPath".');
+  }
+
+  var candidate = rawPath;
+  if (allowTrailingSlash && candidate.endsWith('/')) {
+    candidate = candidate.substring(0, candidate.length - 1);
+    if (candidate.isEmpty) {
+      throw ForbiddenError('Invalid empty relative path: "$rawPath".');
+    }
+  }
+
+  final segments = candidate.split('/');
+  for (final segment in segments) {
+    if (segment.isEmpty || segment == '.' || segment == '..') {
+      throw ForbiddenError('Unsafe path segment in: "$rawPath".');
+    }
+  }
+  return candidate;
+}
+
+/// Validates a single filename with no directory separators or traversal.
+String validateStrictFilename(String rawFilename) {
+  final validated = validateStrictRelativePath(rawFilename);
+  if (validated.contains('/')) {
+    throw ForbiddenError(
+      'Filename must not contain separators: "$rawFilename".',
+    );
+  }
+  return validated;
+}
+
+/// Returns whether a POSIX [stMode] identifies a symbolic link.
+bool isUnixSymlinkMode(int stMode) => (stMode & 0xF000) == 0xA000;
+
+/// Returns whether a POSIX [stMode] identifies a non-regular special file.
+bool isUnsupportedUnixFileMode(int stMode) {
+  final fileType = stMode & 0xF000;
+  return fileType != 0 && fileType != 0x8000 && fileType != 0x4000;
 }

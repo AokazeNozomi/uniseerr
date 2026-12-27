@@ -3,7 +3,8 @@ import 'dart:typed_data';
 
 import 'package:shelf/shelf.dart' as shelf;
 
-import '../../uniseerr_core.dart';
+import '../errors/domain_errors.dart';
+import '../security/url_policy.dart';
 
 const int defaultMaxJsonRequestBytes = 1024 * 1024;
 
@@ -66,11 +67,18 @@ Future<Map<String, Object?>> readJsonObject(
   };
 }
 
-/// Parses a positive integer query/path parameter or throws [ValidationError].
-int parsePositiveInt(String raw, String fieldName) {
-  final parsed = int.tryParse(raw.trim());
-  if (parsed == null || parsed <= 0) {
-    throw ValidationError('Invalid positive integer for "$fieldName".');
+/// Decodes a percent-encoded route parameter, rejecting malformed encoding,
+/// empty values, and control characters with [ValidationError].
+String decodeRouteParam(String raw, String name) {
+  final String decoded;
+  try {
+    decoded = Uri.decodeComponent(raw);
+  } on ArgumentError {
+    throw ValidationError('Invalid "$name" path parameter.');
   }
-  return parsed;
+  final trimmed = decoded.trim();
+  if (trimmed.isEmpty || containsControlCharacters(trimmed)) {
+    throw ValidationError('Invalid "$name" path parameter.');
+  }
+  return trimmed;
 }

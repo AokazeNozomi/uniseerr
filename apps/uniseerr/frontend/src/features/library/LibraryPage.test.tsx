@@ -1,34 +1,19 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AuthGate } from '../../app/AuthGate';
-import { ToastProvider } from '../../core/ui/ToastProvider';
+import { makeAuthStatus, renderWithAuth } from '../../test/renderWithAuth';
 import { LibraryPage } from './LibraryPage';
 
 function renderLibraryPage(role: 'admin' | 'user') {
   const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const url = typeof input === 'string' ? input : input.toString();
     if (url.endsWith('/api/v1/auth/status')) {
-      return new Response(
-        JSON.stringify({
-          initialized: true,
-          authMode: 'local',
-          authenticated: true,
-          oidcEnabled: false,
-          user: {
-            id: role === 'admin' ? 'a1' : 'u1',
-            username: role === 'admin' ? 'admin' : 'alice',
-            role,
-            allowAdult: false,
-            autoApprove: role === 'admin',
-            quotaLimit: role === 'admin' ? 0 : 10,
-            enabled: true,
-          },
-          effectiveAllowAdult: false,
+      return Response.json(
+        makeAuthStatus({
+          id: role === 'admin' ? 'a1' : 'u1',
+          username: role === 'admin' ? 'admin' : 'alice',
+          role,
         }),
-        { status: 200 },
       );
     }
     if (url.includes('/api/v1/library/sync')) {
@@ -40,18 +25,7 @@ function renderLibraryPage(role: 'admin' | 'user') {
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   });
 
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
-    <QueryClientProvider client={queryClient}>
-      <ToastProvider>
-        <MemoryRouter>
-          <AuthGate>
-            <LibraryPage />
-          </AuthGate>
-        </MemoryRouter>
-      </ToastProvider>
-    </QueryClientProvider>,
-  );
+  renderWithAuth(<LibraryPage />);
 
   return fetchMock;
 }

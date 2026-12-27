@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
 
-import '../../uniseerr_core.dart';
+import '../openapi/route_coverage.dart';
 import 'auth_service.dart';
 
 typedef RouteHandler1 = FutureOr<shelf.Response> Function(

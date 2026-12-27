@@ -25,6 +25,8 @@ const Set<String> _managedRequestHeaders = <String>{
   'connection',
 };
 
+final RegExp _httpMethodPattern = RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$");
+
 /// Result returned by [OutboundHttpExecutor.execute].
 @immutable
 final class OutboundHttpResult {
@@ -295,6 +297,7 @@ final class OutboundHttpExecutor {
     required JpProxyPolicy jpProxyPolicy,
     required int maxBytes,
     ExtensionCookieJar? cookieJar,
+    bool followRedirects = true,
   }) async {
     if (_closed) {
       throw StateError('OutboundHttpExecutor has already been closed.');
@@ -309,6 +312,11 @@ final class OutboundHttpExecutor {
       allowedHosts: normalizedHosts,
     );
     var currentMethod = method.trim().toUpperCase();
+    if (currentMethod.isEmpty ||
+        containsControlCharacters(currentMethod) ||
+        !_httpMethodPattern.hasMatch(currentMethod)) {
+      throw ValidationError('Invalid HTTP method: "$method".');
+    }
     var currentBody = bodyBytes;
     final currentHeaders = _copyAllowedRequestHeaders(headers);
     final deadline = DateTime.now().add(timeout);
@@ -350,12 +358,16 @@ final class OutboundHttpExecutor {
       }
 
       final location = hopResult.headers['location'];
-      if (isHttpRedirectStatus(hopResult.statusCode) &&
+      if (followRedirects &&
+          isHttpRedirectStatus(hopResult.statusCode) &&
           location != null &&
           location.isNotEmpty) {
         redirectCount += 1;
         if (redirectCount > maxRedirects) {
           throw const UpstreamError('Too many redirects.');
+        }
+        if (containsControlCharacters(location) || location.contains(r'\')) {
+          throw const ForbiddenError('Redirect location is malformed.');
         }
 
         final Uri resolvedTarget;
@@ -525,9 +537,16 @@ final class OutboundHttpExecutor {
     }
 
     final http.StreamedResponse response;
+    final sendFuture = client.send(request);
     try {
-      response = await client.send(request).timeout(sendRemaining);
+      response = await sendFuture.timeout(sendRemaining);
     } on TimeoutException {
+      unawaited(
+        sendFuture.then(
+          (lateResponse) => _drainStreamQuietly(lateResponse.stream),
+          onError: (Object _) {},
+        ),
+      );
       throw const UpstreamError('Outbound request timed out.');
     } on SocketException catch (error) {
       throw UpstreamError('Outbound connection failed: ${error.message}');
@@ -596,7 +615,11 @@ final class OutboundHttpExecutor {
       }
       return builder.takeBytes();
     } finally {
-      await iterator.cancel();
+      try {
+        await iterator.cancel();
+      } on Object {
+        // Ignore cancellation errors so timeout/size-limit errors propagate.
+      }
     }
   }
 
@@ -753,48 +776,77 @@ final class _ConfiguredProxyHttpClient extends http.BaseClient {
         ? _proxyUri.port
         : (_proxyUri.scheme.toLowerCase() == 'https' ? 443 : 80);
     final targetPort = proxyPort ?? defaultProxyPort;
+    final deadline = DateTime.now().add(timeout);
+
+    Duration remainingTimeout() {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        throw const UpstreamError('Outbound proxy request timed out.');
+      }
+      return remaining;
+    }
 
     final resolved = await assertPublicHostResolution(
       targetHost,
       dnsLookup: _dnsLookup,
-      timeout: timeout,
+      timeout: remainingTimeout(),
       label: 'JP_PROXY_URL host',
     );
-    final pinnedAddress = resolved.first;
 
     var cancelled = false;
     Socket? activeSocket;
 
     Future<Socket> connect() async {
-      final rawSocket = await _socketConnector(
-        pinnedAddress,
-        targetPort,
-        timeout: timeout,
-      );
-      if (cancelled) {
-        rawSocket.destroy();
-        throw const SocketException('Proxy connection cancelled.');
-      }
-      activeSocket = rawSocket;
-      if (_proxyUri.scheme.toLowerCase() == 'https') {
-        final SecureSocket secureSocket;
-        try {
-          secureSocket = await SecureSocket.secure(
-            rawSocket,
-            host: targetHost,
-          ).timeout(timeout);
-        } catch (_) {
-          rawSocket.destroy();
-          rethrow;
-        }
+      Object? lastError;
+      for (final address in resolved) {
         if (cancelled) {
-          secureSocket.destroy();
           throw const SocketException('Proxy connection cancelled.');
         }
-        activeSocket = secureSocket;
-        return secureSocket;
+        final Socket rawSocket;
+        try {
+          rawSocket = await _socketConnector(
+            address,
+            targetPort,
+            timeout: remainingTimeout(),
+          );
+        } on SocketException catch (error) {
+          lastError = error;
+          continue;
+        } on TimeoutException catch (error) {
+          lastError = error;
+          continue;
+        }
+        if (cancelled) {
+          rawSocket.destroy();
+          throw const SocketException('Proxy connection cancelled.');
+        }
+        activeSocket = rawSocket;
+        if (_proxyUri.scheme.toLowerCase() == 'https') {
+          final SecureSocket secureSocket;
+          try {
+            secureSocket = await SecureSocket.secure(
+              rawSocket,
+              host: targetHost,
+            ).timeout(remainingTimeout());
+          } catch (_) {
+            rawSocket.destroy();
+            rethrow;
+          }
+          if (cancelled) {
+            secureSocket.destroy();
+            throw const SocketException('Proxy connection cancelled.');
+          }
+          activeSocket = secureSocket;
+          return secureSocket;
+        }
+        return rawSocket;
       }
-      return rawSocket;
+      if (lastError != null) {
+        throw lastError;
+      }
+      throw const SocketException(
+        'Unable to connect to any resolved proxy address.',
+      );
     }
 
     return ConnectionTask.fromSocket(connect(), () {
@@ -816,11 +868,16 @@ final class _ConfiguredProxyHttpClient extends http.BaseClient {
     }
 
     final HttpClientRequest ioRequest;
+    final openFuture = _httpClient.openUrl(request.method, request.url);
     try {
-      ioRequest = await _httpClient
-          .openUrl(request.method, request.url)
-          .timeout(openRemaining);
+      ioRequest = await openFuture.timeout(openRemaining);
     } on TimeoutException {
+      unawaited(
+        openFuture.then((pendingRequest) {
+          pendingRequest.done.ignore();
+          pendingRequest.abort();
+        }, onError: (Object _) {}),
+      );
       throw const UpstreamError('Outbound proxy request timed out.');
     }
 
@@ -836,7 +893,7 @@ final class _ConfiguredProxyHttpClient extends http.BaseClient {
         }
         ioRequest.headers.set(entry.key, entry.value);
       }
-      final bodyBytes = await request.finalize().toBytes();
+      final bodyBytes = await _readBoundedRequestBody(request, deadline);
       if (bodyBytes.isNotEmpty) {
         ioRequest.contentLength = bodyBytes.length;
         ioRequest.add(bodyBytes);
@@ -896,5 +953,52 @@ final class _ConfiguredProxyHttpClient extends http.BaseClient {
     }
     _closed = true;
     _httpClient.close(force: true);
+  }
+
+  static Future<Uint8List> _readBoundedRequestBody(
+    http.BaseRequest request,
+    DateTime deadline,
+  ) async {
+    const maxBytes = PublicHttpClient.maxBufferedRequestBodyBytes;
+    final declaredLength = request.contentLength;
+    if (declaredLength != null && declaredLength > maxBytes) {
+      throw const ValidationError('Outbound request body exceeds size limit.');
+    }
+    final builder = BytesBuilder(copy: false);
+    final iterator = StreamIterator<List<int>>(request.finalize());
+    try {
+      while (true) {
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) {
+          throw const UpstreamError('Outbound proxy request timed out.');
+        }
+        final bool hasNext;
+        try {
+          hasNext = await iterator.moveNext().timeout(remaining);
+        } on TimeoutException {
+          throw const UpstreamError('Outbound proxy request timed out.');
+        }
+        if (!hasNext) {
+          break;
+        }
+        if (DateTime.now().isAfter(deadline)) {
+          throw const UpstreamError('Outbound proxy request timed out.');
+        }
+        final chunk = iterator.current;
+        if (builder.length + chunk.length > maxBytes) {
+          throw const ValidationError(
+            'Outbound request body exceeds size limit.',
+          );
+        }
+        builder.add(chunk);
+      }
+      return builder.takeBytes();
+    } finally {
+      try {
+        await iterator.cancel();
+      } on Object {
+        // Ignore cancellation errors on aborted request streams.
+      }
+    }
   }
 }

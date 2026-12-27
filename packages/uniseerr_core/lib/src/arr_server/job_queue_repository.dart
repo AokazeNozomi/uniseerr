@@ -18,10 +18,29 @@ final class JobQueueRepository {
     int maxAttempts = 3,
     DateTime? nextRunAt,
   }) {
+    return _manager.runInImmediateTransaction(
+      (database) => enqueueInTransaction(
+        database,
+        jobType: jobType,
+        payload: payload,
+        maxAttempts: maxAttempts,
+        nextRunAt: nextRunAt,
+      ),
+    );
+  }
+
+  /// Inserts a pending job inside an active [database] transaction.
+  JobRecord enqueueInTransaction(
+    Database database, {
+    required String jobType,
+    required Map<String, Object?> payload,
+    int maxAttempts = 3,
+    DateTime? nextRunAt,
+  }) {
     final nowUtc = DateTime.now().toUtc();
     final now = formatSqliteUtcTimestamp(nowUtc);
     final scheduled = formatSqliteUtcTimestamp(nextRunAt ?? nowUtc);
-    _manager.database.execute(
+    database.execute(
       'INSERT INTO job_queue ('
       '  job_type, payload_json, status, attempts, max_attempts, '
       '  next_run_at, last_error, created_at, updated_at'
@@ -36,8 +55,8 @@ final class JobQueueRepository {
         now,
       ],
     );
-    final id = _manager.database.lastInsertRowId;
-    final rows = _manager.database.select(
+    final id = database.lastInsertRowId;
+    final rows = database.select(
       'SELECT * FROM job_queue WHERE id = ? LIMIT 1;',
       <Object?>[id],
     );
@@ -206,14 +225,25 @@ final class JobQueueRepository {
   }
 
   void cancelForRequest(String remoteRequestId) {
-    final rows = _manager.database.select(
+    _manager.runInImmediateTransaction(
+      (database) => cancelForRequestInTransaction(database, remoteRequestId),
+    );
+  }
+
+  /// Cancels pending or running jobs for [remoteRequestId] inside an active
+  /// [database] transaction.
+  void cancelForRequestInTransaction(
+    Database database,
+    String remoteRequestId,
+  ) {
+    final now = formatSqliteUtcTimestamp(DateTime.now());
+    final rows = database.select(
       "SELECT id, payload_json FROM job_queue WHERE status IN ('pending', 'running');",
     );
-    final now = formatSqliteUtcTimestamp(DateTime.now());
     for (final row in rows) {
       final payload = _decodeObjectMap(row['payload_json'] as String);
       if (payload['remoteRequestId'] == remoteRequestId) {
-        _manager.database.execute(
+        database.execute(
           "UPDATE job_queue SET status = 'cancelled', updated_at = ? WHERE id = ?;",
           <Object?>[now, row['id'] as int],
         );

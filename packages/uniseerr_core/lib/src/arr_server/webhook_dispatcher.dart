@@ -3,7 +3,11 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
-import '../../uniseerr_core.dart';
+import '../errors/domain_errors.dart';
+import '../fulfillment/fulfillment_models.dart';
+import '../security/constant_time.dart';
+import '../security/secret_redactor.dart';
+import '../security/service_http_client.dart';
 
 /// Sends timestamped HMAC-SHA256 signed Fulfillment Protocol v1 webhooks.
 final class WebhookDispatcher {

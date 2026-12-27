@@ -1,5 +1,6 @@
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';
 
 /// Apply portal policy after decoding the canonical extension result.

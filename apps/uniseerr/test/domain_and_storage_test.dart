@@ -2,14 +2,16 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:path/path.dart' as path;
+import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr/src/config/uniseerr_config.dart';
+import 'package:uniseerr/src/domain/adult_policy.dart';
 import 'package:uniseerr/src/domain/media_identity.dart';
 import 'package:uniseerr/src/services/portal_serializers.dart';
 import 'package:uniseerr/src/services/request_service.dart';
 import 'package:uniseerr/src/storage/uniseerr_database.dart';
 import 'package:uniseerr/src/storage/uniseerr_models.dart';
-import 'package:uniseerr_core/uniseerr_core.dart' hide detectRasterImage;
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 void main() {
   group('Domain models and policies', () {
@@ -234,7 +236,8 @@ void main() {
 
     test('detectRasterImage matches canonical magic bytes and rejects non-raster content', () {
       expect(
-        detectRasterImage(Uint8List.fromList(<int>[0xff, 0xd8, 0xff, 0xe0])),
+        detectRasterImage(Uint8List.fromList(<int>[0xff, 0xd8, 0xff, 0xe0]))
+            ?.mimeType,
         'image/jpeg',
       );
       expect(
@@ -249,7 +252,7 @@ void main() {
             0x1a,
             0x0a,
           ]),
-        ),
+        )?.mimeType,
         'image/png',
       );
       expect(
@@ -268,17 +271,18 @@ void main() {
             0x42,
             0x50,
           ]),
-        ),
+        )?.mimeType,
         'image/webp',
       );
       expect(
-        detectRasterImage(Uint8List.fromList('GIF89a\x01\x00'.codeUnits)),
+        detectRasterImage(Uint8List.fromList('GIF89a\x01\x00'.codeUnits))
+            ?.mimeType,
         'image/gif',
       );
       expect(
         detectRasterImage(
           Uint8List.fromList(<int>[0x42, 0x4d, 0x36, 0x00, 0x00, 0x00]),
-        ),
+        )?.mimeType,
         'image/bmp',
       );
       expect(
@@ -419,7 +423,7 @@ void main() {
             'PRAGMA journal_mode;',
           );
           expect(modeRow.first.values.first.toString().toLowerCase(), 'wal');
-          expect(fileDatabase.manager.schemaVersion, 1);
+          expect(fileDatabase.manager.schemaVersion, 2);
         } finally {
           fileDatabase.close();
         }
@@ -996,6 +1000,292 @@ void main() {
       expect(PortalSerializers.readEnabledDomains(database), MediaType.values);
       database.setSetting('enabledDomains', '');
       expect(PortalSerializers.readEnabledDomains(database), isEmpty);
+    });
+
+    test('uses fixed-width UTC timestamps and idx_sessions_expires_at for session expiry cleanup', () {
+      final zeroMicro = DateTime.utc(2026, 5, 1, 12, 0, 0);
+      final withMicro = DateTime.utc(2026, 5, 1, 12, 0, 0, 0, 500);
+      final user = database.createInitialAdmin(
+        username: 'admin',
+        displayName: 'Admin',
+        now: zeroMicro,
+      );
+
+      database.createSession(
+        tokenHash: 'expired',
+        userId: user.id,
+        expiresAt: zeroMicro,
+        now: zeroMicro,
+      );
+      database.createSession(
+        tokenHash: 'active',
+        userId: user.id,
+        expiresAt: withMicro,
+        now: zeroMicro,
+      );
+
+      final plan = database.manager.database.select(
+        'EXPLAIN QUERY PLAN DELETE FROM sessions WHERE expires_at <= ?;',
+        <Object?>[formatSqliteUtcTimestamp(zeroMicro)],
+      );
+      final details = plan.map((row) => '${row['detail']}').join(' ');
+      expect(details, contains('idx_sessions_expires_at'));
+
+      final deleted = database.deleteExpiredSessions(now: zeroMicro);
+      expect(deleted, 1);
+      expect(database.getSession('expired', now: zeroMicro), isNull);
+      expect(database.getSession('active', now: zeroMicro), isNotNull);
+
+      database.upsertLibraryItem(
+        id: const CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: '1',
+        ),
+        title: 'Zero Micro',
+        isAdult: false,
+        updatedAt: zeroMicro,
+      );
+      database.upsertLibraryItem(
+        id: const CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: '2',
+        ),
+        title: 'With Micro',
+        isAdult: false,
+        updatedAt: withMicro,
+      );
+      final ordered = database.listLibraryItems(allowAdult: false);
+      expect(ordered.map((item) => item.externalId).toList(), <String>[
+        '2',
+        '1',
+      ]);
+    });
+
+    test('transitionIfAccepted atomically blocks available -> failed', () {
+      final user = database.createInitialAdmin(
+        username: 'admin',
+        displayName: 'Admin',
+      );
+      final created = database.createMediaRequest(
+        mediaId: const CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: '42',
+        ),
+        title: 'Completed Film',
+        isAdult: false,
+        requestedByUserId: user.id,
+        status: RequestStatus.available,
+        progressPercent: 100,
+      );
+      final rejected = database.transitionIfAccepted(
+        created.id,
+        predicate: (current) => RequestService.acceptsFulfillmentUpdate(
+          current,
+          RequestStatus.failed,
+          0,
+        ),
+        status: RequestStatus.failed,
+        stage: 'failed',
+        error: 'should not overwrite terminal available',
+      );
+      expect(rejected, isNull);
+      final persisted = database.getMediaRequestById(created.id)!;
+      expect(persisted.status, RequestStatus.available);
+      expect(persisted.error, isNull);
+    });
+
+    test('migrates v1 24-char UTC timestamps to 27-char microsecond width across all tables', () {
+      final tempDir = Directory.systemTemp.createTempSync(
+        'uniseerr-v2-migration-',
+      );
+      try {
+        final dbPath = path.join(tempDir.path, 'UniSeerr.db');
+        const legacyTs = '2026-05-01T12:00:00.123Z';
+        const expectedTs = '2026-05-01T12:00:00.123000Z';
+        const alreadyNormalizedTs = '2026-05-01T12:00:00.456789Z';
+
+        // Bootstrap schema once, then rewind schema_migrations to v1 and seed
+        // legacy 24-char millisecond timestamps into every table's columns.
+        final initialDb = UniseerrDatabase.open(dbPath);
+        initialDb.close();
+
+        final raw = sqlite3.open(dbPath);
+        try {
+          raw
+            ..execute('DELETE FROM schema_migrations WHERE version >= 2;')
+            ..execute('''
+              INSERT INTO users (
+                id, username, display_name, role, created_at, updated_at
+              ) VALUES (1, 'legacy', 'Legacy', 'admin', '$legacyTs', '$alreadyNormalizedTs');
+              ''')
+            ..execute('''
+              INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
+              VALUES ('legacy-expired', 1, '$legacyTs', '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
+              VALUES ('legacy-active', 1, '$alreadyNormalizedTs', '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO api_keys (
+                id, user_id, name, key_prefix, key_hash, last_used_at, created_at
+              ) VALUES
+                (1, 1, 'used', 'us_1', 'hash-1', '$legacyTs', '$legacyTs'),
+                (2, 1, 'unused', 'us_2', 'hash-2', NULL, '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO oidc_auth_states (
+                state_hash, nonce, code_verifier, browser_binding_hash,
+                redirect_path, expires_at, created_at
+              ) VALUES ('s1', 'n1', 'v1', 'b1', '/', '$legacyTs', '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO app_settings (key, value, updated_at)
+              VALUES ('k1', 'v1', '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO service_instances (
+                id, kind, name, base_url, media_types_json, extra_json,
+                created_at, updated_at
+              ) VALUES ('inst-1', 'radarr', 'Radarr', 'http://radarr:7878', '[]', '{}', '$legacyTs', '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO library_items (
+                media_type, provider_id, external_id, canonical_ids_json,
+                title, capabilities_state_json, updated_at
+              ) VALUES ('movie', 'tmdb', '1', '{}', 'Film', '{}', '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO media_requests (
+                id, media_type, provider_id, external_id, title, status,
+                options_json, created_at, updated_at
+              ) VALUES (1, 'movie', 'tmdb', '1', 'Film', 'pending', '{}', '$legacyTs', '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO quota_usage_events (id, user_id, media_type, request_id, created_at)
+              VALUES (1, 1, 'movie', 1, '$legacyTs');
+              ''')
+            ..execute('''
+              INSERT INTO watch_rules (
+                id, user_id, name, media_type, provider_id, query,
+                last_checked_at, created_at, updated_at
+              ) VALUES
+                (1, 1, 'checked', 'manga', 'anilist', 'q1', '$legacyTs', '$legacyTs', '$legacyTs'),
+                (2, 1, 'unchecked', 'manga', 'anilist', 'q2', NULL, '$legacyTs', '$legacyTs');
+              ''');
+        } finally {
+          raw.dispose();
+        }
+
+        final migrated = UniseerrDatabase.open(dbPath);
+        try {
+          expect(migrated.manager.schemaVersion, 2);
+          final sql = migrated.manager.database;
+
+          final userRow = sql
+              .select('SELECT created_at, updated_at FROM users WHERE id = 1;')
+              .single;
+          expect(userRow['created_at'], expectedTs);
+          expect(userRow['updated_at'], alreadyNormalizedTs);
+
+          final sessionRow = sql
+              .select(
+                "SELECT expires_at, created_at FROM sessions WHERE token_hash = 'legacy-expired';",
+              )
+              .single;
+          expect(sessionRow['expires_at'], expectedTs);
+          expect(sessionRow['created_at'], expectedTs);
+
+          final usedKeyRow = sql
+              .select(
+                'SELECT last_used_at, created_at FROM api_keys WHERE id = 1;',
+              )
+              .single;
+          expect(usedKeyRow['last_used_at'], expectedTs);
+          expect(usedKeyRow['created_at'], expectedTs);
+
+          final unusedKeyRow = sql
+              .select(
+                'SELECT last_used_at, created_at FROM api_keys WHERE id = 2;',
+              )
+              .single;
+          expect(unusedKeyRow['last_used_at'], isNull);
+          expect(unusedKeyRow['created_at'], expectedTs);
+
+          final oidcRow = sql
+              .select(
+                "SELECT expires_at, created_at FROM oidc_auth_states WHERE state_hash = 's1';",
+              )
+              .single;
+          expect(oidcRow['expires_at'], expectedTs);
+          expect(oidcRow['created_at'], expectedTs);
+
+          final settingRow = sql
+              .select("SELECT updated_at FROM app_settings WHERE key = 'k1';")
+              .single;
+          expect(settingRow['updated_at'], expectedTs);
+
+          final instanceRow = sql
+              .select(
+                "SELECT created_at, updated_at FROM service_instances WHERE id = 'inst-1';",
+              )
+              .single;
+          expect(instanceRow['created_at'], expectedTs);
+          expect(instanceRow['updated_at'], expectedTs);
+
+          final libraryRow = sql
+              .select(
+                "SELECT updated_at FROM library_items WHERE external_id = '1';",
+              )
+              .single;
+          expect(libraryRow['updated_at'], expectedTs);
+
+          final requestRow = sql
+              .select(
+                'SELECT created_at, updated_at FROM media_requests WHERE id = 1;',
+              )
+              .single;
+          expect(requestRow['created_at'], expectedTs);
+          expect(requestRow['updated_at'], expectedTs);
+
+          final quotaRow = sql
+              .select('SELECT created_at FROM quota_usage_events WHERE id = 1;')
+              .single;
+          expect(quotaRow['created_at'], expectedTs);
+
+          final checkedRule = sql
+              .select(
+                'SELECT last_checked_at, created_at, updated_at FROM watch_rules WHERE id = 1;',
+              )
+              .single;
+          expect(checkedRule['last_checked_at'], expectedTs);
+          expect(checkedRule['created_at'], expectedTs);
+          expect(checkedRule['updated_at'], expectedTs);
+
+          final uncheckedRule = sql
+              .select(
+                'SELECT last_checked_at, created_at, updated_at FROM watch_rules WHERE id = 2;',
+              )
+              .single;
+          expect(uncheckedRule['last_checked_at'], isNull);
+          expect(uncheckedRule['created_at'], expectedTs);
+          expect(uncheckedRule['updated_at'], expectedTs);
+
+          // deleteExpiredSessions must cleanly purge the migrated expired row
+          // while preserving the active row with a later microsecond timestamp.
+          final cutoff = DateTime.utc(2026, 5, 1, 12, 0, 0, 123);
+          expect(migrated.deleteExpiredSessions(now: cutoff), 1);
+          expect(migrated.getSession('legacy-expired', now: cutoff), isNull);
+          expect(migrated.getSession('legacy-active', now: cutoff), isNotNull);
+        } finally {
+          migrated.close();
+        }
+      } finally {
+        tempDir.deleteSync(recursive: true);
+      }
     });
   });
 }

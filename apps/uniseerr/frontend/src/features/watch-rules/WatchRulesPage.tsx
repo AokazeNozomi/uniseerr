@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Eye, Loader2, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, Eye, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../../app/AuthGate';
 import { apiFetch, ApiError } from '../../core/api/client';
@@ -11,6 +11,8 @@ import {
 } from '../../core/api/types';
 import { Badge } from '../../core/ui/Badge';
 import { EmptyState } from '../../core/ui/EmptyState';
+import { LoadingState } from '../../core/ui/LoadingState';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
 
 export function WatchRulesPage() {
@@ -202,29 +204,13 @@ export function WatchRulesPage() {
       </form>
 
       {rulesQuery.isLoading ? (
-        <div className="flex items-center justify-center py-12 text-slate-400">
-          <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
-          Loading watch rules…
-        </div>
+        <LoadingState label="Loading watch rules…" />
       ) : rulesQuery.isError ? (
-        <div
-          role="alert"
-          className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
-        >
-          <AlertTriangle className="h-8 w-8 text-rose-400" />
-          <p className="text-sm text-rose-100">
-            {rulesQuery.error instanceof ApiError
-              ? rulesQuery.error.message
-              : 'Unable to load watch rules.'}
-          </p>
-          <button
-            type="button"
-            onClick={() => void rulesQuery.refetch()}
-            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-          >
-            Retry
-          </button>
-        </div>
+        <QueryErrorBanner
+          error={rulesQuery.error}
+          fallbackMessage="Unable to load watch rules."
+          onRetry={() => void rulesQuery.refetch()}
+        />
       ) : rules.length === 0 ? (
         <EmptyState
           icon={Eye}

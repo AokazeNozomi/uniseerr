@@ -8,24 +8,23 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import '../clients/jellyfin_notifier.dart';
 import '../clients/keigosub_client.dart';
 import '../clients/runner_rpc_client.dart';
-import '../pipeline/asmr_importer.dart';
+import '../domain/phonarr_models.dart';
 import '../storage/phonarr_database.dart';
-import '../storage/phonarr_models.dart';
 import 'extension_service.dart';
 import 'extras_service.dart';
+import 'library_promotion_service.dart';
 
 /// Core Fulfillment Protocol v1 orchestrator for catalog, releases, requests,
-/// library items, and post-promotion library actions.
+/// queue inspection, library items, and post-promotion library actions.
 final class FulfillmentService {
   const FulfillmentService({
     required this.database,
-    required this.providerSession,
     required this.asmrDirectory,
     required this.extensionService,
     required this.runnerClient,
     required this.coverCacheService,
     required this.prowlarrClient,
-    required this.asmrImporter,
+    required this.libraryPromotionService,
     required this.extrasService,
     required this.jellyfinNotifier,
     required this.keigoSubClient,
@@ -34,9 +33,8 @@ final class FulfillmentService {
 
   /// Standard Newznab audio categories (Audio, Audiobook, Lossless).
   static const List<int> audioIndexerCategories = <int>[3000, 3030, 3040];
-  static const Set<String> _validLrcModes = <String>{'en-only', 'bilingual'};
+  static const int maxCatalogLimit = 100;
   static final Random _random = Random.secure();
-  final ProviderSession providerSession;
 
   final PhonarrDatabase database;
   final Directory asmrDirectory;
@@ -44,7 +42,7 @@ final class FulfillmentService {
   final RunnerRpcClient runnerClient;
   final CoverCacheService coverCacheService;
   final ProwlarrClient? prowlarrClient;
-  final AsmrImporter asmrImporter;
+  final LibraryPromotionService libraryPromotionService;
   final ExtrasService extrasService;
   final JellyfinNotifier jellyfinNotifier;
   final KeigoSubClient keigoSubClient;
@@ -52,9 +50,6 @@ final class FulfillmentService {
 
   /// Returns Phonarr's system status, advertised capabilities, and providers.
   Future<FulfillmentSystemStatus> getSystemStatus() async {
-    final installed = await ProviderExtension.manifests();
-    final stores = Map.of(installed)
-      ..removeWhere((_, m) => m['cookieDomain'] is! String);
     final approvedExtensions = extensionService.listExtensions(
       status: ExtensionStatus.approved,
     );
@@ -62,8 +57,6 @@ final class FulfillmentService {
       'catalog',
       'requests',
       'library',
-      if (stores.values.any((store) => store['accountUnavailable'] == null))
-        'provider_session',
       'extras_cbz',
       if (prowlarrClient != null) 'releases',
       if (keigoSubClient.isConfigured) 'subtitles',
@@ -71,16 +64,7 @@ final class FulfillmentService {
       if (approvedExtensions.isNotEmpty) 'extensions',
     ];
     final providers = <FulfillmentProviderInfo>[
-      for (final entry in stores.entries)
-        FulfillmentProviderInfo(
-          id: entry.key,
-          name: entry.value['name']! as String,
-          enabled: true,
-          ecosystem: 'retail',
-        ),
-      for (final extension in approvedExtensions.where(
-        (e) => !stores.containsKey(e.id),
-      ))
+      for (final extension in approvedExtensions)
         FulfillmentProviderInfo(
           id: extension.id,
           name: extension.name,
@@ -97,54 +81,51 @@ final class FulfillmentService {
     );
   }
 
-  /// Browses the selected store or approved community provider.
-  Future<List<FulfillmentCatalogItem>> browseCatalog({
+  /// Browses the selected approved extension provider.
+  Future<RunnerCatalogPage> browseCatalog({
     String? providerId,
     String? query,
     String? sort,
     int page = 1,
     int limit = 24,
   }) async {
+    final safePage = page < 1 ? 1 : page;
+    final safeLimit = limit.clamp(1, maxCatalogLimit);
     final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
         ? providerId!.trim()
-        : await ProviderExtension.defaultStore();
-    if (effectiveProvider == null) return [];
-    if ((await ProviderExtension.stores()).containsKey(effectiveProvider)) {
-      final entries = await providerSession.items(
-        0,
-        effectiveProvider,
-        'browse',
-        query: query,
-        page: page,
+        : extensionService
+              .listExtensions(status: ExtensionStatus.approved)
+              .firstOrNull
+              ?.id;
+    if (effectiveProvider == null) {
+      return const RunnerCatalogPage(
+        items: <FulfillmentCatalogItem>[],
+        hasMore: false,
       );
-      return entries
-          .map(
-            (item) => FulfillmentCatalogItem.fromJson(
-              _catalogItem(effectiveProvider, item),
-            ),
-          )
-          .toList();
     }
 
     final extension = _requireApprovedExtension(effectiveProvider);
-    final items = await extensionService.withStagedExtension(
+    final result = await extensionService.withStagedExtension(
       extension.id,
       (stagedId) => runnerClient.browse(
         stagedId: stagedId,
         query: query,
         sort: sort,
-        page: page,
-        limit: limit,
+        page: safePage,
+        limit: safeLimit,
         settings: extension.settings,
       ),
     );
-    return items
-        .map((item) => _rewriteItemCover(extension, item))
-        .toList(growable: false);
+    return RunnerCatalogPage(
+      items: result.items
+          .map((item) => _rewriteItemCover(extension, item))
+          .toList(growable: false),
+      hasMore: result.hasMore,
+    );
   }
 
   /// Searches catalog items across the selected provider.
-  Future<List<FulfillmentCatalogItem>> searchCatalog({
+  Future<RunnerCatalogPage> searchCatalog({
     required String query,
     String? providerId,
     int page = 1,
@@ -154,41 +135,38 @@ final class FulfillmentService {
     if (trimmedQuery.isEmpty) {
       throw const ValidationError('Search query must not be empty.');
     }
+    final safePage = page < 1 ? 1 : page;
+    final safeLimit = limit.clamp(1, maxCatalogLimit);
     final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
         ? providerId!.trim()
-        : await ProviderExtension.defaultStore();
-    if (effectiveProvider == null) return [];
-    if ((await ProviderExtension.stores()).containsKey(effectiveProvider)) {
-      final entries = await providerSession.items(
-        0,
-        effectiveProvider,
-        'search',
-        query: query,
-        page: page,
+        : extensionService
+              .listExtensions(status: ExtensionStatus.approved)
+              .firstOrNull
+              ?.id;
+    if (effectiveProvider == null) {
+      return const RunnerCatalogPage(
+        items: <FulfillmentCatalogItem>[],
+        hasMore: false,
       );
-      return entries
-          .map(
-            (item) => FulfillmentCatalogItem.fromJson(
-              _catalogItem(effectiveProvider, item),
-            ),
-          )
-          .toList();
     }
 
     final extension = _requireApprovedExtension(effectiveProvider);
-    final items = await extensionService.withStagedExtension(
+    final result = await extensionService.withStagedExtension(
       extension.id,
       (stagedId) => runnerClient.search(
         stagedId: stagedId,
         query: trimmedQuery,
-        page: page,
-        limit: limit,
+        page: safePage,
+        limit: safeLimit,
         settings: extension.settings,
       ),
     );
-    return items
-        .map((item) => _rewriteItemCover(extension, item))
-        .toList(growable: false);
+    return RunnerCatalogPage(
+      items: result.items
+          .map((item) => _rewriteItemCover(extension, item))
+          .toList(growable: false),
+      hasMore: result.hasMore,
+    );
   }
 
   /// Fetches full catalog metadata detail for one item.
@@ -196,19 +174,6 @@ final class FulfillmentService {
     required String providerId,
     required String externalId,
   }) async {
-    if ((await ProviderExtension.stores()).containsKey(providerId)) {
-      final entries = await providerSession.items(
-        0,
-        providerId,
-        'detail',
-        externalId: externalId,
-      );
-      if (entries.isEmpty) throw const NotFoundError('Work not found.');
-      return FulfillmentCatalogDetail.fromJson(
-        _catalogItem(providerId, entries.first),
-      );
-    }
-
     final extension = _requireApprovedExtension(providerId);
     final detail = await extensionService.withStagedExtension(
       extension.id,
@@ -224,8 +189,6 @@ final class FulfillmentService {
   /// Searches Prowlarr using audio categories (`3000`, `3030`, `3040`).
   Future<List<FulfillmentReleaseCandidate>> searchReleases({
     required String query,
-    String? providerId,
-    String? externalId,
   }) async {
     final client = prowlarrClient;
     if (client == null) {
@@ -237,6 +200,13 @@ final class FulfillmentService {
     }
     return client.search(query: trimmed, categories: audioIndexerCategories);
   }
+
+  /// Lists recent background jobs from the persistent queue.
+  List<JobRecord> listQueue({int limit = 100}) =>
+      database.jobs.listRecent(limit: limit.clamp(1, 500));
+
+  /// Scans `ASMR_DIR` and reconciles discovered work folders with SQLite.
+  Future<int> scanLibrary() => libraryPromotionService.scanLibrary();
 
   /// Persists a fulfillment request and enqueues a background job, returning
   /// the initial queued status snapshot for HTTP `202 Accepted`.
@@ -250,29 +220,8 @@ final class FulfillmentService {
     }
     final providerId = (payload.providerId?.trim().isNotEmpty ?? false)
         ? payload.providerId!.trim()
-        : await ProviderExtension.defaultStore() ?? 'local';
-    final now = DateTime.now().toUtc().toIso8601String();
-    if (payload.releaseOverride == null) {
-      final store = (await ProviderExtension.stores())[providerId];
-      if (store?['downloadProtocol'] == 'originals-v1') {
-        final userId = payload.requestedByUserId;
-        if (userId == null ||
-            (await providerSession.invoke(
-                  userId,
-                  providerId,
-                  'sessionStatus',
-                  {},
-                ))['downloads'] !=
-                true) {
-          throw const ForbiddenError(
-            'Authorize original downloads for this instance in Account.',
-          );
-        }
-      }
-      if (store?['fulfillmentUnavailable'] case final String reason) {
-        throw ServiceUnavailableError(reason);
-      }
-    }
+        : 'local';
+    final now = formatSqliteUtcTimestamp(DateTime.now());
     final remoteRequestId = _generateRequestId();
     final isAdult = payload.options['isAdult'] == true;
 
@@ -292,14 +241,16 @@ final class FulfillmentService {
       createdAt: now,
       updatedAt: now,
     );
-    database.manager.runInImmediateTransaction((_) {
+    database.manager.runInImmediateTransaction((txDatabase) {
       database.requests.insert(record);
-      database.jobs.enqueue(
+      database.jobs.enqueueInTransaction(
+        txDatabase,
         jobType: 'fulfill_request',
         payload: <String, Object?>{
           'remoteRequestId': remoteRequestId,
           'request': payload.toJson(),
         },
+        maxAttempts: 3,
       );
     });
 
@@ -330,7 +281,7 @@ final class FulfillmentService {
 
   /// Cancels an active fulfillment request and cancels queued jobs for it.
   Future<FulfillmentJobStatus> cancelRequest(String remoteRequestId) async {
-    final result = database.manager.runInImmediateTransaction((_) {
+    final result = database.manager.runInImmediateTransaction((txDatabase) {
       final existing = database.requests.findById(remoteRequestId);
       if (existing == null) {
         throw NotFoundError('Request "$remoteRequestId" was not found.');
@@ -344,7 +295,7 @@ final class FulfillmentService {
           'because it is already ${existing.status}.',
         );
       }
-      database.jobs.cancelForRequest(remoteRequestId);
+      database.jobs.cancelForRequestInTransaction(txDatabase, remoteRequestId);
       final updated = database.requests.updateProgress(
         remoteRequestId: remoteRequestId,
         status: 'cancelled',
@@ -411,7 +362,7 @@ final class FulfillmentService {
   }) async {
     final normalizedAction = action.trim().toLowerCase();
     if (normalizedAction == 'rescan') {
-      final scannedCount = await asmrImporter.scanLibrary();
+      final scannedCount = await libraryPromotionService.scanLibrary();
       jellyfinNotifier.scheduleRefresh();
       return FulfillmentActionResult(
         ok: true,
@@ -456,17 +407,10 @@ final class FulfillmentService {
           }
           scriptPaths.sort();
         }
-        final rawEffectiveMode = parameters['lrcMode'] is String
-            ? (parameters['lrcMode'] as String).trim().toLowerCase()
-            : database.settings.getDefaultLrcMode();
-        final effectiveLrcMode = rawEffectiveMode == 'en'
-            ? 'en-only'
-            : rawEffectiveMode;
-        if (!_validLrcModes.contains(effectiveLrcMode)) {
-          throw ValidationError(
-            'Parameter "lrcMode" must be one of: ${_validLrcModes.join(', ')}.',
-          );
-        }
+        final effectiveLrcMode = resolveLrcMode(
+          parameters['lrcMode'],
+          fallback: database.settings.getDefaultLrcMode(),
+        );
         final result = await keigoSubClient.submitJob(
           externalId: work.workCode ?? work.externalId,
           targetPath: targetPath,
@@ -490,14 +434,10 @@ final class FulfillmentService {
 
       case 'set_lrc_mode':
         final rawMode = parameters['lrcMode'] ?? parameters['mode'];
-        final normalizedMode = rawMode is String
-            ? (rawMode.trim().toLowerCase() == 'en'
-                  ? 'en-only'
-                  : rawMode.trim().toLowerCase())
-            : '';
-        if (!_validLrcModes.contains(normalizedMode)) {
+        final normalizedMode = tryNormalizeLrcMode(rawMode);
+        if (normalizedMode == null) {
           throw ValidationError(
-            'Parameter "lrcMode" must be one of: ${_validLrcModes.join(', ')}.',
+            'Parameter "lrcMode" must be one of: ${validLrcModes.join(', ')}.',
           );
         }
         final result = await keigoSubClient.renderLrc(
@@ -523,16 +463,6 @@ final class FulfillmentService {
       default:
         throw ValidationError('Unsupported library action "$action".');
     }
-  }
-
-  Map<String, Object?> _catalogItem(String id, Map<String, Object?> item) {
-    final cover = item['coverRef'];
-    return {
-      ...item,
-      'providerId': id,
-      if (cover is String)
-        'coverRef': coverCacheService.registerCover(providerId: id, url: cover),
-    };
   }
 
   InstalledExtension _requireApprovedExtension(String providerId) {

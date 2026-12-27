@@ -9,8 +9,8 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/runner_rpc_client.dart';
+import '../domain/inkarr_models.dart';
 import '../storage/inkarr_database.dart';
-import '../storage/inkarr_models.dart';
 
 /// Manages multi-ecosystem (`aidoku`, `paperback`, `mangayomi`, `tachi`)
 /// extension repositories, artifact downloads, the SQLite SHA-256 TrustGate,
@@ -107,7 +107,7 @@ final class ExtensionService {
       ecosystem: ecosystem,
       indexUrl: validatedUri.toString(),
       enabled: true,
-      createdAt: DateTime.now().toUtc().toIso8601String(),
+      createdAt: formatSqliteUtcTimestamp(DateTime.now()),
     );
     database.extensions.upsertRepository(repository);
     return repository;
@@ -153,7 +153,7 @@ final class ExtensionService {
       indexUrl: validatedUri.toString(),
     );
 
-    final updated = <InstalledExtension>[];
+    final validatedEntries = <DiscoveredExtensionInput>[];
     for (final entry in catalogEntries) {
       _validateIdentifier(entry.id, 'extension id');
       final normalizedSha = entry.sha256.trim().toLowerCase();
@@ -168,20 +168,27 @@ final class ExtensionService {
         rawDownloadUrl: entry.downloadUrl,
         extensionId: entry.id,
       );
-
-      final prior = database.extensions.getExtension(entry.id);
-      final saved = database.extensions.upsertDiscoveredExtension(
-        id: entry.id,
-        repoId: repoId,
-        ecosystem: entry.ecosystem,
-        name: entry.name,
-        version: entry.version,
-        downloadUrl: resolvedDownloadUrl.toString(),
-        sha256: normalizedSha,
-        languages: entry.languages,
-        contentRating: entry.contentRating,
-        apiFamily: entry.apiFamily,
+      validatedEntries.add(
+        DiscoveredExtensionInput(
+          id: entry.id,
+          ecosystem: entry.ecosystem,
+          name: entry.name,
+          version: entry.version,
+          downloadUrl: resolvedDownloadUrl.toString(),
+          sha256: normalizedSha,
+          languages: entry.languages,
+          contentRating: entry.contentRating,
+          apiFamily: entry.apiFamily,
+        ),
       );
+    }
+
+    final batchResults = database.extensions.syncRepositoryBatch(
+      repoId: repoId,
+      entries: validatedEntries,
+    );
+    final updated = <InstalledExtension>[];
+    for (final (:prior, :saved) in batchResults) {
       if (prior != null &&
           (saved.status == ExtensionStatus.digestChanged ||
               (prior.artifactPath != null && saved.artifactPath == null))) {
@@ -190,8 +197,6 @@ final class ExtensionService {
       }
       updated.add(saved);
     }
-
-    database.extensions.markRepositorySynced(repoId);
     return updated;
   }
 
@@ -317,19 +322,9 @@ final class ExtensionService {
     Map<String, Object?> rawUpdates,
   ) {
     final existing = _requireExtension(extensionId);
-    final merged = Map<String, Object?>.from(existing.settings);
-    for (final entry in rawUpdates.entries) {
-      if (isSecretLikeSettingKey(entry.key) &&
-          entry.value == redactedSettingSentinel) {
-        continue;
-      }
-      merged[entry.key] = entry.value;
-      if (isSecretLikeSettingKey(entry.key) && entry.value is String) {
-        final secretValue = entry.value as String;
-        if (secretValue.isNotEmpty) {
-          _secretRedactor.register(secretValue);
-        }
-      }
+    final merged = mergeExtensionSettings(existing.settings, rawUpdates);
+    for (final secretValue in collectSecretSettingValues(merged)) {
+      _secretRedactor.register(secretValue);
     }
     database.extensions.updateSettings(extensionId, merged);
     return _requireExtension(extensionId);
@@ -458,13 +453,8 @@ final class ExtensionService {
   }
 
   void _registerExtensionSecrets(InstalledExtension extension) {
-    for (final entry in extension.settings.entries) {
-      if (isSecretLikeSettingKey(entry.key) && entry.value is String) {
-        final secretValue = entry.value as String;
-        if (secretValue.isNotEmpty) {
-          _secretRedactor.register(secretValue);
-        }
-      }
+    for (final secretValue in collectSecretSettingValues(extension.settings)) {
+      _secretRedactor.register(secretValue);
     }
   }
 
@@ -514,7 +504,7 @@ final class ExtensionService {
     required String extensionId,
   }) {
     if (rawDownloadUrl.isEmpty ||
-        _containsControlCharacters(rawDownloadUrl) ||
+        containsControlCharacters(rawDownloadUrl) ||
         rawDownloadUrl.contains(r'\')) {
       throw ValidationError(
         'Extension "$extensionId" declares a disallowed downloadUrl.',
@@ -604,16 +594,6 @@ final class ExtensionService {
       return Directory(await directory.resolveSymbolicLinks());
     }
     return directory.absolute;
-  }
-
-  static bool _containsControlCharacters(String value) {
-    for (var index = 0; index < value.length; index++) {
-      final codeUnit = value.codeUnitAt(index);
-      if (codeUnit < 0x20 || codeUnit == 0x7F) {
-        return true;
-      }
-    }
-    return false;
   }
 
   static void _validateIdentifier(String value, String label) {

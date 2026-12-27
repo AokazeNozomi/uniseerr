@@ -1,29 +1,24 @@
-import 'dart:convert';
-
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../pipeline/cbz_packager.dart';
 import '../services/fulfillment_service.dart';
-import '../storage/inkarr_database.dart';
+import '../services/library_service.dart';
 
 /// Registers Fulfillment Protocol v1 catalog, release, request, queue, library,
-/// hydration, and per-user provider session routes.
+/// and hydration routes.
 void registerFulfillmentRoutes({
   required RouteRegistry registry,
-  required InkarrDatabase database,
   required FulfillmentService fulfillmentService,
   required CoverCacheService coverCacheService,
-  required ProviderSession providerSession,
-  required CbzPackager cbzPackager,
+  required LibraryService libraryService,
 }) {
   // Catalog & opaque cover proxy (static routes precede <providerId>/<externalId>)
   registry.addProtected('GET', '/api/v1/catalog/browse', (
     shelf.Request request,
   ) async {
     final query = request.requestedUri.queryParameters;
-    final items = await fulfillmentService.browseCatalog(
+    final page = await fulfillmentService.browseCatalog(
       providerId: query['providerId'],
       query: query['query'],
       mode: query['mode'] ?? query['sort'],
@@ -32,7 +27,8 @@ void registerFulfillmentRoutes({
       limit: int.tryParse(query['limit'] ?? '') ?? 24,
     );
     return jsonResponse(200, <String, Object?>{
-      'items': items.map((item) => item.toJson()).toList(growable: false),
+      'items': page.items.map((item) => item.toJson()).toList(growable: false),
+      'hasMore': page.hasMore,
     });
   });
 
@@ -40,7 +36,7 @@ void registerFulfillmentRoutes({
     shelf.Request request,
   ) async {
     final query = request.requestedUri.queryParameters;
-    final items = await fulfillmentService.searchCatalog(
+    final page = await fulfillmentService.searchCatalog(
       query: query['query'] ?? '',
       providerId: query['providerId'],
       cursor: query['cursor'],
@@ -48,7 +44,8 @@ void registerFulfillmentRoutes({
       limit: int.tryParse(query['limit'] ?? '') ?? 24,
     );
     return jsonResponse(200, <String, Object?>{
-      'items': items.map((item) => item.toJson()).toList(growable: false),
+      'items': page.items.map((item) => item.toJson()).toList(growable: false),
+      'hasMore': page.hasMore,
     });
   });
 
@@ -62,7 +59,7 @@ void registerFulfillmentRoutes({
       headers: <String, String>{
         'content-type': cover.contentType,
         'x-content-type-options': 'nosniff',
-        'content-security-policy': "default-src 'none'; sandbox",
+        'content-security-policy': sandboxAssetContentSecurityPolicy,
         'cache-control': 'private, max-age=3600',
       },
     );
@@ -78,7 +75,7 @@ void registerFulfillmentRoutes({
       headers: <String, String>{
         'content-type': cover.contentType,
         'x-content-type-options': 'nosniff',
-        'content-security-policy': "default-src 'none'; sandbox",
+        'content-security-policy': sandboxAssetContentSecurityPolicy,
         'cache-control': 'private, max-age=3600',
       },
     );
@@ -90,8 +87,8 @@ void registerFulfillmentRoutes({
     String externalId,
   ) async {
     final detail = await fulfillmentService.getCatalogItem(
-      providerId: _decodeParam(providerId, 'providerId'),
-      externalId: _decodeParam(externalId, 'externalId'),
+      providerId: decodeRouteParam(providerId, 'providerId'),
+      externalId: decodeRouteParam(externalId, 'externalId'),
     );
     return jsonResponse(200, detail.toJson());
   });
@@ -103,8 +100,6 @@ void registerFulfillmentRoutes({
     final query = request.requestedUri.queryParameters;
     final candidates = await fulfillmentService.searchReleases(
       query: query['query'] ?? '',
-      providerId: query['providerId'],
-      externalId: query['externalId'],
     );
     return jsonResponse(200, <String, Object?>{
       'items': candidates
@@ -151,7 +146,7 @@ void registerFulfillmentRoutes({
     String id,
   ) async {
     final status = await fulfillmentService.cancelRequest(
-      _decodeParam(id, 'id'),
+      decodeRouteParam(id, 'id'),
     );
     return jsonResponse(200, status.toJson());
   });
@@ -161,7 +156,7 @@ void registerFulfillmentRoutes({
     String id,
   ) async {
     final status = await fulfillmentService.cancelRequest(
-      _decodeParam(id, 'id'),
+      decodeRouteParam(id, 'id'),
     );
     return jsonResponse(200, status.toJson());
   });
@@ -170,7 +165,7 @@ void registerFulfillmentRoutes({
     final limit =
         int.tryParse(request.requestedUri.queryParameters['limit'] ?? '') ??
         100;
-    final jobs = database.jobs.listRecent(limit: limit.clamp(1, 500));
+    final jobs = fulfillmentService.listQueueJobs(limit: limit);
     return jsonResponse(200, <String, Object?>{
       'items': jobs.map((job) => job.toJson()).toList(growable: false),
     });
@@ -190,7 +185,7 @@ void registerFulfillmentRoutes({
   registry.addProtected('POST', '/api/v1/library/scan', (
     shelf.Request request,
   ) async {
-    final scannedCount = await cbzPackager.scanLibrary();
+    final scannedCount = await libraryService.scanLibrary();
     return jsonResponse(200, <String, Object?>{
       'ok': true,
       'scannedWorks': scannedCount,
@@ -202,7 +197,7 @@ void registerFulfillmentRoutes({
     String externalId,
   ) {
     final item = fulfillmentService.getLibraryItem(
-      _decodeParam(externalId, 'externalId'),
+      decodeRouteParam(externalId, 'externalId'),
     );
     return jsonResponse(200, item.toJson());
   });
@@ -219,7 +214,7 @@ void registerFulfillmentRoutes({
       throw ValidationError('Invalid action payload: ${error.message}');
     }
     final result = await fulfillmentService.runLibraryAction(
-      externalId: _decodeParam(externalId, 'externalId'),
+      externalId: decodeRouteParam(externalId, 'externalId'),
       action: actionRequest.action,
       parameters: actionRequest.parameters,
     );
@@ -238,97 +233,11 @@ void registerFulfillmentRoutes({
             }
           : body;
       final result = await fulfillmentService.runLibraryAction(
-        externalId: _decodeParam(externalId, 'externalId'),
-        action: _decodeParam(action, 'action'),
+        externalId: decodeRouteParam(externalId, 'externalId'),
+        action: decodeRouteParam(action, 'action'),
         parameters: parameters,
       );
       return jsonResponse(200, result.toJson());
     },
   );
-
-  const sessionPath = '/api/v1/users/<userId>/providers/<providerId>/session';
-  registry.addProtected2('GET', sessionPath, (request, user, id) async {
-    if ((await providerSession.manifest(id))['receiveSession'] == true) {
-      final status = await providerSession.invoke(
-        parsePositiveInt(user, 'userId'),
-        id,
-        'sessionStatus',
-        {},
-      );
-      return jsonResponse(200, status);
-    }
-    final cookies = await providerSession
-        .store(parsePositiveInt(user, 'userId'), id)
-        .load();
-    return jsonResponse(200, {
-      'saved': cookies.isNotEmpty,
-      'configured':
-          cookies.isNotEmpty &&
-          (await providerSession.manifest(id))['accountUnavailable'] == null,
-      'cookieCount': cookies.length,
-    });
-  });
-  registry.addProtected2('PUT', sessionPath, (request, user, id) async {
-    final body = await readJsonObject(request);
-    final descriptor = await providerSession.manifest(id);
-    if (descriptor['accountUnavailable'] case final String reason) {
-      throw ServiceUnavailableError(reason);
-    }
-    final raw = body['cookies'];
-    if (raw is! String && raw is! List) {
-      throw const ValidationError('Expected cookies.');
-    }
-    final count = await providerSession.save(
-      parsePositiveInt(user, 'userId'),
-      id,
-      descriptor['receiveSession'] == true
-          ? jsonEncode(body)
-          : raw is String
-          ? raw
-          : jsonEncode(raw),
-    );
-    return jsonResponse(200, {'configured': true, 'cookieCount': count});
-  });
-  registry.addProtected2('DELETE', sessionPath, (request, user, id) async {
-    final descriptor = await providerSession.manifest(id);
-    if (descriptor['receiveSession'] == true) {
-      await providerSession.invoke(
-        parsePositiveInt(user, 'userId'),
-        id,
-        'revokeSession',
-        {},
-      );
-    }
-    await providerSession.store(parsePositiveInt(user, 'userId'), id).clear();
-    return jsonResponse(200, {'configured': false, 'cookieCount': 0});
-  });
-  registry.addProtected2(
-    'GET',
-    '/api/v1/users/<userId>/providers/<providerId>/purchases',
-    (request, user, id) async {
-      final descriptor = await providerSession.manifest(id);
-      if (descriptor['accountUnavailable'] case final String reason) {
-        throw ServiceUnavailableError(reason);
-      }
-      final items = await providerSession.items(
-        parsePositiveInt(user, 'userId'),
-        id,
-        'purchases',
-        query: request.url.queryParameters['query'],
-      );
-      return jsonResponse(200, {
-        'items': items.where((item) => item['mediaType'] == 'manga').toList(),
-      });
-    },
-  );
-}
-
-String _decodeParam(String raw, String name) {
-  try {
-    return Uri.decodeComponent(raw);
-  } on ArgumentError {
-    throw ValidationError('Invalid URL encoding in "$name".');
-  } on FormatException {
-    throw ValidationError('Invalid URL encoding in "$name".');
-  }
 }

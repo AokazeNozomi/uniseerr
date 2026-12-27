@@ -3,7 +3,7 @@ export type DiscoverFilter = 'all' | MediaDomain;
 export type AuthMode = 'local' | 'oidc' | 'external';
 export type UserRole = 'admin' | 'user';
 
-export type AvailabilityStatus = 'available' | 'requested' | 'pending' | 'partial' | 'none';
+export type AvailabilityStatus = 'available' | 'requested' | 'pending' | 'none';
 
 export type RequestStatus =
   | 'pending'
@@ -71,11 +71,9 @@ export interface ReleaseOption {
   title: string;
   format?: string;
   sizeLabel?: string;
-  language?: string;
   indexer?: string;
   instanceId?: string;
   instanceName?: string;
-  quality?: string;
 }
 
 export interface MediaItem {
@@ -92,7 +90,6 @@ export interface MediaItem {
   availabilityStatus?: AvailabilityStatus;
   tags?: string[];
   supportsReleasePicker?: boolean;
-  fulfillmentUnavailable?: string;
   mediaServerLinks?: MediaServerLink[];
 }
 
@@ -114,8 +111,6 @@ export interface SearchResponse {
 }
 
 export interface MediaDetail extends MediaItem {
-  releases?: ReleaseOption[];
-  targetInstanceId?: string;
   creator?: string;
   genres?: string[];
   pageCount?: number;
@@ -155,7 +150,6 @@ export interface LibraryItem {
   externalId: string;
   title: string;
   coverUrl?: string;
-  year?: number;
   isAdult?: boolean;
   sourceInstanceName?: string;
   lrcMode?: 'en' | 'bilingual';
@@ -184,38 +178,6 @@ export interface WatchRule {
   autoPaused: boolean;
   autoPauseReason?: string;
   lastRunAt?: string;
-  targetInstanceId?: string;
-}
-
-export interface SyncedInstanceStatus {
-  downloads?: boolean;
-  instanceId: string;
-  instanceName: string;
-  kind: ServiceInstanceKind;
-  synced: boolean;
-  syncedAt?: string;
-  message?: string;
-}
-
-export interface ProviderSessionStatus {
-  downloadGrant?: boolean;
-  revocationPending?: boolean;
-  saved?: boolean;
-  connected: boolean;
-  cookieHint?: string;
-  updatedAt?: string;
-  syncedInstances: SyncedInstanceStatus[];
-}
-
-export interface ProviderPurchase {
-  workId: string;
-  title: string;
-  circle?: string;
-  mediaType: MediaDomain;
-  coverUrl?: string;
-  isAdult?: boolean;
-  purchasedAt?: string;
-  availabilityStatus?: AvailabilityStatus;
 }
 
 export interface PersonalApiKey {

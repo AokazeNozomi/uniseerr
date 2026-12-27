@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Ban, Check, Inbox, Loader2, RefreshCw, X } from 'lucide-react';
+import { Ban, Check, Inbox, RefreshCw, X } from 'lucide-react';
 import { useAuth } from '../../app/AuthGate';
 import { apiFetch, ApiError } from '../../core/api/client';
 import {
@@ -9,6 +9,8 @@ import {
 } from '../../core/api/types';
 import { Badge, RequestStatusBadge } from '../../core/ui/Badge';
 import { EmptyState } from '../../core/ui/EmptyState';
+import { LoadingState } from '../../core/ui/LoadingState';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
 
 export function RequestsPage() {
@@ -68,29 +70,13 @@ export function RequestsPage() {
       </div>
 
       {requestsQuery.isLoading ? (
-        <div className="flex items-center justify-center py-16 text-slate-400">
-          <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" />
-          Loading requests…
-        </div>
+        <LoadingState label="Loading requests…" className="py-16" />
       ) : requestsQuery.isError ? (
-        <div
-          role="alert"
-          className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-8 text-center"
-        >
-          <AlertTriangle className="h-8 w-8 text-rose-400" />
-          <p className="text-sm text-rose-100">
-            {requestsQuery.error instanceof ApiError
-              ? requestsQuery.error.message
-              : 'Unable to load requests.'}
-          </p>
-          <button
-            type="button"
-            onClick={() => void requestsQuery.refetch()}
-            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-          >
-            Retry
-          </button>
-        </div>
+        <QueryErrorBanner
+          error={requestsQuery.error}
+          fallbackMessage="Unable to load requests."
+          onRetry={() => void requestsQuery.refetch()}
+        />
       ) : requests.length === 0 ? (
         <EmptyState
           icon={Inbox}

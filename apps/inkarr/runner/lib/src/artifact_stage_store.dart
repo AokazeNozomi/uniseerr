@@ -163,7 +163,14 @@ final class ArtifactStageStore {
   }
 
   /// Loads and re-verifies a previously staged artifact from disk.
-  Future<StagedArtifact> loadArtifact(String stagedId) async {
+  ///
+  /// Set [verifyJvmPayload] to `false` only when the immediate caller is
+  /// guaranteed to run [JvmArtifactStaticScanner.assertSafeAsync] (for example
+  /// `InkarrUnisourceHost` calling `GatedTachiLoader.openArtifact`).
+  Future<StagedArtifact> loadArtifact(
+    String stagedId, {
+    bool verifyJvmPayload = true,
+  }) async {
     final safeId = validateSafeIdentifier(stagedId, fieldName: 'stagedId');
     final artifactFile = _resolveFile(safeId, _artifactSuffix);
     if (!await artifactFile.exists()) {
@@ -228,7 +235,11 @@ final class ArtifactStageStore {
         'Tachi/Mihon JVM extensions are disabled (ALLOW_JVM_EXTENSIONS=false).',
       );
     }
-    await _validateArtifactPayload(ecosystem, bytes);
+    await _validateArtifactPayload(
+      ecosystem,
+      bytes,
+      verifyJvmPayload: verifyJvmPayload,
+    );
 
     return StagedArtifact(
       stagedId: safeId,
@@ -286,10 +297,13 @@ final class ArtifactStageStore {
 
   Future<void> _validateArtifactPayload(
     String ecosystem,
-    Uint8List bytes,
-  ) async {
+    Uint8List bytes, {
+    bool verifyJvmPayload = true,
+  }) async {
     if (ecosystem == 'tachi') {
-      await jvmScanner.assertSafeAsync(bytes);
+      if (verifyJvmPayload) {
+        await jvmScanner.assertSafeAsync(bytes);
+      }
       return;
     }
     if (ecosystem == 'aidoku' || looksLikeZipArchive(bytes)) {

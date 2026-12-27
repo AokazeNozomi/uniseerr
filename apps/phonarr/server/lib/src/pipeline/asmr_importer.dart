@@ -1,82 +1,101 @@
 import 'dart:io';
 import 'dart:math';
 
-import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../clients/jellyfin_notifier.dart';
-import '../clients/keigosub_client.dart';
-import '../storage/phonarr_database.dart';
-import '../storage/phonarr_models.dart';
 import 'archive_classifier.dart';
 import 'audio_processor.dart';
 
-/// Input metadata describing a staged audio directory to import into `ASMR_DIR`.
+/// Pure filesystem request describing a staged audio directory to promote into
+/// `ASMR_DIR`.
 @immutable
-final class AsmrImportRequest {
-  const AsmrImportRequest({
-    required this.providerId,
+final class AsmrStageRequest {
+  const AsmrStageRequest({
     required this.externalId,
     this.workCode,
     required this.title,
     this.circle,
     this.voiceActors = const <String>[],
-    this.tags = const <String>[],
-    this.isAdult = false,
+    this.preferLossless = true,
+    this.transcodeWavToFlac = true,
+    this.stagingId,
     this.beforePublish,
     required this.sourceDirectory,
-    this.sourceLanguage,
-    this.targetLanguage,
-    this.lrcMode,
   });
 
-  final String providerId;
   final String externalId;
   final String? workCode;
   final String title;
   final String? circle;
   final List<String> voiceActors;
-  final List<String> tags;
-  final bool isAdult;
+  final bool preferLossless;
+  final bool transcodeWavToFlac;
+  final String? stagingId;
   final void Function()? beforePublish;
   final Directory sourceDirectory;
-  final String? sourceLanguage;
-  final String? targetLanguage;
-  final String? lrcMode;
 }
 
-/// Result produced after atomically promoting an ASMR work into the library.
+/// Pure filesystem result returned after promoting a release into `ASMR_DIR`.
 @immutable
-final class AsmrImportResult {
-  const AsmrImportResult({
-    required this.workRecord,
+final class AsmrStageResult {
+  const AsmrStageResult({
+    required this.relativePath,
     required this.targetDirectory,
-    required this.keigosubJobSubmitted,
+    required this.trackCount,
+    required this.scriptNames,
+    required this.hasScripts,
+    required this.hasExtras,
+    required this.extrasCount,
     required this.warnings,
   });
 
-  final AsmrWorkRecord workRecord;
+  final String relativePath;
   final Directory targetDirectory;
-  final bool keigosubJobSubmitted;
+  final int trackCount;
+  final List<String> scriptNames;
+  final bool hasScripts;
+  final bool hasExtras;
+  final int extrasCount;
   final List<String> warnings;
 }
 
-/// Stages, classifies, transcodes, tags, promotes, indexes, and notifies
-/// Jellyfin/KeigoSub for ASMR/voicework releases.
+/// Summary of a single top-level work folder discovered during a filesystem
+/// scan of `ASMR_DIR`.
+@immutable
+final class ScannedWorkFolder {
+  const ScannedWorkFolder({
+    required this.relativePath,
+    this.workCode,
+    required this.trackCount,
+    required this.hasScripts,
+    required this.hasExtras,
+    required this.extrasCount,
+  });
+
+  final String relativePath;
+  final String? workCode;
+  final int trackCount;
+  final bool hasScripts;
+  final bool hasExtras;
+  final int extrasCount;
+}
+
+/// Pure filesystem staging, classification, transcoding, tagging, promotion,
+/// and folder scanning pipeline for `ASMR_DIR`.
 final class AsmrImporter {
-  AsmrImporter({
-    required this.asmrDirectory,
-    required this.database,
-    required this.audioProcessor,
-    required this.jellyfinNotifier,
-    required this.keigoSubClient,
-    Logger? logger,
-  }) : _logger = logger ?? Logger('phonarr.importer');
+  AsmrImporter({required this.asmrDirectory, required this.audioProcessor});
 
   static final Random _random = Random.secure();
   static final RegExp _numberChunkPattern = RegExp(r'(\d+|\D+)');
+  final Set<String> _activeStagingNames = <String>{};
+
+  /// Basenames of in-flight staging directories currently being populated or
+  /// promoted under `<ASMR_DIR>/.staging/`.
+  Set<String> get activeStagingNames =>
+      Set<String>.unmodifiable(_activeStagingNames);
 
   static int _compareNatural(String left, String right) {
     final leftChunks = _numberChunkPattern
@@ -106,43 +125,26 @@ final class AsmrImporter {
   }
 
   final Directory asmrDirectory;
-  final PhonarrDatabase database;
   final AudioProcessor audioProcessor;
-  final JellyfinNotifier jellyfinNotifier;
-  final KeigoSubClient keigoSubClient;
-  final Logger _logger;
 
-  /// Imports [request] atomically into [asmrDirectory].
-  Future<AsmrImportResult> importWork(AsmrImportRequest request) async {
+  /// Stages, classifies, transcodes, tags, and atomically promotes [request]
+  /// into [asmrDirectory].
+  Future<AsmrStageResult> stageAndPromoteWork(AsmrStageRequest request) async {
     final warnings = <String>[];
     await asmrDirectory.create(recursive: true);
     await applyContainerPermissionsAsync(asmrDirectory.path, isDirectory: true);
 
     final stagingRoot = Directory(path.join(asmrDirectory.path, '.staging'));
     await stagingRoot.create(recursive: true);
-    final token = List<int>.generate(
-      8,
-      (_) => _random.nextInt(256),
-    ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+    final token = _allocateStagingToken(request.stagingId);
     final stagingDir = Directory(path.join(stagingRoot.path, token));
-    await stagingDir.create(recursive: true);
 
     try {
-      final preferLossless = database.settings.getBool(
-        'preferLossless',
-        defaultValue: true,
-      );
-      final transcodeWavToFlac = database.settings.getBool(
-        'transcodeWavToFlac',
-        defaultValue: true,
-      );
-      final effectiveLrcMode =
-          request.lrcMode ?? database.settings.getDefaultLrcMode();
-
+      await stagingDir.create(recursive: true);
       final relativeFiles = await _collectSafeRelativeFiles(
         request.sourceDirectory,
       );
-      final dedupedPaths = preferLossless
+      final dedupedPaths = request.preferLossless
           ? ArchiveClassifier.pruneRedundantLossyPaths(relativeFiles)
           : relativeFiles;
 
@@ -198,7 +200,8 @@ final class AsmrImporter {
           rawStem,
           fallback: 'track_$trackIndex',
         );
-        final shouldTranscodeWav = extension == '.wav' && transcodeWavToFlac;
+        final shouldTranscodeWav =
+            extension == '.wav' && request.transcodeWavToFlac;
         final targetExtension = shouldTranscodeWav ? '.flac' : extension;
         final targetName = await _allocateUniqueName(
           stagingDir,
@@ -288,56 +291,14 @@ final class AsmrImporter {
       request.beforePublish?.call();
       await atomicPromoteDirectory(stagingDir, targetDirectory);
 
-      final workRecord = AsmrWorkRecord(
-        externalId: request.externalId,
-        providerId: request.providerId,
-        workCode: request.workCode,
-        title: request.title,
-        circle: request.circle,
-        voiceActors: request.voiceActors,
-        tags: request.tags,
-        isAdult: request.isAdult,
+      return AsmrStageResult(
         relativePath: folderName,
+        targetDirectory: targetDirectory,
         trackCount: audioPaths.length,
+        scriptNames: List<String>.unmodifiable(promotedScriptNames),
         hasScripts: scriptPaths.isNotEmpty,
         hasExtras: extraPaths.isNotEmpty,
         extrasCount: extraPaths.length,
-        updatedAt: DateTime.now().toUtc().toIso8601String(),
-      );
-      database.works.upsert(workRecord);
-      jellyfinNotifier.scheduleRefresh();
-
-      var keigosubSubmitted = false;
-      if (keigoSubClient.isConfigured) {
-        try {
-          final promotedScriptPaths = promotedScriptNames
-              .map((name) => path.join(targetDirectory.path, '_scripts', name))
-              .toList(growable: false);
-          await keigoSubClient.submitJob(
-            externalId: request.workCode ?? request.externalId,
-            targetPath: targetDirectory.path,
-            title: request.title,
-            groupName: request.circle,
-            castNames: request.voiceActors,
-            scriptPaths: promotedScriptPaths,
-            sourceLanguage: request.sourceLanguage,
-            targetLanguage: request.targetLanguage,
-            lrcMode: effectiveLrcMode,
-          );
-          keigosubSubmitted = true;
-        } on DomainError catch (error) {
-          _logger.warning(
-            'KeigoSub job submission failed for ${request.externalId}: '
-            '${error.message}',
-          );
-          warnings.add('KeigoSub submission skipped: ${error.message}');
-        }
-      }
-
-      return AsmrImportResult(
-        workRecord: workRecord,
-        targetDirectory: targetDirectory,
-        keigosubJobSubmitted: keigosubSubmitted,
         warnings: warnings,
       );
     } catch (_) {
@@ -349,17 +310,44 @@ final class AsmrImporter {
         }
       }
       rethrow;
+    } finally {
+      _activeStagingNames.remove(token);
     }
   }
 
-  /// Scans top-level work folders in [asmrDirectory] and upserts them into
-  /// `asmr_works`. Skips hidden folders such as `.staging`.
-  Future<int> scanLibrary() async {
-    if (!await asmrDirectory.exists()) {
-      return 0;
+  String _allocateStagingToken(String? stagingId) {
+    final trimmed = stagingId?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      final candidate = sanitizePathSegment(
+        trimmed,
+        maxBytes: 80,
+        fallback: '',
+      );
+      if (candidate.isNotEmpty &&
+          !candidate.startsWith('.') &&
+          _activeStagingNames.add(candidate)) {
+        return candidate;
+      }
     }
-    var scannedCount = 0;
-    final now = DateTime.now().toUtc().toIso8601String();
+    while (true) {
+      final candidate = _generateStagingToken();
+      if (_activeStagingNames.add(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  static String _generateStagingToken() => List<int>.generate(
+    8,
+    (_) => _random.nextInt(256),
+  ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+
+  /// Scans top-level non-hidden work folders in [asmrDirectory].
+  Future<List<ScannedWorkFolder>> scanWorkFolders() async {
+    if (!await asmrDirectory.exists()) {
+      return const <ScannedWorkFolder>[];
+    }
+    final folders = <ScannedWorkFolder>[];
     await for (final entity in asmrDirectory.list(
       recursive: false,
       followLinks: false,
@@ -408,35 +396,18 @@ final class AsmrImporter {
         }
       }
 
-      final identity = await ProviderExtension.identify(name);
-      final workCode = identity?.externalId;
-      final externalId = workCode ?? sanitizePathSegment(name, fallback: name);
-      final existing = database.works.findByExternalId(externalId);
-      database.works.upsert(
-        AsmrWorkRecord(
-          externalId: existing?.externalId ?? externalId,
-          providerId: existing?.providerId ?? identity?.providerId ?? 'local',
-          workCode: existing?.workCode ?? workCode,
-          title: existing?.title ?? name,
-          circle: existing?.circle,
-          voiceActors: existing?.voiceActors ?? const <String>[],
-          tags: existing?.tags ?? const <String>[],
-          isAdult: existing?.isAdult ?? false,
+      folders.add(
+        ScannedWorkFolder(
           relativePath: name,
+          workCode: extractWorkCode(name),
           trackCount: trackCount,
           hasScripts: hasScripts,
           hasExtras: extrasCount > 0,
           extrasCount: extrasCount,
-          jellyfinItemId: existing?.jellyfinItemId,
-          updatedAt: now,
         ),
       );
-      scannedCount += 1;
     }
-    if (scannedCount > 0) {
-      jellyfinNotifier.scheduleRefresh();
-    }
-    return scannedCount;
+    return folders;
   }
 
   Future<List<String>> _collectSafeRelativeFiles(Directory root) async {
@@ -473,7 +444,7 @@ final class AsmrImporter {
     return files;
   }
 
-  static String _buildWorkFolderName(AsmrImportRequest request) {
+  static String _buildWorkFolderName(AsmrStageRequest request) {
     final prefix = request.workCode != null && request.workCode!.isNotEmpty
         ? '[${request.workCode!}] '
         : (request.circle != null && request.circle!.isNotEmpty

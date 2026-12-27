@@ -5,6 +5,7 @@ import '../domain/media_identity.dart';
 import 'library_repository.dart';
 import 'request_repository.dart';
 import 'service_instance_repository.dart';
+import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 import 'user_repository.dart';
 import 'watch_rule_repository.dart';
@@ -36,6 +37,11 @@ class UniseerrDatabase {
       description: 'Create UniSeerr v1 schema',
       up: _createSchemaV1,
     ),
+    DatabaseMigration(
+      version: 2,
+      description: 'Normalize pre-upgrade millisecond UTC timestamps to microsecond width',
+      up: _normalizeTimestampsV2,
+    ),
   ];
 
   /// Opens or creates the SQLite database at [filePath] and runs migrations.
@@ -56,7 +62,7 @@ class UniseerrDatabase {
     return UniseerrDatabase._(manager);
   }
 
-  /// Opens an isolated in-memory database with v1 schema applied.
+  /// Opens an isolated in-memory database with current schema applied.
   factory UniseerrDatabase.inMemory({int busyTimeoutMilliseconds = 5000}) {
     return UniseerrDatabase.open(
       ':memory:',
@@ -243,11 +249,34 @@ class UniseerrDatabase {
       );
   }
 
+  static void _normalizeTimestampsV2(Database database) {
+    const columnsByTable = <String, List<String>>{
+      'users': <String>['created_at', 'updated_at'],
+      'sessions': <String>['expires_at', 'created_at'],
+      'api_keys': <String>['last_used_at', 'created_at'],
+      'oidc_auth_states': <String>['expires_at', 'created_at'],
+      'app_settings': <String>['updated_at'],
+      'service_instances': <String>['created_at', 'updated_at'],
+      'library_items': <String>['updated_at'],
+      'media_requests': <String>['created_at', 'updated_at'],
+      'quota_usage_events': <String>['created_at'],
+      'watch_rules': <String>['last_checked_at', 'created_at', 'updated_at'],
+    };
+    for (final entry in columnsByTable.entries) {
+      final table = entry.key;
+      for (final column in entry.value) {
+        database.execute('''
+          UPDATE $table
+          SET $column = substr($column, 1, 23) || '000Z'
+          WHERE length($column) = 24
+            AND $column LIKE '____-__-__T__:__:__.___Z';
+          ''');
+      }
+    }
+  }
+
   /// Closes the underlying SQLite connection.
   void close() => manager.close();
-
-  static String _isoNow([DateTime? timestamp]) =>
-      (timestamp ?? DateTime.now()).toUtc().toIso8601String();
 
   // ---------------------------------------------------------------------------
   // Users
@@ -364,10 +393,10 @@ class UniseerrDatabase {
       VALUES (?, ?, ?, ?);
       ''',
       <Object?>[
-        _requireText(tokenHash, 'tokenHash'),
+        requireNonEmptyText(tokenHash, 'tokenHash'),
         userId,
-        expiresAt.toUtc().toIso8601String(),
-        createdAt.toIso8601String(),
+        formatSqliteUtcTimestamp(expiresAt),
+        formatSqliteUtcTimestamp(createdAt),
       ],
     );
     return SessionRecord(
@@ -407,10 +436,9 @@ class UniseerrDatabase {
   }
 
   int deleteExpiredSessions({DateTime? now}) {
-    _database.execute(
-      'DELETE FROM sessions WHERE julianday(expires_at) <= julianday(?);',
-      <Object?>[_isoNow(now)],
-    );
+    _database.execute('DELETE FROM sessions WHERE expires_at <= ?;', <Object?>[
+      sqliteUtcNow(now),
+    ]);
     return _database.updatedRows;
   }
 
@@ -434,10 +462,10 @@ class UniseerrDatabase {
         ''',
         <Object?>[
           userId,
-          _requireText(name, 'name'),
-          _requireText(keyPrefix, 'keyPrefix'),
-          _requireText(keyHash, 'keyHash'),
-          createdAt.toIso8601String(),
+          requireNonEmptyText(name, 'name'),
+          requireNonEmptyText(keyPrefix, 'keyPrefix'),
+          requireNonEmptyText(keyHash, 'keyHash'),
+          formatSqliteUtcTimestamp(createdAt),
         ],
       );
     } on SqliteException catch (error) {
@@ -475,7 +503,7 @@ class UniseerrDatabase {
   void touchApiKeyLastUsed(int apiKeyId, {DateTime? now}) {
     _database.execute(
       'UPDATE api_keys SET last_used_at = ? WHERE id = ?;',
-      <Object?>[_isoNow(now), apiKeyId],
+      <Object?>[sqliteUtcNow(now), apiKeyId],
     );
   }
 
@@ -523,11 +551,11 @@ class UniseerrDatabase {
         ) VALUES (?, ?, ?, ?, ?, ?, ?);
         ''',
         <Object?>[
-          _requireText(stateHash, 'stateHash'),
-          _requireText(nonce, 'nonce'),
-          _requireText(codeVerifier, 'codeVerifier'),
-          _requireText(browserBindingHash, 'browserBindingHash'),
-          _requireText(redirectPath, 'redirectPath'),
+          requireNonEmptyText(stateHash, 'stateHash'),
+          requireNonEmptyText(nonce, 'nonce'),
+          requireNonEmptyText(codeVerifier, 'codeVerifier'),
+          requireNonEmptyText(browserBindingHash, 'browserBindingHash'),
+          requireNonEmptyText(redirectPath, 'redirectPath'),
           formatSqliteUtcTimestamp(expiresAt),
           nowIso,
         ],
@@ -603,15 +631,6 @@ class UniseerrDatabase {
     return rows.isEmpty ? null : rows.first['value'] as String;
   }
 
-  Map<String, String> listSettings() {
-    final rows = _database.select(
-      'SELECT key, value FROM app_settings ORDER BY key ASC;',
-    );
-    return <String, String>{
-      for (final row in rows) row['key'] as String: row['value'] as String,
-    };
-  }
-
   void setSetting(String key, String value, {DateTime? now}) {
     _database.execute(
       '''
@@ -621,7 +640,7 @@ class UniseerrDatabase {
         value = excluded.value,
         updated_at = excluded.updated_at;
       ''',
-      <Object?>[_requireText(key, 'key'), value, _isoNow(now)],
+      <Object?>[requireNonEmptyText(key, 'key'), value, sqliteUtcNow(now)],
     );
   }
 
@@ -909,6 +928,34 @@ class UniseerrDatabase {
     now: now,
   );
 
+  MediaRequestRecord? transitionIfAccepted(
+    int requestId, {
+    required bool Function(MediaRequestRecord current) predicate,
+    RequestStatus? status,
+    String? fulfillmentInstanceId,
+    String? remoteRequestId,
+    double? progressPercent,
+    String? stage,
+    String? message,
+    bool clearMessage = false,
+    String? error,
+    bool clearError = false,
+    DateTime? now,
+  }) => requests.transitionIfAccepted(
+    requestId,
+    predicate: predicate,
+    status: status,
+    fulfillmentInstanceId: fulfillmentInstanceId,
+    remoteRequestId: remoteRequestId,
+    progressPercent: progressPercent,
+    stage: stage,
+    message: message,
+    clearMessage: clearMessage,
+    error: error,
+    clearError: clearError,
+    now: now,
+  );
+
   // ---------------------------------------------------------------------------
   // Quota Usage Events
   // ---------------------------------------------------------------------------
@@ -998,12 +1045,4 @@ class UniseerrDatabase {
 
   bool deleteWatchRule(int ruleId, {int? userId}) =>
       watchRules.deleteWatchRule(ruleId, userId: userId);
-
-  static String _requireText(String value, String fieldName) {
-    final trimmed = value.trim();
-    if (trimmed.isEmpty) {
-      throw ValidationError('$fieldName must not be empty.');
-    }
-    return trimmed;
-  }
 }

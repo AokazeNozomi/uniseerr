@@ -37,7 +37,14 @@ void main() {
         0x50,
       ]),
       'image/gif': Uint8List.fromList(utf8.encode('GIF89a\x01\x00')),
-      'image/bmp': Uint8List.fromList(<int>[0x42, 0x4D, 0x00, 0x00]),
+      'image/bmp': Uint8List.fromList(<int>[
+        0x42,
+        0x4D,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+      ]),
     };
 
     for (final entry in samples.entries) {

@@ -4,6 +4,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
+import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 
 /// SQLite repository for synced library ownership records.
@@ -51,14 +52,14 @@ final class LibraryRepository {
         id.providerId,
         id.externalId,
         jsonEncode(canonicalIds),
-        _requireText(title, 'title'),
-        _normalizeOptional(subtitle),
+        requireNonEmptyText(title, 'title'),
+        normalizeOptionalText(subtitle),
         effectiveIsAdult ? 1 : 0,
-        _normalizeOptional(instanceId),
-        _normalizeOptional(playbackUrl),
-        _normalizeOptional(coverRef),
+        normalizeOptionalText(instanceId),
+        normalizeOptionalText(playbackUrl),
+        normalizeOptionalText(coverRef),
         jsonEncode(capabilitiesState),
-        _isoNow(updatedAt),
+        sqliteUtcNow(updatedAt),
       ],
     );
   }
@@ -73,7 +74,7 @@ final class LibraryRepository {
         AND is_adult = 0;
       ''',
       <Object?>[
-        _isoNow(now),
+        sqliteUtcNow(now),
         mediaId.mediaType.wireValue,
         mediaId.providerId,
         mediaId.externalId,
@@ -122,24 +123,5 @@ final class LibraryRepository {
       arguments,
     );
     return rows.map(LibraryItemRecord.fromRow).toList(growable: false);
-  }
-
-  static String _isoNow([DateTime? timestamp]) =>
-      (timestamp ?? DateTime.now()).toUtc().toIso8601String();
-
-  static String _requireText(String value, String fieldName) {
-    final trimmed = value.trim();
-    if (trimmed.isEmpty) {
-      throw ValidationError('$fieldName must not be empty.');
-    }
-    return trimmed;
-  }
-
-  static String? _normalizeOptional(String? value) {
-    if (value == null) {
-      return null;
-    }
-    final trimmed = value.trim();
-    return trimmed.isEmpty ? null : trimmed;
   }
 }

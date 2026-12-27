@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, ExternalLink, Loader2, Send, Sparkles } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiFetch, ApiError } from '../../core/api/client';
 import {
   mediaDomainLabel,
+  mediaItemKey,
   safeCoverUrl,
   safeExternalUrl,
   type MediaDetail,
@@ -27,8 +28,10 @@ export function MediaDetailModal({
   const { pushToast } = useToast();
   const [selectedReleaseId, setSelectedReleaseId] = useState<string>('');
   const [note, setNote] = useState('');
+  const activeItemKeyRef = useRef<string | null>(item ? mediaItemKey(item) : null);
 
   useEffect(() => {
+    activeItemKeyRef.current = item ? mediaItemKey(item) : null;
     setSelectedReleaseId('');
     setNote('');
   }, [item?.mediaType, item?.providerId, item?.externalId]);
@@ -47,16 +50,15 @@ export function MediaDetailModal({
     detail &&
       (detail.supportsReleasePicker ||
         detail.mediaType === 'manga' ||
-        detail.mediaType === 'audio') &&
-      !detail.releases,
+        detail.mediaType === 'audio'),
   );
 
   const releasesQuery = useQuery({
-    queryKey: ['media-releases', item?.mediaType, item?.providerId, item?.externalId, detail?.title],
+    queryKey: ['media-releases', item?.mediaType, item?.providerId, item?.externalId],
     enabled: shouldFetchReleases,
     queryFn: () => {
-      const searchSuffix = detail?.title
-        ? `?query=${encodeURIComponent(detail.title)}`
+      const searchSuffix = item?.title
+        ? `?query=${encodeURIComponent(item.title)}`
         : '';
       return apiFetch<{ releases: ReleaseOption[] }>(
         `/api/v1/discover/${encodeURIComponent(item!.mediaType)}/${encodeURIComponent(item!.providerId)}/${encodeURIComponent(item!.externalId)}/releases${searchSuffix}`,
@@ -65,38 +67,44 @@ export function MediaDetailModal({
     retry: false,
   });
 
-  const releases = detail?.releases ?? releasesQuery.data?.releases ?? [];
+  const releases = releasesQuery.data?.releases ?? [];
 
   const requestMutation = useMutation({
-    mutationFn: () => {
-      if (!detail) {
-        throw new Error('No media selected');
-      }
-      const chosenRelease = releases.find((entry) => entry.id === selectedReleaseId);
-      return apiFetch('/api/v1/requests', {
+    mutationFn: ({
+      snapshot,
+      chosenRelease,
+      submittedNote,
+    }: {
+      submittedKey: string;
+      snapshot: MediaDetail;
+      chosenRelease: ReleaseOption | undefined;
+      submittedNote: string;
+    }) =>
+      apiFetch('/api/v1/requests', {
         method: 'POST',
         body: JSON.stringify({
-          mediaType: detail.mediaType,
-          providerId: detail.providerId,
-          externalId: detail.externalId,
-          title: detail.title,
-          coverUrl: detail.coverUrl,
-          isAdult: detail.isAdult ?? false,
+          mediaType: snapshot.mediaType,
+          providerId: snapshot.providerId,
+          externalId: snapshot.externalId,
+          title: snapshot.title,
+          coverUrl: snapshot.coverUrl,
+          isAdult: snapshot.isAdult ?? false,
           releaseId: chosenRelease?.id,
-          targetInstanceId: chosenRelease?.instanceId ?? detail.targetInstanceId,
-          note: note.trim() || undefined,
+          targetInstanceId: chosenRelease?.instanceId,
+          note: submittedNote || undefined,
         }),
-      });
-    },
-    onSuccess: async () => {
-      pushToast(`Requested "${detail?.title ?? 'item'}"`, 'success');
+      }),
+    onSuccess: async (_data, variables) => {
+      pushToast(`Requested "${variables.snapshot.title}"`, 'success');
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['requests'] }),
         queryClient.invalidateQueries({ queryKey: ['discover'] }),
         queryClient.invalidateQueries({ queryKey: ['search'] }),
         queryClient.invalidateQueries({ queryKey: ['media-detail'] }),
       ]);
-      onClose();
+      if (activeItemKeyRef.current === variables.submittedKey) {
+        onClose();
+      }
     },
     onError: (error) => {
       pushToast(
@@ -197,9 +205,7 @@ export function MediaDetailModal({
                         <p className="truncate font-medium">{release.title}</p>
                         <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-slate-400">
                           {release.format ? <span>{release.format}</span> : null}
-                          {release.quality ? <span>{release.quality}</span> : null}
                           {release.sizeLabel ? <span>{release.sizeLabel}</span> : null}
-                          {release.language ? <span>{release.language}</span> : null}
                           {release.instanceName ? <span>{release.instanceName}</span> : null}
                         </div>
                       </div>
@@ -211,11 +217,6 @@ export function MediaDetailModal({
             </div>
           ) : null}
 
-          {detail.fulfillmentUnavailable && detail.availabilityStatus !== 'available' && (
-            <p role="status" className="text-sm text-amber-200">
-              {detail.fulfillmentUnavailable} {releases.length > 0 && 'Select a release to request it separately.'}
-            </p>
-          )}
           <div className="space-y-2">
             <label htmlFor="request-note" className="block text-xs font-medium text-slate-400">
               Note for admin (optional)
@@ -246,9 +247,15 @@ export function MediaDetailModal({
             ) : (
               <button
                 type="button"
-                disabled={requestMutation.isPending || Boolean(detail.fulfillmentUnavailable &&
-                  !releases.some(release => release.id === selectedReleaseId))}
-                onClick={() => requestMutation.mutate()}
+                disabled={requestMutation.isPending}
+                onClick={() =>
+                  requestMutation.mutate({
+                    submittedKey: mediaItemKey(detail),
+                    snapshot: detail,
+                    chosenRelease: releases.find((entry) => entry.id === selectedReleaseId),
+                    submittedNote: note.trim(),
+                  })
+                }
                 className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-60"
               >
                 {requestMutation.isPending ? (

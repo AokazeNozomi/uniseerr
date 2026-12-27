@@ -513,13 +513,27 @@ class PublicHttpClient extends http.BaseClient {
         declaredLength > maxBufferedRequestBodyBytes) {
       throw const ValidationError('Outbound request body exceeds size limit.');
     }
-    final remaining = deadline.difference(DateTime.now());
-    if (remaining <= Duration.zero) {
-      throw const UpstreamError('Outbound request timed out.');
-    }
     final builder = BytesBuilder(copy: false);
+    final iterator = StreamIterator<List<int>>(request.finalize());
     try {
-      await for (final chunk in request.finalize().timeout(remaining)) {
+      while (true) {
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) {
+          throw const UpstreamError('Outbound request timed out.');
+        }
+        final bool hasNext;
+        try {
+          hasNext = await iterator.moveNext().timeout(remaining);
+        } on TimeoutException {
+          throw const UpstreamError('Outbound request timed out.');
+        }
+        if (!hasNext) {
+          break;
+        }
+        if (DateTime.now().isAfter(deadline)) {
+          throw const UpstreamError('Outbound request timed out.');
+        }
+        final chunk = iterator.current;
         if (builder.length + chunk.length > maxBufferedRequestBodyBytes) {
           throw const ValidationError(
             'Outbound request body exceeds size limit.',
@@ -529,8 +543,12 @@ class PublicHttpClient extends http.BaseClient {
       }
       final bytes = builder.takeBytes();
       return bytes.isEmpty ? null : bytes;
-    } on TimeoutException {
-      throw const UpstreamError('Outbound request timed out.');
+    } finally {
+      try {
+        await iterator.cancel();
+      } on Object {
+        // Ignore cancellation errors on aborted request streams.
+      }
     }
   }
 

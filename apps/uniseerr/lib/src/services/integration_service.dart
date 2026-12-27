@@ -420,30 +420,8 @@ class IntegrationService {
   /// `isDefault`, matching adult flag when specified).
   ServiceInstanceRecord? selectPreferredInstance(
     ServiceInstanceKind kind, {
-    String? requestedInstanceId,
     bool? isAdult,
   }) {
-    if (requestedInstanceId != null && requestedInstanceId.trim().isNotEmpty) {
-      final candidate = database.getInstanceById(requestedInstanceId.trim());
-      if (candidate == null || !candidate.enabled) {
-        throw NotFoundError(
-          'Service instance "$requestedInstanceId" was not found or is disabled.',
-        );
-      }
-      if (candidate.kind != kind) {
-        throw ValidationError(
-          'Service instance "$requestedInstanceId" is "${candidate.kind.wireValue}", expected "${kind.wireValue}".',
-        );
-      }
-      if (isAdult == false && candidate.isAdult) {
-        throw const ForbiddenError(
-          'Adult content is disabled for this account.',
-          code: 'adult_policy_denied',
-        );
-      }
-      return candidate;
-    }
-
     final candidates = database.listInstances(kind: kind, enabled: true);
     if (candidates.isEmpty) {
       return null;
