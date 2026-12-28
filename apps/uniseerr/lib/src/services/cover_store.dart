@@ -642,7 +642,9 @@ class CoverStore {
         if (apiKey != null && apiKey.isNotEmpty) {
           if (instance.kind == ServiceInstanceKind.jellyfin) {
             request.headers['x-emby-token'] = apiKey;
-          } else if (instance.kind == ServiceInstanceKind.komga) {
+          } else if (instance.kind == ServiceInstanceKind.komga ||
+              instance.kind == ServiceInstanceKind.inkarr ||
+              instance.kind == ServiceInstanceKind.phonarr) {
             request.headers['x-api-key'] = apiKey;
           }
         }

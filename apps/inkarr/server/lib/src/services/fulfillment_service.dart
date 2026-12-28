@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 
 import 'package:uniseerr_core/arr_server.dart';
@@ -7,6 +8,7 @@ import 'package:uniseerr_providers/uniseerr_providers.dart';
 import '../clients/anilist_client.dart';
 import '../clients/runner_rpc_client.dart';
 import '../domain/inkarr_models.dart';
+import '../pipeline/cbz_archive.dart';
 import '../storage/inkarr_database.dart';
 import 'extension_service.dart';
 import 'library_service.dart';
@@ -81,7 +83,7 @@ final class FulfillmentService {
     ];
     return FulfillmentSystemStatus(
       appName: 'Inkarr',
-      version: '0.5.0',
+      version: '0.5.1',
       mediaType: 'manga',
       capabilities: capabilities,
       providers: providers,
@@ -392,6 +394,108 @@ final class FulfillmentService {
       throw NotFoundError('Library work "$externalId" was not found.');
     }
     return work.toFulfillmentLibraryItem();
+  }
+
+  /// Resolves a disk-cached hydrated cover, direct-child folder cover, or
+  /// extracted CBZ cover image for a promoted library work without making
+  /// outbound network requests.
+  Future<CachedCoverImage> getLibraryCover(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final normalizedProvider = _normalizeOptionalProvider(providerId);
+    final work = normalizedProvider != null
+        ? database.works.findByKey(normalizedProvider, externalId)
+        : database.works.findByExternalId(externalId);
+    if (work == null) {
+      throw NotFoundError('Library work "$externalId" was not found.');
+    }
+
+    if (work.coverRef != null && work.coverRef!.isNotEmpty) {
+      try {
+        final hydrated = await coverCacheService.readCachedCover(
+          work.coverRef!,
+        );
+        if (hydrated != null) {
+          return hydrated;
+        }
+      } on ValidationError {
+        // Ignore malformed legacy coverRef and fall through to local cover.
+      }
+    }
+
+    File? folderCover;
+    try {
+      folderCover = await libraryService.cbzPackager.findLocalFolderCoverFile(
+        work,
+        maxCoverBytes: coverCacheService.maxCoverBytes,
+      );
+    } on DomainError {
+      folderCover = null;
+    }
+    if (folderCover != null) {
+      try {
+        final stat = await folderCover.stat();
+        final token = sha256Hex(
+          'library-folder-cover|${folderCover.path}|'
+          '${stat.modified.millisecondsSinceEpoch}|${stat.size}',
+        );
+        final cached = await coverCacheService.getOrComputeCachedCover(
+          token,
+          () async {
+            final bytes = await folderCover!.readAsBytes();
+            if (bytes.length > coverCacheService.maxCoverBytes ||
+                detectRasterImage(bytes) == null) {
+              return null;
+            }
+            return bytes;
+          },
+        );
+        if (cached != null) {
+          return cached;
+        }
+      } on FileSystemException {
+        // Fall through to CBZ extraction.
+      } on DomainError {
+        // Fall through to CBZ extraction.
+      }
+    }
+
+    List<File> cbzFiles = const <File>[];
+    try {
+      cbzFiles = await libraryService.cbzPackager.resolveWorkCbzFiles(work);
+    } on DomainError {
+      cbzFiles = const <File>[];
+    }
+    final limit = cbzFiles.length < 3 ? cbzFiles.length : 3;
+    for (var index = 0; index < limit; index++) {
+      final cbzFile = cbzFiles[index];
+      try {
+        final stat = await cbzFile.stat();
+        final token = sha256Hex(
+          'library-cbz-cover|${cbzFile.path}|'
+          '${stat.modified.millisecondsSinceEpoch}|${stat.size}',
+        );
+        final cached = await coverCacheService.getOrComputeCachedCover(
+          token,
+          () => extractCoverImageFromCbz(
+            cbzFile,
+            maxCoverBytes: coverCacheService.maxCoverBytes,
+          ),
+        );
+        if (cached != null) {
+          return cached;
+        }
+      } on FileSystemException {
+        continue;
+      } on DomainError {
+        continue;
+      }
+    }
+
+    throw NotFoundError(
+      'Cover image was not found for library work "$externalId".',
+    );
   }
 
   /// Executes a post-promotion library action (`hydrate`, `rescan`, or

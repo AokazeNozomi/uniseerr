@@ -71,12 +71,21 @@ void main() {
         canonicalIds: <String, String>{'retail': 'RJ010000'},
         title: 'Sample Work',
         isAdult: true,
+        coverRef: 'aabbcc',
+        coverUrl: '/api/v1/library/lib-1/cover?providerId=retail&ref=aabbcc',
         capabilitiesState: <String, Object?>{'subtitles': 'ready'},
         updatedAt: '2026-01-02T00:00:00Z',
       );
+      final parsedLibraryItem = FulfillmentLibraryItem.fromJson(
+        libraryItem.toJson(),
+      );
+      expect(parsedLibraryItem.canonicalIds, <String, String>{
+        'retail': 'RJ010000',
+      });
+      expect(parsedLibraryItem.coverRef, 'aabbcc');
       expect(
-        FulfillmentLibraryItem.fromJson(libraryItem.toJson()).canonicalIds,
-        <String, String>{'retail': 'RJ010000'},
+        parsedLibraryItem.coverUrl,
+        '/api/v1/library/lib-1/cover?providerId=retail&ref=aabbcc',
       );
 
       const webhook = FulfillmentWebhookEvent(

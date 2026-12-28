@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Inkarr API
-  version: 0.5.0
+  version: 0.5.1
   description: >-
     Zero-scraper Manga, Comics, and Doujinshi acquisition and CBZ packaging
     service implementing Fulfillment Protocol v1, multi-ecosystem TrustGate
@@ -570,6 +570,25 @@ paths:
                     type: integer
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /api/v1/library/{externalId}/cover:
+    get:
+      tags: [Library]
+      summary: Serve a cached hydrated, local folder, or extracted CBZ cover image for a library work
+      parameters:
+        - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
+      responses:
+        '200':
+          description: Verified raster cover image bytes.
+          content:
+            image/*:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /api/v1/library/{externalId}:
     get:
       tags: [Library]
@@ -1259,6 +1278,10 @@ components:
         isAdult:
           type: boolean
         mediaServerHint:
+          type: string
+        coverRef:
+          type: string
+        coverUrl:
           type: string
         capabilitiesState:
           type: object

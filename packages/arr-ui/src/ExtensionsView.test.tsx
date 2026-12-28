@@ -547,6 +547,117 @@ describe('ArrExtensionsView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
     expect(within(screen.getByRole('dialog')).queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('normalizes version prefix, hides empty sha256/actions for uninstalled bundles, compacts languages, filters, and sorts', async () => {
+    const languages = ['en', 'sq', 'ar', 'az', 'bn', 'bg', 'my'];
+    const uninstalledBundle: ArrExtensionBundle = {
+      id: 'multi.kagane',
+      repoId: 'repo-1',
+      name: 'Kagane',
+      version: 'v6',
+      ecosystem: 'aidoku',
+      apiFamily: 'aidoku-wasm',
+      sha256: '',
+      languages,
+      contentRating: 'suggestive',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/kagane.aix',
+      installed: false,
+      enabled: false,
+      capabilities: [],
+      settings: {},
+    };
+    const alphaUninstalled: ArrExtensionBundle = {
+      id: 'en.alpha',
+      repoId: 'repo-1',
+      name: 'Alpha Source',
+      version: 'v2',
+      ecosystem: 'aidoku',
+      sha256: '',
+      languages: ['en', 'ja'],
+      contentRating: 'safe',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/alpha.aix',
+      installed: false,
+      enabled: false,
+      capabilities: [],
+      settings: {},
+    };
+    const approvedInstalled: ArrExtensionBundle = {
+      id: 'multi.mangadex',
+      repoId: 'repo-1',
+      name: 'MangaDex',
+      version: 'v15',
+      ecosystem: 'aidoku',
+      apiFamily: 'aidoku-wasm',
+      sha256: 'd27129ec6b1e458f0cd03dfc8b1cf06a30ff22abac62e82176f122d5caf65dbf',
+      languages,
+      contentRating: 'suggestive',
+      trustStatus: 'approved',
+      bundleUrl: 'https://example.org/mangadex.aix',
+      installed: true,
+      enabled: true,
+      capabilities: [],
+      settings: {},
+    };
+
+    const api = createMockExtensionsApi({
+      getExtensions: vi
+        .fn()
+        .mockResolvedValue([uninstalledBundle, alphaUninstalled, approvedInstalled]),
+    });
+
+    render(
+      <ArrExtensionsView
+        api={api}
+        runnerName="inkarr-runner"
+        trustGateName="UnisourceTrustGate"
+        ecosystems={['aidoku']}
+      />,
+    );
+
+    expect(await screen.findByText('MangaDex')).toBeInTheDocument();
+    // No top warning banner for uninstalled bundles without SHA-256.
+    expect(screen.queryByText(/require Trust Gate approval/i)).not.toBeInTheDocument();
+    // Version prefix is never doubled.
+    expect(screen.getByText('v15')).toBeInTheDocument();
+    expect(screen.queryByText('vv15')).not.toBeInTheDocument();
+    expect(screen.getByText('v6')).toBeInTheDocument();
+    expect(screen.queryByText('vv6')).not.toBeInTheDocument();
+    // Uninstalled empty-SHA cards show Available + helper text and hide empty actions.
+    expect(screen.getAllByText('Available')).toHaveLength(2);
+    expect(screen.getAllByText('SHA-256 verified on install')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: 'Review Trust Gate' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Settings for Kagane' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Settings for MangaDex' })).toBeInTheDocument();
+    // Long language lists render compactly with full list in title.
+    const compactLangBadges = screen.getAllByText('en, sq, ar +4');
+    expect(compactLangBadges).toHaveLength(2);
+    expect(compactLangBadges[0]).toHaveAttribute('title', languages.join(', '));
+    // Smart sort places installed MangaDex before uninstalled Alpha Source and Kagane.
+    const headings = screen.getAllByText(/^(MangaDex|Alpha Source|Kagane)$/);
+    expect(headings.map((el) => el.textContent)).toEqual(['MangaDex', 'Alpha Source', 'Kagane']);
+
+    // Inspect modal shows normalized version and full language list.
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('Version 15 · Status: Approved')).toBeInTheDocument();
+    expect(within(dialog).getByText(languages.join(', '))).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close modal' }));
+
+    // Installed filter pill narrows list to installed bundles.
+    fireEvent.click(screen.getByRole('button', { name: 'Installed' }));
+    expect(screen.getByText('MangaDex')).toBeInTheDocument();
+    expect(screen.queryByText('Kagane')).not.toBeInTheDocument();
+
+    // Search filter matches name/languages cleanly and shows empty message on miss.
+    fireEvent.click(screen.getByRole('button', { name: 'All' }));
+    fireEvent.change(screen.getByLabelText('Filter extensions'), { target: { value: 'kagane' } });
+    expect(screen.getByText('Kagane')).toBeInTheDocument();
+    expect(screen.queryByText('MangaDex')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Filter extensions'), { target: { value: 'zzz-none' } });
+    expect(screen.getByText('No extension bundles match your current filter.')).toBeInTheDocument();
+  });
 });
 
 describe('createArrBaseApi', () => {

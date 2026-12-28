@@ -436,6 +436,8 @@ final class FulfillmentLibraryItem {
     this.subtitle,
     required this.isAdult,
     this.mediaServerHint,
+    this.coverRef,
+    this.coverUrl,
     this.capabilitiesState = const <String, Object?>{},
     required this.updatedAt,
   });
@@ -449,6 +451,8 @@ final class FulfillmentLibraryItem {
       subtitle: JsonReaders.optionalString(json, 'subtitle'),
       isAdult: JsonReaders.requireBool(json, 'isAdult'),
       mediaServerHint: JsonReaders.optionalString(json, 'mediaServerHint'),
+      coverRef: JsonReaders.optionalString(json, 'coverRef'),
+      coverUrl: JsonReaders.optionalString(json, 'coverUrl'),
       capabilitiesState: JsonReaders.objectMap(json['capabilitiesState']),
       updatedAt: JsonReaders.requireString(json, 'updatedAt'),
     );
@@ -461,6 +465,8 @@ final class FulfillmentLibraryItem {
   final String? subtitle;
   final bool isAdult;
   final String? mediaServerHint;
+  final String? coverRef;
+  final String? coverUrl;
   final Map<String, Object?> capabilitiesState;
   final String updatedAt;
 
@@ -472,6 +478,8 @@ final class FulfillmentLibraryItem {
     if (subtitle != null) 'subtitle': subtitle,
     'isAdult': isAdult,
     if (mediaServerHint != null) 'mediaServerHint': mediaServerHint,
+    if (coverRef != null) 'coverRef': coverRef,
+    if (coverUrl != null) 'coverUrl': coverUrl,
     'capabilitiesState': capabilitiesState,
     'updatedAt': updatedAt,
   };

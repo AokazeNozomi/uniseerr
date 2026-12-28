@@ -236,10 +236,12 @@ describe('ExtensionsView UnisourceTrustGate', () => {
     expect(screen.getByText('Second Repo')).toBeInTheDocument();
   });
 
-  it('disables Approve until bundle is installed with a SHA-256 digest and omits host/proxy fields', async () => {
+  it('hides Review Trust Gate and shows Available until bundle is installed with a SHA-256 digest', async () => {
     const user = userEvent.setup();
+    const sha = 'd'.repeat(64);
+    let installed = false;
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/extensions/repos') {
         return jsonResponse({
@@ -274,26 +276,44 @@ describe('ExtensionsView UnisourceTrustGate', () => {
           ],
         });
       }
+      if (url === '/api/v1/extensions/uninstalled-bundle/install' && init?.method === 'POST') {
+        installed = true;
+        return jsonResponse({
+          id: 'uninstalled-bundle',
+          repoId: 'repo-1',
+          name: 'Uninstalled Source',
+          version: '1.0.0',
+          ecosystem: 'mangayomi',
+          downloadUrl: 'https://example.org/multi/source.js',
+          sha256: sha,
+          status: 'pending_approval',
+          languages: ['en'],
+          contentRating: 'safe',
+          settings: {},
+          installed,
+        });
+      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<ExtensionsView />);
 
     expect(await screen.findByText('Uninstalled Source')).toBeInTheDocument();
+    expect(screen.getByText('Available')).toBeInTheDocument();
+    expect(screen.getByText('SHA-256 verified on install')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review Trust Gate' })).not.toBeInTheDocument();
     expect(screen.queryByText(/allowed hosts?/i)).not.toBeInTheDocument();
     expect(screen.queryByText('JP Proxy: never')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
+    await user.click(screen.getByRole('button', { name: 'Install' }));
 
-    const dialog = screen.getByRole('dialog', {
+    const dialog = await screen.findByRole('dialog', {
       name: 'UnisourceTrustGate — Uninstalled Source',
     });
-    expect(
-      within(dialog).getByText('Install the bundle first so its SHA-256 digest can be verified.'),
-    ).toBeInTheDocument();
+    expect(within(dialog).getByText(sha)).toBeInTheDocument();
     expect(within(dialog).queryByText('No external hosts declared.')).not.toBeInTheDocument();
     expect(within(dialog).queryByText('JP Proxy: never')).not.toBeInTheDocument();
-    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeEnabled();
   });
 
   it('opens ExtensionSettingsModal and preserves [REDACTED] secrets when saving other settings', async () => {

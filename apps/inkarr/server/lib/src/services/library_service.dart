@@ -137,6 +137,7 @@ final class LibraryService {
       komgaSeriesId: existing?.komgaSeriesId,
       hydratedSource: existing?.hydratedSource,
       hydratedExternalId: existing?.hydratedExternalId,
+      coverRef: existing?.coverRef,
       updatedAt: formatSqliteUtcTimestamp(_now()),
     );
     database.works.upsert(record);
@@ -190,6 +191,7 @@ final class LibraryService {
           komgaSeriesId: existing?.komgaSeriesId,
           hydratedSource: existing?.hydratedSource,
           hydratedExternalId: existing?.hydratedExternalId,
+          coverRef: existing?.coverRef,
           updatedAt: formatSqliteUtcTimestamp(_now()),
         ),
       );

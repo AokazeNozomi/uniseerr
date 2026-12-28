@@ -45,6 +45,10 @@ export function formatShortSha(sha256: string): string {
   return `${sha256.slice(0, 10)}…${sha256.slice(-6)}`;
 }
 
+export function normalizeVersion(version: string): string {
+  return version.trim().replace(/^v(?=\d)/i, '');
+}
+
 export function parseBooleanSetting(raw: string | undefined, fallback: boolean): boolean {
   if (raw === undefined) return fallback;
   const normalized = raw.trim().toLowerCase();

@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { LibraryView } from './LibraryView';
@@ -209,6 +209,55 @@ describe('LibraryView', () => {
     expect(consoleError).not.toHaveBeenCalledWith(
       expect.stringContaining('two children with the same key'),
       expect.anything(),
+    );
+  });
+
+  it('renders lazy cover images, falls back to placeholder on error, and updates coverUrl after hydration', async () => {
+    const user = userEvent.setup();
+    let hydrated = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=50') {
+        return jsonResponse({
+          items: [
+            {
+              externalId: 'cover-work',
+              providerId: 'local',
+              canonicalIds: { local: 'cover-work' },
+              title: 'Cover Series',
+              coverUrl: hydrated
+                ? '/api/v1/library/cover-work/cover?providerId=local&ref=abcdef'
+                : '/api/v1/library/cover-work/cover?providerId=local',
+              capabilitiesState: {
+                chapterCount: 2,
+                pageCount: 40,
+                ...(hydrated ? { hydratedSource: 'anilist', hydratedExternalId: '123' } : {}),
+              },
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/library/cover-work/actions/hydrate' && init?.method === 'POST') {
+        hydrated = true;
+        return jsonResponse({ ok: true, message: 'Hydrated.' });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<LibraryView />);
+
+    const initialImg = await screen.findByRole('img', { name: 'Cover Series' });
+    expect(initialImg).toHaveAttribute('loading', 'lazy');
+    expect(initialImg).toHaveAttribute('src', '/api/v1/library/cover-work/cover?providerId=local');
+
+    fireEvent.error(initialImg);
+    expect(screen.queryByRole('img', { name: 'Cover Series' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Hydrate Metadata' }));
+    const updatedImg = await screen.findByRole('img', { name: 'Cover Series' });
+    expect(updatedImg).toHaveAttribute(
+      'src',
+      '/api/v1/library/cover-work/cover?providerId=local&ref=abcdef',
     );
   });
 });

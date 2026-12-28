@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:inkarr/inkarr.dart';
@@ -988,5 +989,221 @@ Future<void> main() async {
     expect(rpcBodies['/rpc/v1/sessions/search']!.containsKey('limit'), false);
     expect(searchJson['items'], hasLength(30));
     expect(searchJson['hasMore'], isFalse);
+  });
+
+  test('library API returns coverUrl and serves folder, nested CBZ, and 404 covers safely', () async {
+    final pngBytes = <int>[
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+    ];
+    final configDir = path.join(tempDir.path, 'config_lib_cover');
+    final dataDir = Directory(path.join(tempDir.path, 'data_lib_cover'));
+    final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
+    final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+    final nestedSeriesDir = Directory(
+      path.join(mangaDir.path, 'mangas', 'Source (EN)', 'Nested Series'),
+    );
+    final folderCoverDir = Directory(
+      path.join(mangaDir.path, 'Folder Cover Series'),
+    );
+    final symlinkDir = Directory(path.join(mangaDir.path, 'Symlink Series'));
+    final emptyDir = Directory(path.join(mangaDir.path, 'Empty Corrupt'));
+    await nestedSeriesDir.create(recursive: true);
+    await folderCoverDir.create(recursive: true);
+    await symlinkDir.create(recursive: true);
+    await emptyDir.create(recursive: true);
+    await doujinshiDir.create(recursive: true);
+
+    final cbzBytes = ZipEncoder().encodeBytes(
+      Archive()..addFile(ArchiveFile.bytes('0001.jpg', _jpegBytes)),
+    );
+    await File(path.join(nestedSeriesDir.path, 'Chapter 01.cbz'))
+        .writeAsBytes(cbzBytes);
+    await File(path.join(folderCoverDir.path, 'Chapter 01.cbz'))
+        .writeAsBytes(cbzBytes);
+    await File(path.join(folderCoverDir.path, 'cover.png'))
+        .writeAsBytes(pngBytes);
+    await File(path.join(symlinkDir.path, 'Chapter 01.cbz'))
+        .writeAsBytes(cbzBytes);
+    final outsideCover = File(path.join(tempDir.path, 'outside_cover.png'));
+    await outsideCover.writeAsBytes(pngBytes);
+    try {
+      await Link(path.join(symlinkDir.path, 'cover.png'))
+          .create(outsideCover.path);
+    } on FileSystemException catch (error) {
+      if (error.osError?.errorCode != 1314) {
+        rethrow;
+      }
+    }
+    final corruptCbz = File(path.join(emptyDir.path, 'bad.cbz'));
+    await corruptCbz.writeAsBytes(utf8.encode('not a zip'));
+
+    final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+    final nowIso = formatSqliteUtcTimestamp(fixedTestUtcNow);
+    db.works
+      ..upsert(
+        MangaWorkRecord(
+          externalId: 'Nested Series (EN)',
+          providerId: 'local',
+          canonicalIds: const <String, String>{},
+          title: 'Nested Series (EN)',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/mangas',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: nowIso,
+        ),
+      )
+      ..upsert(
+        MangaWorkRecord(
+          externalId: 'Folder Cover Series',
+          providerId: 'local',
+          canonicalIds: const <String, String>{},
+          title: 'Folder Cover Series',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/Folder Cover Series',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: nowIso,
+        ),
+      )
+      ..upsert(
+        MangaWorkRecord(
+          externalId: 'Symlink Series',
+          providerId: 'local',
+          canonicalIds: const <String, String>{},
+          title: 'Symlink Series',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/Symlink Series',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: nowIso,
+        ),
+      )
+      ..upsert(
+        MangaWorkRecord(
+          externalId: 'Empty Corrupt',
+          providerId: 'local',
+          canonicalIds: const <String, String>{},
+          title: 'Empty Corrupt',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/Empty Corrupt',
+          pageCount: 0,
+          chapterCount: 1,
+          updatedAt: nowIso,
+        ),
+      );
+
+    final app = InkarrApp.create(
+      config: InkarrConfig(
+        configDir: configDir,
+        dataDir: dataDir.path,
+        mangaDir: mangaDir.path,
+        doujinshiDir: doujinshiDir.path,
+        apiKey: 'inkarr-api-key-test',
+      ),
+      database: db,
+      clock: () => fixedTestUtcNow,
+    );
+    addTearDown(app.close);
+
+    const authHeaders = <String, String>{'x-api-key': 'inkarr-api-key-test'};
+    final listResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8092/api/v1/library'),
+        headers: authHeaders,
+      ),
+    );
+    expect(listResp.statusCode, 200);
+    final listJson =
+        jsonDecode(await listResp.readAsString()) as Map<String, Object?>;
+    final items = (listJson['items'] as List<Object?>)
+        .cast<Map<String, Object?>>();
+    final nestedItem = items.firstWhere(
+      (item) => item['externalId'] == 'Nested Series (EN)',
+    );
+    expect(
+      nestedItem['coverUrl'],
+      '/api/v1/library/${Uri.encodeComponent('Nested Series (EN)')}/cover?providerId=local',
+    );
+
+    // 1. Nested subdirectory CBZ page 1 extraction with spaces in externalId.
+    final nestedCoverResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8092${nestedItem['coverUrl']}'),
+        headers: authHeaders,
+      ),
+    );
+    expect(nestedCoverResp.statusCode, 200);
+    expect(nestedCoverResp.headers['content-type'], 'image/jpeg');
+    expect(nestedCoverResp.headers['x-content-type-options'], 'nosniff');
+    expect(
+      nestedCoverResp.headers['content-security-policy'],
+      sandboxAssetContentSecurityPolicy,
+    );
+    expect(await nestedCoverResp.read().expand((c) => c).toList(), _jpegBytes);
+
+    // 2. Direct-child cover.png preferred over CBZ page 1.
+    final folderCoverResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8092/api/v1/library/Folder%20Cover%20Series/cover?providerId=local',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(folderCoverResp.statusCode, 200);
+    expect(folderCoverResp.headers['content-type'], 'image/png');
+    expect(await folderCoverResp.read().expand((c) => c).toList(), pngBytes);
+
+    // 3. Symlinked folder cover.png is ignored, falling back to CBZ JPEG page 1.
+    final symlinkCoverResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8092/api/v1/library/Symlink%20Series/cover?providerId=local',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(symlinkCoverResp.statusCode, 200);
+    expect(symlinkCoverResp.headers['content-type'], 'image/jpeg');
+
+    // 4. Corrupt/missing cover returns 404.
+    final missingCoverResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8092/api/v1/library/Empty%20Corrupt/cover?providerId=local',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(missingCoverResp.statusCode, 404);
   });
 }

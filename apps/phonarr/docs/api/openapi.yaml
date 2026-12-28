@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Phonarr API
-  version: 0.5.0
+  version: 0.5.1
   description: >-
     Self-hosted audio, voicework, and ASMR acquisition and post-processing
     service implementing Fulfillment Protocol v1, isolated `.px` extension
@@ -1327,6 +1327,10 @@ components:
         isAdult:
           type: boolean
         mediaServerHint:
+          type: string
+        coverRef:
+          type: string
+        coverUrl:
           type: string
         capabilitiesState:
           type: object

@@ -47,6 +47,7 @@ export function LibraryView() {
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [failedCoverUrls, setFailedCoverUrls] = useState<Set<string>>(() => new Set());
   const { addBusyId, removeBusyId, isBusy } = useBusyIds();
   const loadRequest = useLatestRequest();
 
@@ -57,6 +58,7 @@ export function LibraryView() {
     try {
       const items = await api.getLibrary(handle.signal);
       if (!handle.isCurrent()) return;
+      setFailedCoverUrls(new Set());
       setWorks(items);
     } catch (caught) {
       if (!handle.isCurrent() || isAbortError(caught)) return;
@@ -211,8 +213,22 @@ export function LibraryView() {
               >
                 <div className="flex gap-4">
                   <div className="flex h-24 w-18 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#232B40] bg-[#0B0D14]">
-                    {safeCover ? (
-                      <img src={safeCover} alt={work.title} className="h-full w-full object-cover" />
+                    {safeCover && !failedCoverUrls.has(safeCover) ? (
+                      <img
+                        src={safeCover}
+                        alt={work.title}
+                        loading="lazy"
+                        decoding="async"
+                        onError={() => {
+                          setFailedCoverUrls((current) => {
+                            if (current.has(safeCover)) return current;
+                            const next = new Set(current);
+                            next.add(safeCover);
+                            return next;
+                          });
+                        }}
+                        className="h-full w-full object-cover"
+                      />
                     ) : (
                       <BookOpen className="h-7 w-7 text-indigo-400/70" />
                     )}

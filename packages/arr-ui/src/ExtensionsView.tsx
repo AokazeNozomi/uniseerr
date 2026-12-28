@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Globe,
   RefreshCw,
+  Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -17,7 +18,7 @@ import { isAbortError, useBusyIds, useLatestRequest } from './async';
 import { ExtensionReposSection } from './ExtensionReposSection';
 import { ExtensionSettingsModal } from './ExtensionSettingsModal';
 import { ExtensionTrustModal } from './ExtensionTrustModal';
-import { ApiError, formatShortSha } from './http';
+import { ApiError, formatShortSha, normalizeVersion } from './http';
 import { Badge, ErrorBanner, NoticeBanner, type BadgeTone } from './ui';
 
 export type {
@@ -29,8 +30,14 @@ export type {
 
 const EMPTY_EXTENSION_SETTINGS: Record<string, unknown> = {};
 
-function trustBadge(status: ArrExtensionTrustStatus): { label: string; tone: BadgeTone } {
-  switch (status) {
+function trustBadge(bundle: Pick<ArrExtensionBundle, 'trustStatus' | 'installed'>): {
+  label: string;
+  tone: BadgeTone;
+} {
+  if (!bundle.installed && bundle.trustStatus === 'pending_approval') {
+    return { label: 'Available', tone: 'neutral' };
+  }
+  switch (bundle.trustStatus) {
     case 'approved':
       return { label: 'Approved', tone: 'emerald' };
     case 'pending_approval':
@@ -43,6 +50,35 @@ function trustBadge(status: ArrExtensionTrustStatus): { label: string; tone: Bad
       return { label: 'Pending Approval', tone: 'amber' };
   }
 }
+
+function contentRatingTone(contentRating: string): BadgeTone {
+  const normalized = contentRating.trim().toLowerCase();
+  if (normalized === 'safe') return 'sky';
+  if (normalized === 'nsfw' || normalized === 'adult') return 'rose';
+  return 'amber';
+}
+
+function formatLanguageSummary(languages: readonly string[]): string {
+  if (languages.length <= 4) {
+    return languages.join(', ');
+  }
+  return `${languages.slice(0, 3).join(', ')} +${languages.length - 3}`;
+}
+
+function bundleNeedsActionableReview(bundle: ArrExtensionBundle): boolean {
+  return (
+    bundle.trustStatus === 'digest_changed' ||
+    (bundle.installed && bundle.trustStatus === 'pending_approval')
+  );
+}
+
+function bundleSortTier(bundle: ArrExtensionBundle): number {
+  if (bundleNeedsActionableReview(bundle)) return 0;
+  if (bundle.installed) return 1;
+  return 2;
+}
+
+type BundleFilter = 'all' | 'installed' | 'needs_review';
 
 export interface ArrExtensionsViewProps {
   api: ArrExtensionsApi;
@@ -80,6 +116,8 @@ export function ArrExtensionsView({
   const [repoUrl, setRepoUrl] = useState('');
   const [repoEcosystem, setRepoEcosystem] = useState(initialEcosystem);
   const [addingRepo, setAddingRepo] = useState(false);
+  const [bundleQuery, setBundleQuery] = useState('');
+  const [bundleFilter, setBundleFilter] = useState<BundleFilter>('all');
 
   const [reviewBundle, setReviewBundle] = useState<ArrExtensionBundle | null>(null);
   const [trustError, setTrustError] = useState<string | null>(null);
@@ -336,9 +374,36 @@ export function ArrExtensionsView({
     }
   }
 
-  const awaitingReview = extensions.filter(
-    (item) => item.trustStatus === 'pending_approval' || item.trustStatus === 'digest_changed',
-  );
+  const awaitingReview = extensions.filter(bundleNeedsActionableReview);
+  const normalizedBundleQuery = bundleQuery.trim().toLowerCase();
+  const effectiveFilter: BundleFilter =
+    bundleFilter === 'needs_review' && awaitingReview.length === 0 ? 'all' : bundleFilter;
+  const visibleExtensions = [...extensions]
+    .filter((bundle) => {
+      if (effectiveFilter === 'installed' && !bundle.installed) {
+        return false;
+      }
+      if (effectiveFilter === 'needs_review' && !bundleNeedsActionableReview(bundle)) {
+        return false;
+      }
+      if (!normalizedBundleQuery) {
+        return true;
+      }
+      const haystack = [
+        bundle.name,
+        bundle.id,
+        bundle.ecosystem ?? '',
+        ...(bundle.languages ?? []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(normalizedBundleQuery);
+    })
+    .sort((left, right) => {
+      const tierDiff = bundleSortTier(left) - bundleSortTier(right);
+      if (tierDiff !== 0) return tierDiff;
+      return left.name.localeCompare(right.name);
+    });
 
   return (
     <div className="space-y-6">
@@ -404,16 +469,66 @@ export function ArrExtensionsView({
       />
 
       <section className="rounded-xl border border-[#1F2638] bg-[#111520] p-5">
-        <h2 className="mb-4 text-base font-semibold text-white">Installed & Available Bundles</h2>
+        <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <h2 className="text-base font-semibold text-white">Installed & Available Bundles</h2>
+          {extensions.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="search"
+                  aria-label="Filter extensions"
+                  value={bundleQuery}
+                  onChange={(event) => setBundleQuery(event.target.value)}
+                  placeholder="Filter extensions…"
+                  className="w-48 rounded-lg border border-[#232B40] bg-[#0B0D14] py-1.5 pr-3 pl-8 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div className="flex items-center gap-1 rounded-lg border border-[#1F2638] bg-[#0B0D14] p-0.5 text-xs">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'installed', label: 'Installed' },
+                    ...(awaitingReview.length > 0
+                      ? [{ id: 'needs_review' as const, label: 'Needs Review' }]
+                      : []),
+                  ] as const
+                ).map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    aria-pressed={effectiveFilter === option.id}
+                    onClick={() => setBundleFilter(option.id)}
+                    className={`rounded-md px-2.5 py-1 font-medium transition ${
+                      effectiveFilter === option.id
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
         {extensions.length === 0 ? (
           <p className="py-6 text-center text-xs text-slate-500">{emptyBundlesMessage}</p>
+        ) : visibleExtensions.length === 0 ? (
+          <p className="py-6 text-center text-xs text-slate-500">
+            No extension bundles match your current filter.
+          </p>
         ) : (
           <div className="space-y-3">
-            {extensions.map((bundle) => {
-              const badge = trustBadge(bundle.trustStatus);
+            {visibleExtensions.map((bundle) => {
+              const badge = trustBadge(bundle);
               const needsReview =
                 bundle.trustStatus === 'pending_approval' ||
                 bundle.trustStatus === 'digest_changed';
+              const trimmedSha = bundle.sha256.trim();
+              const showReviewButton = needsReview && (bundle.installed || trimmedSha.length > 0);
+              const showSettingsButton =
+                bundle.installed || Object.keys(bundle.settings ?? {}).length > 0;
               const busy = isBusy(bundle.id);
 
               return (
@@ -424,21 +539,23 @@ export function ArrExtensionsView({
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-semibold text-white">{bundle.name}</span>
-                      <Badge>v{bundle.version}</Badge>
+                      <Badge>v{normalizeVersion(bundle.version)}</Badge>
                       {hasEcosystems && bundle.ecosystem ? (
                         <Badge tone="indigo">{bundle.ecosystem}</Badge>
                       ) : null}
                       {bundle.apiFamily ? <Badge tone="neutral">{bundle.apiFamily}</Badge> : null}
                       {bundle.languages && bundle.languages.length > 0 ? (
-                        <Badge tone="neutral">{bundle.languages.join(', ')}</Badge>
+                        <Badge tone="neutral" title={bundle.languages.join(', ')}>
+                          {formatLanguageSummary(bundle.languages)}
+                        </Badge>
                       ) : null}
                       {bundle.contentRating ? (
-                        <Badge tone={bundle.contentRating.toLowerCase() === 'safe' ? 'sky' : 'amber'}>
+                        <Badge tone={contentRatingTone(bundle.contentRating)}>
                           {bundle.contentRating}
                         </Badge>
                       ) : null}
                       <Badge tone={badge.tone}>
-                        {needsReview ? (
+                        {bundleNeedsActionableReview(bundle) ? (
                           <ShieldAlert className="h-3 w-3" />
                         ) : bundle.trustStatus === 'approved' ? (
                           <ShieldCheck className="h-3 w-3" />
@@ -450,7 +567,11 @@ export function ArrExtensionsView({
                       <p className="text-xs text-slate-400">{bundle.description}</p>
                     ) : null}
                     <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
-                      <span className="font-mono">SHA-256: {formatShortSha(bundle.sha256)}</span>
+                      {trimmedSha ? (
+                        <span className="font-mono">SHA-256: {formatShortSha(trimmedSha)}</span>
+                      ) : (
+                        <span className="text-slate-500">SHA-256 verified on install</span>
+                      )}
                       {bundle.allowedHosts !== undefined && bundle.allowedHosts.length > 0 ? (
                         <span className="inline-flex items-center gap-1">
                           <Globe className="h-3 w-3" />
@@ -476,7 +597,7 @@ export function ArrExtensionsView({
                       </button>
                     ) : null}
 
-                    {needsReview ? (
+                    {showReviewButton ? (
                       <button
                         type="button"
                         onClick={() => {
@@ -504,18 +625,20 @@ export function ArrExtensionsView({
                       </button>
                     ) : null}
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        settingsBundleRef.current = bundle;
-                        setSettingsBundle(bundle);
-                      }}
-                      aria-label={`Settings for ${bundle.name}`}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#263049] bg-[#141926] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1C2336]"
-                    >
-                      <Settings className="h-3.5 w-3.5" />
-                      Settings
-                    </button>
+                    {showSettingsButton ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          settingsBundleRef.current = bundle;
+                          setSettingsBundle(bundle);
+                        }}
+                        aria-label={`Settings for ${bundle.name}`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#263049] bg-[#141926] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1C2336]"
+                      >
+                        <Settings className="h-3.5 w-3.5" />
+                        Settings
+                      </button>
+                    ) : null}
 
                     {bundle.enabled && bundle.trustStatus !== 'disabled' ? (
                       <button
@@ -539,7 +662,7 @@ export function ArrExtensionsView({
         <ExtensionTrustModal
           bundle={reviewBundle}
           trustGateName={trustGateName}
-          statusLabel={trustBadge(reviewBundle.trustStatus).label}
+          statusLabel={trustBadge(reviewBundle).label}
           hasEcosystems={hasEcosystems}
           busy={isBusy(reviewBundle.id)}
           error={trustError}

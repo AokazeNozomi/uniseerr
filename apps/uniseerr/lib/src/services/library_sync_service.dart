@@ -772,13 +772,47 @@ class LibrarySyncService {
             externalId: item.externalId,
           );
           final existing = database.getLibraryItem(mediaId);
+          final itemIsAdult = instance.isAdult || item.isAdult;
+          String? syncedCoverRef;
+          final rawCoverRef = item.coverRef?.trim();
+          final rawCoverUrl = item.coverUrl?.trim();
+          if (rawCoverRef != null && rawCoverRef.isNotEmpty) {
+            syncedCoverRef = coverStore.registerCover(
+              mediaId: mediaId,
+              isAdult: itemIsAdult,
+              instanceId: instance.id,
+              fulfillmentCoverRef: rawCoverRef,
+            );
+          } else if (rawCoverUrl != null &&
+              rawCoverUrl.startsWith('/') &&
+              !rawCoverUrl.startsWith('//') &&
+              !rawCoverUrl.startsWith(r'/\')) {
+            final baseUri = ServiceHttpClient.normalizeServiceBaseUri(
+              instance.baseUrl,
+            );
+            final resolved = Uri.tryParse(
+              baseUri.resolve(rawCoverUrl).toString(),
+            );
+            final baseOrigin = normalizeOrigin(baseUri.toString());
+            if (resolved != null &&
+                baseOrigin != null &&
+                normalizeOrigin(resolved.toString()) == baseOrigin) {
+              syncedCoverRef = coverStore.registerCover(
+                mediaId: mediaId,
+                isAdult: itemIsAdult,
+                instanceId: instance.id,
+                remoteUrl: resolved.toString(),
+              );
+            }
+          }
           return _tryUpsertSyncedItem(
             id: mediaId,
             canonicalIds: item.canonicalIds,
             title: item.title,
             subtitle: item.subtitle,
-            isAdult: instance.isAdult || item.isAdult,
+            isAdult: itemIsAdult,
             instanceId: instance.id,
+            coverRef: syncedCoverRef,
             capabilitiesState: mergeDerivedCapabilities(
               instance.kind,
               item.capabilitiesState,

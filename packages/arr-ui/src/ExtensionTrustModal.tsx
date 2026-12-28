@@ -1,5 +1,6 @@
 import { CheckCircle2 } from 'lucide-react';
 import type { ArrExtensionBundle } from './api';
+import { normalizeVersion } from './http';
 import { ErrorBanner, Modal } from './ui';
 
 export interface ExtensionTrustModalProps {
@@ -28,7 +29,7 @@ export function ExtensionTrustModal({
   return (
     <Modal
       title={`${trustGateName} — ${bundle.name}`}
-      subtitle={`Version ${bundle.version} · Status: ${statusLabel}`}
+      subtitle={`Version ${normalizeVersion(bundle.version)} · Status: ${statusLabel}`}
       onClose={onClose}
       maxWidthClass="max-w-xl"
     >
@@ -76,9 +77,11 @@ export function ExtensionTrustModal({
                 </div>
               ) : null}
               {bundle.languages && bundle.languages.length > 0 ? (
-                <div>
+                <div className={bundle.languages.length > 6 ? 'col-span-2' : undefined}>
                   <div className="font-medium text-slate-400">Languages</div>
-                  <p className="mt-1 font-mono text-slate-200">{bundle.languages.join(', ')}</p>
+                  <p className="mt-1 break-words font-mono text-slate-200">
+                    {bundle.languages.join(', ')}
+                  </p>
                 </div>
               ) : null}
             </div>
@@ -86,9 +89,15 @@ export function ExtensionTrustModal({
 
           <div>
             <div className="font-medium text-slate-400">SHA-256 Digest</div>
-            <code className="mt-1 block break-all rounded bg-[#141926] p-2 font-mono text-[11px] text-indigo-200">
-              {bundle.sha256}
-            </code>
+            {bundle.sha256.trim() ? (
+              <code className="mt-1 block break-all rounded bg-[#141926] p-2 font-mono text-[11px] text-indigo-200">
+                {bundle.sha256}
+              </code>
+            ) : (
+              <p className="mt-1 rounded bg-[#141926] p-2 text-[11px] text-slate-400">
+                Not computed yet — install the bundle first.
+              </p>
+            )}
           </div>
 
           {bundle.previousSha256 ? (

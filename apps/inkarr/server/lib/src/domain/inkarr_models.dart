@@ -145,6 +145,7 @@ final class MangaWorkRecord {
     this.komgaSeriesId,
     this.hydratedSource,
     this.hydratedExternalId,
+    this.coverRef,
     required this.updatedAt,
   });
 
@@ -165,6 +166,7 @@ final class MangaWorkRecord {
   final String? komgaSeriesId;
   final String? hydratedSource;
   final String? hydratedExternalId;
+  final String? coverRef;
   final String updatedAt;
 
   MangaWorkRecord copyWith({
@@ -183,6 +185,7 @@ final class MangaWorkRecord {
     String? komgaSeriesId,
     String? hydratedSource,
     String? hydratedExternalId,
+    String? coverRef,
     String? updatedAt,
   }) => MangaWorkRecord(
     externalId: externalId,
@@ -202,6 +205,7 @@ final class MangaWorkRecord {
     komgaSeriesId: komgaSeriesId ?? this.komgaSeriesId,
     hydratedSource: hydratedSource ?? this.hydratedSource,
     hydratedExternalId: hydratedExternalId ?? this.hydratedExternalId,
+    coverRef: coverRef ?? this.coverRef,
     updatedAt: updatedAt ?? this.updatedAt,
   );
 
@@ -218,6 +222,12 @@ final class MangaWorkRecord {
         : (komgaBookId != null && komgaBookId!.isNotEmpty
               ? 'komga:book:$komgaBookId'
               : 'komga');
+    final baseCoverUrl =
+        '/api/v1/library/${Uri.encodeComponent(externalId)}/cover'
+        '?providerId=${Uri.encodeComponent(providerId)}';
+    final resolvedCoverUrl = (coverRef != null && coverRef!.isNotEmpty)
+        ? '$baseCoverUrl&ref=${Uri.encodeComponent(coverRef!)}'
+        : baseCoverUrl;
     return FulfillmentLibraryItem(
       externalId: externalId,
       providerId: providerId,
@@ -226,6 +236,8 @@ final class MangaWorkRecord {
       subtitle: subtitle,
       isAdult: isAdult,
       mediaServerHint: mediaServerHint,
+      coverRef: coverRef,
+      coverUrl: resolvedCoverUrl,
       capabilitiesState: <String, Object?>{
         'hasComicInfo': true,
         'format': 'cbz',
@@ -265,6 +277,7 @@ final class MangaWorkRecord {
     if (komgaSeriesId != null) 'komgaSeriesId': komgaSeriesId,
     if (hydratedSource != null) 'hydratedSource': hydratedSource,
     if (hydratedExternalId != null) 'hydratedExternalId': hydratedExternalId,
+    if (coverRef != null) 'coverRef': coverRef,
     'updatedAt': updatedAt,
   };
 }

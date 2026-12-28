@@ -2237,5 +2237,167 @@ void main() {
         expect(badResp.statusCode, 400, reason: 'Expected 400 for id="$badId"');
       }
     });
+
+    test('syncs Inkarr library coverUrl and coverRef into CoverStore and proxies with x-api-key and AdultPolicy', () async {
+      final pngBytes = Uint8List.fromList(<int>[
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+      ]);
+      final seenRequests = <http.Request>[];
+      final portal = _buildPortal(
+        configDir: tempDir,
+        internalHttpClient: MockClient((http.Request request) async {
+          seenRequests.add(request);
+          if (request.url.host == 'inkarr-cover' &&
+              request.url.path == '/api/v1/system/status') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'appName': 'Inkarr',
+                'version': '0.5.0',
+                'mediaType': 'manga',
+                'capabilities': <String>['library', 'hydrate'],
+                'providers': <Object>[],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'inkarr-cover' &&
+              request.url.path == '/api/v1/library') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'externalId': 'sfw-work',
+                    'providerId': 'local',
+                    'canonicalIds': <String, String>{'local': 'sfw-work'},
+                    'title': 'SFW Cover Manga',
+                    'isAdult': false,
+                    'coverUrl':
+                        '/api/v1/library/sfw-work/cover?providerId=local',
+                    'capabilitiesState': <String, Object?>{},
+                    'updatedAt': '2026-12-28T00:00:00Z',
+                  },
+                  <String, Object?>{
+                    'externalId': 'adult-work',
+                    'providerId': 'local',
+                    'canonicalIds': <String, String>{'local': 'adult-work'},
+                    'title': 'Adult Ref Manga',
+                    'isAdult': true,
+                    'coverRef': 'a' * 64,
+                    'coverUrl':
+                        '/api/v1/library/adult-work/cover?providerId=local',
+                    'capabilitiesState': <String, Object?>{},
+                    'updatedAt': '2026-12-28T00:00:00Z',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'inkarr-cover' &&
+              request.url.path == '/api/v1/library/sfw-work/cover' &&
+              request.headers['x-api-key'] == 'inkarr-cover-secret') {
+            return http.Response.bytes(
+              pngBytes,
+              200,
+              headers: <String, String>{'content-type': 'image/png'},
+            );
+          }
+          if (request.url.host == 'inkarr-cover' &&
+              request.url.path == '/api/v1/catalog/cover' &&
+              request.url.queryParameters['ref'] == 'a' * 64 &&
+              request.headers['x-api-key'] == 'inkarr-cover-secret') {
+            return http.Response.bytes(
+              pngBytes,
+              200,
+              headers: <String, String>{'content-type': 'image/png'},
+            );
+          }
+          return http.Response('unexpected ${request.url}', 404);
+        }),
+      );
+      portal.database.createInstance(
+        id: 'inkarr-cover-1',
+        kind: ServiceInstanceKind.inkarr,
+        name: 'Inkarr Cover',
+        baseUrl: 'http://inkarr-cover:8092',
+        apiKey: 'inkarr-cover-secret',
+        mediaTypes: const <MediaType>[MediaType.manga],
+      );
+
+      final syncResult = await portal.app.librarySyncService.syncAll();
+      expect(syncResult['synced'], 2);
+
+      final sfwItem = portal.database.getLibraryItem(
+        CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'local',
+          externalId: 'sfw-work',
+        ),
+      )!;
+      final adultItem = portal.database.getLibraryItem(
+        CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'local',
+          externalId: 'adult-work',
+        ),
+      )!;
+      expect(sfwItem.coverRef, startsWith('/api/v1/covers/token/'));
+      expect(adultItem.coverRef, startsWith('/api/v1/covers/token/'));
+
+      // SFW user receives proxied Inkarr library cover with x-api-key header.
+      final sfwCoverResp = await portal.send(
+        'GET',
+        sfwItem.coverRef!,
+        apiKey: portal.memberSfwKey,
+      );
+      expect(sfwCoverResp.statusCode, 200);
+      expect(sfwCoverResp.headers['content-type'], 'image/png');
+      expect(await sfwCoverResp.read().expand((c) => c).toList(), pngBytes);
+
+      // SFW user is blocked from adult coverRef token.
+      final deniedAdultResp = await portal.send(
+        'GET',
+        adultItem.coverRef!,
+        apiKey: portal.memberSfwKey,
+      );
+      expect(deniedAdultResp.statusCode, 403);
+
+      // Adult admin receives proxied adult coverRef via fulfillmentCoverRef.
+      final adultCoverResp = await portal.send(
+        'GET',
+        adultItem.coverRef!,
+        apiKey: portal.adminAdultKey,
+      );
+      expect(adultCoverResp.statusCode, 200);
+      expect(adultCoverResp.headers['content-type'], 'image/png');
+      expect(
+        seenRequests.any(
+          (req) =>
+              req.url.path == '/api/v1/library/sfw-work/cover' &&
+              req.headers['x-api-key'] == 'inkarr-cover-secret',
+        ),
+        isTrue,
+      );
+      expect(
+        seenRequests.any(
+          (req) =>
+              req.url.path == '/api/v1/catalog/cover' &&
+              req.url.queryParameters['ref'] == 'a' * 64 &&
+              req.headers['x-api-key'] == 'inkarr-cover-secret',
+        ),
+        isTrue,
+      );
+    });
   });
 }

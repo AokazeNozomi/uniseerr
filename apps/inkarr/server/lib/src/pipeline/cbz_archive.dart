@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:meta/meta.dart';
@@ -10,6 +11,7 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'comicinfo_builder.dart';
+import 'library_scanner.dart';
 
 final Random _random = Random.secure();
 
@@ -240,6 +242,142 @@ CbzInspectionSummary _inspectCbzInIsolate({
       imagePageCount: imagePageCount,
       comicInfo: comicInfo,
     );
+  } on ArchiveException catch (error) {
+    throw ValidationError('Invalid CBZ archive: ${error.message}');
+  } finally {
+    inputStream.closeSync();
+  }
+}
+
+/// Extracts the preferred cover image (`cover.*` / `folder.*` first, then
+/// natural-sorted raster page order) from [cbzFile] inside a worker isolate.
+///
+/// Tries up to the first 3 candidate entries and returns the first byte slice
+/// verified by [detectRasterImage], or `null` when none is valid.
+Future<Uint8List?> extractCoverImageFromCbz(
+  File cbzFile, {
+  int maxFiles = defaultMaxCbzFiles,
+  int maxUncompressedBytes = defaultMaxCbzUncompressedBytes,
+  int maxCoverBytes = 10 * 1024 * 1024,
+}) async {
+  await _rejectSymlinkPathAsync(cbzFile);
+  final cbzPath = cbzFile.path;
+  return Isolate.run(
+    () => _extractCoverImageInIsolate(
+      cbzPath: cbzPath,
+      maxFiles: maxFiles,
+      maxUncompressedBytes: maxUncompressedBytes,
+      maxCoverBytes: maxCoverBytes,
+    ),
+  );
+}
+
+Uint8List? _extractCoverImageInIsolate({
+  required String cbzPath,
+  required int maxFiles,
+  required int maxUncompressedBytes,
+  required int maxCoverBytes,
+}) {
+  final inputStream = InputFileStream(cbzPath);
+  try {
+    if (inputStream.length <= 0) {
+      throw const ValidationError('CBZ archive is empty.');
+    }
+    preflightZipCentralDirectoryStream(
+      inputStream,
+      maxFiles: maxFiles,
+      maxUncompressedBytes: maxUncompressedBytes,
+      label: 'CBZ',
+    );
+    final candidates =
+        <
+          ({
+            String normalizedPath,
+            bool isPreferred,
+            int depth,
+            ZipFileHeader header,
+          })
+        >[];
+    final directory = ZipDirectory();
+    for (final header in directory.headers(
+      inputStream,
+      verify: true,
+      files: true,
+    )) {
+      if (_isDirectoryHeader(header)) {
+        continue;
+      }
+      final normalizedPath = validateStrictRelativePath(
+        header.filename,
+        allowTrailingSlash: true,
+      );
+      if (normalizedPath.split('/').any((segment) => segment.startsWith('.'))) {
+        continue;
+      }
+      final extension = path.posix.extension(normalizedPath).toLowerCase();
+      if (!rasterImageExtensions.contains(extension)) {
+        continue;
+      }
+      final baseStem = path.posix
+          .basenameWithoutExtension(normalizedPath)
+          .toLowerCase();
+      final isPreferred = baseStem == 'cover' || baseStem == 'folder';
+      final depth = normalizedPath.split('/').length;
+      candidates.add((
+        normalizedPath: normalizedPath,
+        isPreferred: isPreferred,
+        depth: depth,
+        header: header,
+      ));
+    }
+    if (candidates.isEmpty) {
+      return null;
+    }
+    candidates.sort((left, right) {
+      if (left.isPreferred != right.isPreferred) {
+        return left.isPreferred ? -1 : 1;
+      }
+      if (left.isPreferred) {
+        final depthCompared = left.depth.compareTo(right.depth);
+        if (depthCompared != 0) {
+          return depthCompared;
+        }
+      }
+      return compareNaturalNames(left.normalizedPath, right.normalizedPath);
+    });
+
+    final limit = candidates.length < 3 ? candidates.length : 3;
+    for (var index = 0; index < limit; index++) {
+      final candidate = candidates[index];
+      final header = candidate.header;
+      if (header.uncompressedSize <= 0 ||
+          header.uncompressedSize > maxCoverBytes) {
+        continue;
+      }
+      final zipFile = header.file;
+      if (zipFile == null) {
+        continue;
+      }
+      final output = BoundedMemoryOutputStream(
+        remainingBytes: maxCoverBytes,
+        label: 'CBZ cover',
+        onQuotaExceeded: (_) => const ValidationError(
+          'CBZ cover image exceeds maximum size limit.',
+        ),
+      );
+      try {
+        zipFile.decompress(output);
+      } on DomainError {
+        continue;
+      } on ArchiveException {
+        continue;
+      }
+      final bytes = output.takeBytes();
+      if (detectRasterImage(bytes) != null) {
+        return bytes;
+      }
+    }
+    return null;
   } on ArchiveException catch (error) {
     throw ValidationError('Invalid CBZ archive: ${error.message}');
   } finally {

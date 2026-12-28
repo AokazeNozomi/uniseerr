@@ -1044,5 +1044,184 @@ void main() {
       expect(unrelated.providerId, 'local');
       expect(unrelated.canonicalIds['anilist'], '12345');
     });
+
+    test('hydrateFromAniList caches cover on disk, preserves coverRef across rescan, and serves across fresh CoverCacheService', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'hyd_cover_data'));
+      final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
+      final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+      final seriesDir = Directory(path.join(mangaDir.path, 'Hydrate Cover'));
+      final coversDir = Directory(path.join(tempDir.path, 'hyd_covers'));
+      await seriesDir.create(recursive: true);
+      await doujinshiDir.create(recursive: true);
+
+      await File(path.join(seriesDir.path, 'Ch01.cbz')).writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+        ),
+      );
+
+      final coverCache = CoverCacheService(
+        coversDirectory: coversDir,
+        fetchRunnerMedia: (_) async => throw UnimplementedError(),
+        directCoverHostsResolver: () async => const <String>{'s4.anilist.co'},
+        publicHttpClient: MockClient((http.Request request) async {
+          if (request.url.toString() ==
+              'https://s4.anilist.co/cover/series.png') {
+            return http.Response.bytes(pngBytes, 200);
+          }
+          return http.Response('not found', 404);
+        }),
+      );
+      addTearDown(coverCache.close);
+
+      final packager = CbzPackager(
+        mangaDirectory: mangaDir,
+        doujinshiDirectory: doujinshiDir,
+      );
+      final scanner = LibraryScanner(
+        mangaDirectory: mangaDir,
+        doujinshiDirectory: doujinshiDir,
+      );
+      final komgaNotifier = KomgaNotifier(baseUrl: null, apiKey: null);
+      final libraryService = LibraryService(
+        database: db,
+        cbzPackager: packager,
+        libraryScanner: scanner,
+        komgaNotifier: komgaNotifier,
+        clock: () => fixedTestUtcNow,
+      );
+      await libraryService.scanLibrary();
+
+      final aniListClient = AniListClient(
+        httpClient: MockClient((http.Request request) async {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'data': <String, Object?>{
+                'Page': <String, Object?>{
+                  'media': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'id': 7788,
+                      'isAdult': false,
+                      'siteUrl': 'https://anilist.co/manga/7788',
+                      'countryOfOrigin': 'JP',
+                      'title': <String, Object?>{'english': 'Hydrate Cover'},
+                      'coverImage': <String, Object?>{
+                        'extraLarge': 'https://s4.anilist.co/cover/series.png',
+                      },
+                    },
+                  ],
+                },
+              },
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(aniListClient.close);
+
+      final runnerClient = RunnerRpcClient(
+        baseUrl: null,
+        token: null,
+        httpClient: MockClient((_) async => http.Response('unused', 404)),
+      );
+      final extensionService = ExtensionService(
+        database: db,
+        extensionsDirectory: Directory(path.join(tempDir.path, 'hyd_ext')),
+        runnerClient: runnerClient,
+      );
+      addTearDown(extensionService.close);
+
+      final hydrator = MetadataHydrator(
+        database: db,
+        cbzPackager: packager,
+        aniListClient: aniListClient,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        komgaNotifier: komgaNotifier,
+        coverCacheService: coverCache,
+        clock: () => fixedTestUtcNow,
+      );
+
+      final result = await hydrator.hydrateFromAniList(
+        externalId: 'Hydrate Cover',
+        providerId: 'local',
+      );
+      final persistedRef = result.workRecord.coverRef;
+      expect(persistedRef, isNotNull);
+      expect(persistedRef, hasLength(64));
+
+      // Rescan preserves persisted coverRef and emits &ref=... in coverUrl.
+      await libraryService.scanLibrary();
+      final afterScan = db.works.findByKey('local', 'Hydrate Cover')!;
+      expect(afterScan.coverRef, persistedRef);
+      final libraryDto = afterScan.toFulfillmentLibraryItem();
+      expect(libraryDto.coverRef, persistedRef);
+      expect(libraryDto.coverUrl, contains('&ref=$persistedRef'));
+
+      // Fresh CoverCacheService (simulating server restart) serves hydrated cover from disk.
+      final freshCoverCache = CoverCacheService(
+        coversDirectory: coversDir,
+        fetchRunnerMedia: (_) async => throw UnimplementedError(),
+      );
+      addTearDown(freshCoverCache.close);
+      final fulfillmentService = FulfillmentService(
+        database: db,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        aniListClient: aniListClient,
+        coverCacheService: freshCoverCache,
+        prowlarrClient: null,
+        libraryService: libraryService,
+        metadataHydrator: hydrator,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+      );
+      final served = await fulfillmentService.getLibraryCover(
+        'Hydrate Cover',
+        providerId: 'local',
+      );
+      expect(served.contentType, 'image/png');
+      expect(served.bytes, pngBytes);
+    });
+
+    test('migrates Inkarr.db from v2 to v3 adding nullable cover_ref', () {
+      final dbFile = File(path.join(tempDir.path, 'inkarr_v2.db'));
+      final manager = SqliteDatabaseManager.open(dbFile.path);
+      manager.migrate(inkarrMigrations.take(2).toList());
+      manager.database.execute(
+        'INSERT INTO manga_works ('
+        '  external_id, provider_id, canonical_ids_json, title, subtitle, '
+        '  authors_json, artists_json, tags_json, language, is_adult, '
+        '  relative_path, page_count, chapter_count, komga_book_id, '
+        '  komga_series_id, hydrated_source, hydrated_external_id, updated_at'
+        ') VALUES (?, ?, ?, ?, NULL, ?, ?, ?, NULL, 0, ?, 10, 1, NULL, NULL, NULL, NULL, ?);',
+        <Object?>[
+          'legacy-1',
+          'local',
+          '{}',
+          'Legacy Manga',
+          '[]',
+          '[]',
+          '[]',
+          'manga/Legacy Manga',
+          formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ],
+      );
+      manager.close();
+
+      final migrated = InkarrDatabase.open(
+        dbFile.path,
+        clock: () => fixedTestUtcNow,
+      );
+      addTearDown(migrated.close);
+      final work = migrated.works.findByKey('local', 'legacy-1')!;
+      expect(work.title, 'Legacy Manga');
+      expect(work.coverRef, isNull);
+    });
   });
 }

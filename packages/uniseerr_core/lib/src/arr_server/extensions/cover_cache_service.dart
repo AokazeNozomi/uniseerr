@@ -84,6 +84,8 @@ final class CoverCacheService {
         maxEntries: 5000,
         defaultTtl: const Duration(hours: 6),
       );
+  final Map<String, Future<CachedCoverImage?>> _inFlightComputes =
+      <String, Future<CachedCoverImage?>>{};
 
   /// Registers an upstream cover URL and returns an opaque 64-hex token.
   String registerCover({
@@ -106,14 +108,78 @@ final class CoverCacheService {
     return token;
   }
 
+  /// Returns a previously disk-cached cover for an opaque 64-hex [token], or
+  /// `null` when absent.
+  Future<CachedCoverImage?> readCachedCover(String token) async {
+    final normalizedToken = _validateToken(token);
+    return _readFromDisk(normalizedToken);
+  }
+
+  /// Validates raster magic bytes and atomically writes [bytes] to the disk
+  /// cache under the opaque 64-hex [token].
+  Future<CachedCoverImage> storeCachedCover(
+    String token,
+    Uint8List bytes,
+  ) async {
+    final normalizedToken = _validateToken(token);
+    if (bytes.length > maxCoverBytes) {
+      throw const UpstreamError('Cover image exceeded maximum size limit.');
+    }
+    final detected = detectRasterImage(bytes);
+    if (detected == null) {
+      throw const UpstreamError('Upstream cover is not a valid raster image.');
+    }
+    await coversDirectory.create(recursive: true);
+    final destination = File(
+      resolvePathWithinRoot(
+        coversDirectory,
+        '$normalizedToken${detected.extension}',
+      ),
+    );
+    await atomicWriteFile(destination, bytes, posixMode: containerFileMode);
+    return CachedCoverImage(bytes: bytes, contentType: detected.mimeType);
+  }
+
+  /// Returns a cached cover for [token], or computes and caches it once across
+  /// concurrent callers via [loader].
+  Future<CachedCoverImage?> getOrComputeCachedCover(
+    String token,
+    Future<Uint8List?> Function() loader,
+  ) async {
+    final normalizedToken = _validateToken(token);
+    final cached = await _readFromDisk(normalizedToken);
+    if (cached != null) {
+      return cached;
+    }
+    final existingFuture = _inFlightComputes[normalizedToken];
+    if (existingFuture != null) {
+      return existingFuture;
+    }
+    final future = _computeAndCache(normalizedToken, loader);
+    _inFlightComputes[normalizedToken] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightComputes[normalizedToken], future)) {
+        final _ = _inFlightComputes.remove(normalizedToken);
+      }
+    }
+  }
+
+  Future<CachedCoverImage?> _computeAndCache(
+    String normalizedToken,
+    Future<Uint8List?> Function() loader,
+  ) async {
+    final rawBytes = await loader();
+    if (rawBytes == null) {
+      return null;
+    }
+    return storeCachedCover(normalizedToken, rawBytes);
+  }
+
   /// Resolves an opaque 64-hex cover [token] from disk cache or upstream.
   Future<CachedCoverImage> fetchCover(String token) async {
-    final normalizedToken = token.trim().toLowerCase();
-    if (!_tokenPattern.hasMatch(normalizedToken)) {
-      throw const ValidationError(
-        'Cover reference must be an opaque 64-character hex token.',
-      );
-    }
+    final normalizedToken = _validateToken(token);
 
     final cached = await _readFromDisk(normalizedToken);
     if (cached != null) {
@@ -167,23 +233,17 @@ final class CoverCacheService {
       rawBytes = response.bodyBytes;
     }
 
-    if (rawBytes.length > maxCoverBytes) {
-      throw const UpstreamError('Cover image exceeded maximum size limit.');
-    }
-    final detected = detectRasterImage(rawBytes);
-    if (detected == null) {
-      throw const UpstreamError('Upstream cover is not a valid raster image.');
-    }
+    return storeCachedCover(normalizedToken, rawBytes);
+  }
 
-    await coversDirectory.create(recursive: true);
-    final destination = File(
-      resolvePathWithinRoot(
-        coversDirectory,
-        '$normalizedToken${detected.extension}',
-      ),
-    );
-    await atomicWriteFile(destination, rawBytes, posixMode: containerFileMode);
-    return CachedCoverImage(bytes: rawBytes, contentType: detected.mimeType);
+  String _validateToken(String token) {
+    final normalizedToken = token.trim().toLowerCase();
+    if (!_tokenPattern.hasMatch(normalizedToken)) {
+      throw const ValidationError(
+        'Cover reference must be an opaque 64-character hex token.',
+      );
+    }
+    return normalizedToken;
   }
 
   Future<CachedCoverImage?> _readFromDisk(String token) async {

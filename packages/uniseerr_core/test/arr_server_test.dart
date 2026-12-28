@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:http/http.dart' as http;
@@ -681,6 +682,76 @@ void main() {
         );
       },
     );
+
+    test('CoverCacheService supports readCachedCover, storeCachedCover validation, and singleflight getOrComputeCachedCover', () async {
+      final service = CoverCacheService(
+        coversDirectory: Directory(
+          path.join(tempDirectory.path, 'covers_compute'),
+        ),
+        fetchRunnerMedia: (_) async => throw UnimplementedError(),
+        maxCoverBytes: 64,
+      );
+      addTearDown(service.close);
+
+      final pngBytes = Uint8List.fromList(<int>[
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+      ]);
+      final token = sha256Hex('cover-compute-1');
+      expect(await service.readCachedCover(token), isNull);
+      await expectLater(
+        service.readCachedCover('not-a-valid-token'),
+        throwsA(isA<ValidationError>()),
+      );
+      await expectLater(
+        service.storeCachedCover(
+          token,
+          Uint8List.fromList(utf8.encode('<svg></svg>')),
+        ),
+        throwsA(isA<UpstreamError>()),
+      );
+      await expectLater(
+        service.storeCachedCover(token, Uint8List(65)),
+        throwsA(isA<UpstreamError>()),
+      );
+
+      final gate = Completer<Uint8List?>();
+      var loaderCalls = 0;
+      final firstCall = service.getOrComputeCachedCover(token, () {
+        loaderCalls += 1;
+        return gate.future;
+      });
+      final secondCall = service.getOrComputeCachedCover(token, () {
+        loaderCalls += 1;
+        return gate.future;
+      });
+      gate.complete(pngBytes);
+      final results = await Future.wait<CachedCoverImage?>(
+        <Future<CachedCoverImage?>>[firstCall, secondCall],
+      );
+      expect(loaderCalls, 1);
+      expect(results[0]?.contentType, 'image/png');
+      expect(results[1]?.bytes, pngBytes);
+
+      // Subsequent reads hit disk cache without invoking loader again.
+      final cached = await service.getOrComputeCachedCover(token, () async {
+        loaderCalls += 1;
+        return null;
+      });
+      expect(loaderCalls, 1);
+      expect(cached?.contentType, 'image/png');
+      expect((await service.readCachedCover(token))?.bytes, pngBytes);
+    });
   });
 
   test('setting redaction matches header keys and skips metadata tokens', () {

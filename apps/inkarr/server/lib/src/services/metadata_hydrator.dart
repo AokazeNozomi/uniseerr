@@ -1,3 +1,4 @@
+import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
 import 'package:uniseerr_core/arr_server.dart';
@@ -44,6 +45,8 @@ final class MetadataHydrator {
     required this.extensionService,
     required this.runnerClient,
     required this.komgaNotifier,
+    this.coverCacheService,
+    this.logger,
     this.clock,
   });
 
@@ -53,9 +56,12 @@ final class MetadataHydrator {
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
   final KomgaNotifier komgaNotifier;
+  final CoverCacheService? coverCacheService;
+  final Logger? logger;
   final DateTime Function()? clock;
 
   DateTime _now() => (clock ?? DateTime.now)();
+  Logger get _logger => logger ?? Logger('inkarr.hydrator');
 
   /// Hydrates [externalId] from the clean read-only AniList GraphQL API using
   /// either an explicit [anilistId] or a title search ([query] defaulting to
@@ -84,6 +90,12 @@ final class MetadataHydrator {
       throw const NotFoundError('No matching AniList manga entry was found.');
     }
 
+    final cachedCoverRef = await _cacheHydratedCover(
+      providerId: 'anilist',
+      rawUrl: metadata.coverImageUrl,
+      httpsOnly: true,
+      useRunner: false,
+    );
     final mergedCanonical = <String, String>{
       ...existing.canonicalIds,
       'anilist': '${metadata.id}',
@@ -102,6 +114,7 @@ final class MetadataHydrator {
       isAdult: existing.isAdult || metadata.isAdult,
       hydratedSource: 'anilist',
       hydratedExternalId: '${metadata.id}',
+      coverRef: cachedCoverRef ?? existing.coverRef,
       updatedAt: formatSqliteUtcTimestamp(_now()),
     );
 
@@ -157,6 +170,12 @@ final class MetadataHydrator {
       ),
     );
     final detail = item.detail;
+    final cachedCoverRef = await _cacheHydratedCover(
+      providerId: extension.id,
+      rawUrl: detail.coverRef,
+      httpsOnly: false,
+      useRunner: true,
+    );
     final mergedCanonical = <String, String>{
       ...existing.canonicalIds,
       normalizedProvider: normalizedTargetId,
@@ -171,6 +190,7 @@ final class MetadataHydrator {
       isAdult: existing.isAdult || isAdultContentRating(detail.contentRating),
       hydratedSource: normalizedProvider,
       hydratedExternalId: normalizedTargetId,
+      coverRef: cachedCoverRef ?? existing.coverRef,
       updatedAt: formatSqliteUtcTimestamp(_now()),
     );
 
@@ -205,6 +225,40 @@ final class MetadataHydrator {
       source: existing.hydratedSource ?? existing.providerId,
       sourceExternalId: existing.hydratedExternalId ?? existing.externalId,
     );
+  }
+
+  Future<String?> _cacheHydratedCover({
+    required String providerId,
+    required String? rawUrl,
+    required bool httpsOnly,
+    required bool useRunner,
+  }) async {
+    final cache = coverCacheService;
+    if (cache == null || rawUrl == null || rawUrl.trim().isEmpty) {
+      return null;
+    }
+    final validated = validateStrictPublicHttpUrl(rawUrl, httpsOnly: httpsOnly);
+    if (validated == null) {
+      return null;
+    }
+    try {
+      final token = cache.registerCover(
+        providerId: providerId,
+        url: validated.toString(),
+        allowedHosts: useRunner ? <String>[validated.host] : const <String>[],
+        jpProxyPolicy: useRunner
+            ? JpProxyPolicy.fallback403451
+            : JpProxyPolicy.never,
+        useRunner: useRunner,
+      );
+      await cache.fetchCover(token);
+      return token;
+    } on Object catch (error) {
+      _logger.warning(
+        'Failed to cache hydrated cover from "$providerId": $error',
+      );
+      return null;
+    }
   }
 
   MangaWorkRecord _requireWork(String externalId, {String? providerId}) {

@@ -26,6 +26,7 @@ interface RawLibraryItem {
   subtitle?: string;
   isAdult?: boolean;
   mediaServerHint?: string;
+  coverRef?: string;
   coverUrl?: string;
   capabilitiesState?: Record<string, unknown>;
   updatedAt?: string;
@@ -118,7 +119,11 @@ function mapLibraryItem(raw: RawLibraryItem): LibraryWork {
     hydrationStatus: normalizeHydrationStatus(cap),
     hydrationError: typeof cap.hydrationError === 'string' ? cap.hydrationError : null,
     hasComicInfo: Boolean(cap.hasComicInfo),
-    coverUrl: raw.coverUrl ?? null,
+    coverUrl:
+      raw.coverUrl ??
+      (hasNonEmptyString(raw.coverRef)
+        ? `/api/v1/catalog/cover/${encodeURIComponent(raw.coverRef.trim())}`
+        : null),
     tags,
     updatedAt: raw.updatedAt ?? null,
   };

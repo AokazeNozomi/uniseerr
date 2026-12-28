@@ -110,6 +110,13 @@ final List<DatabaseMigration> inkarrMigrations = <DatabaseMigration>[
       );
     },
   ),
+  DatabaseMigration(
+    version: 3,
+    description: 'Add cover_ref column to manga_works',
+    up: (Database database) {
+      database.execute('ALTER TABLE manga_works ADD COLUMN cover_ref TEXT;');
+    },
+  ),
 ];
 
 /// Cohesive persistence facade over `Inkarr.db` exposing typed repositories.
@@ -580,8 +587,9 @@ final class MangaWorkRepository {
       '  external_id, provider_id, canonical_ids_json, title, subtitle, '
       '  authors_json, artists_json, tags_json, language, is_adult, '
       '  relative_path, page_count, chapter_count, komga_book_id, '
-      '  komga_series_id, hydrated_source, hydrated_external_id, updated_at'
-      ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      '  komga_series_id, hydrated_source, hydrated_external_id, cover_ref, '
+      '  updated_at'
+      ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(provider_id, external_id) DO UPDATE SET '
       '  canonical_ids_json = excluded.canonical_ids_json, '
       '  title = excluded.title, '
@@ -598,6 +606,7 @@ final class MangaWorkRepository {
       '  komga_series_id = COALESCE(excluded.komga_series_id, manga_works.komga_series_id), '
       '  hydrated_source = COALESCE(excluded.hydrated_source, manga_works.hydrated_source), '
       '  hydrated_external_id = COALESCE(excluded.hydrated_external_id, manga_works.hydrated_external_id), '
+      '  cover_ref = COALESCE(excluded.cover_ref, manga_works.cover_ref), '
       '  updated_at = excluded.updated_at;',
       <Object?>[
         work.externalId,
@@ -617,6 +626,7 @@ final class MangaWorkRepository {
         work.komgaSeriesId,
         work.hydratedSource,
         work.hydratedExternalId,
+        work.coverRef,
         work.updatedAt,
       ],
     );
@@ -685,6 +695,7 @@ final class MangaWorkRepository {
     komgaSeriesId: row['komga_series_id'] as String?,
     hydratedSource: row['hydrated_source'] as String?,
     hydratedExternalId: row['hydrated_external_id'] as String?,
+    coverRef: row['cover_ref'] as String?,
     updatedAt: row['updated_at'] as String,
   );
 }

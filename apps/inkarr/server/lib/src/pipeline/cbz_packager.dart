@@ -376,8 +376,121 @@ final class CbzPackager {
   }
 
   /// Resolves the promoted `.cbz` file(s) belonging to [work] safely within
-  /// `DOUJINSHI_DIR` or `MANGA_DIR`, skipping hidden dotfiles.
+  /// `DOUJINSHI_DIR` or `MANGA_DIR`, skipping hidden dotfiles and symlinks.
   Future<List<File>> resolveWorkCbzFiles(MangaWorkRecord work) async {
+    final resolved = _resolveWorkPath(work);
+    final entityType = await FileSystemEntity.type(
+      resolved,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.link) {
+      throw const ForbiddenError('Refusing to operate on symlinked work path.');
+    }
+    if (entityType == FileSystemEntityType.file) {
+      return <File>[File(resolved)];
+    }
+    if (entityType == FileSystemEntityType.directory) {
+      final files = <({String relativeKey, File file})>[];
+      final pendingDirs = <Directory>[Directory(resolved)];
+      while (pendingDirs.isNotEmpty) {
+        final currentDir = pendingDirs.removeLast();
+        await for (final entity in currentDir.list(
+          recursive: false,
+          followLinks: false,
+        )) {
+          final baseName = path.basename(entity.path);
+          if (baseName.startsWith('.')) {
+            continue;
+          }
+          final childType = await FileSystemEntity.type(
+            entity.path,
+            followLinks: false,
+          );
+          if (childType == FileSystemEntityType.link) {
+            continue;
+          }
+          if (childType == FileSystemEntityType.directory) {
+            pendingDirs.add(Directory(entity.path));
+          } else if (childType == FileSystemEntityType.file &&
+              baseName.toLowerCase().endsWith('.cbz')) {
+            final relativeKey = path
+                .relative(entity.path, from: resolved)
+                .replaceAll(r'\', '/');
+            files.add((relativeKey: relativeKey, file: File(entity.path)));
+          }
+        }
+      }
+      files.sort(
+        (left, right) =>
+            compareNaturalNames(left.relativeKey, right.relativeKey),
+      );
+      return files.map((entry) => entry.file).toList(growable: false);
+    }
+    throw NotFoundError(
+      'Promoted library path "${work.relativePath}" missing.',
+    );
+  }
+
+  /// Returns a direct-child `cover.*` or `folder.*` raster image file inside
+  /// [work]'s directory, or `null` when absent or unsafe.
+  Future<File?> findLocalFolderCoverFile(
+    MangaWorkRecord work, {
+    int maxCoverBytes = 10 * 1024 * 1024,
+  }) async {
+    final resolved = _resolveWorkPath(work);
+    final entityType = await FileSystemEntity.type(
+      resolved,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.link) {
+      throw const ForbiddenError('Refusing to operate on symlinked work path.');
+    }
+    if (entityType != FileSystemEntityType.directory) {
+      return null;
+    }
+    final candidates = <({bool isCover, String name, File file})>[];
+    await for (final entity in Directory(
+      resolved,
+    ).list(recursive: false, followLinks: false)) {
+      final baseName = path.basename(entity.path);
+      if (baseName.startsWith('.')) {
+        continue;
+      }
+      final stem = path.basenameWithoutExtension(baseName).toLowerCase();
+      if (stem != 'cover' && stem != 'folder') {
+        continue;
+      }
+      final extension = path.extension(baseName).toLowerCase();
+      if (!rasterImageExtensions.contains(extension)) {
+        continue;
+      }
+      final childType = await FileSystemEntity.type(
+        entity.path,
+        followLinks: false,
+      );
+      if (childType != FileSystemEntityType.file) {
+        continue;
+      }
+      final file = File(entity.path);
+      final stat = await file.stat();
+      if (stat.size <= 0 || stat.size > maxCoverBytes) {
+        continue;
+      }
+      candidates.add((isCover: stem == 'cover', name: baseName, file: file));
+    }
+    if (candidates.isEmpty) {
+      return null;
+    }
+    candidates.sort((left, right) {
+      if (left.isCover != right.isCover) {
+        return left.isCover ? -1 : 1;
+      }
+      return compareNaturalNames(left.name, right.name);
+    });
+    return candidates.first.file;
+  }
+
+  String _resolveWorkPath(MangaWorkRecord work) {
     final relative = work.relativePath.replaceAll(r'\', '/');
     final Directory root;
     final String innerPath;
@@ -392,38 +505,7 @@ final class CbzPackager {
         'Unrecognized library root prefix in "${work.relativePath}".',
       );
     }
-    final resolved = resolvePathWithinRoot(root, innerPath);
-    final entityType = await FileSystemEntity.type(
-      resolved,
-      followLinks: false,
-    );
-    if (entityType == FileSystemEntityType.link) {
-      throw const ForbiddenError('Refusing to operate on symlinked work path.');
-    }
-    if (entityType == FileSystemEntityType.file) {
-      return <File>[File(resolved)];
-    }
-    if (entityType == FileSystemEntityType.directory) {
-      final files = <File>[];
-      await for (final entity in Directory(
-        resolved,
-      ).list(recursive: false, followLinks: false)) {
-        final baseName = path.basename(entity.path);
-        if (baseName.startsWith('.') ||
-            !baseName.toLowerCase().endsWith('.cbz')) {
-          continue;
-        }
-        if (await FileSystemEntity.type(entity.path, followLinks: false) ==
-            FileSystemEntityType.file) {
-          files.add(File(entity.path));
-        }
-      }
-      files.sort((left, right) => compareNaturalNames(left.path, right.path));
-      return files;
-    }
-    throw NotFoundError(
-      'Promoted library path "${work.relativePath}" missing.',
-    );
+    return resolvePathWithinRoot(root, innerPath);
   }
 
   File _computeTargetCbzFile(CbzPackageRequest request) {

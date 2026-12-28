@@ -210,6 +210,8 @@ final class InkarrApp {
       extensionService: extensionService,
       runnerClient: runnerClient,
       komgaNotifier: komgaNotifier,
+      coverCacheService: coverCacheService,
+      logger: effectiveLogger,
       clock: clock,
     );
 
