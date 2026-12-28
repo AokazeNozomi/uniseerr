@@ -208,16 +208,18 @@ shelf.Handler createSpaFallbackHandler({
       return const NotFoundError('Route not found.').toShelfResponse();
     }
     final response = await staticHandler(request);
-    if (response.statusCode != 404 ||
-        request.method != 'GET' ||
-        !await indexFile.exists()) {
+    if (response.statusCode != 404) {
       return response;
+    }
+    if (request.method != 'GET' || !await indexFile.exists()) {
+      return const NotFoundError('Route not found.').toShelfResponse();
     }
     final html = await indexFile.readAsString();
     return shelf.Response.ok(
       html,
       headers: const <String, String>{
         'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-cache',
       },
     );
   };

@@ -77,7 +77,7 @@ final class InkarrApp {
     config.registerSecrets(effectiveRedactor);
     final effectiveLogger = logger ?? Logger('inkarr');
     final effectiveDatabase =
-        database ?? InkarrDatabase.open(config.databasePath);
+        database ?? InkarrDatabase.open(config.databasePath, clock: clock);
 
     final mangaDirectory = Directory(config.mangaDir);
     final doujinshiDirectory = Directory(config.doujinshiDir);
@@ -171,6 +171,7 @@ final class InkarrApp {
       runnerClient: runnerClient,
       publicHttpClient: extensionHttpClient,
       secretRedactor: effectiveRedactor,
+      clock: clock,
     );
 
     final coverCacheService = CoverCacheService(
@@ -197,6 +198,7 @@ final class InkarrApp {
       cbzPackager: cbzPackager,
       libraryScanner: libraryScanner,
       komgaNotifier: komgaNotifier,
+      clock: clock,
     );
 
     final metadataHydrator = MetadataHydrator(
@@ -206,6 +208,7 @@ final class InkarrApp {
       extensionService: extensionService,
       runnerClient: runnerClient,
       komgaNotifier: komgaNotifier,
+      clock: clock,
     );
 
     final fulfillmentService = FulfillmentService(
@@ -219,6 +222,7 @@ final class InkarrApp {
       metadataHydrator: metadataHydrator,
       webhookDispatcher: webhookDispatcher,
       anilistEnabled: config.anilistEnabled,
+      clock: clock,
     );
 
     final jobWorker = JobWorker(
@@ -236,6 +240,7 @@ final class InkarrApp {
       remotePathMapper: remotePathMapper,
       redactor: effectiveRedactor,
       logger: effectiveLogger,
+      clock: clock,
     );
 
     final router = Router(
@@ -268,7 +273,6 @@ final class InkarrApp {
     );
     registerExtensionAndSettingsRoutes(
       registry: registry,
-      database: effectiveDatabase,
       extensionService: extensionService,
     );
 

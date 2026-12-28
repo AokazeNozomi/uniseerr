@@ -265,7 +265,7 @@ final class PhonarrApp {
     );
     registerExtensionAndSettingsRoutes(
       registry: registry,
-      database: effectiveDatabase,
+      fulfillmentService: fulfillmentService,
       extensionService: extensionService,
     );
 

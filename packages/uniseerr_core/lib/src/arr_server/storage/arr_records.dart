@@ -1,6 +1,6 @@
 import 'package:meta/meta.dart';
 
-import '../fulfillment/fulfillment_models.dart';
+import '../../fulfillment/fulfillment_models.dart';
 
 /// Persisted Fulfillment Protocol v1 request record shared by Inkarr and
 /// Phonarr.
@@ -99,7 +99,9 @@ final class JobRecord {
   };
 }
 
-final RegExp _workCodePattern = RegExp(r'\b[RBV]J\d{6,8}\b');
+final RegExp _workCodePattern = RegExp(
+  r'(?<![A-Za-z0-9])[RBV]J\d{6,8}(?![A-Za-z0-9])',
+);
 
 /// Extracts an uppercase `RJ`/`BJ`/`VJ` work code from [input], if present.
 String? extractWorkCode(String input) =>

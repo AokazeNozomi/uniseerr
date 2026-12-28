@@ -2,10 +2,10 @@ import 'dart:io';
 
 import 'package:path/path.dart' as path;
 
-import '../errors/domain_errors.dart';
-import '../files/archive_extractor.dart';
-import '../files/archive_preflight.dart';
-import '../files/path_safety.dart';
+import '../../errors/domain_errors.dart';
+import '../../files/archive_extractor.dart';
+import '../../files/archive_preflight.dart';
+import '../../files/path_safety.dart';
 
 /// Non-retryable failure raised by background `*arr` job workers.
 final class TerminalJobError implements Exception {
@@ -110,11 +110,18 @@ final class ArchiveExtractionSession {
         archiveStem(archiveFile.path),
         fallback: 'archive',
       );
-      final subdirectoryName =
+      final baseSubdirectoryName =
           '${index.toString().padLeft(3, '0')}_$sanitizedStem';
-      final targetSubdirectory = Directory(
-        resolvePathWithinRoot(extractionRoot, subdirectoryName),
-      );
+      var candidateName = baseSubdirectoryName;
+      var candidatePath = resolvePathWithinRoot(extractionRoot, candidateName);
+      var suffix = 1;
+      while (FileSystemEntity.typeSync(candidatePath, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        candidateName = '${baseSubdirectoryName}_$suffix';
+        candidatePath = resolvePathWithinRoot(extractionRoot, candidateName);
+        suffix += 1;
+      }
+      final targetSubdirectory = Directory(candidatePath);
       await targetSubdirectory.create(recursive: true);
 
       final remainingQuotas = ArchiveQuotas(

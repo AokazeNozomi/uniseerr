@@ -54,7 +54,7 @@ describe('App external authentication mode', () => {
           username: 'proxy-user',
         });
       }
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=50') {
         return jsonResponse({ items: [] });
       }
       throw new Error(`Unexpected fetch: ${url}`);

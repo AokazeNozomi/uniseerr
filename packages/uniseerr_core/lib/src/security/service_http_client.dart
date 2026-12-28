@@ -178,7 +178,9 @@ class ServiceHttpClient {
   /// exceptions while rethrowing typed [DomainError] instances unchanged.
   Future<http.Response> send(http.BaseRequest request) async {
     try {
-      await HostPacer.shared.wait(request.url);
+      if (_shouldPaceRequestHost(request.url)) {
+        await HostPacer.shared.wait(request.url);
+      }
       final streamed = await httpClient.send(request);
       return await http.Response.fromStream(streamed);
     } on DomainError {
@@ -188,6 +190,18 @@ class ServiceHttpClient {
         '$serviceName request failed: ${redactor.redactString(error.toString())}',
       );
     }
+  }
+
+  static bool _shouldPaceRequestHost(Uri uri) {
+    final host = uri.host;
+    if (host.isEmpty) {
+      return false;
+    }
+    final ip = parseIpAddress(host);
+    if (ip != null) {
+      return isPublicIpAddress(ip);
+    }
+    return !isReservedOrSingleLabelDomain(host);
   }
 
   /// Sends a JSON HTTP request and decodes the response body.
@@ -241,6 +255,7 @@ class ServiceHttpClient {
       403 => ForbiddenError(summary),
       404 => NotFoundError(summary),
       409 => ConflictError(summary),
+      415 => UnsupportedMediaTypeError(summary),
       429 => RateLimitError(summary),
       503 => ServiceUnavailableError(summary),
       _ => UpstreamError(summary),

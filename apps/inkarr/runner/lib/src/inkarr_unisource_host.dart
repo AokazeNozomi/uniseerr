@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
+import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
 import 'package:uniseerr_core/arr_runner.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -11,30 +12,18 @@ import 'package:unisource/aidoku.dart';
 import 'package:unisource/mangayomi.dart';
 import 'package:unisource/paperback.dart';
 import 'package:unisource/tachi.dart';
-import 'package:unisource/unisource.dart';
-import 'package:unisource_runner/unisource_runner.dart';
+import 'package:unisource/unisource.dart' hide isSecretLikeSettingKey;
+import 'package:unisource_runner/unisource_runner.dart'
+    hide isSecretLikeSettingKey;
 
 import 'artifact_stage_store.dart';
 import 'digest_pinned_trust_gate.dart';
 import 'gated_tachi_loader.dart';
 import 'jvm_artifact_static_scanner.dart';
+import 'session_lease_pool.dart';
+import 'strict_domain_http_client.dart';
 
 final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
-
-const Set<String> _strippedFallbackResponseHeaders = <String>{
-  'content-encoding',
-  'content-length',
-  'transfer-encoding',
-};
-
-final class _SessionSlot {
-  int generation = 0;
-  UnisourceSession? session;
-  String? settingsHash;
-  Future<UnisourceSession>? opening;
-  String? openingSettingsHash;
-  int openingGeneration = -1;
-}
 
 final class _StagedCacheMetadata {
   _StagedCacheMetadata({required this.sha256, Set<String>? byteCacheKeys})
@@ -42,89 +31,6 @@ final class _StagedCacheMetadata {
 
   final String sha256;
   final Set<String> byteCacheKeys;
-}
-
-/// Wraps a [PublicHttpClient] so single-label and reserved internal hostnames
-/// (`localhost`, `.local`, `.internal`, `.home.arpa`) are rejected before any
-/// DNS lookup is issued, optionally falling back through an
-/// [OutboundHttpExecutor] on HTTP 403/451 when `JP_PROXY_URL` is configured.
-final class _StrictDomainPublicHttpClient extends http.BaseClient {
-  _StrictDomainPublicHttpClient(
-    this._inner, {
-    required this._ownsInner,
-    this._fallbackExecutor,
-  });
-
-  final PublicHttpClient _inner;
-  final bool _ownsInner;
-  final OutboundHttpExecutor? _fallbackExecutor;
-
-  @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    final validatedUri = validatePublicHttpUrlWithDomainPolicy(
-      request.url.toString(),
-    );
-    final executor = _fallbackExecutor;
-    if (executor == null || executor.jpProxyUri == null) {
-      return _inner.send(request);
-    }
-
-    final bodyBytes = await request.finalize().toBytes();
-    final directRequest = http.Request(request.method, validatedUri)
-      ..followRedirects = request.followRedirects
-      ..headers.addAll(request.headers);
-    if (bodyBytes.isNotEmpty) {
-      directRequest.bodyBytes = bodyBytes;
-    }
-
-    final directResponse = await _inner.send(directRequest);
-    if (directResponse.statusCode != HttpStatus.forbidden &&
-        directResponse.statusCode != HttpStatus.unavailableForLegalReasons) {
-      return directResponse;
-    }
-
-    try {
-      await directResponse.stream
-          .listen((_) {}, onError: (Object _) {}, cancelOnError: true)
-          .cancel();
-    } on Object {
-      // Ignore drain errors before falling back through JP proxy.
-    }
-
-    final fallbackResult = await executor.execute(
-      url: validatedUri.toString(),
-      method: request.method,
-      headers: request.headers,
-      bodyBytes: bodyBytes.isEmpty ? null : bodyBytes,
-      allowedHosts: <String>[validatedUri.host],
-      jpProxyPolicy: JpProxyPolicy.always,
-      maxBytes: InkarrUnisourceHost.defaultMaxResponseBytes,
-      followRedirects: false,
-    );
-    if (request.followRedirects &&
-        isHttpRedirectStatus(fallbackResult.statusCode)) {
-      throw const UpstreamError('Too many redirects.');
-    }
-    final sanitizedHeaders = <String, String>{
-      for (final entry in fallbackResult.headers.entries)
-        if (!_strippedFallbackResponseHeaders.contains(entry.key.toLowerCase()))
-          entry.key: entry.value,
-    };
-    return http.StreamedResponse(
-      Stream<List<int>>.value(fallbackResult.bodyBytes),
-      fallbackResult.statusCode,
-      contentLength: fallbackResult.bodyBytes.length,
-      headers: sanitizedHeaders,
-      request: request,
-    );
-  }
-
-  @override
-  void close() {
-    if (_ownsInner) {
-      _inner.close();
-    }
-  }
 }
 
 /// Multi-ecosystem [UnisourceRegistry] host wiring Aidoku (WASM), Paperback
@@ -144,7 +50,7 @@ final class InkarrUnisourceHost {
     TachiHostRuntime? tachiHostRuntime,
     SecretRedactor? redactor,
   }) : redactor = redactor ?? SecretRedactor(),
-       publicClient = _StrictDomainPublicHttpClient(
+       publicClient = StrictDomainPublicHttpClient(
          publicClient ??
              PublicHttpClient(
                maxRedirects: 0,
@@ -153,6 +59,8 @@ final class InkarrUnisourceHost {
              ),
          ownsInner: publicClient == null,
          fallbackExecutor: httpExecutor,
+         requestTimeout: defaultHttpTimeout,
+         maxResponseBytes: defaultMaxResponseBytes,
        ),
        trustGate = trustGate ?? DigestPinnedTrustGate(),
        ephemeralCache = ArtifactCache(
@@ -232,15 +140,12 @@ final class InkarrUnisourceHost {
   final TachiArtifactUrlIndex _tachiArtifactUrls = TachiArtifactUrlIndex();
   final Map<String, UnisourceCatalogEntry> _catalogEntriesByKey =
       <String, UnisourceCatalogEntry>{};
-  final Map<String, _SessionSlot> _sessionSlots = <String, _SessionSlot>{};
+  late final SessionLeasePool _sessions = SessionLeasePool(redactor: redactor);
   final Map<String, (String ecosystem, List<Uri> trustKeys, String sha256)>
   _stagedApprovals =
       <String, (String ecosystem, List<Uri> trustKeys, String sha256)>{};
   final Map<String, _StagedCacheMetadata> _stagedCacheMetadata =
       <String, _StagedCacheMetadata>{};
-
-  _SessionSlot _slotFor(String stagedId) =>
-      _sessionSlots.putIfAbsent(stagedId, _SessionSlot.new);
 
   /// All registered ecosystem identifiers in declaration order.
   List<String> get ecosystems => List<String>.unmodifiable(registry.ecosystems);
@@ -261,23 +166,19 @@ final class InkarrUnisourceHost {
   /// Registers a pre-opened [UnisourceSession] under [stagedId].
   ///
   /// When [settings] is provided, pins the slot to those settings so a
-  /// subsequent `resolveSession` with different settings closes and replaces
-  /// the registered session.
+  /// subsequent `resolveSession` or `withLeasedSession` with different settings
+  /// detaches and replaces the registered session.
+  @visibleForTesting
   void registerSession(
     String stagedId,
     UnisourceSession session, {
     Map<String, Object?>? settings,
   }) {
-    final slot = _slotFor(stagedId);
-    slot
-      ..generation += 1
-      ..opening = null
-      ..openingSettingsHash = null
-      ..openingGeneration = -1
-      ..session = session
-      ..settingsHash = settings == null
-          ? null
-          : _canonicalSettingsHash(settings);
+    _sessions.register(
+      stagedId,
+      session,
+      settingsHash: settings == null ? null : _canonicalSettingsHash(settings),
+    );
   }
 
   /// Records trust approval for a staged artifact when the host uses
@@ -345,28 +246,12 @@ final class InkarrUnisourceHost {
     }
   }
 
-  /// Revokes trust approval previously recorded for [stagedId].
+  /// Revokes trust approval previously recorded for [stagedId] and detaches
+  /// its session so any in-flight leased RPC finishes before closing.
   void revokeStagedApproval(String stagedId) {
-    final slot = _sessionSlots[stagedId];
-    UnisourceSession? sessionToClose;
-    if (slot != null) {
-      sessionToClose = slot.session;
-      slot
-        ..generation += 1
-        ..opening = null
-        ..openingSettingsHash = null
-        ..openingGeneration = -1
-        ..session = null
-        ..settingsHash = null;
-    }
-    if (sessionToClose != null) {
-      try {
-        unawaited(sessionToClose.close().catchError((Object _) {}));
-      } on Object {
-        // Best-effort cleanup when approval is revoked synchronously.
-      }
-    }
-    final approval = _stagedApprovals.remove(stagedId);
+    final safeId = validateSafeIdentifier(stagedId, fieldName: 'stagedId');
+    _sessions.detachAndRetire(safeId);
+    final approval = _stagedApprovals.remove(safeId);
     final gate = trustGate;
     if (approval != null && gate is DigestPinnedTrustGate) {
       final (ecosystem, trustKeys, sha256Digest) = approval;
@@ -379,7 +264,8 @@ final class InkarrUnisourceHost {
   /// Removes cached `unisource-byte-cache` and `unisource-artifacts` entries
   /// associated with [stagedId], ignoring missing files and symlinks.
   Future<void> pruneArtifactCaches(String stagedId) async {
-    final metadata = _stagedCacheMetadata.remove(stagedId);
+    final safeId = validateSafeIdentifier(stagedId, fieldName: 'stagedId');
+    final metadata = _stagedCacheMetadata.remove(safeId);
     if (metadata == null) {
       return;
     }
@@ -439,25 +325,9 @@ final class InkarrUnisourceHost {
     }
   }
 
-  /// Closes any live session associated with [stagedId] and removes its slot.
-  Future<void> closeSession(String stagedId) async {
-    final slot = _sessionSlots.remove(stagedId);
-    if (slot == null) {
-      return;
-    }
-    slot
-      ..generation += 1
-      ..opening = null
-      ..openingSettingsHash = null
-      ..openingGeneration = -1;
-    final session = slot.session;
-    slot
-      ..session = null
-      ..settingsHash = null;
-    if (session != null) {
-      await session.close();
-    }
-  }
+  /// Detaches any live session associated with [stagedId] and closes it once
+  /// all in-flight leased RPCs complete.
+  Future<void> closeSession(String stagedId) => _sessions.closeSlot(stagedId);
 
   /// Fetches normalized extension catalog listings from [repositoryUrl] for
   /// [ecosystem] under strict public HTTP(S) policy.
@@ -493,123 +363,45 @@ final class InkarrUnisourceHost {
     return serialized;
   }
 
-  void _cacheCatalogEntry(UnisourceCatalogEntry entry) {
-    final safeId = _safeExternalIdFor(entry);
-    final key = _catalogCacheKey(entry.ecosystem, safeId);
-    _catalogEntriesByKey.remove(key);
-    while (_catalogEntriesByKey.length >= maxCachedCatalogEntries) {
-      _catalogEntriesByKey.remove(_catalogEntriesByKey.keys.first);
-    }
-    _catalogEntriesByKey[key] = entry;
-  }
-
-  static String _catalogCacheKey(String ecosystem, String id) =>
-      '${ecosystem.trim().toLowerCase()}:$id';
-
-  static String _safeExternalIdFor(UnisourceCatalogEntry entry) {
-    try {
-      return validateSafeIdentifier(entry.id, fieldName: 'entry.id');
-    } on ValidationError {
-      final firstSourceId = entry.sourceIds
-          .map((sourceId) => sourceId.trim())
-          .firstWhere((sourceId) => sourceId.isNotEmpty, orElse: () => '');
-      final rawTail = firstSourceId.isNotEmpty
-          ? firstSourceId
-          : _fragmentOrTail(entry.id);
-      var prefix = rawTail
-          .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_')
-          .replaceAll(RegExp(r'\.{2,}'), '_')
-          .replaceFirst(RegExp(r'^[^A-Za-z0-9]+'), '');
-      if (prefix.isEmpty) {
-        prefix = 'ext';
-      } else if (prefix.length > 96) {
-        prefix = prefix.substring(0, 96);
-      }
-      final digest = sha256
-          .convert(utf8.encode(entry.id))
-          .toString()
-          .substring(0, 12);
-      return '${prefix}_$digest';
-    }
-  }
-
-  static String _fragmentOrTail(String rawId) {
-    final hashIndex = rawId.lastIndexOf('#');
-    return hashIndex >= 0 ? rawId.substring(hashIndex + 1) : rawId;
+  /// Acquires a leased [UnisourceSession] for [stagedId], coalescing
+  /// concurrent opens with identical settings and deferring `session.close()`
+  /// if approval is revoked while [action] is running.
+  Future<T> withLeasedSession<T>(
+    String stagedId,
+    Future<T> Function(UnisourceSession session) action, {
+    Map<String, Object?> settings = const <String, Object?>{},
+  }) {
+    _registerSecretSettings(settings);
+    final settingsHash = _canonicalSettingsHash(settings);
+    return _sessions.withLease(
+      stagedId,
+      settingsHash: settingsHash,
+      openSession: () => _openSession(stagedId, settings),
+      action: action,
+    );
   }
 
   /// Resolves an active [UnisourceSession] for [stagedId], coalescing
-  /// concurrent opens with identical settings and closing superseded runtimes
-  /// cleanly whenever settings change.
+  /// concurrent opens with identical settings and replacing superseded runtimes
+  /// whenever settings change.
   Future<UnisourceSession> resolveSession(
     String stagedId, {
     Map<String, Object?> settings = const <String, Object?>{},
-  }) async {
-    final safeId = validateSafeIdentifier(stagedId, fieldName: 'stagedId');
+  }) {
     _registerSecretSettings(settings);
     final settingsHash = _canonicalSettingsHash(settings);
-    final slot = _slotFor(safeId);
-
-    final existing = slot.session;
-    if (existing != null &&
-        (slot.settingsHash == null || slot.settingsHash == settingsHash)) {
-      return existing;
-    }
-
-    final inFlight = slot.opening;
-    if (inFlight != null &&
-        slot.openingSettingsHash == settingsHash &&
-        slot.openingGeneration == slot.generation) {
-      return inFlight;
-    }
-
-    final generation = ++slot.generation;
-    final previousSession = slot.session;
-    slot
-      ..session = null
-      ..settingsHash = null;
-
-    final future = _openAndCacheSession(
-      safeId: safeId,
-      slot: slot,
-      previousSession: previousSession,
-      settings: settings,
+    return _sessions.resolve(
+      stagedId,
       settingsHash: settingsHash,
-      generation: generation,
+      openSession: () => _openSession(stagedId, settings),
     );
-    slot
-      ..opening = future
-      ..openingSettingsHash = settingsHash
-      ..openingGeneration = generation;
-    try {
-      return await future;
-    } finally {
-      if (identical(slot.opening, future)) {
-        slot
-          ..opening = null
-          ..openingSettingsHash = null
-          ..openingGeneration = -1;
-      }
-    }
   }
 
-  Future<UnisourceSession> _openAndCacheSession({
-    required String safeId,
-    required _SessionSlot slot,
-    required UnisourceSession? previousSession,
-    required Map<String, Object?> settings,
-    required String settingsHash,
-    required int generation,
-  }) async {
-    if (previousSession != null) {
-      await previousSession.close();
-    }
-    if (slot.generation != generation) {
-      throw ConflictError(
-        'Session for staged artifact "$safeId" was invalidated while opening.',
-      );
-    }
-
+  Future<UnisourceSession> _openSession(
+    String stagedId,
+    Map<String, Object?> settings,
+  ) async {
+    final safeId = validateSafeIdentifier(stagedId, fieldName: 'stagedId');
     final store = stageStore;
     if (store == null) {
       throw NotFoundError('No active session for staged artifact "$safeId".');
@@ -661,63 +453,68 @@ final class InkarrUnisourceHost {
         for (var index = 1; index < value.length; index++) {
           await value[index].close();
         }
-        if (slot.generation != generation ||
-            !identical(_sessionSlots[safeId], slot)) {
-          await primary.close();
-          throw ConflictError(
-            'Session for staged artifact "$safeId" was invalidated while opening.',
-          );
-        }
-        slot
-          ..session = primary
-          ..settingsHash = settingsHash;
         return primary;
     }
   }
 
   /// Releases all hosted sessions and owned HTTP clients.
   Future<void> close() async {
-    final slots = _sessionSlots.values.toList(growable: false);
-    _sessionSlots.clear();
-    final sessionsToClose = <UnisourceSession>[];
-    for (final slot in slots) {
-      slot
-        ..generation += 1
-        ..opening = null
-        ..openingSettingsHash = null
-        ..openingGeneration = -1;
-      final session = slot.session;
-      slot
-        ..session = null
-        ..settingsHash = null;
-      if (session != null) {
-        sessionsToClose.add(session);
-      }
-    }
-    for (final session in sessionsToClose) {
-      try {
-        await session.close();
-      } on Object {
-        // Best-effort close so remaining sessions and publicClient are released.
-      }
-    }
+    await _sessions.closeAll();
     publicClient.close();
   }
 
+  void _cacheCatalogEntry(UnisourceCatalogEntry entry) {
+    final safeId = _safeExternalIdFor(entry);
+    final key = _catalogCacheKey(entry.ecosystem, safeId);
+    _catalogEntriesByKey.remove(key);
+    while (_catalogEntriesByKey.length >= maxCachedCatalogEntries) {
+      _catalogEntriesByKey.remove(_catalogEntriesByKey.keys.first);
+    }
+    _catalogEntriesByKey[key] = entry;
+  }
+
+  static String _catalogCacheKey(String ecosystem, String id) =>
+      '${ecosystem.trim().toLowerCase()}:$id';
+
+  static String _safeExternalIdFor(UnisourceCatalogEntry entry) {
+    try {
+      final candidate = validateSafeIdentifier(entry.id, fieldName: 'entry.id');
+      if (candidate.length <= 105) {
+        return candidate;
+      }
+    } on ValidationError {
+      // Fall through to deterministic hash-truncated identifier.
+    }
+    final firstSourceId = entry.sourceIds
+        .map((sourceId) => sourceId.trim())
+        .firstWhere((sourceId) => sourceId.isNotEmpty, orElse: () => '');
+    final rawTail = firstSourceId.isNotEmpty
+        ? firstSourceId
+        : _fragmentOrTail(entry.id);
+    var prefix = rawTail
+        .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_')
+        .replaceAll(RegExp(r'\.{2,}'), '_')
+        .replaceFirst(RegExp(r'^[^A-Za-z0-9]+'), '');
+    if (prefix.isEmpty) {
+      prefix = 'ext';
+    } else if (prefix.length > 92) {
+      prefix = prefix.substring(0, 92);
+    }
+    final digest = sha256
+        .convert(utf8.encode(entry.id))
+        .toString()
+        .substring(0, 12);
+    return '${prefix}_$digest';
+  }
+
+  static String _fragmentOrTail(String rawId) {
+    final hashIndex = rawId.lastIndexOf('#');
+    return hashIndex >= 0 ? rawId.substring(hashIndex + 1) : rawId;
+  }
+
   void _registerSecretSettings(Map<String, Object?> raw) {
-    for (final entry in raw.entries) {
-      final value = entry.value;
-      if (value is! String || value.isEmpty) {
-        continue;
-      }
-      final lowerKey = entry.key.toLowerCase();
-      final isSecretKey =
-          isSecretLikeSettingKey(entry.key) ||
-          lowerKey.contains('apikey') ||
-          lowerKey.contains('api_key');
-      if (isSecretKey) {
-        redactor.register(value);
-      }
+    for (final secretValue in collectSecretSettingValues(raw)) {
+      redactor.registerEphemeral(secretValue);
     }
   }
 
@@ -725,11 +522,22 @@ final class InkarrUnisourceHost {
     if (settings.isEmpty) {
       return '';
     }
-    final keys = settings.keys.toList(growable: false)..sort();
-    final ordered = <String, Object?>{
-      for (final key in keys) key: settings[key],
-    };
-    return sha256.convert(utf8.encode(jsonEncode(ordered))).toString();
+    final normalized = _normalizeForCanonicalHash(settings);
+    return sha256.convert(utf8.encode(jsonEncode(normalized))).toString();
+  }
+
+  static Object? _normalizeForCanonicalHash(Object? value) {
+    if (value is Map) {
+      final keys = value.keys.whereType<String>().toList(growable: false)
+        ..sort();
+      return <String, Object?>{
+        for (final key in keys) key: _normalizeForCanonicalHash(value[key]),
+      };
+    }
+    if (value is List) {
+      return value.map(_normalizeForCanonicalHash).toList(growable: false);
+    }
+    return value;
   }
 
   Map<String, Object?> _serializeCatalogEntry(UnisourceCatalogEntry entry) {
@@ -765,32 +573,73 @@ final class InkarrUnisourceHost {
     if (raw.isEmpty) {
       return SettingsSnapshot();
     }
+    _registerSecretSettings(raw);
     try {
       final values = <String, Object>{};
       final secrets = <String, String>{};
-      for (final entry in raw.entries) {
-        final value = entry.value;
-        if (value == null) {
-          continue;
-        }
-        final lowerKey = entry.key.toLowerCase();
-        final isSecretKey =
-            isSecretLikeSettingKey(entry.key) ||
-            lowerKey.contains('apikey') ||
-            lowerKey.contains('api_key');
-        if (isSecretKey && value is String) {
-          redactor.register(value);
-          secrets[entry.key] = value;
-        } else {
-          values[entry.key] = value;
-        }
-      }
+      _partitionSettings(
+        raw,
+        prefix: '',
+        insideSecretKey: false,
+        values: values,
+        secrets: secrets,
+      );
       return SettingsSnapshot(
         values: SettingsSnapshot.valuesFromJson(values),
         secrets: secrets,
       );
     } on FormatException catch (error) {
       throw ValidationError('Invalid session settings: ${error.message}');
+    }
+  }
+
+  void _partitionSettings(
+    Map<Object?, Object?> raw, {
+    required String prefix,
+    required bool insideSecretKey,
+    required Map<String, Object> values,
+    required Map<String, String> secrets,
+  }) {
+    for (final entry in raw.entries) {
+      final key = entry.key;
+      final value = entry.value;
+      if (key is! String || value == null) {
+        continue;
+      }
+      final fullKey = prefix.isEmpty ? key : '$prefix.$key';
+      final isSecret = insideSecretKey || isSecretLikeSettingKey(key);
+      if (value is Map) {
+        _partitionSettings(
+          value,
+          prefix: fullKey,
+          insideSecretKey: isSecret,
+          values: values,
+          secrets: secrets,
+        );
+        continue;
+      }
+      if (isSecret) {
+        if (value is String) {
+          secrets[fullKey] = value;
+        } else if (value is List) {
+          for (var index = 0; index < value.length; index++) {
+            final item = value[index];
+            if (item is String) {
+              secrets['$fullKey[$index]'] = item;
+            } else if (item is Map) {
+              _partitionSettings(
+                item,
+                prefix: '$fullKey[$index]',
+                insideSecretKey: true,
+                values: values,
+                secrets: secrets,
+              );
+            }
+          }
+        }
+        continue;
+      }
+      values[fullKey] = value;
     }
   }
 }

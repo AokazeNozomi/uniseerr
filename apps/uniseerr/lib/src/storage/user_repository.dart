@@ -1,7 +1,6 @@
 import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 import 'watch_rule_repository.dart';
 
@@ -202,7 +201,11 @@ final class UserRepository {
           displayName != null
               ? requireNonEmptyText(displayName, 'displayName')
               : existing.displayName,
-          clearEmail ? null : (normalizeOptionalText(email) ?? existing.email),
+          clearEmail
+              ? null
+              : (email != null
+                    ? requireNonEmptyText(email, 'email')
+                    : existing.email),
           passwordHash ?? existing.passwordHash,
           (role ?? existing.role).wireValue,
           nextAllowAdult ? 1 : 0,

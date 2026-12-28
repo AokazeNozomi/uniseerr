@@ -4,15 +4,15 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
-import '../errors/domain_errors.dart';
-import '../extensions/provider.dart';
-import '../files/image_magic.dart';
-import '../files/path_safety.dart';
-import '../fulfillment/runner_rpc_models.dart';
-import '../security/constant_time.dart';
-import '../security/public_http_client.dart';
-import '../security/url_policy.dart';
-import '../storage/ttl_cache.dart';
+import '../../errors/domain_errors.dart';
+import '../../extensions/provider.dart';
+import '../../files/image_magic.dart';
+import '../../files/path_safety.dart';
+import '../../fulfillment/runner_rpc_models.dart';
+import '../../security/constant_time.dart';
+import '../../security/public_http_client.dart';
+import '../../security/url_policy.dart';
+import '../../storage/ttl_cache.dart';
 
 /// Callback fetching media bytes through an isolated runner sidecar.
 typedef RunnerMediaFetchCallback = Future<Uint8List> Function(
@@ -140,6 +140,7 @@ final class CoverCacheService {
         descriptor.url,
         httpsOnly: true,
         allowedHosts: await ProviderExtension.coverHosts(),
+        exactHostOnly: true,
       );
       if (validatedUri == null) {
         throw const ForbiddenError(

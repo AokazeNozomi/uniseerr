@@ -6,13 +6,14 @@ import 'package:phonarr_runner/phonarr_runner.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
 import 'test_zip_builder.dart';
 
 void main() {
   late Directory tempDirectory;
 
   setUp(() async {
-    tempDirectory = await Directory.systemTemp.createTemp('phonarr_stage_');
+    tempDirectory = await createPackageTestTempDir('phonarr_stage_');
   });
 
   tearDown(() async {
@@ -121,55 +122,54 @@ void main() {
     },
   );
 
-  test(
-    'enforces maxStagedArtifacts capacity and allows idempotent restage',
-    () async {
-      final store = ArtifactStageStore(
-        stageDirectory: tempDirectory,
-        maxStagedArtifacts: 1,
-      );
-      final firstBytes = buildPxZip(
-        manifest: sampleManifest(id: 'ext.one'),
-        script: 'function browse() { return { items: [], hasMore: false }; }',
-      );
-      final secondBytes = buildPxZip(
-        manifest: sampleManifest(id: 'ext.two'),
-        script: 'function browse() { return { items: [], hasMore: false }; }',
-      );
+  test('enforces maxStagedArtifacts capacity under concurrent staging and allows idempotent restage', () async {
+    final store = ArtifactStageStore(
+      stageDirectory: tempDirectory,
+      maxStagedArtifacts: 1,
+    );
+    final firstBytes = buildPxZip(
+      manifest: sampleManifest(id: 'ext.one'),
+      script: 'function browse() { return { items: [], hasMore: false }; }',
+    );
+    final secondBytes = buildPxZip(
+      manifest: sampleManifest(id: 'ext.two'),
+      script: 'function browse() { return { items: [], hasMore: false }; }',
+    );
 
-      await store.stage(
-        StageArtifactRequest(
-          ecosystem: 'phonarr',
-          artifactId: 'ext.one',
-          expectedSha256: sha256.convert(firstBytes).toString(),
-          base64Bytes: base64Encode(firstBytes),
-        ),
-      );
+    final firstReq = StageArtifactRequest(
+      ecosystem: 'phonarr',
+      artifactId: 'ext.one',
+      expectedSha256: sha256.convert(firstBytes).toString(),
+      base64Bytes: base64Encode(firstBytes),
+    );
+    final secondReq = StageArtifactRequest(
+      ecosystem: 'phonarr',
+      artifactId: 'ext.two',
+      expectedSha256: sha256.convert(secondBytes).toString(),
+      base64Bytes: base64Encode(secondBytes),
+    );
 
-      // Re-staging the identical artifact succeeds.
-      await store.stage(
-        StageArtifactRequest(
-          ecosystem: 'phonarr',
-          artifactId: 'ext.one',
-          expectedSha256: sha256.convert(firstBytes).toString(),
-          base64Bytes: base64Encode(firstBytes),
-        ),
-      );
+    // Concurrent distinct stage calls must serialize and admit only one.
+    final results = await Future.wait<Object>(<Future<Object>>[
+      store
+          .stage(firstReq)
+          .then<Object>((res) => res, onError: (Object error) => error),
+      store
+          .stage(secondReq)
+          .then<Object>((res) => res, onError: (Object error) => error),
+    ]);
+    expect(results.whereType<StageArtifactResponse>(), hasLength(1));
+    expect(results.whereType<ConflictError>(), hasLength(1));
+    expect(await store.listStagedIds(), hasLength(1));
 
-      // Staging a second distinct artifact hits capacity limit.
-      await expectLater(
-        store.stage(
-          StageArtifactRequest(
-            ecosystem: 'phonarr',
-            artifactId: 'ext.two',
-            expectedSha256: sha256.convert(secondBytes).toString(),
-            base64Bytes: base64Encode(secondBytes),
-          ),
-        ),
-        throwsA(isA<ConflictError>()),
-      );
-    },
-  );
+    // Re-staging the winning artifact succeeds idempotently.
+    final winner = results.whereType<StageArtifactResponse>().single;
+    final winnerRequest = winner.stagedId.contains('ext.one')
+        ? firstReq
+        : secondReq;
+    await store.stage(winnerRequest);
+    expect(await store.listStagedIds(), equals(<String>[winner.stagedId]));
+  });
 
   test('re-verifies staged SHA-256 on load and reuses cached package when unchanged', () async {
     final store = ArtifactStageStore(stageDirectory: tempDirectory);
@@ -196,6 +196,89 @@ void main() {
     await expectLater(
       store.loadPackage(response.stagedId),
       throwsA(isA<ForbiddenError>()),
+    );
+    await expectLater(
+      store.loadPackage('  ${response.stagedId}  '),
+      throwsA(isA<ForbiddenError>()),
+    );
+  });
+
+  test(
+    'fails closed when staged file lacks expected SHA-256 metadata',
+    () async {
+      final store = ArtifactStageStore(stageDirectory: tempDirectory);
+      final bytes = buildPxZip(
+        manifest: sampleManifest(id: 'unstaged.ext'),
+        script: 'function browse() { return { items: [], hasMore: false }; }',
+      );
+      const unstagedId = 'phonarr_unstaged.ext_0123456789ab';
+      await File('${tempDirectory.path}/$unstagedId.px').writeAsBytes(bytes);
+
+      await expectLater(
+        store.loadPackage(unstagedId),
+        throwsA(isA<ForbiddenError>()),
+      );
+    },
+  );
+
+  test(
+    'serializes concurrent loadPackage and delete without reviving stale cache',
+    () async {
+      final store = ArtifactStageStore(stageDirectory: tempDirectory);
+      final bytes = buildPxZip(
+        manifest: sampleManifest(id: 'race.ext'),
+        script: 'function browse() { return { items: [], hasMore: false }; }',
+      );
+      final staged = await store.stage(
+        StageArtifactRequest(
+          ecosystem: 'phonarr',
+          artifactId: 'race.ext',
+          expectedSha256: sha256.convert(bytes).toString(),
+          base64Bytes: base64Encode(bytes),
+        ),
+      );
+
+      final results = await Future.wait<Object>(<Future<Object>>[
+        store
+            .loadPackage('  ${staged.stagedId}  ')
+            .then<Object>((pkg) => pkg, onError: (Object error) => error),
+        store
+            .delete(staged.stagedId)
+            .then<Object>((_) => 'deleted', onError: (Object error) => error),
+      ]);
+      expect(results[1], equals('deleted'));
+      expect(results[0], anyOf(isA<PxPackage>(), isA<NotFoundError>()));
+      await expectLater(
+        store.loadPackage(staged.stagedId),
+        throwsA(isA<NotFoundError>()),
+      );
+    },
+  );
+
+  test('delete removes a dangling symlink without following it', () async {
+    final store = ArtifactStageStore(stageDirectory: tempDirectory);
+    const stagedId = 'phonarr_dangling_0123456789ab';
+    final danglingPath = '${tempDirectory.path}/$stagedId.px';
+    var created = false;
+    try {
+      await Link(danglingPath)
+          .create('${tempDirectory.path}/missing_target.px');
+      created = true;
+    } on FileSystemException {
+      // Windows without Developer Mode/elevation may disallow symlinks.
+    }
+    if (!created) {
+      return;
+    }
+
+    expect(
+      await FileSystemEntity.type(danglingPath, followLinks: false),
+      FileSystemEntityType.link,
+    );
+    await store.delete(stagedId);
+    expect(
+      await FileSystemEntity.type(danglingPath, followLinks: false),
+      FileSystemEntityType.notFound,
     );
   });
 

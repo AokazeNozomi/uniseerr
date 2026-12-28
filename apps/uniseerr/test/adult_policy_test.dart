@@ -16,13 +16,7 @@ Future<void> main() async {
   late Directory tempDir;
 
   setUp(() {
-    tempDir = Directory.systemTemp.createTempSync('uniseerr_adult_test_');
-  });
-
-  tearDown(() {
-    if (tempDir.existsSync()) {
-      tempDir.deleteSync(recursive: true);
-    }
+    tempDir = createPackageTestTempDir('uniseerr_adult_test_');
   });
 
   group('Full Adult-Isolation Matrix', () {
@@ -106,12 +100,12 @@ Future<void> main() async {
               as String;
 
       // Seed adult + SFW library items and cover tokens.
-      const adultId = CanonicalMediaId(
+      final adultId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'retail',
         externalId: 'RJ999999',
       );
-      const sfwId = CanonicalMediaId(
+      final sfwId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'anilist',
         externalId: '12345',
@@ -359,7 +353,7 @@ Future<void> main() async {
 
       // 1. Library item isAdult=true blocks SFW user spoofing isAdult=false.
       database.upsertLibraryItem(
-        id: const CanonicalMediaId(
+        id: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'retail',
           externalId: 'RJ100001',
@@ -388,7 +382,7 @@ Future<void> main() async {
 
       // 2. Prior adult request ratchets new request to adult.
       database.createMediaRequest(
-        mediaId: const CanonicalMediaId(
+        mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'retail',
           externalId: 'RJ100002',
@@ -417,7 +411,7 @@ Future<void> main() async {
 
       // 3. Adult cover token ratchets request to adult (403 for SFW, stored isAdult=true for admin).
       final adultToken = await app.coverStore.storeCoverBytes(
-        mediaId: const CanonicalMediaId(
+        mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'retail',
           externalId: 'RJ100003',
@@ -511,7 +505,7 @@ Future<void> main() async {
       addTearDown(coverStore.close);
 
       final jfUrl = coverStore.registerCover(
-        mediaId: const CanonicalMediaId(
+        mediaId: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'jellyfin',
           externalId: 'm1',
@@ -529,7 +523,7 @@ Future<void> main() async {
       expect(seenHeaders['jellyfin']?['x-emby-token'], 'jf-secret-token');
 
       final komgaUrl = coverStore.registerCover(
-        mediaId: const CanonicalMediaId(
+        mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'komga',
           externalId: 's1',
@@ -560,7 +554,7 @@ Future<void> main() async {
       // LRU cap (maxTokens=3): order is [jfToken, komgaToken]. Registering
       // tmdb1 and tmdb2 evicts jfToken (oldest) while keeping komgaToken.
       coverStore.registerCover(
-        mediaId: const CanonicalMediaId(
+        mediaId: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
           externalId: '1',
@@ -569,7 +563,7 @@ Future<void> main() async {
         remoteUrl: 'https://image.tmdb.org/t/p/w500/1.jpg',
       );
       coverStore.registerCover(
-        mediaId: const CanonicalMediaId(
+        mediaId: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
           externalId: '2',
@@ -613,8 +607,7 @@ Future<void> main() async {
       );
 
       // Reload index.json with adult entry followed by SFW entry for same canonicalKey -> stays adult.
-      final reloadDir = Directory.systemTemp.createTempSync('uniseerr_idx_');
-      addTearDown(() => reloadDir.deleteSync(recursive: true));
+      final reloadDir = createPackageTestTempDir('uniseerr_idx_');
       final cacheDir = Directory(path.join(reloadDir.path, 'image_cache'))
         ..createSync(recursive: true);
       final adultTok = 'a' * 64;
@@ -643,7 +636,7 @@ Future<void> main() async {
       addTearDown(reloadedStore.close);
       await expectLater(
         () => reloadedStore.fetchByCanonicalId(
-          mediaId: const CanonicalMediaId(
+          mediaId: CanonicalMediaId(
             mediaType: MediaType.manga,
             providerId: 'retail',
             externalId: 'RJ555555',
@@ -765,7 +758,7 @@ Future<void> main() async {
       addTearDown(coverStore.close);
 
       // 1. Marked adult in library_items after SFW token registration.
-      const libMediaId = CanonicalMediaId(
+      final libMediaId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '901',
@@ -794,7 +787,7 @@ Future<void> main() async {
       expect(coverStore.isTokenAdult(libToken), isTrue);
 
       // 2. Marked adult in media_requests after SFW token registration.
-      const reqMediaId = CanonicalMediaId(
+      final reqMediaId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '902',
@@ -823,7 +816,7 @@ Future<void> main() async {
       expect(coverStore.isTokenAdult(reqToken), isTrue);
 
       // 3. Marked adult via another cover entry for the same canonical media.
-      const siblingMediaId = CanonicalMediaId(
+      final siblingMediaId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'retail',
         externalId: 'RJ903',
@@ -860,7 +853,7 @@ Future<void> main() async {
         apiKey: 'secret',
         isAdult: false,
       );
-      const flippedMediaId = CanonicalMediaId(
+      final flippedMediaId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'komga',
         externalId: 'series-904',
@@ -913,7 +906,7 @@ Future<void> main() async {
               as String;
 
       // 1. isTokenAdult returns true for a SFW token whose canonical media is later marked adult.
-      const mediaId = CanonicalMediaId(
+      final mediaId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '950',
@@ -943,7 +936,7 @@ Future<void> main() async {
         apiKey: 'secret',
         isAdult: false,
       );
-      const persistMediaId = CanonicalMediaId(
+      final persistMediaId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'komga',
         externalId: 'series-951',
@@ -989,7 +982,7 @@ Future<void> main() async {
         apiKey: 'secret',
         isAdult: false,
       );
-      const patchMediaId = CanonicalMediaId(
+      final patchMediaId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'komga',
         externalId: 'series-952',
@@ -1045,7 +1038,7 @@ Future<void> main() async {
       );
       addTearDown(coverStore.close);
 
-      const mediaId = CanonicalMediaId(
+      final mediaId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'retail',
         externalId: 'RJ995001',
@@ -1091,7 +1084,7 @@ Future<void> main() async {
       expect(coverStore.isTokenAdult(token), isTrue);
 
       // Re-storing SFW bytes for an already-adult inline token must not downgrade it.
-      const inlineMediaId = CanonicalMediaId(
+      final inlineMediaId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '995002',

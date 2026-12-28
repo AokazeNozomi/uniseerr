@@ -13,18 +13,13 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:xml/xml.dart';
 
 import 'packaging_test_fixtures.dart';
+import 'test_support.dart';
 
 void main() {
   late Directory tempDir;
 
-  setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('inkarr_cbz_test_');
-  });
-
-  tearDown(() async {
-    if (await tempDir.exists()) {
-      await tempDir.delete(recursive: true);
-    }
+  setUp(() {
+    tempDir = createPackageTestTempDir('inkarr_cbz_test_');
   });
 
   group('ComicInfoBuilder & streaming CBZ injection', () {
@@ -327,15 +322,17 @@ void main() {
       final extSha = sha256.convert(<int>[1, 2, 3, 4]).toString();
 
       db.extensions.upsertDiscoveredExtension(
-        id: 'target-ext',
         repoId: 'repo-1',
-        ecosystem: ExtensionEcosystem.aidoku,
-        name: 'Target Source',
-        version: '1.0.0',
-        downloadUrl: 'https://repo.example.com/target.aix',
-        sha256: extSha,
-        languages: const <String>['en'],
-        contentRating: 'safe',
+        entry: DiscoveredExtensionInput(
+          id: 'target-ext',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'Target Source',
+          version: '1.0.0',
+          downloadUrl: 'https://repo.example.com/target.aix',
+          sha256: extSha,
+          languages: const <String>['en'],
+          contentRating: 'safe',
+        ),
       );
       db.extensions.setInstalledArtifact(
         id: 'target-ext',
@@ -538,7 +535,7 @@ void main() {
             relativePath: 'manga/MySeries',
             pageCount: 1,
             chapterCount: 1,
-            updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
+            updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
           ),
         );
         expect(
@@ -584,7 +581,7 @@ void main() {
             relativePath: 'doujinshi/Sample.cbz',
             pageCount: 1,
             chapterCount: 1,
-            updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
+            updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
           ),
         );
 
@@ -622,5 +619,151 @@ void main() {
         expect(notes, contains('custom-note'));
       },
     );
+
+    test('scanLibrary reconciles existing rows by relative_path and never pairs canonical provider with unrelated filename -ID', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'reconcile_data'));
+      final seriesDir = Directory(
+        path.join(dataDir.path, 'media', 'manga', 'ExtensionSeries'),
+      );
+      final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+      await seriesDir.create(recursive: true);
+      await doujinshiDir.create(recursive: true);
+
+      // Existing extension-owned series without -ID in directory name.
+      await File(path.join(seriesDir.path, 'Ch01.cbz')).writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()
+            ..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes))
+            ..addFile(
+              ArchiveFile.string(
+                'ComicInfo.xml',
+                '<ComicInfo><Title>Ch01</Title><Series>Extension Series</Series>'
+                    '<Notes>reader-ext:ext-42</Notes></ComicInfo>',
+              ),
+            ),
+        ),
+      );
+      db.works.upsert(
+        MangaWorkRecord(
+          externalId: 'ext-42',
+          providerId: 'reader-ext',
+          canonicalIds: const <String, String>{'reader-ext': 'ext-42'},
+          title: 'Extension Series',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/ExtensionSeries',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ),
+      );
+
+      // Doujinshi with explicit filename -ID AND unrelated ComicInfo AniList canonical ID.
+      await File(path.join(doujinshiDir.path, 'Tagged Work -ID FILE99.cbz'))
+          .writeAsBytes(
+            ZipEncoder().encodeBytes(
+              Archive()
+                ..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes))
+                ..addFile(
+                  ArchiveFile.string(
+                    'ComicInfo.xml',
+                    '<ComicInfo><Title>Tagged Work</Title>'
+                        '<Notes>AniList:12345</Notes></ComicInfo>',
+                  ),
+                ),
+            ),
+          );
+
+      final service = LibraryService(
+        database: db,
+        cbzPackager: CbzPackager(
+          mangaDirectory: Directory(path.join(dataDir.path, 'media', 'manga')),
+          doujinshiDirectory: doujinshiDir,
+        ),
+        libraryScanner: LibraryScanner(
+          mangaDirectory: Directory(path.join(dataDir.path, 'media', 'manga')),
+          doujinshiDirectory: doujinshiDir,
+        ),
+        komgaNotifier: KomgaNotifier(baseUrl: null, apiKey: null),
+        clock: () => fixedTestUtcNow,
+      );
+
+      final scannedCount = await service.scanLibrary();
+      expect(scannedCount, 2);
+
+      final allWorks = db.works.list(limit: 20);
+      expect(allWorks, hasLength(2));
+      expect(db.works.findByKey('reader-ext', 'ext-42'), isNotNull);
+      expect(db.works.findByKey('local', 'FILE99'), isNotNull);
+      expect(db.works.findByKey('anilist', 'FILE99'), isNull);
+      expect(
+        db.works.findByKey('local', 'FILE99')!.canonicalIds['anilist'],
+        '12345',
+      );
+    });
+
+    test('scanLibrary keeps authoritative resolvedProviderId over conflicting ComicInfo Notes', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'auth_id_data'));
+      final seriesDir = Directory(
+        path.join(dataDir.path, 'media', 'manga', 'AuthoritativeSeries'),
+      );
+      final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+      await seriesDir.create(recursive: true);
+      await doujinshiDir.create(recursive: true);
+
+      await File(path.join(seriesDir.path, 'Ch01.cbz')).writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()
+            ..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes))
+            ..addFile(
+              ArchiveFile.string(
+                'ComicInfo.xml',
+                '<ComicInfo><Title>Ch01</Title><Series>Auth Series</Series>'
+                    '<Notes>reader-ext:spoofed-id</Notes></ComicInfo>',
+              ),
+            ),
+        ),
+      );
+      db.works.upsert(
+        MangaWorkRecord(
+          externalId: 'real-42',
+          providerId: 'reader-ext',
+          canonicalIds: const <String, String>{'reader-ext': 'real-42'},
+          title: 'Auth Series',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/AuthoritativeSeries',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ),
+      );
+
+      final service = LibraryService(
+        database: db,
+        cbzPackager: CbzPackager(
+          mangaDirectory: Directory(path.join(dataDir.path, 'media', 'manga')),
+          doujinshiDirectory: doujinshiDir,
+        ),
+        libraryScanner: LibraryScanner(
+          mangaDirectory: Directory(path.join(dataDir.path, 'media', 'manga')),
+          doujinshiDirectory: doujinshiDir,
+        ),
+        komgaNotifier: KomgaNotifier(baseUrl: null, apiKey: null),
+        clock: () => fixedTestUtcNow,
+      );
+
+      expect(await service.scanLibrary(), 1);
+      final refreshed = db.works.findByKey('reader-ext', 'real-42')!;
+      expect(refreshed.canonicalIds['reader-ext'], 'real-42');
+    });
   });
 }

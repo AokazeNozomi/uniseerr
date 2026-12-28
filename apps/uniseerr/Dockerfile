@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7
 
 FROM node:22-bookworm-slim AS frontend-builder
 WORKDIR /src
@@ -30,7 +30,8 @@ COPY apps/inkarr/runner/pubspec.yaml apps/inkarr/runner/pubspec.yaml
 COPY apps/phonarr/server/pubspec.yaml apps/phonarr/server/pubspec.yaml
 COPY apps/phonarr/runner/pubspec.yaml apps/phonarr/runner/pubspec.yaml
 RUN dart pub get
-COPY packages/uniseerr_core/ packages/uniseerr_core/
+COPY packages/uniseerr_core/bin/ packages/uniseerr_core/bin/
+COPY packages/uniseerr_core/lib/ packages/uniseerr_core/lib/
 COPY apps/uniseerr/bin/ apps/uniseerr/bin/
 COPY apps/uniseerr/lib/ apps/uniseerr/lib/
 RUN dart run uniseerr_core:copy_providers /providers uniseerr
@@ -46,14 +47,14 @@ RUN apt-get update \
   && chown -R 1000:10000 /app /config
 
 WORKDIR /app
-COPY --from=dart-builder /providers/ /app/providers/
+COPY --from=dart-builder --chown=1000:10000 /providers/ /app/providers/
 ENV PROVIDER_DIRECTORY=/app/providers
 COPY --from=dart-builder --chown=1000:10000 /out/bundle/ /app/
 COPY --from=frontend-builder --chown=1000:10000 /src/apps/uniseerr/frontend/dist/ /app/static/
 COPY --chown=1000:10000 apps/uniseerr/docs/api/openapi.yaml /app/docs/api/openapi.yaml
 
 ENV PORT=8080 \
-    HOST=0.0.0.0 \
+    BIND_HOST=0.0.0.0 \
     CONFIG_DIR=/config \
     STATIC_DIR=/app/static \
     OPENAPI_PATH=/app/docs/api/openapi.yaml

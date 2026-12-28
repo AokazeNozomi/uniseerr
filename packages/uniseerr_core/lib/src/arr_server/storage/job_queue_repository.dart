@@ -1,10 +1,13 @@
 import 'dart:convert';
 
+import 'package:logging/logging.dart';
 import 'package:sqlite3/sqlite3.dart';
 
-import '../storage/sqlite_helpers.dart';
+import '../../storage/sqlite_helpers.dart';
 import 'arr_records.dart';
 import 'fulfillment_request_repository.dart';
+
+final Logger _logger = Logger('arr.job_queue');
 
 /// Persistent SQLite repository for `job_queue`.
 final class JobQueueRepository {
@@ -273,8 +276,15 @@ final class JobQueueRepository {
   );
 
   static Map<String, Object?> _decodeObjectMap(String raw) {
-    final decoded = jsonDecode(raw);
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } on FormatException catch (error) {
+      _logger.warning('Ignoring malformed job payload_json: ${error.message}');
+      return const <String, Object?>{};
+    }
     if (decoded is! Map) {
+      _logger.warning('Ignoring non-object job payload_json.');
       return const <String, Object?>{};
     }
     return <String, Object?>{

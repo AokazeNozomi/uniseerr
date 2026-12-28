@@ -166,6 +166,7 @@ describe('SettingsView', () => {
 
     expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
     expect(modeSelect).toHaveValue('en-only');
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
 
     resolveStaleRefresh(
       jsonResponse({

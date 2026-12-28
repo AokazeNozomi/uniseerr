@@ -511,8 +511,21 @@ paths:
       summary: Approve and dispatch a pending request (admin only)
       parameters:
         - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                targetInstanceId: { type: string }
       responses:
         '200': { description: Request approved and dispatched }
+        '400': { description: Invalid request ID, body, or incompatible/read-only target instance }
+        '401': { description: Authentication required }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Request or target service instance not found or disabled }
+        '409': { description: Request is not pending }
   /api/v1/requests/{id}/decline:
     post:
       tags: [Requests]

@@ -15,7 +15,15 @@ export 'src/security/concurrency_gate.dart';
 export 'src/security/constant_time.dart';
 export 'src/security/host_pacer.dart';
 export 'src/security/proxy_trust.dart';
-export 'src/security/public_http_client.dart';
+export 'src/security/public_http_client.dart'
+    hide
+        abortHttpClientRequest,
+        applyManagedRequestHeaders,
+        createPinnedSocketConnection,
+        discardResponseStream,
+        extractHttpHeaders,
+        readBoundedResponseBytes,
+        resolveHttpRedirect;
 export 'src/security/rate_limiter.dart';
 export 'src/security/secret_redactor.dart';
 export 'src/security/service_http_client.dart';

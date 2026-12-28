@@ -45,7 +45,7 @@ final class ScryerTitle {
   final int? year;
 }
 
-/// Result returned by Scryer `addTitle` or `addTitleAndQueueDownload` mutations.
+/// Result returned by Scryer's `addTitleAndQueueDownload` mutation.
 @immutable
 final class ScryerAddTitleResult {
   const ScryerAddTitleResult({
@@ -90,17 +90,6 @@ class ScryerClient {
           anilistId
           malId
           year
-        }
-      }
-''';
-
-  static const String _addTitleMutation = '''
-      mutation AddTitle(\$input: AddTitleInput!) {
-        addTitle(input: \$input) {
-          title {
-            id
-            name
-          }
         }
       }
 ''';
@@ -151,43 +140,6 @@ class ScryerClient {
         if (entry is Map)
           ScryerTitle.fromJson(Map<String, Object?>.from(entry)),
     ];
-  }
-
-  /// Calls Scryer's `addTitle` GraphQL mutation.
-  Future<ScryerAddTitleResult> addTitle({
-    required String name,
-    required String facet,
-    String? tvdbId,
-    String? tmdbId,
-    String? imdbId,
-    String? anilistId,
-    String? rootFolderPath,
-    bool monitored = true,
-    List<String> tags = const <String>[],
-  }) async {
-    final data = await _postGraphQl(_addTitleMutation, <String, Object?>{
-      'input': _buildAddTitleInput(
-        name: name,
-        facet: facet,
-        tvdbId: tvdbId,
-        tmdbId: tmdbId,
-        imdbId: imdbId,
-        anilistId: anilistId,
-        rootFolderPath: rootFolderPath,
-        monitored: monitored,
-        tags: tags,
-      ),
-    });
-    final payload = data['addTitle'];
-    final title = payload is Map ? payload['title'] : null;
-    if (title is! Map) {
-      throw const UpstreamError('Scryer addTitle response is missing title.');
-    }
-    return ScryerAddTitleResult(
-      titleId: '${title['id'] ?? ''}',
-      name: (title['name'] as String?) ?? name,
-      queued: false,
-    );
   }
 
   /// Calls Scryer's `addTitleAndQueueDownload` GraphQL mutation.

@@ -33,12 +33,16 @@ final class LibraryService {
     required this.cbzPackager,
     required this.libraryScanner,
     required this.komgaNotifier,
+    this.clock,
   });
 
   final InkarrDatabase database;
   final CbzPackager cbzPackager;
   final LibraryScanner libraryScanner;
   final KomgaNotifier komgaNotifier;
+  final DateTime Function()? clock;
+
+  DateTime _now() => (clock ?? DateTime.now)();
 
   /// Packages [request] via [cbzPackager], upserts the merged
   /// [MangaWorkRecord] into SQLite, and schedules a debounced Komga scan.
@@ -76,7 +80,7 @@ final class LibraryService {
       komgaSeriesId: existing?.komgaSeriesId,
       hydratedSource: existing?.hydratedSource,
       hydratedExternalId: existing?.hydratedExternalId,
-      updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
+      updatedAt: formatSqliteUtcTimestamp(_now()),
     );
     database.works.upsert(record);
     komgaNotifier.scheduleScan();
@@ -88,24 +92,31 @@ final class LibraryService {
     );
   }
 
-  /// Scans `DOUJINSHI_DIR` and `MANGA_DIR`, upserts discovered works into
-  /// `manga_works`, and schedules a single debounced Komga scan when any work
-  /// is indexed.
+  /// Scans `DOUJINSHI_DIR` and `MANGA_DIR`, reconciles discovered works against
+  /// existing rows by `relative_path` before falling back to `(provider_id,
+  /// external_id)`, upserts them into `manga_works`, and schedules a single
+  /// debounced Komga scan when any work is indexed.
   Future<int> scanLibrary() async {
     final scannedWorks = await libraryScanner.scan();
     for (final scanned in scannedWorks) {
-      final existing = database.works.findByKey(
-        scanned.providerId,
-        scanned.externalId,
+      final existingByPath = database.works.findByRelativePath(
+        scanned.relativePath,
       );
+      final existing =
+          existingByPath ??
+          database.works.findByKey(scanned.providerId, scanned.externalId);
+      final resolvedProviderId =
+          existingByPath?.providerId ?? scanned.providerId;
+      final resolvedExternalId =
+          existingByPath?.externalId ?? scanned.externalId;
       database.works.upsert(
         MangaWorkRecord(
-          externalId: scanned.externalId,
-          providerId: scanned.providerId,
+          externalId: resolvedExternalId,
+          providerId: resolvedProviderId,
           canonicalIds: <String, String>{
             ...?existing?.canonicalIds,
-            scanned.providerId: scanned.externalId,
             ...scanned.canonicalIds,
+            resolvedProviderId: resolvedExternalId,
           },
           title: scanned.title,
           subtitle: existing?.subtitle,
@@ -122,7 +133,7 @@ final class LibraryService {
           komgaSeriesId: existing?.komgaSeriesId,
           hydratedSource: existing?.hydratedSource,
           hydratedExternalId: existing?.hydratedExternalId,
-          updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
+          updatedAt: formatSqliteUtcTimestamp(_now()),
         ),
       );
     }

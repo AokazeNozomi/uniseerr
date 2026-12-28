@@ -379,6 +379,16 @@ final class PortalSerializers {
     return value.trim();
   }
 
+  /// Returns a required non-empty string field without trimming leading or
+  /// trailing whitespace (used for passwords).
+  static String requireRawString(Map<String, Object?> json, String key) {
+    final value = json[key];
+    if (value is! String || value.isEmpty) {
+      throw ValidationError('Field "$key" must be a non-empty string.');
+    }
+    return value;
+  }
+
   /// Reads an optional trimmed string from a JSON map.
   static String? optionalString(Map<String, Object?> json, String key) {
     final value = json[key];

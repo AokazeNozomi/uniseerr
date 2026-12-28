@@ -2,13 +2,13 @@ import 'dart:io';
 
 import 'package:meta/meta.dart';
 
-import '../errors/domain_errors.dart';
-import '../indexers/prowlarr_client.dart';
-import '../indexers/qbittorrent_client.dart';
-import '../indexers/remote_path_mapper.dart';
-import '../indexers/sabnzbd_client.dart';
-import '../security/secret_redactor.dart';
-import 'arr_records.dart';
+import '../../errors/domain_errors.dart';
+import '../../indexers/prowlarr_client.dart';
+import '../../indexers/qbittorrent_client.dart';
+import '../../indexers/remote_path_mapper.dart';
+import '../../indexers/sabnzbd_client.dart';
+import '../../security/secret_redactor.dart';
+import '../storage/arr_records.dart';
 
 /// Result returned by [ArrDownloadPoller.poll].
 @immutable

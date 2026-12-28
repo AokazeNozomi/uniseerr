@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 
@@ -114,6 +115,8 @@ class AuthService {
     required this.config,
     PasswordHasher? passwordHasher,
     BoundedRateLimiter? loginRateLimiter,
+    BoundedRateLimiter? oidcLoginRateLimiter,
+    this.maxFailedUserAttempts = 5,
     this.oidcClient,
     this.allowLocalFallback = false,
     this.sessionDuration = const Duration(days: 7),
@@ -124,6 +127,14 @@ class AuthService {
   }) : passwordHasher = passwordHasher ?? Argon2FfiHasher(),
        loginRateLimiter =
            loginRateLimiter ??
+           BoundedRateLimiter(
+             maxRequests: 10,
+             window: const Duration(minutes: 5),
+             normalizeIpKeys: true,
+             clock: clock,
+           ),
+       oidcLoginRateLimiter =
+           oidcLoginRateLimiter ??
            BoundedRateLimiter(
              maxRequests: 10,
              window: const Duration(minutes: 5),
@@ -151,12 +162,16 @@ class AuthService {
   final UniseerrConfig config;
   final PasswordHasher passwordHasher;
   final BoundedRateLimiter loginRateLimiter;
+  final BoundedRateLimiter oidcLoginRateLimiter;
+  final int maxFailedUserAttempts;
   final OidcClient? oidcClient;
   final bool allowLocalFallback;
   final Duration sessionDuration;
   final Duration oidcStateDuration;
   final SecretRedactor redactor;
   final DateTime Function() _clock;
+  final LinkedHashMap<String, Queue<DateTime>> _userLoginAttempts =
+      LinkedHashMap<String, Queue<DateTime>>();
   @visibleForTesting
   final void Function(String username, int attempt)? beforeCreateExternalUser;
 
@@ -383,8 +398,9 @@ class AuthService {
 
     final clientIp = _resolveClientIp(request);
     final normalizedUsername = username.trim().toLowerCase();
+    final throttleKey = '${normalizeRateLimitIp(clientIp)}:$normalizedUsername';
     loginRateLimiter.check(clientIp);
-    loginRateLimiter.check('user:$normalizedUsername');
+    _ensureUserLoginAllowed(throttleKey);
 
     final user = database.getUserByUsername(username);
     final valid = await passwordHasher.verifyWithDummyTiming(
@@ -392,8 +408,10 @@ class AuthService {
       storedHash: user?.passwordHash,
     );
     if (!valid || user == null || !user.isActive) {
+      _recordFailedUserLogin(throttleKey);
       throw const UnauthorizedError('Invalid username or password.');
     }
+    _userLoginAttempts.remove(throttleKey);
     return _issueSession(user, request);
   }
 
@@ -427,6 +445,8 @@ class AuthService {
         'OIDC authentication is not configured.',
       );
     }
+
+    oidcLoginRateLimiter.check(_resolveClientIp(request));
 
     final safeRedirect = _sanitizeRedirectPath(redirectPath);
     final pkce = OidcClient.generatePkcePair();
@@ -899,6 +919,57 @@ class AuthService {
           request.headersAll['x-forwarded-for'] ?? const <String>[],
       policy: config.trustedProxies,
     );
+  }
+
+  int get _effectiveMaxFailedUserAttempts =>
+      min(maxFailedUserAttempts, loginRateLimiter.maxRequests);
+
+  void _ensureUserLoginAllowed(String key) {
+    final now = _clock().toUtc();
+    final window = loginRateLimiter.window;
+    final cutoff = now.subtract(window);
+    final timestamps = _userLoginAttempts.remove(key);
+    if (timestamps == null) {
+      return;
+    }
+    while (timestamps.isNotEmpty && !timestamps.first.isAfter(cutoff)) {
+      timestamps.removeFirst();
+    }
+    if (timestamps.isEmpty) {
+      return;
+    }
+    _userLoginAttempts[key] = timestamps;
+    if (timestamps.length >= _effectiveMaxFailedUserAttempts) {
+      final retryAfter = timestamps.first.add(window).difference(now);
+      throw RateLimitError(
+        'Rate limit exceeded. Try again later.',
+        retryAfter: retryAfter.isNegative ? Duration.zero : retryAfter,
+      );
+    }
+  }
+
+  void _recordFailedUserLogin(String key) {
+    final now = _clock().toUtc();
+    final window = loginRateLimiter.window;
+    final cutoff = now.subtract(window);
+    var timestamps = _userLoginAttempts.remove(key);
+    if (timestamps == null) {
+      if (_userLoginAttempts.length >= loginRateLimiter.maxBuckets) {
+        _userLoginAttempts.removeWhere(
+          (_, bucket) => bucket.isEmpty || !bucket.last.isAfter(cutoff),
+        );
+        if (_userLoginAttempts.length >= loginRateLimiter.maxBuckets) {
+          _userLoginAttempts.remove(_userLoginAttempts.keys.first);
+        }
+      }
+      timestamps = Queue<DateTime>();
+    } else {
+      while (timestamps.isNotEmpty && !timestamps.first.isAfter(cutoff)) {
+        timestamps.removeFirst();
+      }
+    }
+    timestamps.addLast(now);
+    _userLoginAttempts[key] = timestamps;
   }
 
   static void _enforcePasswordPolicy(String password) {

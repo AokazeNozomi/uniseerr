@@ -1,25 +1,15 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:js_source_runtime/js_source_runtime.dart';
 import 'package:meta/meta.dart';
 import 'package:uniseerr_core/arr_runner.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'px_download_plan_validator.dart';
+import 'px_host_bridge.dart';
 import 'px_manifest.dart';
 import 'px_package_loader.dart';
-
-const Set<String> _allowedFetchMethods = <String>{
-  'GET',
-  'HEAD',
-  'POST',
-  'PUT',
-  'PATCH',
-  'DELETE',
-  'OPTIONS',
-};
 
 /// Paginated catalog response returned by `browse` and `search`.
 @immutable
@@ -76,6 +66,7 @@ final class PxExtensionRuntime {
   static const int defaultMaxConcurrentFetches = 4;
   static const int maxPlanEntries = 2000;
   static const int maxPlanTotalBytes = 8 * 1024 * 1024 * 1024;
+  static const int maxSettingsNestingDepth = maxPxSettingsNestingDepth;
 
   final OutboundHttpExecutor httpExecutor;
   final JsRuntimeLimits limits;
@@ -195,7 +186,12 @@ final class PxExtensionRuntime {
         'Extension returned invalid download plan: ${error.message}',
       );
     }
-    _validateDownloadPlan(plan, package.manifest);
+    validatePxDownloadPlan(
+      plan,
+      package.manifest,
+      maxPlanEntries: maxPlanEntries,
+      maxPlanTotalBytes: maxPlanTotalBytes,
+    );
     return plan;
   }
 
@@ -219,14 +215,20 @@ final class PxExtensionRuntime {
     required List<Object?> arguments,
     required Map<String, Object?> settings,
   }) async {
-    _registerEphemeralSecretSettings(settings);
+    assertSettingsNestingDepth(settings);
+    for (final secretValue in collectSecretSettingValues(
+      settings,
+      maxDepth: maxSettingsNestingDepth,
+    )) {
+      _redactor.registerEphemeral(secretValue);
+    }
     final manifest = package.manifest;
     final cookieJar = _cookieJarsByExtension.putIfAbsent(
       extensionKey,
       ExtensionCookieJar.new,
     );
     final runtime = SourceJsRuntime(limits: limits, name: manifest.id);
-    final fetchBudget = _FetchBudget(
+    final fetchBudget = PxFetchBudget(
       maxTotalFetches: maxTotalFetches,
       maxConcurrentFetches: maxConcurrentFetches,
     );
@@ -240,7 +242,7 @@ final class PxExtensionRuntime {
           fetchBudget: fetchBudget,
         ),
       );
-      _installReadOnlyHostBootstrap(runtime, settings);
+      installReadOnlyHostBootstrap(runtime, settings);
       await runtime.evaluate(
         '${package.script}\n;void 0;',
         filename: '${manifest.id}/main.js',
@@ -254,173 +256,11 @@ final class PxExtensionRuntime {
     }
   }
 
-  static const int maxSettingsNestingDepth = 16;
-
-  static bool _isSecretLikeSettingKey(String key) {
-    final lower = key.toLowerCase();
-    return lower.contains('secret') ||
-        lower.contains('password') ||
-        lower.contains('apikey') ||
-        lower.contains('api_key') ||
-        lower.contains('token') ||
-        lower.contains('cookie');
-  }
-
-  void _registerEphemeralSecretSettings(
-    Object? value, {
-    bool insideSecretKey = false,
-    int depth = 0,
-  }) {
-    if (value == null || depth > maxSettingsNestingDepth) {
-      return;
-    }
-    if (value is Map) {
-      if (depth == maxSettingsNestingDepth) {
-        return;
-      }
-      for (final entry in value.entries) {
-        final key = entry.key;
-        if (key is! String) {
-          continue;
-        }
-        _registerEphemeralSecretSettings(
-          entry.value,
-          insideSecretKey: insideSecretKey || _isSecretLikeSettingKey(key),
-          depth: depth + 1,
-        );
-      }
-      return;
-    }
-    if (value is List) {
-      if (depth == maxSettingsNestingDepth) {
-        return;
-      }
-      for (final item in value) {
-        _registerEphemeralSecretSettings(
-          item,
-          insideSecretKey: insideSecretKey,
-          depth: depth + 1,
-        );
-      }
-      return;
-    }
-    if (insideSecretKey &&
-        value is String &&
-        value.isNotEmpty &&
-        value != '[REDACTED]') {
-      _redactor.registerEphemeral(value);
-    }
-  }
-
-  static void _assertMaxNestingDepth(Object? value, int depth) {
-    if (depth > maxSettingsNestingDepth) {
-      throw const ValidationError(
-        'Extension settings exceed maximum nesting depth of $maxSettingsNestingDepth.',
-      );
-    }
-    if (value is Map) {
-      for (final entry in value.values) {
-        _assertMaxNestingDepth(entry, depth + 1);
-      }
-    } else if (value is List) {
-      for (final item in value) {
-        _assertMaxNestingDepth(item, depth + 1);
-      }
-    }
-  }
-
-  void _installReadOnlyHostBootstrap(
-    SourceJsRuntime runtime,
-    Map<String, Object?> settings,
-  ) {
-    _assertMaxNestingDepth(settings, 0);
-    final encodedSettingsJson = jsonEncode(settings);
-    final escapedJsonLiteral = jsonEncode(encodedSettingsJson)
-        .replaceAll('\u2028', r'\u2028')
-        .replaceAll('\u2029', r'\u2029');
-    final bootstrapScript =
-        '''
-(function () {
-  function deepFreeze(value, depth) {
-    if (depth > $maxSettingsNestingDepth) {
-      return value;
-    }
-    if (value && typeof value === 'object') {
-      Object.freeze(value);
-      const keys = Object.keys(value);
-      for (let index = 0; index < keys.length; index++) {
-        deepFreeze(value[keys[index]], depth + 1);
-      }
-    }
-    return value;
-  }
-  const settingsSnapshot = deepFreeze(JSON.parse($escapedJsonLiteral), 0);
-  const host = globalThis.phonarrHost;
-  const rawFetch = host.fetch;
-  host.fetch = async function fetch(input, init) {
-    let options;
-    if (typeof input === 'string') {
-      if (init !== undefined && (init === null || typeof init !== 'object' || Array.isArray(init))) {
-        throw new TypeError('phonarrHost.fetch init must be an object.');
-      }
-      const initObj = init || {};
-      options = { url: input };
-      if (initObj.method !== undefined) options.method = initObj.method;
-      if (initObj.headers !== undefined) options.headers = initObj.headers;
-      if (initObj.body !== undefined) options.body = initObj.body;
-    } else if (input && typeof input === 'object' && !Array.isArray(input)) {
-      options = input;
-    } else {
-      throw new TypeError('phonarrHost.fetch expects a URL string or options object.');
-    }
-    const rawResponse = await rawFetch(options);
-    const bodyText = typeof rawResponse.body === 'string' ? rawResponse.body : '';
-    const responseHeaders = deepFreeze(
-      rawResponse.headers && typeof rawResponse.headers === 'object'
-        ? Object.assign({}, rawResponse.headers)
-        : {},
-      0
-    );
-    return Object.freeze({
-      status: rawResponse.status,
-      ok: Boolean(rawResponse.ok),
-      url: rawResponse.url,
-      headers: responseHeaders,
-      body: bodyText,
-      text: function text() {
-        return Promise.resolve(bodyText);
-      },
-      json: function json() {
-        return new Promise(function (resolve, reject) {
-          try {
-            resolve(JSON.parse(bodyText));
-          } catch (error) {
-            reject(error);
-          }
-        });
-      },
-    });
-  };
-  host.getSettings = function getSettings() {
-    return settingsSnapshot;
-  };
-  Object.freeze(host);
-  Object.defineProperty(globalThis, 'phonarrHost', {
-    value: host,
-    writable: false,
-    configurable: false,
-    enumerable: true,
-  });
-})();
-''';
-    runtime.evaluateSync(bootstrapScript, filename: '<phonarr-host-bootstrap>');
-  }
-
   Future<Map<String, Object?>> _handleHostFetch({
     required List<Object?> args,
     required PxManifest manifest,
     required ExtensionCookieJar cookieJar,
-    required _FetchBudget fetchBudget,
+    required PxFetchBudget fetchBudget,
   }) async {
     if (args.isEmpty || args.first is! Map) {
       throw const HostCallError(
@@ -449,7 +289,7 @@ final class PxExtensionRuntime {
         : throw const HostCallError(
             'phonarrHost.fetch "method" must be a string.',
           );
-    if (!_allowedFetchMethods.contains(method)) {
+    if (!allowedPxFetchMethods.contains(method)) {
       throw HostCallError('Unsupported HTTP method "$method".');
     }
 
@@ -462,7 +302,10 @@ final class PxExtensionRuntime {
 
     await fetchBudget.acquire();
     try {
-      final bodyBytes = _decodeFetchBody(options['body']);
+      final bodyBytes = decodePxFetchBody(
+        options['body'],
+        maxBytes: maxFetchRequestBodyBytes,
+      );
       final result = await httpExecutor.execute(
         url: rawUrl,
         method: method,
@@ -493,30 +336,6 @@ final class PxExtensionRuntime {
     }
   }
 
-  Uint8List? _decodeFetchBody(Object? rawBody) {
-    if (rawBody == null) {
-      return null;
-    }
-    final Uint8List bytes;
-    if (rawBody is String) {
-      bytes = Uint8List.fromList(utf8.encode(rawBody));
-    } else if (rawBody is Uint8List) {
-      bytes = rawBody;
-    } else if (rawBody is List<int>) {
-      bytes = Uint8List.fromList(rawBody);
-    } else {
-      throw const HostCallError(
-        'phonarrHost.fetch "body" must be a string or byte array.',
-      );
-    }
-    if (bytes.length > maxFetchRequestBodyBytes) {
-      throw HostCallError(
-        'Request body exceeds maximum size of $maxFetchRequestBodyBytes bytes.',
-      );
-    }
-    return bytes;
-  }
-
   PxCatalogPage _parseCatalogPage(Object? rawResult, String operation) {
     try {
       final json = requireStringKeyMap(rawResult, operation);
@@ -540,78 +359,6 @@ final class PxExtensionRuntime {
       throw UpstreamError(
         'Extension "$operation" returned invalid page payload: ${error.message}',
       );
-    }
-  }
-
-  void _validateDownloadPlan(DownloadPlan plan, PxManifest manifest) {
-    var cumulativeBytes = 0;
-    switch (plan) {
-      case ArchiveDownloadPlan(:final volumes):
-        if (volumes.isEmpty) {
-          throw const UpstreamError(
-            'Extension archive download plan must contain at least one volume.',
-          );
-        }
-        if (volumes.length > maxPlanEntries) {
-          throw const UpstreamError(
-            'Extension archive download plan exceeds maximum of $maxPlanEntries volumes.',
-          );
-        }
-        for (final volume in volumes) {
-          validateAllowedPublicHttpUrl(
-            volume.url,
-            allowedHosts: manifest.allowedHosts,
-          );
-          validateStrictFilename(volume.filename);
-          sanitizeHttpHeaders(volume.headers);
-          final sizeBytes = volume.sizeBytes;
-          if (sizeBytes != null) {
-            if (sizeBytes < 0) {
-              throw const UpstreamError(
-                'Extension download volume sizeBytes must not be negative.',
-              );
-            }
-            if (sizeBytes > maxPlanTotalBytes - cumulativeBytes) {
-              throw const UpstreamError(
-                'Extension download plan exceeds maximum total size of $maxPlanTotalBytes bytes.',
-              );
-            }
-            cumulativeBytes += sizeBytes;
-          }
-        }
-      case FileTreeDownloadPlan(:final files):
-        if (files.isEmpty) {
-          throw const UpstreamError(
-            'Extension file_tree download plan must contain at least one file.',
-          );
-        }
-        if (files.length > maxPlanEntries) {
-          throw const UpstreamError(
-            'Extension file_tree download plan exceeds maximum of $maxPlanEntries files.',
-          );
-        }
-        for (final file in files) {
-          validateAllowedPublicHttpUrl(
-            file.url,
-            allowedHosts: manifest.allowedHosts,
-          );
-          validateStrictRelativePath(file.relativePath);
-          sanitizeHttpHeaders(file.headers);
-          final sizeBytes = file.sizeBytes;
-          if (sizeBytes != null) {
-            if (sizeBytes < 0) {
-              throw const UpstreamError(
-                'Extension download file sizeBytes must not be negative.',
-              );
-            }
-            if (sizeBytes > maxPlanTotalBytes - cumulativeBytes) {
-              throw const UpstreamError(
-                'Extension download plan exceeds maximum total size of $maxPlanTotalBytes bytes.',
-              );
-            }
-            cumulativeBytes += sizeBytes;
-          }
-        }
     }
   }
 
@@ -647,74 +394,5 @@ final class PxExtensionRuntime {
         code: 'extension_error',
       ),
     };
-  }
-}
-
-final class _FetchBudget {
-  _FetchBudget({
-    required this.maxTotalFetches,
-    required this.maxConcurrentFetches,
-  });
-
-  final int maxTotalFetches;
-  final int maxConcurrentFetches;
-  int _totalFetches = 0;
-  int _activeFetches = 0;
-  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
-  bool _disposed = false;
-
-  Future<void> acquire() async {
-    if (_disposed) {
-      throw const HostCallError('Extension invocation has ended.');
-    }
-    if (_totalFetches >= maxTotalFetches) {
-      throw HostCallError(
-        'Extension exceeded maximum fetch limit ($maxTotalFetches per invocation).',
-        details: const <String, Object?>{
-          'code': 'fetch_limit_exceeded',
-          'statusCode': 429,
-        },
-      );
-    }
-    _totalFetches += 1;
-    if (_activeFetches < maxConcurrentFetches) {
-      _activeFetches += 1;
-      return;
-    }
-    final waiter = Completer<void>();
-    _waiters.addLast(waiter);
-    await waiter.future;
-    if (_disposed) {
-      throw const HostCallError('Extension invocation has ended.');
-    }
-  }
-
-  void release() {
-    if (_disposed) {
-      return;
-    }
-    if (_waiters.isNotEmpty) {
-      final next = _waiters.removeFirst();
-      if (!next.isCompleted) {
-        next.complete();
-      }
-      return;
-    }
-    if (_activeFetches > 0) {
-      _activeFetches -= 1;
-    }
-  }
-
-  void dispose() {
-    _disposed = true;
-    while (_waiters.isNotEmpty) {
-      final waiter = _waiters.removeFirst();
-      if (!waiter.isCompleted) {
-        waiter.completeError(
-          const HostCallError('Extension invocation has ended.'),
-        );
-      }
-    }
-    _activeFetches = 0;
   }
 }

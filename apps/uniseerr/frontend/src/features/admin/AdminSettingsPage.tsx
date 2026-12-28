@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { BookOpen, ExternalLink, Loader2, Save, ShieldAlert } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useAuth } from '../../app/AuthGate';
 import { apiFetch, ApiError } from '../../core/api/client';
 import { invalidateAdultScopedQueries } from '../../core/api/invalidate';
@@ -20,9 +20,10 @@ export function AdminSettingsPage() {
   const { pushToast } = useToast();
   const [tab, setTab] = useState<SettingsTab>('general');
 
-  const [allowAdultContent, setAllowAdultContent] = useState(false);
-  const [enabledDomains, setEnabledDomains] = useState<MediaDomain[]>([]);
-  const [defaultQuota, setDefaultQuota] = useState(10);
+  const [allowAdultDraft, setAllowAdultDraft] = useState<boolean | null>(null);
+  const [enabledDomainsDraft, setEnabledDomainsDraft] = useState<MediaDomain[] | null>(null);
+  const [defaultQuotaDraft, setDefaultQuotaDraft] = useState<string | null>(null);
+  const [defaultQuotaError, setDefaultQuotaError] = useState<string | null>(null);
   const [sfwWebhookUrl, setSfwWebhookUrl] = useState('');
   const [adultWebhookUrl, setAdultWebhookUrl] = useState('');
   const [webhookSecret, setWebhookSecret] = useState('');
@@ -35,17 +36,12 @@ export function AdminSettingsPage() {
     queryFn: () => apiFetch<AppSettings>('/api/v1/settings'),
   });
 
-  useEffect(() => {
-    if (!settingsQuery.data) {
-      return;
-    }
-    setAllowAdultContent(settingsQuery.data.allowAdultContent);
-    setEnabledDomains(settingsQuery.data.enabledDomains);
-    setDefaultQuota(settingsQuery.data.defaultQuota);
-  }, [settingsQuery.data]);
+  const allowAdultContent = allowAdultDraft ?? settingsQuery.data?.allowAdultContent ?? false;
+  const enabledDomains = enabledDomainsDraft ?? settingsQuery.data?.enabledDomains ?? [];
+  const defaultQuotaText = defaultQuotaDraft ?? String(settingsQuery.data?.defaultQuota ?? 10);
 
   const saveSettingsMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (defaultQuota: number) => {
       const payload: Record<string, unknown> = {
         allowAdultContent,
         enabledDomains,
@@ -65,7 +61,12 @@ export function AdminSettingsPage() {
         body: JSON.stringify(payload),
       });
     },
-    onSuccess: async () => {
+    onSuccess: async (saved) => {
+      queryClient.setQueryData(['admin-settings'], saved);
+      setAllowAdultDraft(null);
+      setEnabledDomainsDraft(null);
+      setDefaultQuotaDraft(null);
+      setDefaultQuotaError(null);
       setSfwWebhookUrl('');
       setAdultWebhookUrl('');
       setWebhookSecret('');
@@ -91,9 +92,31 @@ export function AdminSettingsPage() {
   }
 
   function toggleDomain(domain: MediaDomain) {
-    setEnabledDomains((previous) =>
-      previous.includes(domain) ? previous.filter((entry) => entry !== domain) : [...previous, domain],
-    );
+    setEnabledDomainsDraft((previous) => {
+      const current = previous ?? settingsQuery.data?.enabledDomains ?? [];
+      return current.includes(domain)
+        ? current.filter((entry) => entry !== domain)
+        : [...current, domain];
+    });
+  }
+
+  function parseNonNegativeSafeInteger(raw: string): number | null {
+    if (!/^\d+$/.test(raw)) {
+      return null;
+    }
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+
+  function handleSaveSettings(event: React.FormEvent) {
+    event.preventDefault();
+    const parsed = parseNonNegativeSafeInteger(defaultQuotaText.trim());
+    if (parsed === null) {
+      setDefaultQuotaError('Default weekly request quota must be a non-negative integer.');
+      return;
+    }
+    setDefaultQuotaError(null);
+    saveSettingsMutation.mutate(parsed);
   }
 
   return (
@@ -164,10 +187,7 @@ export function AdminSettingsPage() {
           />
         ) : (
           <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              saveSettingsMutation.mutate();
-            }}
+            onSubmit={handleSaveSettings}
             className="space-y-6"
           >
             <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#141c2f] p-6">
@@ -176,7 +196,7 @@ export function AdminSettingsPage() {
                 <input
                   type="checkbox"
                   checked={allowAdultContent}
-                  onChange={(event) => setAllowAdultContent(event.target.checked)}
+                  onChange={(event) => setAllowAdultDraft(event.target.checked)}
                   className="mt-0.5 h-4 w-4 accent-rose-500"
                 />
                 <span className="text-sm text-slate-200">
@@ -216,10 +236,27 @@ export function AdminSettingsPage() {
                   id="default-quota"
                   type="number"
                   min={0}
-                  value={defaultQuota}
-                  onChange={(event) => setDefaultQuota(Math.max(0, Number(event.target.value) || 0))}
+                  value={defaultQuotaText}
+                  onChange={(event) => {
+                    setDefaultQuotaDraft(event.target.value);
+                    if (defaultQuotaError) {
+                      setDefaultQuotaError(null);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (parseNonNegativeSafeInteger(defaultQuotaText.trim()) === null) {
+                      setDefaultQuotaError(
+                        'Default weekly request quota must be a non-negative integer.',
+                      );
+                    }
+                  }}
                   className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white"
                 />
+                {defaultQuotaError ? (
+                  <p role="alert" className="mt-1 text-xs text-rose-300">
+                    {defaultQuotaError}
+                  </p>
+                ) : null}
               </div>
             </section>
 

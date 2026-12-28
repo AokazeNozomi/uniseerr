@@ -6,195 +6,304 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:inkarr/inkarr.dart';
+import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'packaging_test_fixtures.dart';
+import 'test_support.dart';
 
 void main() {
   late Directory tempDir;
 
-  setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('inkarr_worker_test_');
+  setUp(() {
+    tempDir = createPackageTestTempDir('inkarr_worker_test_');
   });
 
-  tearDown(() async {
-    if (await tempDir.exists()) {
-      await tempDir.delete(recursive: true);
-    }
-  });
-
-  group(
-    'JobWorker quotas, downloads, cancellation, and extension fulfillment',
-    () {
-      test('enforces cumulative multi-archive file count quotas and extracts into numbered subdirs', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
-        final dataDir = Directory(path.join(tempDir.path, 'data'));
-        final archive1 = File(path.join(tempDir.path, 'vol1.zip'));
-        final archive2 = File(path.join(tempDir.path, 'vol2.zip'));
-        await archive1.writeAsBytes(
-          ZipEncoder().encodeBytes(
-            Archive()
-              ..addFile(ArchiveFile.bytes('01.jpg', jpegBytes))
-              ..addFile(ArchiveFile.bytes('02.jpg', jpegBytes)),
-          ),
-        );
-        await archive2.writeAsBytes(
-          ZipEncoder().encodeBytes(
-            Archive()
-              ..addFile(ArchiveFile.bytes('01.png', pngBytes))
-              ..addFile(ArchiveFile.bytes('02.png', pngBytes)),
-          ),
-        );
-
-        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-        final worker = JobWorker(
-          database: db,
-          dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: db,
-            extensionsDirectory: Directory(path.join(tempDir.path, 'ext')),
-            runnerClient: runnerClient,
-          ),
-          runnerClient: runnerClient,
-          libraryService: buildTestLibraryService(
-            database: db,
-            dataDirectory: dataDir,
-          ),
-          webhookDispatcher: WebhookDispatcher(
-            webhookUrl: null,
-            webhookSecret: null,
-            instanceId: 'inkarr',
-          ),
-          archiveQuotas: const ArchiveQuotas(maxFiles: 3),
-        );
-
-        final extractRoot = Directory(path.join(tempDir.path, 'extract'));
-        await extractRoot.create(recursive: true);
-        await expectLater(
-          worker.extractArchivesWithQuotas(
-            <File>[archive1, archive2],
-            extractRoot,
-            deleteSourceArchives: false,
-          ),
-          throwsA(isA<TerminalJobError>()),
-        );
-        expect(
-          await Directory(path.join(extractRoot.path, '000_vol1')).exists(),
-          isTrue,
-        );
-      });
-
-      test(
-        'rejects symlink segments before RemotePathMapper resolution',
-        () async {
-          final db = InkarrDatabase.inMemory();
-          addTearDown(db.close);
-          final dataDir = Directory(path.join(tempDir.path, 'data'));
-          final downloadsDir = Directory(path.join(dataDir.path, 'downloads'));
-          await downloadsDir.create(recursive: true);
-          final targetDir = Directory(path.join(downloadsDir.path, 'real'));
-          await targetDir.create(recursive: true);
-          final linkPath = path.join(downloadsDir.path, 'sym');
-          try {
-            await Link(linkPath).create(targetDir.path);
-          } on FileSystemException {
-            return;
-          }
-
-          final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-          final worker = JobWorker(
-            database: db,
-            dataDirectory: dataDir,
-            extensionService: ExtensionService(
-              database: db,
-              extensionsDirectory: Directory(path.join(tempDir.path, 'ext')),
-              runnerClient: runnerClient,
-            ),
-            runnerClient: runnerClient,
-            libraryService: buildTestLibraryService(
-              database: db,
-              dataDirectory: dataDir,
-            ),
-            webhookDispatcher: WebhookDispatcher(
-              webhookUrl: null,
-              webhookSecret: null,
-              instanceId: 'inkarr',
-            ),
-            remotePathMapper: RemotePathMapper(
-              mappings: const <RemotePathMapping>[
-                RemotePathMapping(
-                  host: 'sabnzbd',
-                  remotePrefix: '/downloads',
-                  localPrefix: 'downloads',
-                ),
-              ],
-              allowedLocalRoot: dataDir,
-            ),
-          );
-
-          expect(
-            () => worker.mapRemoteStoragePath('sabnzbd', '/downloads/sym/work'),
-            throwsA(isA<ForbiddenError>()),
-          );
-        },
+  group('JobWorker quotas, downloads, cancellation, and extension fulfillment', () {
+    test('enforces cumulative multi-archive file count quotas through poll_download vertical slice', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'data'));
+      final releaseDir = Directory(
+        path.join(dataDir.path, 'downloads', 'quota-release'),
+      );
+      await releaseDir.create(recursive: true);
+      final archive1 = File(path.join(releaseDir.path, 'vol1.zip'));
+      final archive2 = File(path.join(releaseDir.path, 'vol2.zip'));
+      await archive1.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()
+            ..addFile(ArchiveFile.bytes('01.jpg', jpegBytes))
+            ..addFile(ArchiveFile.bytes('02.jpg', jpegBytes)),
+        ),
+      );
+      await archive2.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()
+            ..addFile(ArchiveFile.bytes('01.png', pngBytes))
+            ..addFile(ArchiveFile.bytes('02.png', pngBytes)),
+        ),
       );
 
-      test('recovers interrupted jobs, reschedules in place, passes jpProxyPolicy on fetchMedia, and protects multi-chapter isOneshot', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
+      final sabClient = SabnzbdClient(
+        baseUrl: 'http://sabnzbd.local:8080',
+        apiKey: 'sab-key',
+        httpClient: MockClient((_) async {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'history': <String, Object?>{
+                'slots': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'nzo_id': 'nzo-quota',
+                    'name': 'Quota Release',
+                    'category': 'manga',
+                    'status': 'Completed',
+                    'storage': 'downloads/quota-release',
+                  },
+                ],
+              },
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(sabClient.close);
 
-        final retryable = db.jobs.enqueue(
-          jobType: 'poll_download',
-          payload: const <String, Object?>{'remoteRequestId': 'r1'},
-          maxAttempts: 3,
-        );
-        db.jobs.claimNextDue();
-        final exhausted = db.jobs.enqueue(
-          jobType: 'poll_download',
-          payload: const <String, Object?>{'remoteRequestId': 'r2'},
-          maxAttempts: 1,
-        );
-        db.jobs.claimNextDue();
-        expect(db.jobs.recoverInterruptedJobs(), 2);
-        final jobsAfterRecover = db.jobs.listRecent();
-        expect(
-          jobsAfterRecover.firstWhere((job) => job.id == retryable.id).status,
-          'pending',
-        );
-        expect(
-          jobsAfterRecover.firstWhere((job) => job.id == exhausted.id).status,
-          'failed',
-        );
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        sabnzbdClient: sabClient,
+        archiveQuotas: const ArchiveQuotas(maxFiles: 3),
+        clock: () => fixedTestUtcNow,
+      );
 
-        db.jobs.rescheduleWithPayload(
-          retryable.id,
-          payload: const <String, Object?>{
-            'remoteRequestId': 'r1',
-            'pollCount': 4,
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_quota',
+          providerId: 'local',
+          externalId: 'QUOTA-1',
+          title: 'Quota Release',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final quotaJob = db.jobs.enqueue(
+        jobType: 'poll_download',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_quota',
+          'downloadId': 'nzo-quota',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'QUOTA-1',
+            'title': 'Quota Release',
+            'requestedBy': 'tester',
           },
-          nextRunAt: DateTime.now().toUtc().add(const Duration(minutes: 5)),
-        );
-        final rescheduled = db.jobs.listRecent().firstWhere(
-          (job) => job.id == retryable.id,
-        );
-        expect(rescheduled.attempts, 0);
-        expect(rescheduled.payload['pollCount'], 4);
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(
+        db.jobs.listRecent().firstWhere((j) => j.id == quotaJob.id).status,
+        'failed',
+      );
+      expect(db.requests.findById('req_quota')!.status, 'failed');
+      expect(db.works.findByKey('local', 'QUOTA-1'), isNull);
+    });
 
-        final dataDir = Directory(path.join(tempDir.path, 'data_ext'));
-        final extDir = Directory(path.join(tempDir.path, 'ext_dir'));
-        await extDir.create(recursive: true);
-        final artifactFile = File(path.join(extDir.path, 'reader.aix'));
-        await artifactFile.writeAsBytes(<int>[4, 5, 6]);
-        final extSha = sha256.convert(<int>[4, 5, 6]).toString();
+    test('rejects symlink segments before RemotePathMapper resolution during poll_download', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'data'));
+      final downloadsDir = Directory(path.join(dataDir.path, 'downloads'));
+      await downloadsDir.create(recursive: true);
+      final targetDir = Directory(path.join(downloadsDir.path, 'real'));
+      await targetDir.create(recursive: true);
+      final linkPath = path.join(downloadsDir.path, 'sym');
+      try {
+        await Link(linkPath).create(targetDir.path);
+      } on FileSystemException {
+        return;
+      }
 
-        final extDb = InkarrDatabase.inMemory();
-        addTearDown(extDb.close);
-        extDb.extensions.upsertDiscoveredExtension(
+      final sabClient = SabnzbdClient(
+        baseUrl: 'http://sabnzbd.local:8080',
+        apiKey: 'sab-key',
+        httpClient: MockClient((_) async {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'history': <String, Object?>{
+                'slots': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'nzo_id': 'nzo-sym',
+                    'name': 'Symlink Release',
+                    'category': 'manga',
+                    'status': 'Completed',
+                    'storage': '/downloads/sym/work',
+                  },
+                ],
+              },
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(sabClient.close);
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        sabnzbdClient: sabClient,
+        remotePathMapper: RemotePathMapper(
+          mappings: const <RemotePathMapping>[
+            RemotePathMapping(
+              host: 'sabnzbd',
+              remotePrefix: '/downloads',
+              localPrefix: 'downloads',
+            ),
+          ],
+          allowedLocalRoot: dataDir,
+        ),
+        clock: () => fixedTestUtcNow,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_sym',
+          providerId: 'local',
+          externalId: 'SYM-1',
+          title: 'Symlink Release',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final symJob = db.jobs.enqueue(
+        jobType: 'poll_download',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_sym',
+          'downloadId': 'nzo-sym',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'SYM-1',
+            'title': 'Symlink Release',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(
+        db.jobs.listRecent().firstWhere((j) => j.id == symJob.id).status,
+        'failed',
+      );
+      expect(db.requests.findById('req_sym')!.status, 'failed');
+    });
+
+    test('recovers interrupted jobs, reschedules in place, passes jpProxyPolicy on fetchMedia, and protects multi-chapter isOneshot', () async {
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
+
+      final retryable = db.jobs.enqueue(
+        jobType: 'poll_download',
+        payload: const <String, Object?>{'remoteRequestId': 'r1'},
+        maxAttempts: 3,
+      );
+      db.jobs.claimNextDue();
+      final exhausted = db.jobs.enqueue(
+        jobType: 'poll_download',
+        payload: const <String, Object?>{'remoteRequestId': 'r2'},
+        maxAttempts: 1,
+      );
+      db.jobs.claimNextDue();
+      expect(db.jobs.recoverInterruptedJobs(), 2);
+      final jobsAfterRecover = db.jobs.listRecent();
+      expect(
+        jobsAfterRecover.firstWhere((job) => job.id == retryable.id).status,
+        'pending',
+      );
+      expect(
+        jobsAfterRecover.firstWhere((job) => job.id == exhausted.id).status,
+        'failed',
+      );
+
+      db.jobs.rescheduleWithPayload(
+        retryable.id,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'r1',
+          'pollCount': 4,
+        },
+        nextRunAt: fixedTestUtcNow.add(const Duration(minutes: 5)),
+      );
+      final rescheduled = db.jobs.listRecent().firstWhere(
+        (job) => job.id == retryable.id,
+      );
+      expect(rescheduled.attempts, 0);
+      expect(rescheduled.payload['pollCount'], 4);
+
+      final dataDir = Directory(path.join(tempDir.path, 'data_ext'));
+      final extDir = Directory(path.join(tempDir.path, 'ext_dir'));
+      await extDir.create(recursive: true);
+      final artifactFile = File(path.join(extDir.path, 'reader.aix'));
+      await artifactFile.writeAsBytes(<int>[4, 5, 6]);
+      final extSha = sha256.convert(<int>[4, 5, 6]).toString();
+
+      final extDb = InkarrDatabase.inMemory();
+      addTearDown(extDb.close);
+      extDb.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-1',
+        entry: DiscoveredExtensionInput(
           id: 'reader-ext',
-          repoId: 'repo-1',
           ecosystem: ExtensionEcosystem.aidoku,
           name: 'Reader Ext',
           version: '1.0.0',
@@ -202,1104 +311,1075 @@ void main() {
           sha256: extSha,
           languages: const <String>['en'],
           contentRating: 'mature',
-        );
-        extDb.extensions.setInstalledArtifact(
-          id: 'reader-ext',
-          artifactPath: artifactFile.path,
-        );
-        extDb.extensions.approveExtension('reader-ext', extSha);
+        ),
+      );
+      extDb.extensions.setInstalledArtifact(
+        id: 'reader-ext',
+        artifactPath: artifactFile.path,
+      );
+      extDb.extensions.approveExtension('reader-ext', extSha);
 
-        final capturedPagesPayloads = <Map<String, Object?>>[];
-        Map<String, Object?>? capturedMediaPayload;
-        final runnerClient = RunnerRpcClient(
-          baseUrl: 'http://runner.internal:8093',
-          token: 'runner-secret',
-          httpClient: MockClient((http.Request request) async {
-            switch (request.url.path) {
-              case '/rpc/v1/artifacts/stage':
-                return http.Response(
-                  jsonEncode(<String, Object?>{
-                    'stagedId': 'st-pages',
-                    'sha256': extSha,
-                    'sizeBytes': 3,
-                  }),
-                  200,
-                );
-              case '/rpc/v1/sessions/item':
-                return http.Response(
-                  jsonEncode(const <String, Object?>{
-                    'detail': <String, Object?>{
-                      'providerId': 'reader-ext',
-                      'externalId': 'series-1',
-                      'title': 'Two Chapter Series',
-                      'creators': <String>['Artist One'],
-                      'tags': <String>['drama'],
-                      'contentRating': 'mature',
-                      'metrics': <String, Object?>{},
+      final capturedPagesPayloads = <Map<String, Object?>>[];
+      Map<String, Object?>? capturedMediaPayload;
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'runner-secret',
+        httpClient: MockClient((http.Request request) async {
+          switch (request.url.path) {
+            case '/rpc/v1/artifacts/stage':
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'stagedId': 'st-pages',
+                  'sha256': extSha,
+                  'sizeBytes': 3,
+                }),
+                200,
+              );
+            case '/rpc/v1/sessions/item':
+              return http.Response(
+                jsonEncode(const <String, Object?>{
+                  'detail': <String, Object?>{
+                    'providerId': 'reader-ext',
+                    'externalId': 'series-1',
+                    'title': 'Two Chapter Series',
+                    'creators': <String>['Artist One'],
+                    'tags': <String>['drama'],
+                    'contentRating': 'mature',
+                    'metrics': <String, Object?>{},
+                  },
+                  'context': <String, Object?>{'itemToken': 'tok-item'},
+                  'chapters': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'chapterId': 'ch-1',
+                      'sourceOrder': 1,
+                      'title': 'Chapter 1',
+                      'chapterNumber': 1,
+                      'url': 'https://source.example.com/series-1/ch-1',
+                      'context': <String, Object?>{'chapterToken': 'tok-ch'},
                     },
-                    'context': <String, Object?>{'itemToken': 'tok-item'},
-                    'chapters': <Map<String, Object?>>[
-                      <String, Object?>{
-                        'chapterId': 'ch-1',
-                        'sourceOrder': 1,
-                        'title': 'Chapter 1',
-                        'chapterNumber': 1,
-                        'url': 'https://source.example.com/series-1/ch-1',
-                        'context': <String, Object?>{'chapterToken': 'tok-ch'},
-                      },
-                      <String, Object?>{
-                        'chapterId': 'ch-2',
-                        'sourceOrder': 2,
-                        'title': 'Chapter 2',
-                        'chapterNumber': 2,
-                      },
-                    ],
-                  }),
-                  200,
-                );
-              case '/rpc/v1/sessions/pages':
-                capturedPagesPayloads.add(
-                  jsonDecode(request.body) as Map<String, Object?>,
-                );
-                return http.Response(
-                  jsonEncode(<String, Object?>{
-                    'pages': <Map<String, Object?>>[
-                      <String, Object?>{
-                        'index': 0,
-                        'base64Data': base64Encode(jpegBytes),
-                      },
-                      <String, Object?>{
-                        'index': 1,
-                        'imageUrl': 'https://cdn.example.com/page2.png',
-                      },
-                    ],
-                  }),
-                  200,
-                );
-              case '/rpc/v1/media/fetch':
-                capturedMediaPayload =
-                    jsonDecode(request.body) as Map<String, Object?>;
-                return http.Response(
-                  jsonEncode(<String, Object?>{
-                    'contentType': 'image/png',
-                    'sizeBytes': pngBytes.length,
-                    'base64Bytes': base64Encode(pngBytes),
-                  }),
-                  200,
-                );
-              default:
-                return http.Response('unexpected', 404);
-            }
-          }),
-        );
-        addTearDown(runnerClient.close);
+                    <String, Object?>{
+                      'chapterId': 'ch-2',
+                      'sourceOrder': 2,
+                      'title': 'Chapter 2',
+                      'chapterNumber': 2,
+                    },
+                  ],
+                }),
+                200,
+              );
+            case '/rpc/v1/sessions/pages':
+              capturedPagesPayloads.add(
+                jsonDecode(request.body) as Map<String, Object?>,
+              );
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'pages': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'index': 0,
+                      'base64Data': base64Encode(jpegBytes),
+                    },
+                    <String, Object?>{
+                      'index': 1,
+                      'imageUrl': 'https://cdn.example.com/page2.png',
+                    },
+                  ],
+                }),
+                200,
+              );
+            case '/rpc/v1/media/fetch':
+              capturedMediaPayload =
+                  jsonDecode(request.body) as Map<String, Object?>;
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'contentType': 'image/png',
+                  'sizeBytes': pngBytes.length,
+                  'base64Bytes': base64Encode(pngBytes),
+                }),
+                200,
+              );
+            default:
+              return http.Response('unexpected', 404);
+          }
+        }),
+      );
+      addTearDown(runnerClient.close);
 
-        final libraryService = buildTestLibraryService(
+      final libraryService = buildTestLibraryService(
+        database: extDb,
+        dataDirectory: dataDir,
+      );
+      final worker = JobWorker(
+        database: extDb,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
           database: extDb,
-          dataDirectory: dataDir,
-        );
-        final worker = JobWorker(
-          database: extDb,
-          dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: extDb,
-            extensionsDirectory: extDir,
-            runnerClient: runnerClient,
-          ),
+          extensionsDirectory: extDir,
           runnerClient: runnerClient,
-          libraryService: libraryService,
-          webhookDispatcher: WebhookDispatcher(
-            webhookUrl: null,
-            webhookSecret: null,
-            instanceId: 'inkarr',
-          ),
-        );
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+      );
 
-        final now = formatSqliteUtcTimestamp(DateTime.now());
-        extDb.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_pages',
-            providerId: 'reader-ext',
-            externalId: 'series-1',
-            title: 'Two Chapter Series',
-            requestedBy: 'tester',
-            status: 'queued',
-            progressPercent: 0,
-            stage: 'queued',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        extDb.jobs.enqueue(
-          jobType: 'fulfill_request',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_pages',
-            'request': <String, Object?>{
-              'providerId': 'reader-ext',
-              'externalId': 'series-1',
-              'title': 'Two Chapter Series',
-              'requestedBy': 'tester',
-              'options': <String, Object?>{'isOneshot': true},
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      extDb.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_pages',
+          providerId: 'reader-ext',
+          externalId: 'series-1',
+          title: 'Two Chapter Series',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      extDb.jobs.enqueue(
+        jobType: 'fulfill_request',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_pages',
+          'request': <String, Object?>{
+            'providerId': 'reader-ext',
+            'externalId': 'series-1',
+            'title': 'Two Chapter Series',
+            'requestedBy': 'tester',
+            'options': <String, Object?>{'isOneshot': true},
+          },
+        },
+      );
+
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(capturedPagesPayloads, hasLength(2));
+      expect(capturedPagesPayloads[0]['chapterId'], 'ch-1');
+      expect(capturedPagesPayloads[0]['chapterTitle'], 'Chapter 1');
+      expect(
+        capturedPagesPayloads[0]['chapterUrl'],
+        'https://source.example.com/series-1/ch-1',
+      );
+      expect(capturedPagesPayloads[0]['itemContext'], <String, Object?>{
+        'itemToken': 'tok-item',
+      });
+      expect(capturedPagesPayloads[0]['chapterContext'], <String, Object?>{
+        'chapterToken': 'tok-ch',
+      });
+      expect(capturedPagesPayloads[1]['chapterId'], 'ch-2');
+      expect(capturedPagesPayloads[1]['chapterUrl'], isNull);
+      expect(
+        capturedMediaPayload?['jpProxyPolicy'],
+        JpProxyPolicy.fallback403451.wireValue,
+      );
+      final completed = extDb.requests.findById('req_pages')!;
+      expect(completed.status, 'completed');
+      final work = extDb.works.findByKey('reader-ext', 'series-1')!;
+      expect(work.chapterCount, 2);
+      expect(work.pageCount, 4);
+      expect(work.isAdult, isTrue);
+      expect(work.relativePath, startsWith('manga/'));
+      final cbzFiles = await libraryService.cbzPackager.resolveWorkCbzFiles(
+        work,
+      );
+      expect(cbzFiles, hasLength(2));
+    });
+
+    test('terminates on SABnzbd failed and qBittorrent error/missingFiles, and throttles unchanged qBittorrent progress', () async {
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'dl_fail_data'));
+      final webhooks = <Map<String, Object?>>[];
+      final webhookDispatcher = WebhookDispatcher(
+        webhookUrl: 'https://uniseerr.example.com/webhook',
+        webhookSecret: 'secret-hmac',
+        instanceId: 'inkarr',
+        httpClient: MockClient((http.Request request) async {
+          webhooks.add(jsonDecode(request.body) as Map<String, Object?>);
+          return http.Response('', 200);
+        }),
+      );
+      addTearDown(webhookDispatcher.close);
+
+      final sabClient = SabnzbdClient(
+        baseUrl: 'http://sabnzbd.local:8080',
+        apiKey: 'sab-key',
+        httpClient: MockClient((_) async {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'history': <String, Object?>{
+                'slots': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'nzo_id': 'nzo-failed',
+                    'name': 'Bad NZB',
+                    'category': 'manga',
+                    'status': 'Failed',
+                    'fail_message': 'CRC error',
+                  },
+                ],
+              },
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(sabClient.close);
+
+      var qbState = 'error';
+      var qbProgress = 0.25;
+      final qbClient = QbittorrentClient(
+        baseUrl: 'http://qb.local:8080',
+        username: 'admin',
+        password: 'pw',
+        httpClient: MockClient((http.Request request) async {
+          if (request.url.path.endsWith('/auth/login')) {
+            return http.Response(
+              'Ok.',
+              200,
+              headers: const <String, String>{'set-cookie': 'SID=abc; Path=/'},
+            );
+          }
+          return http.Response(
+            jsonEncode(<Map<String, Object?>>[
+              <String, Object?>{
+                'hash': 'hash-err',
+                'name': 'Broken Torrent',
+                'category': 'manga',
+                'state': qbState,
+                'progress': qbProgress,
+                'content_path': '',
+              },
+            ]),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(qbClient.close);
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_dl')),
+          runnerClient: runnerClient,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: webhookDispatcher,
+        sabnzbdClient: sabClient,
+        qbittorrentClient: qbClient,
+        downloadPollDelay: Duration.zero,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_sab_fail',
+          providerId: 'local',
+          externalId: 'SAB-1',
+          title: 'Bad NZB',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 10,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final sabJob = db.jobs.enqueue(
+        jobType: 'poll_download',
+        maxAttempts: 5,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_sab_fail',
+          'downloadId': 'nzo-failed',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'SAB-1',
+            'title': 'Bad NZB',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final failedSabJob = db.jobs.listRecent().firstWhere(
+        (j) => j.id == sabJob.id,
+      );
+      expect(failedSabJob.status, 'failed');
+      expect(failedSabJob.attempts, 1);
+      expect(db.requests.findById('req_sab_fail')!.status, 'failed');
+
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_qb_err',
+          providerId: 'local',
+          externalId: 'QB-1',
+          title: 'Broken Torrent',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 10,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final qbErrJob = db.jobs.enqueue(
+        jobType: 'poll_download',
+        maxAttempts: 5,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_qb_err',
+          'downloadId': 'hash-err',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'QB-1',
+            'title': 'Broken Torrent',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(
+        db.jobs.listRecent().firstWhere((j) => j.id == qbErrJob.id).attempts,
+        1,
+      );
+      expect(db.requests.findById('req_qb_err')!.status, 'failed');
+
+      // Progress throttling: two identical polls emit only one progress webhook.
+      qbState = 'downloading';
+      qbProgress = 0.5;
+      webhooks.clear();
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_qb_prog',
+          providerId: 'local',
+          externalId: 'QB-2',
+          title: 'Progress Torrent',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 10,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'poll_download',
+        maxAttempts: 5,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_qb_prog',
+          'downloadId': 'hash-err',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'QB-2',
+            'title': 'Progress Torrent',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(webhooks, hasLength(1));
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(webhooks, hasLength(1));
+    });
+
+    test('fails terminally on releaseOverride without Prowlarr and cancels after grabbed webhook', () async {
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'override_data'));
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+
+      final workerWithoutProwlarr = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_ovr')),
+          runnerClient: runnerClient,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_no_prowlarr',
+          providerId: 'local',
+          externalId: 'OVR-1',
+          title: 'Override Without Prowlarr',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final ovrJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 3,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_no_prowlarr',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'OVR-1',
+            'title': 'Override Without Prowlarr',
+            'requestedBy': 'tester',
+            'releaseOverride': <String, Object?>{
+              'guid': 'nzb-1',
+              'indexerId': 1,
             },
           },
-        );
+        },
+      );
+      expect(await workerWithoutProwlarr.processNextAvailable(), isTrue);
+      final finishedOvr = db.jobs.listRecent().firstWhere(
+        (j) => j.id == ovrJob.id,
+      );
+      expect(finishedOvr.status, 'failed');
+      expect(finishedOvr.attempts, 1);
+      expect(
+        finishedOvr.lastError,
+        contains('Release override requires Prowlarr'),
+      );
 
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(capturedPagesPayloads, hasLength(2));
-        expect(capturedPagesPayloads[0]['chapterId'], 'ch-1');
-        expect(capturedPagesPayloads[0]['chapterTitle'], 'Chapter 1');
-        expect(
-          capturedPagesPayloads[0]['chapterUrl'],
-          'https://source.example.com/series-1/ch-1',
-        );
-        expect(capturedPagesPayloads[0]['itemContext'], <String, Object?>{
-          'itemToken': 'tok-item',
-        });
-        expect(capturedPagesPayloads[0]['chapterContext'], <String, Object?>{
-          'chapterToken': 'tok-ch',
-        });
-        expect(capturedPagesPayloads[1]['chapterId'], 'ch-2');
-        expect(capturedPagesPayloads[1]['chapterUrl'], isNull);
-        expect(
-          capturedMediaPayload?['jpProxyPolicy'],
-          JpProxyPolicy.fallback403451.wireValue,
-        );
-        final completed = extDb.requests.findById('req_pages')!;
-        expect(completed.status, 'completed');
-        final work = extDb.works.findByKey('reader-ext', 'series-1')!;
-        expect(work.chapterCount, 2);
-        expect(work.pageCount, 4);
-        expect(work.isAdult, isTrue);
-        expect(work.relativePath, startsWith('manga/'));
-        final cbzFiles = await libraryService.cbzPackager.resolveWorkCbzFiles(
-          work,
-        );
-        expect(cbzFiles, hasLength(2));
-      });
+      // Cancel during the "Release grabbed" webhook prevents poll_download enqueue.
+      final prowlarrClient = ProwlarrClient(
+        baseUrl: 'http://prowlarr.local:9696',
+        apiKey: 'prowlarr-key',
+        httpClient: MockClient((_) async => http.Response('', 200)),
+      );
+      addTearDown(prowlarrClient.close);
+      final cancelDispatcher = WebhookDispatcher(
+        webhookUrl: 'https://uniseerr.example.com/webhook',
+        webhookSecret: 'secret-hmac',
+        instanceId: 'inkarr',
+        httpClient: MockClient((_) async {
+          db.requests.updateProgress(
+            remoteRequestId: 'req_cancel_grab',
+            status: 'cancelled',
+            progressPercent: 10,
+            stage: 'cancelled',
+          );
+          return http.Response('', 200);
+        }),
+      );
+      addTearDown(cancelDispatcher.close);
 
-      test('terminates on SABnzbd failed and qBittorrent error/missingFiles, and throttles unchanged qBittorrent progress', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
-        final dataDir = Directory(path.join(tempDir.path, 'dl_fail_data'));
-        final webhooks = <Map<String, Object?>>[];
-        final webhookDispatcher = WebhookDispatcher(
-          webhookUrl: 'https://uniseerr.example.com/webhook',
-          webhookSecret: 'secret-hmac',
-          instanceId: 'inkarr',
-          httpClient: MockClient((http.Request request) async {
-            webhooks.add(jsonDecode(request.body) as Map<String, Object?>);
-            return http.Response('', 200);
-          }),
-        );
-        addTearDown(webhookDispatcher.close);
+      final workerWithProwlarr = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_ovr2')),
+          runnerClient: runnerClient,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: cancelDispatcher,
+        prowlarrClient: prowlarrClient,
+      );
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_cancel_grab',
+          providerId: 'local',
+          externalId: 'OVR-2',
+          title: 'Cancel After Grab',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_cancel_grab',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'OVR-2',
+            'title': 'Cancel After Grab',
+            'requestedBy': 'tester',
+            'releaseOverride': <String, Object?>{
+              'guid': 'nzb-2',
+              'indexerId': 1,
+            },
+          },
+        },
+      );
+      expect(await workerWithProwlarr.processNextAvailable(), isTrue);
+      expect(
+        db.jobs.listRecent().where((job) => job.jobType == 'poll_download'),
+        isEmpty,
+      );
+    });
 
-        final sabClient = SabnzbdClient(
-          baseUrl: 'http://sabnzbd.local:8080',
-          apiKey: 'sab-key',
-          httpClient: MockClient((_) async {
-            return http.Response(
-              jsonEncode(const <String, Object?>{
-                'history': <String, Object?>{
-                  'slots': <Map<String, Object?>>[
+    test('triggers non-fatal composite-key AniList auto-hydration and enforces cancel guard during _importCompletedDownload', () async {
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
+
+      final dataDir = Directory(path.join(tempDir.path, 'auto_hydrate_data'));
+      final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
+      final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+      final downloadsDir = Directory(path.join(dataDir.path, 'downloads'));
+      final srcDir = Directory(path.join(dataDir.path, 'src_composite'));
+      await downloadsDir.create(recursive: true);
+      await srcDir.create(recursive: true);
+      await File(path.join(srcDir.path, '0001.jpg')).writeAsBytes(jpegBytes);
+
+      final cancelCbz = File(path.join(downloadsDir.path, 'cancel_import.cbz'));
+      await cancelCbz.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+        ),
+      );
+
+      // Seed a newer work under a different provider sharing the same externalId.
+      final olderTime = formatSqliteUtcTimestamp(
+        fixedTestUtcNow.subtract(const Duration(hours: 1)),
+      );
+      final newerTime = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.works.upsert(
+        MangaWorkRecord(
+          externalId: 'SHARED-1',
+          providerId: 'provider-other',
+          canonicalIds: const <String, String>{},
+          title: 'Other Provider Work',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/other',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: newerTime,
+        ),
+      );
+
+      final aniListClient = AniListClient(
+        httpClient: MockClient((http.Request request) async {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'data': <String, Object?>{
+                'Page': <String, Object?>{
+                  'media': <Map<String, Object?>>[
                     <String, Object?>{
-                      'nzo_id': 'nzo-failed',
-                      'name': 'Bad NZB',
-                      'category': 'manga',
-                      'status': 'Failed',
-                      'fail_message': 'CRC error',
+                      'id': 555,
+                      'isAdult': false,
+                      'siteUrl': 'https://anilist.co/manga/555',
+                      'countryOfOrigin': 'JP',
+                      'title': const <String, Object?>{
+                        'english': 'Auto Hydrated Title',
+                      },
+                      'genres': const <String>['Sci-Fi'],
                     },
                   ],
                 },
-              }),
-              200,
-              headers: const <String, String>{
-                'content-type': 'application/json',
               },
-            );
-          }),
-        );
-        addTearDown(sabClient.close);
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(aniListClient.close);
 
-        var qbState = 'error';
-        var qbProgress = 0.25;
-        final qbClient = QbittorrentClient(
-          baseUrl: 'http://qb.local:8080',
-          username: 'admin',
-          password: 'pw',
-          httpClient: MockClient((http.Request request) async {
-            if (request.url.path.endsWith('/auth/login')) {
-              return http.Response(
-                'Ok.',
-                200,
-                headers: const <String, String>{
-                  'set-cookie': 'SID=abc; Path=/',
-                },
-              );
-            }
-            return http.Response(
-              jsonEncode(<Map<String, Object?>>[
-                <String, Object?>{
-                  'hash': 'hash-err',
-                  'name': 'Broken Torrent',
-                  'category': 'manga',
-                  'state': qbState,
-                  'progress': qbProgress,
-                  'content_path': '',
-                },
-              ]),
-              200,
-              headers: const <String, String>{
-                'content-type': 'application/json',
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final extensionService = ExtensionService(
+        database: db,
+        extensionsDirectory: Directory(path.join(tempDir.path, 'ext_auto')),
+        runnerClient: runnerClient,
+      );
+      addTearDown(extensionService.close);
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final hydrator = MetadataHydrator(
+        database: db,
+        cbzPackager: libraryService.cbzPackager,
+        aniListClient: aniListClient,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        komgaNotifier: libraryService.komgaNotifier,
+      );
+      final sabClient = SabnzbdClient(
+        baseUrl: 'http://sabnzbd.local:8080',
+        apiKey: 'sab-key',
+        httpClient: MockClient((_) async {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'history': <String, Object?>{
+                'slots': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'nzo_id': 'nzo-cancel-import',
+                    'name': 'Cancel Import',
+                    'category': 'manga',
+                    'status': 'Completed',
+                    'storage': 'downloads/cancel_import.cbz',
+                  },
+                ],
               },
-            );
-          }),
-        );
-        addTearDown(qbClient.close);
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(sabClient.close);
 
-        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-        final worker = JobWorker(
-          database: db,
-          dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: db,
-            extensionsDirectory: Directory(path.join(tempDir.path, 'ext_dl')),
-            runnerClient: runnerClient,
-          ),
-          runnerClient: runnerClient,
-          libraryService: buildTestLibraryService(
-            database: db,
-            dataDirectory: dataDir,
-          ),
-          webhookDispatcher: webhookDispatcher,
-          sabnzbdClient: sabClient,
-          qbittorrentClient: qbClient,
-          downloadPollDelay: Duration.zero,
-        );
-
-        final now = formatSqliteUtcTimestamp(DateTime.now());
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_sab_fail',
-            providerId: 'local',
-            externalId: 'SAB-1',
-            title: 'Bad NZB',
-            requestedBy: 'tester',
-            status: 'downloading',
-            progressPercent: 10,
-            stage: 'downloading',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        final sabJob = db.jobs.enqueue(
-          jobType: 'poll_download',
-          maxAttempts: 5,
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_sab_fail',
-            'downloadId': 'nzo-failed',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'SAB-1',
-              'title': 'Bad NZB',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        final failedSabJob = db.jobs.listRecent().firstWhere(
-          (j) => j.id == sabJob.id,
-        );
-        expect(failedSabJob.status, 'failed');
-        expect(failedSabJob.attempts, 1);
-        expect(db.requests.findById('req_sab_fail')!.status, 'failed');
-
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_qb_err',
-            providerId: 'local',
-            externalId: 'QB-1',
-            title: 'Broken Torrent',
-            requestedBy: 'tester',
-            status: 'downloading',
-            progressPercent: 10,
-            stage: 'downloading',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        final qbErrJob = db.jobs.enqueue(
-          jobType: 'poll_download',
-          maxAttempts: 5,
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_qb_err',
-            'downloadId': 'hash-err',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'QB-1',
-              'title': 'Broken Torrent',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(
-          db.jobs.listRecent().firstWhere((j) => j.id == qbErrJob.id).attempts,
-          1,
-        );
-        expect(db.requests.findById('req_qb_err')!.status, 'failed');
-
-        // Progress throttling: two identical polls emit only one progress webhook.
-        qbState = 'downloading';
-        qbProgress = 0.5;
-        webhooks.clear();
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_qb_prog',
-            providerId: 'local',
-            externalId: 'QB-2',
-            title: 'Progress Torrent',
-            requestedBy: 'tester',
-            status: 'downloading',
-            progressPercent: 10,
-            stage: 'downloading',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'poll_download',
-          maxAttempts: 5,
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_qb_prog',
-            'downloadId': 'hash-err',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'QB-2',
-              'title': 'Progress Torrent',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(webhooks, hasLength(1));
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(webhooks, hasLength(1));
-      });
-
-      test('fails terminally on releaseOverride without Prowlarr and cancels after grabbed webhook', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
-        final dataDir = Directory(path.join(tempDir.path, 'override_data'));
-        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-
-        final workerWithoutProwlarr = JobWorker(
-          database: db,
-          dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: db,
-            extensionsDirectory: Directory(path.join(tempDir.path, 'ext_ovr')),
-            runnerClient: runnerClient,
-          ),
-          runnerClient: runnerClient,
-          libraryService: buildTestLibraryService(
-            database: db,
-            dataDirectory: dataDir,
-          ),
-          webhookDispatcher: WebhookDispatcher(
-            webhookUrl: null,
-            webhookSecret: null,
-            instanceId: 'inkarr',
-          ),
-        );
-
-        final now = formatSqliteUtcTimestamp(DateTime.now());
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_no_prowlarr',
-            providerId: 'local',
-            externalId: 'OVR-1',
-            title: 'Override Without Prowlarr',
-            requestedBy: 'tester',
-            status: 'queued',
-            progressPercent: 0,
-            stage: 'queued',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        final ovrJob = db.jobs.enqueue(
-          jobType: 'fulfill_request',
-          maxAttempts: 3,
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_no_prowlarr',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'OVR-1',
-              'title': 'Override Without Prowlarr',
-              'requestedBy': 'tester',
-              'releaseOverride': <String, Object?>{
-                'guid': 'nzb-1',
-                'indexerId': 1,
-              },
-            },
-          },
-        );
-        expect(await workerWithoutProwlarr.processNextAvailable(), isTrue);
-        final finishedOvr = db.jobs.listRecent().firstWhere(
-          (j) => j.id == ovrJob.id,
-        );
-        expect(finishedOvr.status, 'failed');
-        expect(finishedOvr.attempts, 1);
-        expect(
-          finishedOvr.lastError,
-          contains('Release override requires Prowlarr'),
-        );
-
-        // Cancel during the "Release grabbed" webhook prevents poll_download enqueue.
-        final prowlarrClient = ProwlarrClient(
-          baseUrl: 'http://prowlarr.local:9696',
-          apiKey: 'prowlarr-key',
-          httpClient: MockClient((_) async => http.Response('', 200)),
-        );
-        addTearDown(prowlarrClient.close);
-        final cancelDispatcher = WebhookDispatcher(
-          webhookUrl: 'https://uniseerr.example.com/webhook',
-          webhookSecret: 'secret-hmac',
-          instanceId: 'inkarr',
-          httpClient: MockClient((_) async {
+      final cancelDuringImportDispatcher = WebhookDispatcher(
+        webhookUrl: 'https://uniseerr.example.com/webhook',
+        webhookSecret: 'secret-hmac',
+        instanceId: 'inkarr',
+        httpClient: MockClient((http.Request request) async {
+          final payload = jsonDecode(request.body) as Map<String, Object?>;
+          if (payload['remoteRequestId'] == 'req_cancel_import' &&
+              payload['stage'] == 'importing') {
             db.requests.updateProgress(
-              remoteRequestId: 'req_cancel_grab',
+              remoteRequestId: 'req_cancel_import',
               status: 'cancelled',
-              progressPercent: 10,
+              progressPercent: 80,
               stage: 'cancelled',
             );
-            return http.Response('', 200);
-          }),
-        );
-        addTearDown(cancelDispatcher.close);
+          }
+          return http.Response('', 200);
+        }),
+      );
+      addTearDown(cancelDuringImportDispatcher.close);
 
-        final workerWithProwlarr = JobWorker(
-          database: db,
-          dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: db,
-            extensionsDirectory: Directory(path.join(tempDir.path, 'ext_ovr2')),
-            runnerClient: runnerClient,
-          ),
-          runnerClient: runnerClient,
-          libraryService: buildTestLibraryService(
-            database: db,
-            dataDirectory: dataDir,
-          ),
-          webhookDispatcher: cancelDispatcher,
-          prowlarrClient: prowlarrClient,
-        );
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_cancel_grab',
-            providerId: 'local',
-            externalId: 'OVR-2',
-            title: 'Cancel After Grab',
-            requestedBy: 'tester',
-            status: 'queued',
-            progressPercent: 0,
-            stage: 'queued',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'fulfill_request',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_cancel_grab',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'OVR-2',
-              'title': 'Cancel After Grab',
-              'requestedBy': 'tester',
-              'releaseOverride': <String, Object?>{
-                'guid': 'nzb-2',
-                'indexerId': 1,
-              },
-            },
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: cancelDuringImportDispatcher,
+        metadataHydrator: hydrator,
+        anilistEnabled: true,
+        sabnzbdClient: sabClient,
+      );
+
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_composite',
+          providerId: 'provider-a',
+          externalId: 'SHARED-1',
+          title: 'Provider A Work',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: olderTime,
+          updatedAt: olderTime,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'import_directory',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_composite',
+          'sourcePath': 'src_composite',
+          'request': <String, Object?>{
+            'providerId': 'provider-a',
+            'externalId': 'SHARED-1',
+            'title': 'Provider A Work',
+            'requestedBy': 'tester',
           },
-        );
-        expect(await workerWithProwlarr.processNextAvailable(), isTrue);
-        expect(
-          db.jobs.listRecent().where((job) => job.jobType == 'poll_download'),
-          isEmpty,
-        );
-      });
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(
+        db.works.findByKey('provider-a', 'SHARED-1')!.canonicalIds['anilist'],
+        '555',
+      );
+      expect(
+        db.works
+            .findByKey('provider-other', 'SHARED-1')!
+            .canonicalIds['anilist'],
+        isNull,
+      );
 
-      test('triggers non-fatal composite-key AniList auto-hydration and enforces cancel guard during _importCompletedDownload', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
+      // Cancelling during _importCompletedDownload prevents promoting a CBZ.
+      final beforeFiles = await doujinshiDir.list().toList();
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_cancel_import',
+          providerId: 'local',
+          externalId: 'CANCEL-IMP-1',
+          title: 'Cancel Import',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: newerTime,
+          updatedAt: newerTime,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'poll_download',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_cancel_import',
+          'downloadId': 'nzo-cancel-import',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'CANCEL-IMP-1',
+            'title': 'Cancel Import',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_cancel_import')!.status, 'cancelled');
+      expect(await doujinshiDir.list().toList(), hasLength(beforeFiles.length));
+      expect(db.works.findByKey('local', 'CANCEL-IMP-1'), isNull);
+      expect(mangaDir.path, isNotEmpty);
+    });
 
-        final dataDir = Directory(path.join(tempDir.path, 'auto_hydrate_data'));
-        final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
-        final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
-        final downloadsDir = Directory(path.join(dataDir.path, 'downloads'));
-        final srcDir = Directory(path.join(dataDir.path, 'src_composite'));
-        await downloadsDir.create(recursive: true);
-        await srcDir.create(recursive: true);
-        await File(path.join(srcDir.path, '0001.jpg')).writeAsBytes(jpegBytes);
+    test('rejects downloaded CBZ containing spoofed HTML image and routes valid series CBZ to mangaDir', () async {
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'cbz_dl_data'));
+      final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
+      final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+      final downloadsDir = Directory(path.join(dataDir.path, 'downloads'));
+      await downloadsDir.create(recursive: true);
 
-        final cancelCbz = File(
-          path.join(downloadsDir.path, 'cancel_import.cbz'),
-        );
-        await cancelCbz.writeAsBytes(
-          ZipEncoder().encodeBytes(
-            Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+      final spoofedCbz = File(path.join(downloadsDir.path, 'spoofed.cbz'));
+      await spoofedCbz.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()..addFile(
+            ArchiveFile.string(
+              '0001.jpg',
+              '<html><script>alert(1)</script></html>',
+            ),
           ),
-        );
+        ),
+      );
+      final validCbz = File(path.join(downloadsDir.path, 'valid_series.cbz'));
+      await validCbz.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+        ),
+      );
 
-        // Seed a newer work under a different provider sharing the same externalId.
-        final olderTime = formatSqliteUtcTimestamp(
-          DateTime.now().subtract(const Duration(hours: 1)),
-        );
-        final newerTime = formatSqliteUtcTimestamp(DateTime.now());
-        db.works.upsert(
-          MangaWorkRecord(
-            externalId: 'SHARED-1',
-            providerId: 'provider-other',
-            canonicalIds: const <String, String>{},
-            title: 'Other Provider Work',
-            authors: const <String>[],
-            artists: const <String>[],
-            tags: const <String>[],
-            isAdult: false,
-            relativePath: 'manga/other',
-            pageCount: 1,
-            chapterCount: 1,
-            updatedAt: newerTime,
-          ),
-        );
-
-        final aniListClient = AniListClient(
-          httpClient: MockClient((http.Request request) async {
-            return http.Response(
-              jsonEncode(<String, Object?>{
-                'data': <String, Object?>{
-                  'Page': <String, Object?>{
-                    'media': <Map<String, Object?>>[
-                      <String, Object?>{
-                        'id': 555,
-                        'isAdult': false,
-                        'siteUrl': 'https://anilist.co/manga/555',
-                        'countryOfOrigin': 'JP',
-                        'title': const <String, Object?>{
-                          'english': 'Auto Hydrated Title',
-                        },
-                        'genres': const <String>['Sci-Fi'],
-                      },
-                    ],
+      final sabClient = SabnzbdClient(
+        baseUrl: 'http://sabnzbd.local:8080',
+        apiKey: 'sab-key',
+        httpClient: MockClient((_) async {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'history': <String, Object?>{
+                'slots': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'nzo_id': 'nzo-spoof',
+                    'name': 'Spoofed Release',
+                    'category': 'manga',
+                    'status': 'Completed',
+                    'storage': 'downloads/spoofed.cbz',
                   },
-                },
-              }),
-              200,
-            );
-          }),
-        );
-        addTearDown(aniListClient.close);
-
-        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-        final extensionService = ExtensionService(
-          database: db,
-          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_auto')),
-          runnerClient: runnerClient,
-        );
-        addTearDown(extensionService.close);
-        final libraryService = buildTestLibraryService(
-          database: db,
-          dataDirectory: dataDir,
-        );
-        final hydrator = MetadataHydrator(
-          database: db,
-          cbzPackager: libraryService.cbzPackager,
-          aniListClient: aniListClient,
-          extensionService: extensionService,
-          runnerClient: runnerClient,
-          komgaNotifier: libraryService.komgaNotifier,
-        );
-        final sabClient = SabnzbdClient(
-          baseUrl: 'http://sabnzbd.local:8080',
-          apiKey: 'sab-key',
-          httpClient: MockClient((_) async {
-            return http.Response(
-              jsonEncode(const <String, Object?>{
-                'history': <String, Object?>{
-                  'slots': <Map<String, Object?>>[
-                    <String, Object?>{
-                      'nzo_id': 'nzo-cancel-import',
-                      'name': 'Cancel Import',
-                      'category': 'manga',
-                      'status': 'Completed',
-                      'storage': 'downloads/cancel_import.cbz',
-                    },
-                  ],
-                },
-              }),
-              200,
-              headers: const <String, String>{
-                'content-type': 'application/json',
+                  <String, Object?>{
+                    'nzo_id': 'nzo-valid',
+                    'name': 'Valid Series Release',
+                    'category': 'manga',
+                    'status': 'Completed',
+                    'storage': 'downloads/valid_series.cbz',
+                  },
+                ],
               },
-            );
-          }),
-        );
-        addTearDown(sabClient.close);
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(sabClient.close);
 
-        final cancelDuringImportDispatcher = WebhookDispatcher(
-          webhookUrl: 'https://uniseerr.example.com/webhook',
-          webhookSecret: 'secret-hmac',
-          instanceId: 'inkarr',
-          httpClient: MockClient((http.Request request) async {
-            final payload = jsonDecode(request.body) as Map<String, Object?>;
-            if (payload['remoteRequestId'] == 'req_cancel_import' &&
-                payload['stage'] == 'importing') {
-              db.requests.updateProgress(
-                remoteRequestId: 'req_cancel_import',
-                status: 'cancelled',
-                progressPercent: 80,
-                stage: 'cancelled',
-              );
-            }
-            return http.Response('', 200);
-          }),
-        );
-        addTearDown(cancelDuringImportDispatcher.close);
-
-        final worker = JobWorker(
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_cbz')),
+          runnerClient: runnerClient,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
           database: db,
           dataDirectory: dataDir,
-          extensionService: extensionService,
-          runnerClient: runnerClient,
-          libraryService: libraryService,
-          webhookDispatcher: cancelDuringImportDispatcher,
-          metadataHydrator: hydrator,
-          anilistEnabled: true,
-          sabnzbdClient: sabClient,
-        );
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+        sabnzbdClient: sabClient,
+      );
 
-        db.requests.insert(
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_spoof',
+          providerId: 'local',
+          externalId: 'SPOOF-1',
+          title: 'Spoofed Release',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final spoofJob = db.jobs.enqueue(
+        jobType: 'poll_download',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_spoof',
+          'downloadId': 'nzo-spoof',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'SPOOF-1',
+            'title': 'Spoofed Release',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_spoof')!.status, 'failed');
+      expect(
+        db.jobs.listRecent().firstWhere((job) => job.id == spoofJob.id).status,
+        'failed',
+      );
+      expect(await doujinshiDir.exists(), isFalse);
+      expect(await mangaDir.exists(), isFalse);
+
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_valid_series',
+          providerId: 'local',
+          externalId: 'SERIES-1',
+          title: 'Valid Series',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'poll_download',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_valid_series',
+          'downloadId': 'nzo-valid',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'SERIES-1',
+            'title': 'Valid Series',
+            'requestedBy': 'tester',
+            'options': <String, Object?>{'isOneshot': false},
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_valid_series')!.status, 'completed');
+      final work = db.works.findByKey('local', 'SERIES-1')!;
+      expect(work.relativePath, startsWith('manga/'));
+      expect(await doujinshiDir.exists(), isFalse);
+    });
+
+    test('terminal auth/conflict errors fail immediately and cleanupAbandonedStaging preserves active requests', () async {
+      final dataDir = Directory(path.join(tempDir.path, 'term_data'));
+      final downloadsDir = Directory(path.join(dataDir.path, '.downloads'));
+      final activeDir = Directory(path.join(downloadsDir.path, 'req_active'));
+      final staleDir = Directory(path.join(downloadsDir.path, 'req_done'));
+      final staleExtractDir = Directory(
+        path.join(downloadsDir.path, 'req_missing-extract'),
+      );
+      await activeDir.create(recursive: true);
+      await staleDir.create(recursive: true);
+      await staleExtractDir.create(recursive: true);
+
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests
+        ..insert(
           FulfillmentRequestRecord(
-            remoteRequestId: 'req_composite',
-            providerId: 'provider-a',
-            externalId: 'SHARED-1',
-            title: 'Provider A Work',
+            remoteRequestId: 'req_active',
+            providerId: 'local',
+            externalId: 'ACTIVE-1',
+            title: 'Active',
+            requestedBy: 'tester',
+            status: 'downloading',
+            progressPercent: 25,
+            stage: 'downloading',
+            isAdult: false,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        )
+        ..insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: 'req_done',
+            providerId: 'local',
+            externalId: 'DONE-1',
+            title: 'Done',
+            requestedBy: 'tester',
+            status: 'completed',
+            progressPercent: 100,
+            stage: 'completed',
+            isAdult: false,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        )
+        ..insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: 'req_unauth',
+            providerId: 'local',
+            externalId: 'UNAUTH-1',
+            title: 'Unauth',
             requestedBy: 'tester',
             status: 'queued',
             progressPercent: 0,
             stage: 'queued',
             isAdult: false,
-            createdAt: olderTime,
-            updatedAt: olderTime,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'import_directory',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_composite',
-            'sourcePath': 'src_composite',
-            'request': <String, Object?>{
-              'providerId': 'provider-a',
-              'externalId': 'SHARED-1',
-              'title': 'Provider A Work',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(
-          db.works.findByKey('provider-a', 'SHARED-1')!.canonicalIds['anilist'],
-          '555',
-        );
-        expect(
-          db.works
-              .findByKey('provider-other', 'SHARED-1')!
-              .canonicalIds['anilist'],
-          isNull,
-        );
-
-        // Cancelling during _importCompletedDownload prevents promoting a CBZ.
-        final beforeFiles = await doujinshiDir.list().toList();
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_cancel_import',
-            providerId: 'local',
-            externalId: 'CANCEL-IMP-1',
-            title: 'Cancel Import',
-            requestedBy: 'tester',
-            status: 'downloading',
-            progressPercent: 50,
-            stage: 'downloading',
-            isAdult: false,
-            createdAt: newerTime,
-            updatedAt: newerTime,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'poll_download',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_cancel_import',
-            'downloadId': 'nzo-cancel-import',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'CANCEL-IMP-1',
-              'title': 'Cancel Import',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(db.requests.findById('req_cancel_import')!.status, 'cancelled');
-        expect(
-          await doujinshiDir.list().toList(),
-          hasLength(beforeFiles.length),
-        );
-        expect(db.works.findByKey('local', 'CANCEL-IMP-1'), isNull);
-        expect(mangaDir.path, isNotEmpty);
-      });
-
-      test('rejects downloaded CBZ containing spoofed HTML image and routes valid series CBZ to mangaDir', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
-        final dataDir = Directory(path.join(tempDir.path, 'cbz_dl_data'));
-        final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
-        final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
-        final downloadsDir = Directory(path.join(dataDir.path, 'downloads'));
-        await downloadsDir.create(recursive: true);
-
-        final spoofedCbz = File(path.join(downloadsDir.path, 'spoofed.cbz'));
-        await spoofedCbz.writeAsBytes(
-          ZipEncoder().encodeBytes(
-            Archive()..addFile(
-              ArchiveFile.string(
-                '0001.jpg',
-                '<html><script>alert(1)</script></html>',
-              ),
-            ),
-          ),
-        );
-        final validCbz = File(path.join(downloadsDir.path, 'valid_series.cbz'));
-        await validCbz.writeAsBytes(
-          ZipEncoder().encodeBytes(
-            Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
-          ),
-        );
-
-        final sabClient = SabnzbdClient(
-          baseUrl: 'http://sabnzbd.local:8080',
-          apiKey: 'sab-key',
-          httpClient: MockClient((_) async {
-            return http.Response(
-              jsonEncode(const <String, Object?>{
-                'history': <String, Object?>{
-                  'slots': <Map<String, Object?>>[
-                    <String, Object?>{
-                      'nzo_id': 'nzo-spoof',
-                      'name': 'Spoofed Release',
-                      'category': 'manga',
-                      'status': 'Completed',
-                      'storage': 'downloads/spoofed.cbz',
-                    },
-                    <String, Object?>{
-                      'nzo_id': 'nzo-valid',
-                      'name': 'Valid Series Release',
-                      'category': 'manga',
-                      'status': 'Completed',
-                      'storage': 'downloads/valid_series.cbz',
-                    },
-                  ],
-                },
-              }),
-              200,
-              headers: const <String, String>{
-                'content-type': 'application/json',
-              },
-            );
-          }),
-        );
-        addTearDown(sabClient.close);
-
-        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-        final worker = JobWorker(
-          database: db,
-          dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: db,
-            extensionsDirectory: Directory(path.join(tempDir.path, 'ext_cbz')),
-            runnerClient: runnerClient,
-          ),
-          runnerClient: runnerClient,
-          libraryService: buildTestLibraryService(
-            database: db,
-            dataDirectory: dataDir,
-          ),
-          webhookDispatcher: WebhookDispatcher(
-            webhookUrl: null,
-            webhookSecret: null,
-            instanceId: 'inkarr',
-          ),
-          sabnzbdClient: sabClient,
-        );
-
-        final now = formatSqliteUtcTimestamp(DateTime.now());
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_spoof',
-            providerId: 'local',
-            externalId: 'SPOOF-1',
-            title: 'Spoofed Release',
-            requestedBy: 'tester',
-            status: 'downloading',
-            progressPercent: 50,
-            stage: 'downloading',
-            isAdult: false,
             createdAt: now,
             updatedAt: now,
           ),
         );
-        final spoofJob = db.jobs.enqueue(
-          jobType: 'poll_download',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_spoof',
-            'downloadId': 'nzo-spoof',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'SPOOF-1',
-              'title': 'Spoofed Release',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(db.requests.findById('req_spoof')!.status, 'failed');
-        expect(
-          db.jobs
-              .listRecent()
-              .firstWhere((job) => job.id == spoofJob.id)
-              .status,
-          'failed',
-        );
-        expect(await doujinshiDir.exists(), isFalse);
-        expect(await mangaDir.exists(), isFalse);
 
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_valid_series',
-            providerId: 'local',
-            externalId: 'SERIES-1',
-            title: 'Valid Series',
-            requestedBy: 'tester',
-            status: 'downloading',
-            progressPercent: 50,
-            stage: 'downloading',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'poll_download',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_valid_series',
-            'downloadId': 'nzo-valid',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'SERIES-1',
-              'title': 'Valid Series',
-              'requestedBy': 'tester',
-              'options': <String, Object?>{'isOneshot': false},
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(db.requests.findById('req_valid_series')!.status, 'completed');
-        final work = db.works.findByKey('local', 'SERIES-1')!;
-        expect(work.relativePath, startsWith('manga/'));
-        expect(await doujinshiDir.exists(), isFalse);
-      });
-
-      test('terminal auth/conflict errors fail immediately and cleanupAbandonedStaging preserves active requests', () async {
-        final dataDir = Directory(path.join(tempDir.path, 'term_data'));
-        final downloadsDir = Directory(path.join(dataDir.path, '.downloads'));
-        final activeDir = Directory(path.join(downloadsDir.path, 'req_active'));
-        final staleDir = Directory(path.join(downloadsDir.path, 'req_done'));
-        final staleExtractDir = Directory(
-          path.join(downloadsDir.path, 'req_missing-extract'),
-        );
-        await activeDir.create(recursive: true);
-        await staleDir.create(recursive: true);
-        await staleExtractDir.create(recursive: true);
-
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
-        final now = formatSqliteUtcTimestamp(DateTime.now());
-        db.requests
-          ..insert(
-            FulfillmentRequestRecord(
-              remoteRequestId: 'req_active',
-              providerId: 'local',
-              externalId: 'ACTIVE-1',
-              title: 'Active',
-              requestedBy: 'tester',
-              status: 'downloading',
-              progressPercent: 25,
-              stage: 'downloading',
-              isAdult: false,
-              createdAt: now,
-              updatedAt: now,
-            ),
-          )
-          ..insert(
-            FulfillmentRequestRecord(
-              remoteRequestId: 'req_done',
-              providerId: 'local',
-              externalId: 'DONE-1',
-              title: 'Done',
-              requestedBy: 'tester',
-              status: 'completed',
-              progressPercent: 100,
-              stage: 'completed',
-              isAdult: false,
-              createdAt: now,
-              updatedAt: now,
-            ),
-          )
-          ..insert(
-            FulfillmentRequestRecord(
-              remoteRequestId: 'req_unauth',
-              providerId: 'local',
-              externalId: 'UNAUTH-1',
-              title: 'Unauth',
-              requestedBy: 'tester',
-              status: 'queued',
-              progressPercent: 0,
-              stage: 'queued',
-              isAdult: false,
-              createdAt: now,
-              updatedAt: now,
-            ),
-          );
-
-        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-        final worker = JobWorker(
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_term')),
+          runnerClient: runnerClient,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
           database: db,
           dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: db,
-            extensionsDirectory: Directory(path.join(tempDir.path, 'ext_term')),
-            runnerClient: runnerClient,
-          ),
-          runnerClient: runnerClient,
-          libraryService: buildTestLibraryService(
-            database: db,
-            dataDirectory: dataDir,
-          ),
-          webhookDispatcher: WebhookDispatcher(
-            webhookUrl: null,
-            webhookSecret: null,
-            instanceId: 'inkarr',
-          ),
-        );
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+      );
 
-        final removed = await worker.cleanupAbandonedStaging();
-        expect(removed, 2);
-        expect(await activeDir.exists(), isTrue);
-        expect(await staleDir.exists(), isFalse);
-        expect(await staleExtractDir.exists(), isFalse);
+      final removed = await worker.cleanupAbandonedStaging();
+      expect(removed, 2);
+      expect(await activeDir.exists(), isTrue);
+      expect(await staleDir.exists(), isFalse);
+      expect(await staleExtractDir.exists(), isFalse);
 
-        final job = db.jobs.enqueue(
-          jobType: 'fulfill_request',
-          maxAttempts: 3,
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_unauth',
-            'request': <String, Object?>{
-              'providerId': 'unapproved-ext',
-              'externalId': 'UNAUTH-1',
-              'title': 'Unauth',
-              'requestedBy': 'tester',
-            },
+      final job = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 3,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_unauth',
+          'request': <String, Object?>{
+            'providerId': 'unapproved-ext',
+            'externalId': 'UNAUTH-1',
+            'title': 'Unauth',
+            'requestedBy': 'tester',
           },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        final updatedJob = db.jobs.listRecent().firstWhere(
-          (j) => j.id == job.id,
-        );
-        expect(updatedJob.status, 'failed');
-        expect(updatedJob.attempts, 1);
-        expect(db.requests.findById('req_unauth')!.status, 'failed');
-      });
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final updatedJob = db.jobs.listRecent().firstWhere((j) => j.id == job.id);
+      expect(updatedJob.status, 'failed');
+      expect(updatedJob.attempts, 1);
+      expect(db.requests.findById('req_unauth')!.status, 'failed');
+    });
 
-      test('does not overwrite cancelled jobs in repository or after mid-execution cancel', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
+    test('does not overwrite cancelled jobs in repository or after mid-execution cancel', () async {
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
 
-        final queuedJob = db.jobs.enqueue(
-          jobType: 'import_directory',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_cancel_repo',
-          },
-        );
-        db.jobs.cancelForRequest('req_cancel_repo');
-        db.jobs.markCompleted(queuedJob.id);
-        expect(
-          db.jobs
-              .listRecent()
-              .firstWhere((job) => job.id == queuedJob.id)
-              .status,
-          'cancelled',
-        );
-        db.jobs.markFailed(queuedJob.id, 'boom');
-        expect(
-          db.jobs
-              .listRecent()
-              .firstWhere((job) => job.id == queuedJob.id)
-              .status,
-          'cancelled',
-        );
-        db.jobs.reschedule(
-          id: queuedJob.id,
-          nextRunAt: DateTime.now().toUtc().add(const Duration(minutes: 1)),
-          error: 'retry-should-not-resurrect',
-        );
-        expect(
-          db.jobs
-              .listRecent()
-              .firstWhere((job) => job.id == queuedJob.id)
-              .status,
-          'cancelled',
-        );
-        db.jobs.rescheduleWithPayload(
-          queuedJob.id,
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_cancel_repo',
-            'resurrected': true,
-          },
-          nextRunAt: DateTime.now().toUtc().add(const Duration(minutes: 1)),
-        );
-        final stillCancelled = db.jobs.listRecent().firstWhere(
-          (job) => job.id == queuedJob.id,
-        );
-        expect(stillCancelled.status, 'cancelled');
-        expect(stillCancelled.payload['resurrected'], isNull);
+      final queuedJob = db.jobs.enqueue(
+        jobType: 'import_directory',
+        payload: const <String, Object?>{'remoteRequestId': 'req_cancel_repo'},
+      );
+      db.jobs.cancelForRequest('req_cancel_repo');
+      db.jobs.markCompleted(queuedJob.id);
+      expect(
+        db.jobs.listRecent().firstWhere((job) => job.id == queuedJob.id).status,
+        'cancelled',
+      );
+      db.jobs.markFailed(queuedJob.id, 'boom');
+      expect(
+        db.jobs.listRecent().firstWhere((job) => job.id == queuedJob.id).status,
+        'cancelled',
+      );
+      db.jobs.reschedule(
+        id: queuedJob.id,
+        nextRunAt: fixedTestUtcNow.add(const Duration(minutes: 1)),
+        error: 'retry-should-not-resurrect',
+      );
+      expect(
+        db.jobs.listRecent().firstWhere((job) => job.id == queuedJob.id).status,
+        'cancelled',
+      );
+      db.jobs.rescheduleWithPayload(
+        queuedJob.id,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_cancel_repo',
+          'resurrected': true,
+        },
+        nextRunAt: fixedTestUtcNow.add(const Duration(minutes: 1)),
+      );
+      final stillCancelled = db.jobs.listRecent().firstWhere(
+        (job) => job.id == queuedJob.id,
+      );
+      expect(stillCancelled.status, 'cancelled');
+      expect(stillCancelled.payload['resurrected'], isNull);
 
-        final dataDir = Directory(path.join(tempDir.path, 'cancel_data'));
-        final extDir = Directory(path.join(tempDir.path, 'cancel_ext'));
-        await extDir.create(recursive: true);
-        final artifact = File(path.join(extDir.path, 'cancel.aix'));
-        await artifact.writeAsBytes(<int>[7, 8, 9]);
-        final sha = sha256.convert(<int>[7, 8, 9]).toString();
+      final dataDir = Directory(path.join(tempDir.path, 'cancel_data'));
+      final extDir = Directory(path.join(tempDir.path, 'cancel_ext'));
+      await extDir.create(recursive: true);
+      final artifact = File(path.join(extDir.path, 'cancel.aix'));
+      await artifact.writeAsBytes(<int>[7, 8, 9]);
+      final sha = sha256.convert(<int>[7, 8, 9]).toString();
 
-        db.extensions.upsertDiscoveredExtension(
+      db.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-1',
+        entry: DiscoveredExtensionInput(
           id: 'cancel-ext',
-          repoId: 'repo-1',
           ecosystem: ExtensionEcosystem.aidoku,
           name: 'Cancel Ext',
           version: '1.0.0',
@@ -1307,418 +1387,907 @@ void main() {
           sha256: sha,
           languages: const <String>['en'],
           contentRating: 'safe',
-        );
-        db.extensions.setInstalledArtifact(
-          id: 'cancel-ext',
-          artifactPath: artifact.path,
-        );
-        db.extensions.approveExtension('cancel-ext', sha);
+        ),
+      );
+      db.extensions.setInstalledArtifact(
+        id: 'cancel-ext',
+        artifactPath: artifact.path,
+      );
+      db.extensions.approveExtension('cancel-ext', sha);
 
-        final runnerClient = RunnerRpcClient(
-          baseUrl: 'http://runner.internal:8093',
-          token: 'runner-secret',
-          httpClient: MockClient((http.Request request) async {
-            if (request.url.path == '/rpc/v1/artifacts/stage') {
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'runner-secret',
+        httpClient: MockClient((http.Request request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-cancel',
+                'sha256': sha,
+                'sizeBytes': 3,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/item') {
+            db.requests.updateProgress(
+              remoteRequestId: 'req_mid_cancel',
+              status: 'cancelled',
+              progressPercent: 10,
+              stage: 'cancelled',
+            );
+            return http.Response(
+              jsonEncode(const <String, Object?>{
+                'detail': <String, Object?>{
+                  'providerId': 'cancel-ext',
+                  'externalId': 'm-cancel',
+                  'title': 'Cancelled Work',
+                  'creators': <String>[],
+                  'tags': <String>[],
+                  'contentRating': 'safe',
+                  'metrics': <String, Object?>{},
+                },
+                'chapters': <Object?>[],
+              }),
+              200,
+            );
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: extDir,
+          runnerClient: runnerClient,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_mid_cancel',
+          providerId: 'cancel-ext',
+          externalId: 'm-cancel',
+          title: 'Cancelled Work',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final midCancelJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_mid_cancel',
+          'request': <String, Object?>{
+            'providerId': 'cancel-ext',
+            'externalId': 'm-cancel',
+            'title': 'Cancelled Work',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_mid_cancel')!.status, 'cancelled');
+      expect(
+        db.jobs
+            .listRecent()
+            .firstWhere((job) => job.id == midCancelJob.id)
+            .status,
+        'cancelled',
+      );
+    });
+
+    test('triggers non-fatal AniList auto-hydration by default and honors explicit false opt-out', () async {
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
+
+      final dataDir = Directory(
+        path.join(tempDir.path, 'auto_hydrate_opt_out_data'),
+      );
+      final srcOk = Directory(path.join(dataDir.path, 'src_ok'));
+      final srcFail = Directory(path.join(dataDir.path, 'src_fail'));
+      final srcOptOut = Directory(path.join(dataDir.path, 'src_opt_out'));
+      await srcOk.create(recursive: true);
+      await srcFail.create(recursive: true);
+      await srcOptOut.create(recursive: true);
+      await File(path.join(srcOk.path, '0001.jpg')).writeAsBytes(jpegBytes);
+      await File(path.join(srcFail.path, '0001.jpg')).writeAsBytes(jpegBytes);
+      await File(path.join(srcOptOut.path, '0001.jpg')).writeAsBytes(jpegBytes);
+
+      var failAniList = false;
+      var aniListCalls = 0;
+      final aniListClient = AniListClient(
+        httpClient: MockClient((http.Request request) async {
+          aniListCalls += 1;
+          if (failAniList) {
+            return http.Response('upstream error', 500);
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'data': <String, Object?>{
+                'Page': <String, Object?>{
+                  'media': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'id': 555,
+                      'isAdult': false,
+                      'siteUrl': 'https://anilist.co/manga/555',
+                      'countryOfOrigin': 'JP',
+                      'title': const <String, Object?>{
+                        'english': 'Auto Hydrated Title',
+                      },
+                      'genres': const <String>['Sci-Fi'],
+                    },
+                  ],
+                },
+              },
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(aniListClient.close);
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final extensionService = ExtensionService(
+        database: db,
+        extensionsDirectory: Directory(path.join(tempDir.path, 'ext_ah')),
+        runnerClient: runnerClient,
+      );
+      addTearDown(extensionService.close);
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final hydrator = MetadataHydrator(
+        database: db,
+        cbzPackager: libraryService.cbzPackager,
+        aniListClient: aniListClient,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        komgaNotifier: libraryService.komgaNotifier,
+      );
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+        metadataHydrator: hydrator,
+        anilistEnabled: true,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_auto_ok',
+          providerId: 'local',
+          externalId: 'AUTO-1',
+          title: 'Raw Title',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'import_directory',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_auto_ok',
+          'sourcePath': 'src_ok',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'AUTO-1',
+            'title': 'Raw Title',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_auto_ok')!.status, 'completed');
+      final hydratedWork = db.works.findByKey('local', 'AUTO-1')!;
+      expect(hydratedWork.title, 'Auto Hydrated Title');
+      expect(hydratedWork.canonicalIds['anilist'], '555');
+
+      failAniList = true;
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_auto_fail',
+          providerId: 'local',
+          externalId: 'AUTO-2',
+          title: 'Survives Failure',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'import_directory',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_auto_fail',
+          'sourcePath': 'src_fail',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'AUTO-2',
+            'title': 'Survives Failure',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final failedHydrateReq = db.requests.findById('req_auto_fail')!;
+      expect(failedHydrateReq.status, 'completed');
+      expect(
+        failedHydrateReq.message,
+        contains('AniList auto-hydration skipped'),
+      );
+
+      final callsBeforeOptOut = aniListCalls;
+      db.settings.setMany(const <String, String>{
+        'autoHydrateAniList': 'false',
+      });
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_auto_opt_out',
+          providerId: 'local',
+          externalId: 'AUTO-3',
+          title: 'Opted Out Title',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'import_directory',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_auto_opt_out',
+          'sourcePath': 'src_opt_out',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'AUTO-3',
+            'title': 'Opted Out Title',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_auto_opt_out')!.status, 'completed');
+      expect(aniListCalls, callsBeforeOptOut);
+      expect(db.works.findByKey('local', 'AUTO-3')!.title, 'Opted Out Title');
+    });
+
+    test('extracts volume archives even when cover.jpg sits in the same download directory', () async {
+      final db = InkarrDatabase.inMemory();
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'cover_and_vols_data'));
+      final releaseDir = Directory(
+        path.join(dataDir.path, 'downloads', 'MultiVolumeRelease'),
+      );
+      await releaseDir.create(recursive: true);
+
+      await File(path.join(releaseDir.path, 'cover.jpg'))
+          .writeAsBytes(jpegBytes);
+      await File(path.join(releaseDir.path, 'Vol01.cbz')).writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()
+            ..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes))
+            ..addFile(ArchiveFile.bytes('0002.png', pngBytes)),
+        ),
+      );
+      await File(path.join(releaseDir.path, 'Vol02.cbz')).writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+        ),
+      );
+
+      final sabClient = SabnzbdClient(
+        baseUrl: 'http://sabnzbd.local:8080',
+        apiKey: 'sab-key',
+        httpClient: MockClient((_) async {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'history': <String, Object?>{
+                'slots': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'nzo_id': 'nzo-multivol',
+                    'name': 'Multi Volume Release',
+                    'category': 'manga',
+                    'status': 'Completed',
+                    'storage': 'downloads/MultiVolumeRelease',
+                  },
+                ],
+              },
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(sabClient.close);
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_mv')),
+          runnerClient: runnerClient,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+        sabnzbdClient: sabClient,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_multivol',
+          providerId: 'local',
+          externalId: 'MULTIVOL-1',
+          title: 'Multi Volume Release',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'poll_download',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_multivol',
+          'downloadId': 'nzo-multivol',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'MULTIVOL-1',
+            'title': 'Multi Volume Release',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_multivol')!.status, 'completed');
+      final work = db.works.findByKey('local', 'MULTIVOL-1')!;
+      expect(work.pageCount, 3);
+    });
+
+    test('disambiguates duplicate chapter labels and keeps single-chapter grab of multi-chapter series out of doujinshi', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'dup_ch_data'));
+      final extDir = Directory(path.join(tempDir.path, 'dup_ch_ext'));
+      await extDir.create(recursive: true);
+      final artifact = File(path.join(extDir.path, 'dup.aix'));
+      await artifact.writeAsBytes(<int>[1, 2, 3]);
+      final sha = sha256.convert(<int>[1, 2, 3]).toString();
+
+      db.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-dup',
+        entry: DiscoveredExtensionInput(
+          id: 'dup-ext',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'Dup Ext',
+          version: '1.0.0',
+          downloadUrl: 'https://repo.example.com/dup.aix',
+          sha256: sha,
+          languages: const <String>['en'],
+          contentRating: 'safe',
+        ),
+      );
+      db.extensions.setInstalledArtifact(
+        id: 'dup-ext',
+        artifactPath: artifact.path,
+      );
+      db.extensions.approveExtension('dup-ext', sha);
+
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'runner-secret',
+        httpClient: MockClient((http.Request request) async {
+          switch (request.url.path) {
+            case '/rpc/v1/artifacts/stage':
               return http.Response(
                 jsonEncode(<String, Object?>{
-                  'stagedId': 'st-cancel',
+                  'stagedId': 'st-dup',
                   'sha256': sha,
                   'sizeBytes': 3,
                 }),
                 200,
               );
-            }
-            if (request.url.path == '/rpc/v1/sessions/item') {
-              db.requests.updateProgress(
-                remoteRequestId: 'req_mid_cancel',
-                status: 'cancelled',
-                progressPercent: 10,
-                stage: 'cancelled',
-              );
+            case '/rpc/v1/sessions/item':
               return http.Response(
                 jsonEncode(const <String, Object?>{
                   'detail': <String, Object?>{
-                    'providerId': 'cancel-ext',
-                    'externalId': 'm-cancel',
-                    'title': 'Cancelled Work',
+                    'providerId': 'dup-ext',
+                    'externalId': 'dup-series',
+                    'title': 'Duplicate Label Series',
+                    'creators': <String>['Author'],
+                    'tags': <String>[],
+                    'contentRating': 'safe',
+                    'metrics': <String, Object?>{},
+                  },
+                  'chapters': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'chapterId': 'ch-1a',
+                      'sourceOrder': 1,
+                      'title': 'Special',
+                      'chapterNumber': 1,
+                    },
+                    <String, Object?>{
+                      'chapterId': 'ch-1b',
+                      'sourceOrder': 2,
+                      'title': 'Special',
+                      'chapterNumber': 1,
+                    },
+                  ],
+                }),
+                200,
+              );
+            case '/rpc/v1/sessions/pages':
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'pages': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'index': 0,
+                      'base64Data': base64Encode(jpegBytes),
+                    },
+                  ],
+                }),
+                200,
+              );
+            default:
+              return http.Response('unexpected', 404);
+          }
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: extDir,
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        clock: () => fixedTestUtcNow,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_dup_all',
+          providerId: 'dup-ext',
+          externalId: 'dup-series',
+          title: 'Duplicate Label Series',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_dup_all',
+          'request': <String, Object?>{
+            'providerId': 'dup-ext',
+            'externalId': 'dup-series',
+            'title': 'Duplicate Label Series',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final allWork = db.works.findByKey('dup-ext', 'dup-series')!;
+      expect(allWork.chapterCount, 2);
+      final cbzFiles = await libraryService.cbzPackager.resolveWorkCbzFiles(
+        allWork,
+      );
+      expect(cbzFiles, hasLength(2));
+
+      // Grabbing a single chapterId from a 2-chapter series stays under manga/.
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_single_ch',
+          providerId: 'dup-ext',
+          externalId: 'single-ch-series',
+          title: 'Single Chapter Grab',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_single_ch',
+          'request': <String, Object?>{
+            'providerId': 'dup-ext',
+            'externalId': 'single-ch-series',
+            'title': 'Single Chapter Grab',
+            'requestedBy': 'tester',
+            'options': <String, Object?>{'chapterId': 'ch-1a'},
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final singleWork = db.works.findByKey('dup-ext', 'single-ch-series')!;
+      expect(singleWork.relativePath, startsWith('manga/'));
+    });
+
+    test('stop() waits for startup cleanupAbandonedStaging and downgrades clean beforePublish cancellation logs', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'stop_cleanup_data'));
+      final downloadsRoot = Directory(path.join(dataDir.path, '.downloads'));
+      for (var i = 0; i < 4; i++) {
+        await Directory(path.join(downloadsRoot.path, 'stale-$i'))
+            .create(recursive: true);
+      }
+
+      final warnings = <String>[];
+      final logger = Logger('inkarr.worker.test');
+      final logSub = logger.onRecord.listen((record) {
+        if (record.level >= Level.WARNING) {
+          warnings.add(record.message);
+        }
+      });
+      addTearDown(logSub.cancel);
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_stop')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        logger: logger,
+        clock: () => fixedTestUtcNow,
+      );
+
+      worker.start();
+      await worker.stop();
+      // Stopping immediately must wait cleanly for startup cleanup and bail out
+      // without throwing or leaking pending futures.
+      expect(await worker.cleanupAbandonedStaging(), 0);
+
+      final srcCancel = Directory(path.join(dataDir.path, 'src_warn_cancel'));
+      await srcCancel.create(recursive: true);
+      await File(path.join(srcCancel.path, '0001.jpg')).writeAsBytes(jpegBytes);
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_clean_cancel',
+          providerId: 'local',
+          externalId: 'CLEAN-CANCEL-1',
+          title: 'Clean Cancel',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final cancelDispatcher = WebhookDispatcher(
+        webhookUrl: 'https://uniseerr.example.com/webhook',
+        webhookSecret: 'secret-hmac',
+        instanceId: 'inkarr',
+        clock: () => fixedTestUtcNow,
+        httpClient: MockClient((http.Request request) async {
+          final payload = jsonDecode(request.body) as Map<String, Object?>;
+          if (payload['stage'] == 'importing') {
+            db.requests.updateProgress(
+              remoteRequestId: 'req_clean_cancel',
+              status: 'cancelled',
+              progressPercent: 80,
+              stage: 'cancelled',
+            );
+          }
+          return http.Response('', 200);
+        }),
+      );
+      addTearDown(cancelDispatcher.close);
+
+      final cancelWorker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_c2')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: cancelDispatcher,
+        logger: logger,
+        clock: () => fixedTestUtcNow,
+      );
+      db.jobs.enqueue(
+        jobType: 'import_directory',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_clean_cancel',
+          'sourcePath': 'src_warn_cancel',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'CLEAN-CANCEL-1',
+            'title': 'Clean Cancel',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await cancelWorker.processNextAvailable(), isTrue);
+      expect(warnings, isEmpty);
+    });
+
+    test('disambiguates >156-byte CJK and punctuation-differing duplicate chapter labels into distinct CBZ files', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'cjk_dup_data'));
+      final extDir = Directory(path.join(tempDir.path, 'cjk_dup_ext'));
+      await extDir.create(recursive: true);
+      final artifactFile = File(path.join(extDir.path, 'cjk-ext.aix'));
+      await artifactFile.writeAsBytes(const <int>[7, 8, 9]);
+      final extSha = sha256.convert(const <int>[7, 8, 9]).toString();
+
+      db.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-cjk',
+        entry: DiscoveredExtensionInput(
+          id: 'cjk-ext',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'CJK Ext',
+          version: '1.0.0',
+          downloadUrl: 'https://repo.example.com/cjk.aix',
+          sha256: extSha,
+          languages: const <String>['ja'],
+          contentRating: 'safe',
+        ),
+      );
+      db.extensions.setInstalledArtifact(
+        id: 'cjk-ext',
+        artifactPath: artifactFile.path,
+      );
+      db.extensions.approveExtension('cjk-ext', extSha);
+
+      final longCjkTitle = 'あ' * 60; // 180 UTF-8 bytes
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'runner-secret',
+        httpClient: MockClient((http.Request request) async {
+          switch (request.url.path) {
+            case '/rpc/v1/artifacts/stage':
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'stagedId': 'st-cjk',
+                  'sha256': extSha,
+                  'sizeBytes': 3,
+                }),
+                200,
+              );
+            case '/rpc/v1/sessions/item':
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'detail': const <String, Object?>{
+                    'providerId': 'cjk-ext',
+                    'externalId': 'cjk-series',
+                    'title': 'Duplicate Label Series',
                     'creators': <String>[],
                     'tags': <String>[],
                     'contentRating': 'safe',
                     'metrics': <String, Object?>{},
                   },
-                  'chapters': <Object?>[],
+                  'chapters': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'chapterId': 'cjk-1',
+                      'sourceOrder': 1,
+                      'title': longCjkTitle,
+                      'chapterNumber': 1,
+                    },
+                    <String, Object?>{
+                      'chapterId': 'cjk-2',
+                      'sourceOrder': 2,
+                      'title': longCjkTitle,
+                      'chapterNumber': 1,
+                    },
+                    <String, Object?>{
+                      'chapterId': 'punct-1',
+                      'sourceOrder': 3,
+                      'title': 'Bonus: Story?',
+                      'chapterNumber': 2,
+                    },
+                    <String, Object?>{
+                      'chapterId': 'punct-2',
+                      'sourceOrder': 4,
+                      'title': 'bonus/ story*',
+                      'chapterNumber': 2,
+                    },
+                  ],
+                }),
+                200,
+                headers: const <String, String>{
+                  'content-type': 'application/json; charset=utf-8',
+                },
+              );
+            case '/rpc/v1/sessions/pages':
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'pages': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'index': 0,
+                      'base64Data': base64Encode(jpegBytes),
+                    },
+                  ],
                 }),
                 200,
               );
-            }
-            return http.Response('unexpected', 404);
-          }),
-        );
-        addTearDown(runnerClient.close);
+            default:
+              return http.Response('unexpected', 404);
+          }
+        }),
+      );
+      addTearDown(runnerClient.close);
 
-        final worker = JobWorker(
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
           database: db,
-          dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: db,
-            extensionsDirectory: extDir,
-            runnerClient: runnerClient,
-          ),
+          extensionsDirectory: extDir,
           runnerClient: runnerClient,
-          libraryService: buildTestLibraryService(
-            database: db,
-            dataDirectory: dataDir,
-          ),
-          webhookDispatcher: WebhookDispatcher(
-            webhookUrl: null,
-            webhookSecret: null,
-            instanceId: 'inkarr',
-          ),
-        );
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        clock: () => fixedTestUtcNow,
+      );
 
-        final now = formatSqliteUtcTimestamp(DateTime.now());
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_mid_cancel',
-            providerId: 'cancel-ext',
-            externalId: 'm-cancel',
-            title: 'Cancelled Work',
-            requestedBy: 'tester',
-            status: 'queued',
-            progressPercent: 0,
-            stage: 'queued',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        final midCancelJob = db.jobs.enqueue(
-          jobType: 'fulfill_request',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_mid_cancel',
-            'request': <String, Object?>{
-              'providerId': 'cancel-ext',
-              'externalId': 'm-cancel',
-              'title': 'Cancelled Work',
-              'requestedBy': 'tester',
-            },
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_cjk_dup',
+          providerId: 'cjk-ext',
+          externalId: 'cjk-series',
+          title: 'Duplicate Label Series',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_cjk_dup',
+          'request': <String, Object?>{
+            'providerId': 'cjk-ext',
+            'externalId': 'cjk-series',
+            'title': 'Duplicate Label Series',
+            'requestedBy': 'tester',
           },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(db.requests.findById('req_mid_cancel')!.status, 'cancelled');
-        expect(
-          db.jobs
-              .listRecent()
-              .firstWhere((job) => job.id == midCancelJob.id)
-              .status,
-          'cancelled',
-        );
-      });
+        },
+      );
 
-      test('triggers non-fatal AniList auto-hydration by default and honors explicit false opt-out', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
-
-        final dataDir = Directory(
-          path.join(tempDir.path, 'auto_hydrate_opt_out_data'),
-        );
-        final srcOk = Directory(path.join(dataDir.path, 'src_ok'));
-        final srcFail = Directory(path.join(dataDir.path, 'src_fail'));
-        final srcOptOut = Directory(path.join(dataDir.path, 'src_opt_out'));
-        await srcOk.create(recursive: true);
-        await srcFail.create(recursive: true);
-        await srcOptOut.create(recursive: true);
-        await File(path.join(srcOk.path, '0001.jpg')).writeAsBytes(jpegBytes);
-        await File(path.join(srcFail.path, '0001.jpg')).writeAsBytes(jpegBytes);
-        await File(path.join(srcOptOut.path, '0001.jpg'))
-            .writeAsBytes(jpegBytes);
-
-        var failAniList = false;
-        var aniListCalls = 0;
-        final aniListClient = AniListClient(
-          httpClient: MockClient((http.Request request) async {
-            aniListCalls += 1;
-            if (failAniList) {
-              return http.Response('upstream error', 500);
-            }
-            return http.Response(
-              jsonEncode(<String, Object?>{
-                'data': <String, Object?>{
-                  'Page': <String, Object?>{
-                    'media': <Map<String, Object?>>[
-                      <String, Object?>{
-                        'id': 555,
-                        'isAdult': false,
-                        'siteUrl': 'https://anilist.co/manga/555',
-                        'countryOfOrigin': 'JP',
-                        'title': const <String, Object?>{
-                          'english': 'Auto Hydrated Title',
-                        },
-                        'genres': const <String>['Sci-Fi'],
-                      },
-                    ],
-                  },
-                },
-              }),
-              200,
-            );
-          }),
-        );
-        addTearDown(aniListClient.close);
-
-        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-        final extensionService = ExtensionService(
-          database: db,
-          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_ah')),
-          runnerClient: runnerClient,
-        );
-        addTearDown(extensionService.close);
-        final libraryService = buildTestLibraryService(
-          database: db,
-          dataDirectory: dataDir,
-        );
-        final hydrator = MetadataHydrator(
-          database: db,
-          cbzPackager: libraryService.cbzPackager,
-          aniListClient: aniListClient,
-          extensionService: extensionService,
-          runnerClient: runnerClient,
-          komgaNotifier: libraryService.komgaNotifier,
-        );
-        final worker = JobWorker(
-          database: db,
-          dataDirectory: dataDir,
-          extensionService: extensionService,
-          runnerClient: runnerClient,
-          libraryService: libraryService,
-          webhookDispatcher: WebhookDispatcher(
-            webhookUrl: null,
-            webhookSecret: null,
-            instanceId: 'inkarr',
-          ),
-          metadataHydrator: hydrator,
-          anilistEnabled: true,
-        );
-
-        final now = formatSqliteUtcTimestamp(DateTime.now());
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_auto_ok',
-            providerId: 'local',
-            externalId: 'AUTO-1',
-            title: 'Raw Title',
-            requestedBy: 'tester',
-            status: 'queued',
-            progressPercent: 0,
-            stage: 'queued',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'import_directory',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_auto_ok',
-            'sourcePath': 'src_ok',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'AUTO-1',
-              'title': 'Raw Title',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(db.requests.findById('req_auto_ok')!.status, 'completed');
-        final hydratedWork = db.works.findByKey('local', 'AUTO-1')!;
-        expect(hydratedWork.title, 'Auto Hydrated Title');
-        expect(hydratedWork.canonicalIds['anilist'], '555');
-
-        failAniList = true;
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_auto_fail',
-            providerId: 'local',
-            externalId: 'AUTO-2',
-            title: 'Survives Failure',
-            requestedBy: 'tester',
-            status: 'queued',
-            progressPercent: 0,
-            stage: 'queued',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'import_directory',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_auto_fail',
-            'sourcePath': 'src_fail',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'AUTO-2',
-              'title': 'Survives Failure',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        final failedHydrateReq = db.requests.findById('req_auto_fail')!;
-        expect(failedHydrateReq.status, 'completed');
-        expect(
-          failedHydrateReq.message,
-          contains('AniList auto-hydration skipped'),
-        );
-
-        final callsBeforeOptOut = aniListCalls;
-        db.settings.setMany(const <String, String>{
-          'autoHydrateAniList': 'false',
-        });
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_auto_opt_out',
-            providerId: 'local',
-            externalId: 'AUTO-3',
-            title: 'Opted Out Title',
-            requestedBy: 'tester',
-            status: 'queued',
-            progressPercent: 0,
-            stage: 'queued',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'import_directory',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_auto_opt_out',
-            'sourcePath': 'src_opt_out',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'AUTO-3',
-              'title': 'Opted Out Title',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(db.requests.findById('req_auto_opt_out')!.status, 'completed');
-        expect(aniListCalls, callsBeforeOptOut);
-        expect(db.works.findByKey('local', 'AUTO-3')!.title, 'Opted Out Title');
-      });
-
-      test('extracts volume archives even when cover.jpg sits in the same download directory', () async {
-        final db = InkarrDatabase.inMemory();
-        addTearDown(db.close);
-        final dataDir = Directory(
-          path.join(tempDir.path, 'cover_and_vols_data'),
-        );
-        final releaseDir = Directory(
-          path.join(dataDir.path, 'downloads', 'MultiVolumeRelease'),
-        );
-        await releaseDir.create(recursive: true);
-
-        await File(path.join(releaseDir.path, 'cover.jpg'))
-            .writeAsBytes(jpegBytes);
-        await File(path.join(releaseDir.path, 'Vol01.cbz')).writeAsBytes(
-          ZipEncoder().encodeBytes(
-            Archive()
-              ..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes))
-              ..addFile(ArchiveFile.bytes('0002.png', pngBytes)),
-          ),
-        );
-        await File(path.join(releaseDir.path, 'Vol02.cbz')).writeAsBytes(
-          ZipEncoder().encodeBytes(
-            Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
-          ),
-        );
-
-        final sabClient = SabnzbdClient(
-          baseUrl: 'http://sabnzbd.local:8080',
-          apiKey: 'sab-key',
-          httpClient: MockClient((_) async {
-            return http.Response(
-              jsonEncode(const <String, Object?>{
-                'history': <String, Object?>{
-                  'slots': <Map<String, Object?>>[
-                    <String, Object?>{
-                      'nzo_id': 'nzo-multivol',
-                      'name': 'Multi Volume Release',
-                      'category': 'manga',
-                      'status': 'Completed',
-                      'storage': 'downloads/MultiVolumeRelease',
-                    },
-                  ],
-                },
-              }),
-              200,
-              headers: const <String, String>{
-                'content-type': 'application/json',
-              },
-            );
-          }),
-        );
-        addTearDown(sabClient.close);
-
-        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
-        final worker = JobWorker(
-          database: db,
-          dataDirectory: dataDir,
-          extensionService: ExtensionService(
-            database: db,
-            extensionsDirectory: Directory(path.join(tempDir.path, 'ext_mv')),
-            runnerClient: runnerClient,
-          ),
-          runnerClient: runnerClient,
-          libraryService: buildTestLibraryService(
-            database: db,
-            dataDirectory: dataDir,
-          ),
-          webhookDispatcher: WebhookDispatcher(
-            webhookUrl: null,
-            webhookSecret: null,
-            instanceId: 'inkarr',
-          ),
-          sabnzbdClient: sabClient,
-        );
-
-        final now = formatSqliteUtcTimestamp(DateTime.now());
-        db.requests.insert(
-          FulfillmentRequestRecord(
-            remoteRequestId: 'req_multivol',
-            providerId: 'local',
-            externalId: 'MULTIVOL-1',
-            title: 'Multi Volume Release',
-            requestedBy: 'tester',
-            status: 'downloading',
-            progressPercent: 50,
-            stage: 'downloading',
-            isAdult: false,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        db.jobs.enqueue(
-          jobType: 'poll_download',
-          payload: const <String, Object?>{
-            'remoteRequestId': 'req_multivol',
-            'downloadId': 'nzo-multivol',
-            'request': <String, Object?>{
-              'providerId': 'local',
-              'externalId': 'MULTIVOL-1',
-              'title': 'Multi Volume Release',
-              'requestedBy': 'tester',
-            },
-          },
-        );
-        expect(await worker.processNextAvailable(), isTrue);
-        expect(db.requests.findById('req_multivol')!.status, 'completed');
-        final work = db.works.findByKey('local', 'MULTIVOL-1')!;
-        expect(work.pageCount, 3);
-      });
-    },
-  );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(
+        db.requests.findById('req_cjk_dup')!.status,
+        'completed',
+        reason: 'jobError=${db.jobs.listRecent().first.lastError}',
+      );
+      final work = db.works.findByKey('cjk-ext', 'cjk-series')!;
+      expect(work.chapterCount, 4);
+      final cbzFiles = await libraryService.cbzPackager.resolveWorkCbzFiles(
+        work,
+      );
+      expect(cbzFiles, hasLength(4));
+      final names = cbzFiles.map((file) => path.basename(file.path)).toList();
+      expect(names.toSet(), hasLength(4));
+      for (final name in names) {
+        expect(utf8.encode(name).length, lessThanOrEqualTo(160));
+      }
+      expect(names.any((name) => name.endsWith(' (2).cbz')), isTrue);
+      expect(names.any((name) => name.endsWith(' (4).cbz')), isTrue);
+    });
+  });
 }

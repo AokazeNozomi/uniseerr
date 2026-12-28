@@ -417,6 +417,7 @@ class LibrarySyncService {
         if (!movie.hasFile || movie.tmdbId <= 0) {
           continue;
         }
+        final imdbId = normalizeOptionalText(movie.imdbId);
         if (_tryUpsertSyncedItem(
           id: CanonicalMediaId(
             mediaType: MediaType.movie,
@@ -425,8 +426,7 @@ class LibrarySyncService {
           ),
           canonicalIds: <String, String>{
             'tmdb': '${movie.tmdbId}',
-            if (movie.imdbId != null && movie.imdbId!.isNotEmpty)
-              'imdb': movie.imdbId!,
+            'imdb': ?imdbId,
           },
           title: movie.title,
           isAdult: instance.isAdult,
@@ -459,6 +459,7 @@ class LibrarySyncService {
           continue;
         }
         final isAnime = series.seriesType?.toLowerCase() == 'anime';
+        final imdbId = normalizeOptionalText(series.imdbId);
         if (_tryUpsertSyncedItem(
           id: CanonicalMediaId(
             mediaType: isAnime ? MediaType.anime : MediaType.tv,
@@ -468,8 +469,7 @@ class LibrarySyncService {
           canonicalIds: <String, String>{
             'tvdb': '${series.tvdbId}',
             if (series.tmdbId != null) 'tmdb': '${series.tmdbId}',
-            if (series.imdbId != null && series.imdbId!.isNotEmpty)
-              'imdb': series.imdbId!,
+            'imdb': ?imdbId,
           },
           title: series.title,
           isAdult:
@@ -501,10 +501,14 @@ class LibrarySyncService {
           'anime' => MediaType.anime,
           _ => MediaType.tv,
         };
-        final providerId = title.anilistId != null
+        final anilistId = normalizeOptionalText(title.anilistId);
+        final tmdbId = normalizeOptionalText(title.tmdbId);
+        final tvdbId = normalizeOptionalText(title.tvdbId);
+        final malId = normalizeOptionalText(title.malId);
+        final providerId = anilistId != null
             ? 'anilist'
-            : (title.tmdbId != null ? 'tmdb' : 'scryer');
-        final externalId = title.anilistId ?? title.tmdbId ?? title.id;
+            : (tmdbId != null ? 'tmdb' : 'scryer');
+        final externalId = anilistId ?? tmdbId ?? title.id;
         if (_tryUpsertSyncedItem(
           id: CanonicalMediaId(
             mediaType: mediaType,
@@ -512,10 +516,10 @@ class LibrarySyncService {
             externalId: externalId,
           ),
           canonicalIds: <String, String>{
-            if (title.tmdbId != null) 'tmdb': title.tmdbId!,
-            if (title.tvdbId != null) 'tvdb': title.tvdbId!,
-            if (title.anilistId != null) 'anilist': title.anilistId!,
-            if (title.malId != null) 'mal': title.malId!,
+            'tmdb': ?tmdbId,
+            'tvdb': ?tvdbId,
+            'anilist': ?anilistId,
+            'mal': ?malId,
           },
           title: title.name,
           isAdult: instance.isAdult,
@@ -550,8 +554,8 @@ class LibrarySyncService {
           final mediaType = item.type.toLowerCase() == 'movie'
               ? MediaType.movie
               : MediaType.tv;
-          final tmdbId = item.providerIds['tmdb'];
-          final tvdbId = item.providerIds['tvdb'];
+          final tmdbId = normalizeOptionalText(item.providerIds['tmdb']);
+          final tvdbId = normalizeOptionalText(item.providerIds['tvdb']);
           final providerId = tmdbId != null
               ? 'tmdb'
               : (tvdbId != null ? 'tvdb' : 'jellyfin');

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -12,6 +13,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:unisource/tachi.dart';
 import 'package:unisource/unisource.dart';
 
+import 'test_support.dart';
 import 'test_zip_builder.dart';
 
 final class _SpyUnisourceLoader extends UnisourceLoader {
@@ -125,6 +127,11 @@ final class _FakeUnisourceSession implements UnisourceSession {
     required this.identity,
     this.browseError,
     this.closeError,
+    this.browseStarted,
+    this.browseGate,
+    this.extraHits = const <SearchHit>[],
+    this.browseNextCursor = '2',
+    this.searchExtraHits = const <SearchHit>[],
   });
 
   @override
@@ -132,6 +139,11 @@ final class _FakeUnisourceSession implements UnisourceSession {
 
   final Object? browseError;
   final Object? closeError;
+  final Completer<void>? browseStarted;
+  final Future<void>? browseGate;
+  final List<SearchHit> extraHits;
+  final String? browseNextCursor;
+  final List<SearchHit> searchExtraHits;
 
   @override
   final String displayName = 'Fake Manga Source';
@@ -164,6 +176,10 @@ final class _FakeUnisourceSession implements UnisourceSession {
     BrowseRequest request, {
     CancellationToken? cancel,
   }) async {
+    browseStarted?.complete();
+    if (browseGate != null) {
+      await browseGate;
+    }
     final error = browseError;
     if (error != null) {
       throw error;
@@ -184,8 +200,9 @@ final class _FakeUnisourceSession implements UnisourceSession {
             coverUrl: 'https://cdn.example.com/cover.png',
             authors: const <String>['Author One'],
           ),
+          ...extraHits,
         ],
-        nextCursor: '2',
+        nextCursor: browseNextCursor,
       ),
     );
   }
@@ -207,6 +224,7 @@ final class _FakeUnisourceSession implements UnisourceSession {
             title: 'Found: ${request.query}',
             authors: const <String>['Creator'],
           ),
+          ...searchExtraHits,
         ],
       ),
     );
@@ -296,14 +314,8 @@ void main() {
   const runnerToken = 'super-secret-runner-token-xyz';
   late Directory tempDirectory;
 
-  setUp(() async {
-    tempDirectory = await Directory.systemTemp.createTemp('inkarr_rpc_');
-  });
-
-  tearDown(() async {
-    if (await tempDirectory.exists()) {
-      await tempDirectory.delete(recursive: true);
-    }
+  setUp(() {
+    tempDirectory = createPackageTestTempDir('inkarr_rpc_');
   });
 
   group('TrustedAidokuLoader and GatedTachiLoader', () {
@@ -765,7 +777,84 @@ void main() {
       final fallbackId = entries[1]['id']! as String;
       expect(fallbackId, startsWith('ext_'));
       final longId = entries[2]['id']! as String;
-      expect(longId.length, equals(96 + 1 + 12));
+      expect(longId.length, equals(92 + 1 + 12));
+    });
+
+    test('hash-truncates 106-128 char catalog entry IDs and rejects .. or leading dot', () async {
+      const repoUrl = 'https://repo.example.com/aidoku/index.min.json';
+      final id106 = 'x' * 106;
+      final id128 = 'y' * 128;
+      final indexJson = jsonEncode(<String, Object?>{
+        'sources': <Object?>[
+          <String, Object?>{
+            'id': id106,
+            'name': 'ID 106',
+            'version': 1,
+            'languages': const <String>['en'],
+            'iconURL': 'https://repo.example.com/aidoku/id106.png',
+            'downloadURL': 'https://repo.example.com/aidoku/id106.aix',
+          },
+          <String, Object?>{
+            'id': id128,
+            'name': 'ID 128',
+            'version': 1,
+            'languages': const <String>['en'],
+            'iconURL': 'https://repo.example.com/aidoku/id128.png',
+            'downloadURL': 'https://repo.example.com/aidoku/id128.aix',
+          },
+          <String, Object?>{
+            'id': 'foo..bar',
+            'name': 'Double Dot',
+            'version': 1,
+            'languages': const <String>['en'],
+            'iconURL': 'https://repo.example.com/aidoku/dotdot.png',
+            'downloadURL': 'https://repo.example.com/aidoku/dotdot.aix',
+          },
+          <String, Object?>{
+            'id': '.leading',
+            'name': 'Leading Dot',
+            'version': 1,
+            'languages': const <String>['en'],
+            'iconURL': 'https://repo.example.com/aidoku/leading.png',
+            'downloadURL': 'https://repo.example.com/aidoku/leading.aix',
+          },
+        ],
+      });
+      final fakeClient = _FakePublicHttpClient(
+        (_) async => http.Response(
+          indexJson,
+          200,
+          headers: const <String, String>{'content-type': 'application/json'},
+        ),
+      );
+      final host = InkarrUnisourceHost(
+        cacheRootDirectory: tempDirectory,
+        publicClient: fakeClient,
+      );
+      addTearDown(host.close);
+
+      final entries = await host.fetchCatalog(
+        ecosystem: 'aidoku',
+        repositoryUrl: repoUrl,
+      );
+      expect(entries, hasLength(4));
+      for (final entry in entries) {
+        final safeId = entry['id']! as String;
+        expect(safeId.length, lessThanOrEqualTo(105));
+        expect(safeId, isNot(contains('..')));
+        expect(safeId, isNot(startsWith('.')));
+        expect(validateSafeIdentifier(safeId, fieldName: 'id'), equals(safeId));
+      }
+      final id106Hash = sha256
+          .convert(utf8.encode(id106))
+          .toString()
+          .substring(0, 12);
+      final id128Hash = sha256
+          .convert(utf8.encode(id128))
+          .toString()
+          .substring(0, 12);
+      expect(entries[0]['id'], equals('${'x' * 92}_$id106Hash'));
+      expect(entries[1]['id'], equals('${'y' * 92}_$id128Hash'));
     });
 
     test('recordStagedApproval approves and revokes fallback Paperback fragment trust key', () async {
@@ -1683,6 +1772,407 @@ void main() {
       expect(firstSession.closed, isTrue);
       // Wait so compiler sees server used cleanly.
       expect(server.handler, isNotNull);
+    });
+
+    test('defers session.close() on revokeStagedApproval until in-flight leased RPC completes', () async {
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.lease');
+      final digest = sha256.convert(aixBytes).toString();
+      final stageRequest = StageArtifactRequest(
+        ecosystem: 'aidoku',
+        artifactId: 'demo.lease',
+        expectedSha256: digest,
+        base64Bytes: base64Encode(aixBytes),
+      );
+      final staged = await stageStore.stage(stageRequest);
+      host.recordStagedApproval(staged.stagedId, stageRequest, staged.sha256);
+
+      final browseStarted = Completer<void>();
+      final browseGate = Completer<void>();
+      final leasedSession = _FakeUnisourceSession(
+        identity: SourceIdentity(
+          ecosystem: 'aidoku',
+          packageId: 'demo.lease',
+          sourceId: 'demo.lease',
+          artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+        ),
+        browseStarted: browseStarted,
+        browseGate: browseGate.future,
+      );
+      host.registerSession(staged.stagedId, leasedSession);
+
+      final inFlightBrowse = sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/browse',
+        body: <String, Object?>{'stagedId': staged.stagedId, 'page': 1},
+      );
+      await browseStarted.future;
+
+      host.revokeStagedApproval(staged.stagedId);
+      expect(leasedSession.closed, isFalse);
+
+      browseGate.complete();
+      final response = await inFlightBrowse;
+      expect(response.statusCode, 200);
+      expect(leasedSession.closed, isTrue);
+    });
+
+    test('redacts nested secret settings and sensitive auth headers in RPC error responses', () async {
+      const nestedSecret = 'nested-runner-token-xyz-9988';
+      const headerApiKey = 'inline-header-api-key-7766';
+      const headerAuth = 'Bearer inline-bearer-token-5544';
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.nested-secret');
+      final digest = sha256.convert(aixBytes).toString();
+      final staged = await stageStore.stage(
+        StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.nested-secret',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(aixBytes),
+        ),
+      );
+
+      await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/browse',
+        body: <String, Object?>{
+          'stagedId': staged.stagedId,
+          'settings': <String, Object?>{
+            'auth': <String, Object?>{'apiToken': nestedSecret},
+          },
+        },
+      );
+      expect(
+        host.redactor.redactString('leak=$nestedSecret'),
+        equals('leak=${SecretRedactor.replacement}'),
+      );
+
+      final leakingSession = _FakeUnisourceSession(
+        identity: SourceIdentity(
+          ecosystem: 'aidoku',
+          packageId: 'demo.nested-secret',
+          sourceId: 'demo.nested-secret',
+          artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+        ),
+        browseError: const UpstreamError(
+          'Failed with $nestedSecret; x-api-key: $headerApiKey; authorization: $headerAuth',
+        ),
+      );
+      host.registerSession(staged.stagedId, leakingSession);
+
+      final errorResponse = await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/browse',
+        body: <String, Object?>{'stagedId': staged.stagedId, 'page': 1},
+      );
+      expect(errorResponse.statusCode, 502);
+      final bodyText = await errorResponse.readAsString();
+      expect(bodyText, isNot(contains(nestedSecret)));
+      expect(bodyText, isNot(contains(headerApiKey)));
+      expect(bodyText, isNot(contains('inline-bearer-token-5544')));
+      expect(bodyText, contains(SecretRedactor.replacement));
+    });
+
+    test('applies limit to /rpc/v1/sessions/browse and marks hasMore when truncated', () async {
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.limit');
+      final digest = sha256.convert(aixBytes).toString();
+      final staged = await stageStore.stage(
+        StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.limit',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(aixBytes),
+        ),
+      );
+      final identity = SourceIdentity(
+        ecosystem: 'aidoku',
+        packageId: 'demo.limit',
+        sourceId: 'demo.limit',
+        artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+      );
+      host.registerSession(
+        staged.stagedId,
+        _FakeUnisourceSession(
+          identity: identity,
+          extraHits: <SearchHit>[
+            SearchHit(
+              ref: NativeMangaRef(
+                source: identity,
+                mangaId: 'manga-2',
+                settingsRevision: 'rev-1',
+              ),
+              title: 'Second Work',
+            ),
+            SearchHit(
+              ref: NativeMangaRef(
+                source: identity,
+                mangaId: 'manga-3',
+                settingsRevision: 'rev-1',
+              ),
+              title: 'Third Work',
+            ),
+          ],
+        ),
+      );
+
+      final response = await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/browse',
+        body: <String, Object?>{
+          'stagedId': staged.stagedId,
+          'page': 1,
+          'limit': 2,
+        },
+      );
+      expect(response.statusCode, 200);
+      final payload =
+          jsonDecode(await response.readAsString()) as Map<String, Object?>;
+      expect(payload['items'], hasLength(2));
+      expect(payload['hasMore'], isTrue);
+    });
+
+    test(
+      'rejects oversized outbound request body in JP_PROXY_URL fallback client',
+      () async {
+        var proxyCalls = 0;
+        final executor = OutboundHttpExecutor(
+          jpProxyUri: Uri.parse('https://proxy.example.com:8443'),
+          proxyClient: MockClient((_) async {
+            proxyCalls += 1;
+            return http.Response('ok', 200);
+          }),
+          dnsLookup: (_) async => <InternetAddress>[
+            InternetAddress('93.184.216.34'),
+          ],
+        );
+        addTearDown(executor.close);
+
+        final host = InkarrUnisourceHost(
+          cacheRootDirectory: tempDirectory,
+          publicClient: _FakePublicHttpClient(
+            (_) async => http.Response('blocked', 403),
+          ),
+          httpExecutor: executor,
+        );
+        addTearDown(host.close);
+
+        final oversized = http.StreamedRequest(
+          'POST',
+          Uri.parse('https://manga.example.com/upload'),
+        )..contentLength = maxBufferedRequestBodyBytes + 1;
+        unawaited(oversized.sink.close());
+
+        await expectLater(
+          host.publicClient.send(oversized),
+          throwsA(isA<ValidationError>()),
+        );
+        expect(proxyCalls, 0);
+      },
+    );
+
+    test('preserves >24 hits without phantom hasMore when limit is omitted on browse and search', () async {
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.nolimit');
+      final digest = sha256.convert(aixBytes).toString();
+      final staged = await stageStore.stage(
+        StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.nolimit',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(aixBytes),
+        ),
+      );
+      final identity = SourceIdentity(
+        ecosystem: 'aidoku',
+        packageId: 'demo.nolimit',
+        sourceId: 'demo.nolimit',
+        artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+      );
+      final extraHits = List<SearchHit>.generate(
+        29,
+        (index) => SearchHit(
+          ref: NativeMangaRef(
+            source: identity,
+            mangaId: 'manga-${index + 2}',
+            settingsRevision: 'rev-1',
+          ),
+          title: 'Work ${index + 2}',
+        ),
+      );
+      host.registerSession(
+        staged.stagedId,
+        _FakeUnisourceSession(
+          identity: identity,
+          extraHits: extraHits,
+          browseNextCursor: null,
+          searchExtraHits: extraHits,
+        ),
+      );
+
+      final browseResponse = await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/browse',
+        body: <String, Object?>{'stagedId': staged.stagedId, 'page': 1},
+      );
+      expect(browseResponse.statusCode, 200);
+      final browsePayload = jsonDecode(
+        await browseResponse.readAsString(),
+      ) as Map<String, Object?>;
+      expect(browsePayload['items'], hasLength(30));
+      expect(browsePayload['hasMore'], isFalse);
+      expect(browsePayload.containsKey('nextCursor'), isFalse);
+
+      final searchResponse = await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/search',
+        body: <String, Object?>{'stagedId': staged.stagedId, 'query': 'all'},
+      );
+      expect(searchResponse.statusCode, 200);
+      final searchPayload = jsonDecode(
+        await searchResponse.readAsString(),
+      ) as Map<String, Object?>;
+      expect(searchPayload['items'], hasLength(30));
+      expect(searchPayload['hasMore'], isFalse);
+      expect(searchPayload.containsKey('nextCursor'), isFalse);
+    });
+
+    test('does not redact generic secret-key values Bearer or strict in _partitionSettings', () async {
+      const realSecret = 'actual-sensitive-token-value-12345';
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.generic-words');
+      final digest = sha256.convert(aixBytes).toString();
+      final staged = await stageStore.stage(
+        StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.generic-words',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(aixBytes),
+        ),
+      );
+
+      await sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/browse',
+        body: <String, Object?>{
+          'stagedId': staged.stagedId,
+          'settings': <String, Object?>{
+            'auth': <String, Object?>{
+              'scheme': 'Bearer',
+              'mode': 'strict',
+              'token': realSecret,
+              'tokens': const <String>['Bearer', 'strict'],
+            },
+          },
+        },
+      );
+
+      expect(host.redactor.redactString('Bearer strict'), 'Bearer strict');
+      expect(
+        host.redactor.redactString('leak=$realSecret'),
+        'leak=${SecretRedactor.replacement}',
+      );
+    });
+
+    test('swallows session.close errors on deferred lease release and replacement retire', () async {
+      final (server, host, stageStore, executor) = buildServer();
+      addTearDown(() async {
+        await host.close();
+        executor.close();
+      });
+
+      final aixBytes = buildSampleAixZip(id: 'demo.close-swallow');
+      final digest = sha256.convert(aixBytes).toString();
+      final staged = await stageStore.stage(
+        StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.close-swallow',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(aixBytes),
+        ),
+      );
+      final identity = SourceIdentity(
+        ecosystem: 'aidoku',
+        packageId: 'demo.close-swallow',
+        sourceId: 'demo.close-swallow',
+        artifact: ArtifactBinding(sha256: digest, kind: 'aix', version: '1'),
+      );
+
+      // Deferred release close error must not clobber the HTTP 200 RPC result.
+      final browseStarted = Completer<void>();
+      final browseGate = Completer<void>();
+      final leasedSession = _FakeUnisourceSession(
+        identity: identity,
+        closeError: StateError('deferred close boom'),
+        browseStarted: browseStarted,
+        browseGate: browseGate.future,
+      );
+      host.registerSession(staged.stagedId, leasedSession);
+
+      final inFlight = sendRequest(
+        server,
+        method: 'POST',
+        path: '/rpc/v1/sessions/browse',
+        body: <String, Object?>{'stagedId': staged.stagedId, 'page': 1},
+      );
+      await browseStarted.future;
+      host.revokeStagedApproval(staged.stagedId);
+      browseGate.complete();
+      final response = await inFlight;
+      expect(response.statusCode, 200);
+      expect(leasedSession.closed, isTrue);
+
+      // Replacement retire close error must not abort calling openSession.
+      final failingPrior = _FakeUnisourceSession(
+        identity: identity,
+        closeError: StateError('retire close boom'),
+      );
+      host.registerSession(
+        staged.stagedId,
+        failingPrior,
+        settings: const <String, Object?>{'lang': 'en'},
+      );
+      await expectLater(
+        host.resolveSession(
+          staged.stagedId,
+          settings: const <String, Object?>{'lang': 'ja'},
+        ),
+        throwsA(isA<DomainError>()),
+      );
+      expect(failingPrior.closed, isTrue);
     });
   });
 }

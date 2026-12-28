@@ -1,4 +1,4 @@
-import '../security/proxy_trust.dart';
+import '../../security/proxy_trust.dart';
 
 /// Authentication mode governing browser access to a `*arr` receiver service.
 enum AuthMode {

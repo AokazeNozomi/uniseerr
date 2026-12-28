@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -14,7 +15,7 @@ import '../storage/inkarr_database.dart';
 
 /// Manages multi-ecosystem (`aidoku`, `paperback`, `mangayomi`, `tachi`)
 /// extension repositories, artifact downloads, the SQLite SHA-256 TrustGate,
-/// and staging into `inkarr-runner`.
+/// runner staging, and non-secret application settings.
 final class ExtensionService {
   ExtensionService({
     required this.database,
@@ -24,6 +25,7 @@ final class ExtensionService {
     SecretRedactor? secretRedactor,
     this.httpsOnly = true,
     this.maxArtifactBytes = defaultMaxArtifactBytes,
+    this.clock,
   }) : _publicHttpClient =
            publicHttpClient ??
            PublicHttpClient(
@@ -38,7 +40,11 @@ final class ExtensionService {
 
   static const int defaultMaxArtifactBytes = 32 * 1024 * 1024;
   static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
-  static final RegExp _safeIdPattern = RegExp(r'^[A-Za-z0-9._-]{1,120}$');
+  // Longest ecosystem prefix ('paperback_'/'mangayomi_') is 10 chars and
+  // deriveStagedArtifactId reserves 13 chars ('_' + 12-hex digest) inside 128.
+  static final RegExp _safeIdPattern = RegExp(
+    r'^[A-Za-z0-9][A-Za-z0-9._-]{0,104}$',
+  );
 
   final InkarrDatabase database;
   final Directory extensionsDirectory;
@@ -48,9 +54,20 @@ final class ExtensionService {
   final SecretRedactor _secretRedactor;
   final bool httpsOnly;
   final int maxArtifactBytes;
+  final DateTime Function()? clock;
 
   /// Cached mapping from `extensionId@sha256` to staged runner artifact ID.
   final Map<String, String> _stagedIds = <String, String>{};
+  final Map<String, Future<void>> _mutationTails = <String, Future<void>>{};
+
+  DateTime _now() => (clock ?? DateTime.now)();
+
+  /// Returns all persisted non-secret application settings.
+  Map<String, String> getAppSettings() => database.settings.getAll();
+
+  /// Persists non-secret application setting [updates].
+  void saveAppSettings(Map<String, String> updates) =>
+      database.settings.setMany(updates);
 
   /// Registers all existing non-empty secret-like per-extension setting values
   /// with the injected [SecretRedactor].
@@ -107,7 +124,7 @@ final class ExtensionService {
       ecosystem: ecosystem,
       indexUrl: validatedUri.toString(),
       enabled: true,
-      createdAt: formatSqliteUtcTimestamp(DateTime.now()),
+      createdAt: formatSqliteUtcTimestamp(_now()),
     );
     database.extensions.upsertRepository(repository);
     return repository;
@@ -118,15 +135,13 @@ final class ExtensionService {
     if (existing == null) {
       throw NotFoundError('Extension repository "$repoId" was not found.');
     }
-    final extensions = database.extensions
-        .listExtensions()
-        .where((extension) => extension.repoId == repoId)
-        .toList(growable: false);
-    for (final extension in extensions) {
-      await _unstageExtensionArtifacts(extension);
-      await _deleteArtifactFileQuietly(extension.artifactPath);
+    final deletedExtensions = database.extensions.deleteRepository(repoId);
+    for (final extension in deletedExtensions) {
+      await _runSerialized(extension.id, () async {
+        await _unstageExtensionArtifacts(extension);
+        await _deleteArtifactFileQuietly(extension.artifactPath);
+      });
     }
-    database.extensions.deleteRepository(repoId);
   }
 
   /// Syncs repository catalog metadata through `runnerClient.fetchCatalog` and
@@ -192,8 +207,25 @@ final class ExtensionService {
       if (prior != null &&
           (saved.status == ExtensionStatus.digestChanged ||
               (prior.artifactPath != null && saved.artifactPath == null))) {
-        await _unstageExtensionArtifacts(prior);
-        await _deleteArtifactFileQuietly(prior.artifactPath);
+        await _runSerialized(prior.id, () async {
+          final current = database.extensions.getExtension(prior.id);
+          final sameApproved =
+              current != null &&
+              current.isApprovedAndMatched &&
+              current.approvedSha256 == prior.approvedSha256;
+          if (!sameApproved) {
+            await _unstageExtensionArtifacts(prior);
+          }
+          final priorPath = prior.artifactPath;
+          final pathStillActive =
+              priorPath != null &&
+              current?.artifactPath != null &&
+              path.normalize(current!.artifactPath!) ==
+                  path.normalize(priorPath);
+          if (!pathStillActive) {
+            await _deleteArtifactFileQuietly(priorPath);
+          }
+        });
       }
       updated.add(saved);
     }
@@ -212,7 +244,9 @@ final class ExtensionService {
   /// `PublicHttpClient`, verifies SHA-256 when declared by the repository, and
   /// writes it with `0600` permissions while keeping it unapproved until an
   /// administrator approves its exact SHA-256 digest.
-  Future<InstalledExtension> installExtension(String extensionId) async {
+  Future<InstalledExtension> installExtension(
+    String extensionId,
+  ) => _runSerialized(extensionId, () async {
     final extension = _requireExtension(extensionId);
     final validatedDownload = validateStrictPublicHttpUrl(
       extension.downloadUrl,
@@ -258,11 +292,23 @@ final class ExtensionService {
     );
     await atomicWriteFile(targetFile, bytes, posixMode: privateFileMode);
     final previousArtifactPath = extension.artifactPath;
-    database.extensions.setInstalledArtifact(
-      id: extensionId,
-      artifactPath: targetFile.path,
-      sha256: actualSha,
-    );
+    try {
+      database.extensions.setInstalledArtifact(
+        id: extensionId,
+        artifactPath: targetFile.path,
+        sha256: actualSha,
+        expectedDownloadUrl: extension.downloadUrl,
+        expectedVersion: extension.version,
+        expectedSha256: extension.sha256,
+      );
+    } catch (_) {
+      if (previousArtifactPath == null ||
+          path.normalize(previousArtifactPath) !=
+              path.normalize(targetFile.path)) {
+        await _deleteArtifactFileQuietly(targetFile.path);
+      }
+      rethrow;
+    }
     if (previousArtifactPath != null &&
         previousArtifactPath.isNotEmpty &&
         path.normalize(previousArtifactPath) !=
@@ -270,14 +316,14 @@ final class ExtensionService {
       await _deleteArtifactFileQuietly(previousArtifactPath);
     }
     return _requireExtension(extensionId);
-  }
+  });
 
   /// Explicitly approves an installed extension after constant-time verifying
   /// [expectedSha256] against both the database digest and on-disk bytes.
   Future<InstalledExtension> approveExtension(
     String extensionId, {
     required String expectedSha256,
-  }) async {
+  }) => _runSerialized(extensionId, () async {
     final normalizedExpected = expectedSha256.trim().toLowerCase();
     if (!_sha256HexPattern.hasMatch(normalizedExpected)) {
       throw const ValidationError(
@@ -305,17 +351,22 @@ final class ExtensionService {
         'Extension "$extensionId" artifact digest changed on disk; cannot approve.',
       );
     }
-    database.extensions.approveExtension(extensionId, actualSha);
+    database.extensions.approveExtension(
+      extensionId,
+      actualSha,
+      expectedArtifactPath: extension.artifactPath,
+    );
     return _requireExtension(extensionId);
-  }
+  });
 
   /// Disables an extension and removes any staged artifact from the runner.
-  Future<InstalledExtension> disableExtension(String extensionId) async {
-    final extension = _requireExtension(extensionId);
-    database.extensions.setStatus(extensionId, ExtensionStatus.disabled);
-    await _unstageExtensionArtifacts(extension);
-    return _requireExtension(extensionId);
-  }
+  Future<InstalledExtension> disableExtension(String extensionId) =>
+      _runSerialized(extensionId, () async {
+        final extension = _requireExtension(extensionId);
+        database.extensions.setStatus(extensionId, ExtensionStatus.disabled);
+        await _unstageExtensionArtifacts(extension);
+        return _requireExtension(extensionId);
+      });
 
   InstalledExtension updateSettings(
     String extensionId,
@@ -332,7 +383,9 @@ final class ExtensionService {
 
   /// Enforces the SHA-256 TrustGate and ensures the approved artifact is staged
   /// in `inkarr-runner`, returning the staged artifact ID.
-  Future<String> ensureApprovedAndStage(String extensionId) async {
+  Future<String> ensureApprovedAndStage(
+    String extensionId,
+  ) => _runSerialized(extensionId, () async {
     final extension = _requireExtension(extensionId);
     if (extension.status == ExtensionStatus.pendingApproval) {
       throw ForbiddenError(
@@ -401,9 +454,27 @@ final class ExtensionService {
         base64Bytes: base64Encode(bytes),
       ),
     );
+
+    final latest = database.extensions.getExtension(extensionId);
+    if (latest == null ||
+        !latest.isApprovedAndMatched ||
+        !constantTimeEqualsString(latest.approvedSha256!, approvedSha) ||
+        !constantTimeEqualsString(latest.sha256, approvedSha)) {
+      if (runnerClient.isConfigured) {
+        try {
+          await runnerClient.deleteArtifact(staged.stagedId);
+        } on DomainError {
+          // Best-effort cleanup when approval was revoked mid-stage.
+        }
+      }
+      throw ForbiddenError(
+        'Extension "$extensionId" approval changed while staging.',
+      );
+    }
+
     _stagedIds[cacheKey] = staged.stagedId;
     return staged.stagedId;
-  }
+  });
 
   /// Evicts any cached staged runner artifact ID for [extensionId].
   void invalidateStagedExtension(String extensionId) {
@@ -443,6 +514,24 @@ final class ExtensionService {
     }
   }
 
+  Future<T> _runSerialized<T>(
+    String extensionId,
+    Future<T> Function() action,
+  ) async {
+    final previous = _mutationTails[extensionId] ?? Future<void>.value();
+    final current = Completer<void>();
+    _mutationTails[extensionId] = current.future;
+    try {
+      await previous;
+      return await action();
+    } finally {
+      current.complete();
+      if (identical(_mutationTails[extensionId], current.future)) {
+        final _ = _mutationTails.remove(extensionId);
+      }
+    }
+  }
+
   InstalledExtension _requireExtension(String extensionId) {
     final extension = database.extensions.getExtension(extensionId);
     if (extension == null) {
@@ -458,30 +547,31 @@ final class ExtensionService {
     }
   }
 
-  Future<Uint8List> _readVerifiedArtifactBytes(
-    InstalledExtension extension,
-  ) async {
-    final artifactPath = extension.artifactPath;
-    if (artifactPath == null || artifactPath.isEmpty) {
-      throw ConflictError(
-        'Extension "${extension.id}" artifact is not installed yet.',
-      );
-    }
+  Future<File?> _resolveArtifactFileSafely(
+    String artifactPath, {
+    required String? throwContext,
+  }) async {
     final entityType = await FileSystemEntity.type(
       artifactPath,
       followLinks: false,
     );
     if (entityType == FileSystemEntityType.link) {
-      throw ConflictError(
-        'Extension "${extension.id}" artifact path must not be a symlink.',
-      );
+      if (throwContext != null) {
+        throw ConflictError(
+          'Extension "$throwContext" artifact path must not be a symlink.',
+        );
+      }
+      return null;
     }
     final artifactFile = File(artifactPath);
     if (entityType != FileSystemEntityType.file ||
         !await artifactFile.exists()) {
-      throw ConflictError(
-        'Extension "${extension.id}" artifact file is missing on disk.',
-      );
+      if (throwContext != null) {
+        throw ConflictError(
+          'Extension "$throwContext" artifact file is missing on disk.',
+        );
+      }
+      return null;
     }
     final canonicalRoot = await _canonicalizeRoot(extensionsDirectory);
     final canonicalArtifactPath = path.normalize(
@@ -495,7 +585,23 @@ final class ExtensionService {
       canonicalRoot,
       relativeArtifactPath,
     );
-    return File(resolvedPath).readAsBytes();
+    return File(resolvedPath);
+  }
+
+  Future<Uint8List> _readVerifiedArtifactBytes(
+    InstalledExtension extension,
+  ) async {
+    final artifactPath = extension.artifactPath;
+    if (artifactPath == null || artifactPath.isEmpty) {
+      throw ConflictError(
+        'Extension "${extension.id}" artifact is not installed yet.',
+      );
+    }
+    final file = await _resolveArtifactFileSafely(
+      artifactPath,
+      throwContext: extension.id,
+    );
+    return file!.readAsBytes();
   }
 
   Uri _resolveAndValidateDownloadUrl({
@@ -564,24 +670,11 @@ final class ExtensionService {
       return;
     }
     try {
-      final entityType = await FileSystemEntity.type(
+      final resolved = await _resolveArtifactFileSafely(
         artifactPath,
-        followLinks: false,
+        throwContext: null,
       );
-      if (entityType != FileSystemEntityType.file) {
-        return;
-      }
-      final canonicalRoot = await _canonicalizeRoot(extensionsDirectory);
-      final file = File(artifactPath);
-      final canonicalArtifactPath = path.normalize(
-        await file.resolveSymbolicLinks(),
-      );
-      final relativePath = path.relative(
-        canonicalArtifactPath,
-        from: path.normalize(canonicalRoot.path),
-      );
-      final resolved = resolvePathWithinRoot(canonicalRoot, relativePath);
-      await File(resolved).delete();
+      await resolved?.delete();
     } on DomainError {
       // Refuse to delete anything outside extensionsDirectory.
     } on FileSystemException {
@@ -597,7 +690,7 @@ final class ExtensionService {
   }
 
   static void _validateIdentifier(String value, String label) {
-    if (!_safeIdPattern.hasMatch(value)) {
+    if (!_safeIdPattern.hasMatch(value) || value.contains('..')) {
       throw ValidationError('Invalid $label "$value".');
     }
   }

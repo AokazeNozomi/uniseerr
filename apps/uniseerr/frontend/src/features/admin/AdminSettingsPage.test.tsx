@@ -132,4 +132,141 @@ describe('AdminSettingsPage Instances & Users', () => {
       ),
     ).toBe(true);
   });
+
+  it('preserves dirty drafts on background refetch and keeps defaultQuota as string while retyping', async () => {
+    const user = userEvent.setup();
+    let patchBody: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/settings') && init?.method === 'PATCH') {
+        patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          allowAdultContent: patchBody.allowAdultContent,
+          enabledDomains: patchBody.enabledDomains,
+          defaultQuota: patchBody.defaultQuota,
+          sfwWebhookUrlSet: false,
+          adultWebhookUrlSet: false,
+          webhookSecretSet: false,
+        });
+      }
+      if (url.endsWith('/api/v1/settings')) {
+        return Response.json({
+          allowAdultContent: false,
+          enabledDomains: ['movie'],
+          defaultQuota: 10,
+          sfwWebhookUrlSet: false,
+          adultWebhookUrlSet: false,
+          webhookSecretSet: false,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    const { queryClient } = renderWithAuth(<AdminSettingsPage />);
+    const quotaInput = await screen.findByLabelText('Default Weekly Request Quota');
+    expect(quotaInput).toHaveValue(10);
+
+    await user.clear(quotaInput);
+    expect(quotaInput).toHaveValue(null);
+    await user.type(quotaInput, '25');
+    await user.click(screen.getByLabelText(/Allow Adult Content/i));
+
+    // Background refetch must not overwrite dirty drafts.
+    await queryClient.refetchQueries({ queryKey: ['admin-settings'] });
+    expect(quotaInput).toHaveValue(25);
+    expect(screen.getByLabelText(/Allow Adult Content/i)).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(patchBody).toMatchObject({
+      allowAdultContent: true,
+      enabledDomains: ['movie'],
+      defaultQuota: 25,
+    });
+  });
+
+  it('updates cached settings immediately on save without stale flash and blocks cleared or unsafe quota submit after blur', async () => {
+    const user = userEvent.setup();
+    let resolveRefetch!: (value: Response) => void;
+    let settingsGets = 0;
+    const patches: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/settings') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patches.push(body);
+        return Response.json({
+          allowAdultContent: body.allowAdultContent,
+          enabledDomains: body.enabledDomains,
+          defaultQuota: body.defaultQuota,
+          sfwWebhookUrlSet: false,
+          adultWebhookUrlSet: false,
+          webhookSecretSet: false,
+        });
+      }
+      if (url.endsWith('/api/v1/settings')) {
+        settingsGets += 1;
+        if (settingsGets >= 2) {
+          return new Promise<Response>((resolve) => {
+            resolveRefetch = resolve;
+          });
+        }
+        return Response.json({
+          allowAdultContent: false,
+          enabledDomains: ['movie'],
+          defaultQuota: 10,
+          sfwWebhookUrlSet: false,
+          adultWebhookUrlSet: false,
+          webhookSecretSet: false,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    const { queryClient } = renderWithAuth(<AdminSettingsPage />);
+    const quotaInput = await screen.findByLabelText('Default Weekly Request Quota');
+    const adultToggle = screen.getByLabelText(/Allow Adult Content/i);
+
+    await user.clear(quotaInput);
+    await user.tab();
+    expect(quotaInput).toHaveValue(null);
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('non-negative integer');
+    expect(patches).toHaveLength(0);
+
+    await user.type(quotaInput, '99999999999999999999999999');
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('non-negative integer');
+    expect(patches).toHaveLength(0);
+
+    await user.clear(quotaInput);
+    await user.type(quotaInput, '42');
+    await user.click(adultToggle);
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    // Even while post-save refetch is still pending, cache & UI must reflect saved state immediately.
+    expect(await screen.findByText('Settings saved')).toBeInTheDocument();
+    expect(queryClient.getQueryData(['admin-settings'])).toMatchObject({
+      allowAdultContent: true,
+      defaultQuota: 42,
+    });
+    expect(quotaInput).toHaveValue(42);
+    expect(adultToggle).toBeChecked();
+
+    resolveRefetch(
+      Response.json({
+        allowAdultContent: true,
+        enabledDomains: ['movie'],
+        defaultQuota: 42,
+        sfwWebhookUrlSet: false,
+        adultWebhookUrlSet: false,
+        webhookSecretSet: false,
+      }),
+    );
+  });
 });

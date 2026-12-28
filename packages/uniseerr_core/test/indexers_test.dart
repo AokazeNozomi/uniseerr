@@ -12,6 +12,8 @@ import 'package:uniseerr_core/src/indexers/remote_path_mapper.dart';
 import 'package:uniseerr_core/src/indexers/sabnzbd_client.dart';
 import 'package:uniseerr_core/src/security/secret_redactor.dart';
 
+import 'test_support.dart';
+
 void main() {
   group('ProwlarrClient', () {
     test(
@@ -269,13 +271,7 @@ void main() {
     late Directory tempDirectory;
 
     setUp(() {
-      tempDirectory = Directory.systemTemp.createTempSync('uniseerr_mapper_');
-    });
-
-    tearDown(() {
-      if (tempDirectory.existsSync()) {
-        tempDirectory.deleteSync(recursive: true);
-      }
+      tempDirectory = createPackageTestTempDir('uniseerr_mapper_');
     });
 
     test('maps remote prefixes cleanly and blocks traversal escapes', () {

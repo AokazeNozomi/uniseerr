@@ -1,6 +1,4 @@
-import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'arr_v3_client.dart';
 
@@ -42,71 +40,25 @@ final class RadarrMovie {
 }
 
 /// API client for Radarr v3 movie management.
-class RadarrClient {
+class RadarrClient extends ArrV3Client {
   RadarrClient({
-    required String baseUrl,
-    required this._apiKey,
-    http.Client? httpClient,
-    SecretRedactor? redactor,
-    Duration timeout = const Duration(seconds: 30),
-  }) : _client = ServiceHttpClient(
-         baseUrl: baseUrl,
-         serviceName: 'Radarr',
-         httpClient: httpClient,
-         redactor: redactor,
-         timeout: timeout,
-       ) {
-    _client.redactor.register(_apiKey);
-  }
-
-  final String _apiKey;
-  final ServiceHttpClient _client;
-
-  Map<String, String> get _headers => <String, String>{'X-Api-Key': _apiKey};
-
-  Future<ArrSystemStatus> getSystemStatus() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/system/status',
-      headers: _headers,
-    );
-    return ArrSystemStatus.fromJson(requireArrObject(decoded, 'Radarr'));
-  }
+    required super.baseUrl,
+    required super.apiKey,
+    super.httpClient,
+    super.redactor,
+    super.timeout,
+  }) : super(serviceName: 'Radarr');
 
   Future<List<RadarrMovie>> getMovies() async {
-    final decoded = await _client.sendJson(
+    final decoded = await client.sendJson(
       'GET',
       '/api/v3/movie',
-      headers: _headers,
+      headers: headers,
     );
     return requireArrObjectList(
       decoded,
-      'Radarr',
+      serviceName,
     ).map(RadarrMovie.fromJson).toList(growable: false);
-  }
-
-  Future<List<ArrRootFolder>> getRootFolders() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/rootfolder',
-      headers: _headers,
-    );
-    return requireArrObjectList(
-      decoded,
-      'Radarr',
-    ).map(ArrRootFolder.fromJson).toList(growable: false);
-  }
-
-  Future<List<ArrQualityProfile>> getQualityProfiles() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/qualityprofile',
-      headers: _headers,
-    );
-    return requireArrObjectList(
-      decoded,
-      'Radarr',
-    ).map(ArrQualityProfile.fromJson).toList(growable: false);
   }
 
   Future<RadarrMovie> addMovie({
@@ -119,10 +71,10 @@ class RadarrClient {
     String minimumAvailability = 'released',
     List<int> tags = const <int>[],
   }) async {
-    final decoded = await _client.sendJson(
+    final decoded = await client.sendJson(
       'POST',
       '/api/v3/movie',
-      headers: _headers,
+      headers: headers,
       body: <String, Object?>{
         'tmdbId': tmdbId,
         'title': title,
@@ -134,8 +86,6 @@ class RadarrClient {
         'addOptions': <String, Object?>{'searchForMovie': searchForMovie},
       },
     );
-    return RadarrMovie.fromJson(requireArrObject(decoded, 'Radarr'));
+    return RadarrMovie.fromJson(requireArrObject(decoded, serviceName));
   }
-
-  void close() => _client.close();
 }

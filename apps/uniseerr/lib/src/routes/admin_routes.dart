@@ -47,12 +47,14 @@ void registerAdminRoutes(
   ) async {
     authService.requireAdmin(authRequestContextFromShelf(request));
     final body = await readJsonObject(request);
-    return jsonResponse(adminService.updateInstance(id, body));
+    return jsonResponse(
+      adminService.updateInstance(decodePathParam(id, 'id'), body),
+    );
   });
 
   routes.delete('/api/v1/instances/<id>', (shelf.Request request, String id) {
     authService.requireAdmin(authRequestContextFromShelf(request));
-    adminService.deleteInstance(id);
+    adminService.deleteInstance(decodePathParam(id, 'id'));
     return noContentResponse();
   });
 
@@ -61,7 +63,9 @@ void registerAdminRoutes(
     String id,
   ) async {
     authService.requireAdmin(authRequestContextFromShelf(request));
-    final result = await adminService.testInstanceConnection(id);
+    final result = await adminService.testInstanceConnection(
+      decodePathParam(id, 'id'),
+    );
     return jsonResponse(result);
   });
 
@@ -74,7 +78,7 @@ void registerAdminRoutes(
     final admin = authService.requireAdmin(
       authRequestContextFromShelf(request),
     );
-    final userId = parsePositiveIntParam(id, 'id');
+    final userId = parsePositiveIntParam(decodePathParam(id, 'id'), 'id');
     final body = await readJsonObject(request);
     return jsonResponse(
       adminService.updateUser(admin: admin.user, userId: userId, body: body),

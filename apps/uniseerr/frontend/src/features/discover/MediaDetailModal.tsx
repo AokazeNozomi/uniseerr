@@ -13,6 +13,7 @@ import {
 } from '../../core/api/types';
 import { AvailabilityBadge, Badge } from '../../core/ui/Badge';
 import { ModalDialog } from '../../core/ui/ModalDialog';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
 
 export function MediaDetailModal({
@@ -180,6 +181,22 @@ export function MediaDetailModal({
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
               Loading details and available releases…
             </div>
+          ) : null}
+
+          {detailQuery.isError ? (
+            <QueryErrorBanner
+              error={detailQuery.error}
+              fallbackMessage="Unable to load catalog details."
+              onRetry={() => void detailQuery.refetch()}
+            />
+          ) : null}
+
+          {releasesQuery.isError ? (
+            <QueryErrorBanner
+              error={releasesQuery.error}
+              fallbackMessage="Unable to load available releases."
+              onRetry={() => void releasesQuery.refetch()}
+            />
           ) : null}
 
           {releases.length > 0 ? (

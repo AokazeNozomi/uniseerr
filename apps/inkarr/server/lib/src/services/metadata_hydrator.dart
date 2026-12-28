@@ -44,6 +44,7 @@ final class MetadataHydrator {
     required this.extensionService,
     required this.runnerClient,
     required this.komgaNotifier,
+    this.clock,
   });
 
   final InkarrDatabase database;
@@ -52,6 +53,9 @@ final class MetadataHydrator {
   final ExtensionService extensionService;
   final RunnerRpcClient runnerClient;
   final KomgaNotifier komgaNotifier;
+  final DateTime Function()? clock;
+
+  DateTime _now() => (clock ?? DateTime.now)();
 
   /// Hydrates [externalId] from the clean read-only AniList GraphQL API using
   /// either an explicit [anilistId] or a title search ([query] defaulting to
@@ -98,7 +102,7 @@ final class MetadataHydrator {
       isAdult: existing.isAdult || metadata.isAdult,
       hydratedSource: 'anilist',
       hydratedExternalId: '${metadata.id}',
-      updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
+      updatedAt: formatSqliteUtcTimestamp(_now()),
     );
 
     final updatedPaths = await _rewriteComicInfoAcrossWork(
@@ -167,7 +171,7 @@ final class MetadataHydrator {
       isAdult: existing.isAdult || isAdultContentRating(detail.contentRating),
       hydratedSource: normalizedProvider,
       hydratedExternalId: normalizedTargetId,
-      updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
+      updatedAt: formatSqliteUtcTimestamp(_now()),
     );
 
     final updatedPaths = await _rewriteComicInfoAcrossWork(

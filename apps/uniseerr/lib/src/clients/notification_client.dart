@@ -145,7 +145,7 @@ class NotificationClient {
     return isDiscordHost && uri.path.startsWith('/api/webhooks/');
   }
 
-  static Map<String, Object?> _buildDiscordPayload(NotificationEvent event) {
+  Map<String, Object?> _buildDiscordPayload(NotificationEvent event) {
     return <String, Object?>{
       'content': event.title,
       'embeds': <Map<String, Object?>>[
@@ -154,9 +154,7 @@ class NotificationClient {
           'description': event.message,
           if (event.url != null && event.url!.isNotEmpty) 'url': event.url,
           'color': event.isAdult ? 0xD946EF : 0x3B82F6,
-          'timestamp': (event.timestamp ?? DateTime.now())
-              .toUtc()
-              .toIso8601String(),
+          'timestamp': (event.timestamp ?? _clock()).toUtc().toIso8601String(),
           'fields': <Map<String, Object?>>[
             <String, Object?>{
               'name': 'Event',
@@ -175,7 +173,7 @@ class NotificationClient {
     };
   }
 
-  static Map<String, Object?> _buildGenericPayload(NotificationEvent event) {
+  Map<String, Object?> _buildGenericPayload(NotificationEvent event) {
     return <String, Object?>{
       'event': event.eventType,
       'title': event.title,
@@ -183,9 +181,7 @@ class NotificationClient {
       'isAdult': event.isAdult,
       if (event.mediaType != null) 'mediaType': event.mediaType!.wireValue,
       if (event.url != null && event.url!.isNotEmpty) 'url': event.url,
-      'timestamp': (event.timestamp ?? DateTime.now())
-          .toUtc()
-          .toIso8601String(),
+      'timestamp': (event.timestamp ?? _clock()).toUtc().toIso8601String(),
     };
   }
 }

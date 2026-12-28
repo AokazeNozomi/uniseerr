@@ -193,25 +193,18 @@ final class LibraryScanner {
     final stem = path.basenameWithoutExtension(cbzFile.path);
     final extracted = _parseFilenameIdentity(stem);
     final comicInfo = summary.comicInfo;
-    final canonicalIds = <String, String>{
-      ...?comicInfo?.canonicalIds,
-      if (extracted.identity case final identity?)
-        identity.providerId: identity.externalId,
-    };
-    final providerId =
-        extracted.identity?.providerId ??
-        (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local');
-    final externalId =
-        extracted.explicitId ??
-        extracted.identity?.externalId ??
-        canonicalIds[providerId] ??
-        sanitizePathSegment(stem, fallback: 'cbz');
+    final resolved = _resolveScannedIdentity(
+      extracted: extracted,
+      comicInfo: comicInfo,
+      fallbackName: stem,
+      fallbackSlug: 'cbz',
+    );
     final title = comicInfo?.title ?? extracted.cleanTitle;
 
     return ScannedLibraryWork(
-      externalId: externalId,
-      providerId: providerId,
-      canonicalIds: canonicalIds,
+      externalId: resolved.externalId,
+      providerId: resolved.providerId,
+      canonicalIds: resolved.canonicalIds,
       title: title,
       authors: comicInfo?.writers,
       artists: comicInfo?.pencillers,
@@ -252,26 +245,19 @@ final class LibraryScanner {
     }
 
     final extracted = _parseFilenameIdentity(seriesFolder);
-    final canonicalIds = <String, String>{
-      ...?primaryInfo?.canonicalIds,
-      if (extracted.identity case final identity?)
-        identity.providerId: identity.externalId,
-    };
-    final providerId =
-        extracted.identity?.providerId ??
-        (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local');
-    final externalId =
-        extracted.explicitId ??
-        extracted.identity?.externalId ??
-        canonicalIds[providerId] ??
-        sanitizePathSegment(seriesFolder, fallback: 'series');
+    final resolved = _resolveScannedIdentity(
+      extracted: extracted,
+      comicInfo: primaryInfo,
+      fallbackName: seriesFolder,
+      fallbackSlug: 'series',
+    );
     final title =
         primaryInfo?.series ?? primaryInfo?.title ?? extracted.cleanTitle;
 
     return ScannedLibraryWork(
-      externalId: externalId,
-      providerId: providerId,
-      canonicalIds: canonicalIds,
+      externalId: resolved.externalId,
+      providerId: resolved.providerId,
+      canonicalIds: resolved.canonicalIds,
       title: title,
       authors: primaryInfo?.writers,
       artists: primaryInfo?.pencillers,
@@ -282,6 +268,41 @@ final class LibraryScanner {
       relativePath: storedRelativePath,
       pageCount: totalPages,
       chapterCount: validChapters,
+    );
+  }
+
+  static ({
+    String providerId,
+    String externalId,
+    Map<String, String> canonicalIds,
+  })
+  _resolveScannedIdentity({
+    required _ParsedFilenameIdentity extracted,
+    required ComicInfoMetadata? comicInfo,
+    required String fallbackName,
+    required String fallbackSlug,
+  }) {
+    final canonicalIds = <String, String>{
+      ...?comicInfo?.canonicalIds,
+      if (extracted.identity case final identity?)
+        identity.providerId: identity.externalId,
+    };
+    // Never pair an unrelated ComicInfo canonical provider with an explicit
+    // filename -ID suffix.
+    final providerId = extracted.identity != null
+        ? extracted.identity!.providerId
+        : (extracted.explicitId != null
+              ? 'local'
+              : (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local'));
+    final externalId =
+        extracted.explicitId ??
+        extracted.identity?.externalId ??
+        canonicalIds[providerId] ??
+        sanitizePathSegment(fallbackName, fallback: fallbackSlug);
+    return (
+      providerId: providerId,
+      externalId: externalId,
+      canonicalIds: canonicalIds,
     );
   }
 

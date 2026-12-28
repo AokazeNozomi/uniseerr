@@ -6,6 +6,7 @@ import '../errors/domain_errors.dart';
 import '../security/host_pacer.dart';
 import '../security/public_http_client.dart';
 import '../security/secret_redactor.dart';
+import '../security/url_policy.dart';
 import 'provider.dart';
 
 /// Bind credentials to a host chosen by the application, outside JavaScript.
@@ -27,7 +28,7 @@ final class CatalogExtension {
              timeout: timeout,
            ),
        _owns = client == null {
-    if (querySecret != null) {
+    if (querySecret != null && querySecret!.isNotEmpty) {
       redactor?.register(querySecret);
     }
   }
@@ -50,11 +51,17 @@ final class CatalogExtension {
       input,
       request: (plan) async {
         final query = Map<String, String>.from(plan['query'] as Map? ?? {});
-        if (querySecret != null) {
+        if (querySecret != null && querySecret!.isNotEmpty) {
           query[plan['credential']! as String] = querySecret!;
         }
         final path = plan['path']! as String;
-        if (!path.startsWith('/') || path.startsWith('//')) {
+        if (!path.startsWith('/') ||
+            path.startsWith('//') ||
+            path.contains(r'\') ||
+            containsControlCharacters(path) ||
+            path
+                .split('/')
+                .any((segment) => segment == '..' || segment == '.')) {
           throw const ForbiddenError('Invalid provider path.');
         }
         final url = Uri.https(host, path, query.isEmpty ? null : query);
@@ -94,7 +101,9 @@ final class CatalogExtension {
         } on FormatException {
           throw UpstreamError('$id returned invalid UTF-8 response.');
         }
-        if (querySecret != null && raw.contains(querySecret!)) {
+        if (querySecret != null &&
+            querySecret!.isNotEmpty &&
+            raw.contains(querySecret!)) {
           throw const UpstreamError('Unexpected credential in response.');
         }
         return {'body': raw};

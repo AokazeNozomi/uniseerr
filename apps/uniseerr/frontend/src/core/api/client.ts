@@ -13,25 +13,17 @@ export class ApiError extends Error {
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH']);
 
 function parseApiError(payload: unknown, status: number): { code: string; message: string } {
-  if (typeof payload === 'object' && payload !== null) {
-    if ('error' in payload) {
-      const errorObject = (payload as { error: unknown }).error;
-      if (typeof errorObject === 'object' && errorObject !== null) {
-        const rawCode = (errorObject as { code?: unknown }).code;
-        const rawMessage = (errorObject as { message?: unknown }).message;
-        return {
-          code: typeof rawCode === 'string' && rawCode.length > 0 ? rawCode : 'api_error',
-          message:
-            typeof rawMessage === 'string' && rawMessage.length > 0
-              ? rawMessage
-              : `Request failed (HTTP ${status})`,
-        };
-      }
-    }
-    if ('detail' in payload && typeof (payload as { detail: unknown }).detail === 'string') {
+  if (typeof payload === 'object' && payload !== null && 'error' in payload) {
+    const errorObject = (payload as { error: unknown }).error;
+    if (typeof errorObject === 'object' && errorObject !== null) {
+      const rawCode = (errorObject as { code?: unknown }).code;
+      const rawMessage = (errorObject as { message?: unknown }).message;
       return {
-        code: 'api_error',
-        message: (payload as { detail: string }).detail,
+        code: typeof rawCode === 'string' && rawCode.length > 0 ? rawCode : 'api_error',
+        message:
+          typeof rawMessage === 'string' && rawMessage.length > 0
+            ? rawMessage
+            : `Request failed (HTTP ${status})`,
       };
     }
   }

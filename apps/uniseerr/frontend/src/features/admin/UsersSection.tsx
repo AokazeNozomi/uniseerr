@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { apiFetch, ApiError } from '../../core/api/client';
 import { invalidateAdultScopedQueries } from '../../core/api/invalidate';
 import type { UserProfile, UserRole } from '../../core/api/types';
@@ -11,6 +11,9 @@ export function UsersSection() {
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
   const [quotaDrafts, setQuotaDrafts] = useState<Record<string, string>>({});
+  const [quotaErrors, setQuotaErrors] = useState<Record<string, string>>({});
+  const failedQuotaDraftsRef = useRef<Record<string, string>>({});
+  const quotaSubmittingRef = useRef(false);
 
   const usersQuery = useQuery({
     queryKey: ['admin-users'],
@@ -25,7 +28,13 @@ export function UsersSection() {
       }),
     onSuccess: async (_data, variables) => {
       if ('quotaLimit' in variables.patch) {
+        delete failedQuotaDraftsRef.current[variables.id];
         setQuotaDrafts((previous) => {
+          const next = { ...previous };
+          delete next[variables.id];
+          return next;
+        });
+        setQuotaErrors((previous) => {
           const next = { ...previous };
           delete next[variables.id];
           return next;
@@ -40,8 +49,14 @@ export function UsersSection() {
       }
       await Promise.all(invalidations);
     },
-    onError: (error) => {
+    onError: (error, variables) => {
+      if ('quotaLimit' in variables.patch && variables.patch.quotaLimit !== undefined) {
+        failedQuotaDraftsRef.current[variables.id] = String(variables.patch.quotaLimit);
+      }
       pushToast(error instanceof ApiError ? error.message : 'Unable to update user', 'error');
+    },
+    onSettled: () => {
+      quotaSubmittingRef.current = false;
     },
   });
 
@@ -58,6 +73,57 @@ export function UsersSection() {
       />
     );
   }
+
+  const clearQuotaError = (userId: string) => {
+    setQuotaErrors((previous) => {
+      if (!(userId in previous)) {
+        return previous;
+      }
+      const next = { ...previous };
+      delete next[userId];
+      return next;
+    });
+  };
+
+  const commitQuota = (user: UserProfile, rawValue: string) => {
+    if (updateMutation.isPending || quotaSubmittingRef.current) {
+      return;
+    }
+    const raw = rawValue.trim();
+    if (raw.length === 0) {
+      delete failedQuotaDraftsRef.current[user.id];
+      setQuotaDrafts((previous) => {
+        const next = { ...previous };
+        delete next[user.id];
+        return next;
+      });
+      clearQuotaError(user.id);
+      return;
+    }
+    const value = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value)) {
+      setQuotaErrors((previous) => ({
+        ...previous,
+        [user.id]: 'Quota must be a non-negative integer.',
+      }));
+      return;
+    }
+    clearQuotaError(user.id);
+    if (value !== user.quotaLimit) {
+      if (failedQuotaDraftsRef.current[user.id] === String(value)) {
+        return;
+      }
+      quotaSubmittingRef.current = true;
+      updateMutation.mutate({ id: user.id, patch: { quotaLimit: value } });
+    } else {
+      delete failedQuotaDraftsRef.current[user.id];
+      setQuotaDrafts((previous) => {
+        const next = { ...previous };
+        delete next[user.id];
+        return next;
+      });
+    }
+  };
 
   const users = usersQuery.data?.items ?? [];
 
@@ -136,32 +202,25 @@ export function UsersSection() {
                   aria-label={`Quota for ${user.username}`}
                   disabled={updateMutation.isPending}
                   value={quotaDrafts[user.id] ?? String(user.quotaLimit)}
-                  onChange={(event) =>
-                    setQuotaDrafts((previous) => ({ ...previous, [user.id]: event.target.value }))
-                  }
-                  onBlur={(event) => {
-                    const raw = event.target.value.trim();
-                    if (!/^\d+$/.test(raw)) {
-                      setQuotaDrafts((previous) => {
-                        const next = { ...previous };
-                        delete next[user.id];
-                        return next;
-                      });
-                      return;
-                    }
-                    const value = Number(raw);
-                    if (value !== user.quotaLimit) {
-                      updateMutation.mutate({ id: user.id, patch: { quotaLimit: value } });
-                    } else {
-                      setQuotaDrafts((previous) => {
-                        const next = { ...previous };
-                        delete next[user.id];
-                        return next;
-                      });
+                  onChange={(event) => {
+                    delete failedQuotaDraftsRef.current[user.id];
+                    setQuotaDrafts((previous) => ({ ...previous, [user.id]: event.target.value }));
+                    clearQuotaError(user.id);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      commitQuota(user, event.currentTarget.value);
                     }
                   }}
+                  onBlur={(event) => commitQuota(user, event.target.value)}
                   className="w-20 rounded-lg border border-slate-700 bg-[#0b0f19] px-2.5 py-1 text-xs text-white disabled:opacity-50"
                 />
+                {quotaErrors[user.id] ? (
+                  <p role="alert" className="mt-1 text-xs text-rose-300">
+                    {quotaErrors[user.id]}
+                  </p>
+                ) : null}
               </td>
             </tr>
           ))}

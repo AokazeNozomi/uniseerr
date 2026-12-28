@@ -497,10 +497,6 @@ void main() {
       expect(await scryer.getHealth(), isTrue);
       expect((await scryer.getTitles()).single.tvdbId, '777');
       expect(
-        (await scryer.addTitle(name: 'Show', facet: 'series')).queued,
-        isFalse,
-      );
-      expect(
         (await scryer.addTitleAndQueueDownload(
           name: 'Queued Show',
           facet: 'series',

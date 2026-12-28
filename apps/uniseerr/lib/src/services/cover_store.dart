@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -96,6 +97,7 @@ class CoverStore {
     http.Client? publicHttpClient,
     this._internalHttpClient,
     SecretRedactor? redactor,
+    Logger? logger,
     this.maxImageBytes = defaultMaxImageBytes,
     this.maxTokens = 10000,
     this.indexSaveDebounce = const Duration(milliseconds: 250),
@@ -111,7 +113,8 @@ class CoverStore {
              timeout: const Duration(seconds: 20),
            ),
        _ownsPublicClient = publicHttpClient == null,
-       redactor = redactor ?? SecretRedactor() {
+       redactor = redactor ?? SecretRedactor(),
+       _logger = logger ?? Logger('uniseerr.cover_store') {
     _loadIndexSync();
   }
 
@@ -133,6 +136,7 @@ class CoverStore {
   final bool _ownsPublicClient;
   final http.Client? _internalHttpClient;
   final SecretRedactor redactor;
+  final Logger _logger;
   final int maxImageBytes;
   final int maxTokens;
   final Duration indexSaveDebounce;
@@ -209,20 +213,36 @@ class CoverStore {
     if (parsed == null ||
         parsed.hasScheme ||
         parsed.hasAuthority ||
-        !parsed.path.startsWith('/api/v1/covers/')) {
+        !parsed.path.startsWith('/')) {
       return false;
     }
-    final token = extractTokenFromUrl(parsed.path);
-    if (token != null) {
-      return isTokenAdult(token);
-    }
-    final List<String> segments;
+    final List<String> rawSegments;
     try {
-      segments = parsed.pathSegments;
+      rawSegments = parsed.normalizePath().pathSegments;
     } on FormatException {
       return false;
     } on ArgumentError {
       return false;
+    }
+    final segments = <String>[];
+    for (final segment in rawSegments) {
+      if (segment.isEmpty || segment == '.') {
+        continue;
+      }
+      if (segment == '..') {
+        if (segments.isNotEmpty) {
+          segments.removeLast();
+        }
+        continue;
+      }
+      segments.add(segment);
+    }
+    if (segments.length == 5 &&
+        segments[0] == 'api' &&
+        segments[1] == 'v1' &&
+        segments[2] == 'covers' &&
+        segments[3] == 'token') {
+      return isTokenAdult(segments[4]);
     }
     if (segments.length < 6 ||
         segments[0] != 'api' ||
@@ -548,8 +568,11 @@ class CoverStore {
       try {
         _saveIndexSync();
         _indexDirty = false;
-      } on Object {
-        // Ignore shutdown flush failures if the cache directory was removed.
+      } on Object catch (error) {
+        _logger.warning(
+          'Failed to flush cover cache index during shutdown: '
+          '${redactor.redactString(error.toString())}',
+        );
       }
     }
     if (_ownsPublicClient) {
@@ -765,8 +788,11 @@ class CoverStore {
             : metadata;
         _putToken(merged);
       }
-    } on Object {
-      // Corrupt index is ignored and rebuilt on demand.
+    } on Object catch (error) {
+      _logger.warning(
+        'Ignoring unreadable cover cache index; rebuilding on demand: '
+        '${redactor.redactString(error.toString())}',
+      );
     }
   }
 

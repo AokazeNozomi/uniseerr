@@ -61,28 +61,23 @@ class IntegrationService {
     final name = PortalSerializers.requireString(payload, 'name');
     final baseUrl = PortalSerializers.requireString(payload, 'baseUrl');
     PortalSerializers.parseBaseUri(baseUrl);
-    final publicUrl = PortalSerializers.optionalString(payload, 'publicUrl');
+    final publicUrl = _optionalNonBlankString(payload, 'publicUrl');
     if (publicUrl != null) {
       PortalSerializers.parseBaseUri(publicUrl);
     }
-    final apiKey = PortalSerializers.optionalString(payload, 'apiKey');
-    final webhookSecret = PortalSerializers.optionalString(
-      payload,
-      'webhookSecret',
-    );
+    final apiKey = _optionalNonBlankString(payload, 'apiKey');
+    final webhookSecret = _optionalNonBlankString(payload, 'webhookSecret');
     final requestedId = PortalSerializers.optionalString(payload, 'id');
     final id = requestedId != null
         ? _validateInstanceId(requestedId)
         : _generateInstanceId(kind);
-    final isAdult = payload['isAdult'] is bool
-        ? payload['isAdult'] as bool
-        : kind == ServiceInstanceKind.whisparr;
-    final enabled = payload['enabled'] is bool
-        ? payload['enabled'] as bool
-        : true;
-    final isDefault = payload['isDefault'] == true;
+    final isAdult =
+        _optionalBool(payload, 'isAdult') ??
+        kind == ServiceInstanceKind.whisparr;
+    final enabled = _optionalBool(payload, 'enabled') ?? true;
+    final isDefault = _optionalBool(payload, 'isDefault') ?? false;
     final mediaTypes = _parseMediaTypes(payload['mediaTypes'], kind);
-    final defaultRootFolder = PortalSerializers.optionalString(
+    final defaultRootFolder = _optionalNonBlankString(
       payload,
       'defaultRootFolder',
     );
@@ -130,31 +125,50 @@ class IntegrationService {
     if (baseUrl != null) {
       PortalSerializers.parseBaseUri(baseUrl);
     }
-    final clearPublicUrl = payload['clearPublicUrl'] == true;
+    final clearPublicUrl = _optionalBool(payload, 'clearPublicUrl') ?? false;
+    if (clearPublicUrl) {
+      _validateClearConflict(payload, 'publicUrl', 'clearPublicUrl');
+    }
     final publicUrl = clearPublicUrl
         ? null
-        : (payload.containsKey('publicUrl')
-              ? PortalSerializers.optionalString(payload, 'publicUrl')
-              : null);
+        : _optionalNonBlankString(payload, 'publicUrl');
     if (publicUrl != null) {
       PortalSerializers.parseBaseUri(publicUrl);
     }
-    final clearApiKey = payload['clearApiKey'] == true;
-    final apiKey = payload.containsKey('apiKey')
-        ? (payload['apiKey'] is String
-              ? (payload['apiKey'] as String).trim()
-              : null)
-        : null;
-    final clearWebhookSecret = payload['clearWebhookSecret'] == true;
-    final webhookSecret = payload.containsKey('webhookSecret')
-        ? (payload['webhookSecret'] is String
-              ? (payload['webhookSecret'] as String).trim()
-              : null)
-        : null;
+    final clearApiKey = _optionalBool(payload, 'clearApiKey') ?? false;
+    if (clearApiKey) {
+      _validateClearConflict(payload, 'apiKey', 'clearApiKey');
+    }
+    final apiKey = clearApiKey
+        ? null
+        : _optionalNonBlankString(payload, 'apiKey');
+    final clearWebhookSecret =
+        _optionalBool(payload, 'clearWebhookSecret') ?? false;
+    if (clearWebhookSecret) {
+      _validateClearConflict(payload, 'webhookSecret', 'clearWebhookSecret');
+    }
+    final webhookSecret = clearWebhookSecret
+        ? null
+        : _optionalNonBlankString(payload, 'webhookSecret');
+    final clearDefaultRootFolder =
+        _optionalBool(payload, 'clearDefaultRootFolder') ?? false;
+    if (clearDefaultRootFolder) {
+      _validateClearConflict(
+        payload,
+        'defaultRootFolder',
+        'clearDefaultRootFolder',
+      );
+    }
+    final defaultRootFolder = clearDefaultRootFolder
+        ? null
+        : _optionalNonBlankString(payload, 'defaultRootFolder');
+    final clearDefaultQualityProfileId =
+        _optionalBool(payload, 'clearDefaultQualityProfileId') ?? false;
 
     final nextExtra = Map<String, Object?>.from(existing.extra);
-    if (payload['isDefault'] is bool) {
-      nextExtra['isDefault'] = payload['isDefault'];
+    final isDefault = _optionalBool(payload, 'isDefault');
+    if (isDefault != null) {
+      nextExtra['isDefault'] = isDefault;
     }
 
     final updated = database.updateInstance(
@@ -165,22 +179,21 @@ class IntegrationService {
       baseUrl: baseUrl,
       publicUrl: publicUrl,
       clearPublicUrl: clearPublicUrl,
-      apiKey: clearApiKey ? null : apiKey,
+      apiKey: apiKey,
       clearApiKey: clearApiKey,
-      webhookSecret: clearWebhookSecret ? null : webhookSecret,
+      webhookSecret: webhookSecret,
       clearWebhookSecret: clearWebhookSecret,
       mediaTypes: payload.containsKey('mediaTypes')
           ? _parseMediaTypes(payload['mediaTypes'], existing.kind)
           : null,
-      isAdult: payload['isAdult'] is bool ? payload['isAdult'] as bool : null,
-      enabled: payload['enabled'] is bool ? payload['enabled'] as bool : null,
-      defaultRootFolder: payload.containsKey('defaultRootFolder')
-          ? PortalSerializers.optionalString(payload, 'defaultRootFolder')
-          : null,
-      clearDefaultRootFolder: payload['clearDefaultRootFolder'] == true,
-      defaultQualityProfileId: _optionalInt(payload, 'defaultQualityProfileId'),
-      clearDefaultQualityProfileId:
-          payload['clearDefaultQualityProfileId'] == true,
+      isAdult: _optionalBool(payload, 'isAdult'),
+      enabled: _optionalBool(payload, 'enabled'),
+      defaultRootFolder: defaultRootFolder,
+      clearDefaultRootFolder: clearDefaultRootFolder,
+      defaultQualityProfileId: clearDefaultQualityProfileId
+          ? null
+          : _optionalInt(payload, 'defaultQualityProfileId'),
+      clearDefaultQualityProfileId: clearDefaultQualityProfileId,
       extra: nextExtra,
       now: _clock(),
     );
@@ -459,12 +472,20 @@ class IntegrationService {
     Object? raw,
     ServiceInstanceKind kind,
   ) {
-    if (raw is List) {
+    if (raw != null) {
+      if (raw is! List) {
+        throw const ValidationError(
+          'Field "mediaTypes" must be an array of media domain strings.',
+        );
+      }
       final parsed = <MediaType>[];
       for (final entry in raw) {
-        if (entry is String) {
-          parsed.add(PortalSerializers.parseMediaType(entry));
+        if (entry is! String) {
+          throw const ValidationError(
+            'Field "mediaTypes" entries must be strings.',
+          );
         }
+        parsed.add(PortalSerializers.parseMediaType(entry));
       }
       if (parsed.isNotEmpty) {
         return parsed;
@@ -521,5 +542,49 @@ class IntegrationService {
       return value;
     }
     throw ValidationError('Field "$key" must be an integer.');
+  }
+
+  static bool? _optionalBool(Map<String, Object?> json, String key) {
+    if (!json.containsKey(key)) {
+      return null;
+    }
+    final value = json[key];
+    if (value is bool) {
+      return value;
+    }
+    throw ValidationError('Field "$key" must be a boolean.');
+  }
+
+  static void _validateClearConflict(
+    Map<String, Object?> payload,
+    String key,
+    String clearKey,
+  ) {
+    if (!payload.containsKey(key) || payload[key] == null) {
+      return;
+    }
+    final value = payload[key];
+    if (value is! String || value.trim().isNotEmpty) {
+      throw ValidationError(
+        'Cannot simultaneously supply "$key" and "$clearKey".',
+      );
+    }
+  }
+
+  static String? _optionalNonBlankString(
+    Map<String, Object?> json,
+    String key,
+  ) {
+    if (!json.containsKey(key)) {
+      return null;
+    }
+    final value = json[key];
+    if (value == null) {
+      return null;
+    }
+    if (value is! String || value.trim().isEmpty) {
+      throw ValidationError('Field "$key" must be a non-empty string.');
+    }
+    return value.trim();
   }
 }

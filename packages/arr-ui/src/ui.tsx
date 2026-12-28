@@ -52,29 +52,107 @@ export function NoticeBanner({ message }: { message: string }) {
   );
 }
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (element) =>
+      element.getAttribute('aria-hidden') !== 'true' &&
+      element.closest('[hidden], [inert]') === null,
+  );
+}
+
 export function Modal({
   title,
   subtitle,
   onClose,
   children,
   maxWidthClass = 'max-w-3xl',
+  dismissible = true,
 }: {
   title: string;
   subtitle?: string;
   onClose: () => void;
   children: ReactNode;
   maxWidthClass?: string;
+  dismissible?: boolean;
 }) {
   const titleId = useId();
   const backdropMouseDownRef = useRef(false);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const dismissibleRef = useRef(dismissible);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    dismissibleRef.current = dismissible;
+  }, [dismissible]);
+
+  useEffect(() => {
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const panel = panelRef.current;
+    if (panel) {
+      const focusable = getFocusableElements(panel);
+      if (focusable.length > 0) {
+        focusable[0].focus();
+      } else {
+        panel.focus();
+      }
+    }
+
+    return () => {
+      const previous = previousFocusRef.current;
+      if (previous && previous.isConnected) {
+        previous.focus();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        if (dismissibleRef.current) {
+          onCloseRef.current();
+        }
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const focusable = getFocusableElements(panel);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        panel.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (!panel.contains(active) || active === first || active === panel) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!panel.contains(active) || active === last || active === panel) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, []);
 
   return (
     <div
@@ -86,14 +164,20 @@ export function Modal({
         backdropMouseDownRef.current = event.target === event.currentTarget;
       }}
       onMouseUp={(event) => {
-        if (backdropMouseDownRef.current && event.target === event.currentTarget) {
+        if (
+          dismissible &&
+          backdropMouseDownRef.current &&
+          event.target === event.currentTarget
+        ) {
           onClose();
         }
         backdropMouseDownRef.current = false;
       }}
     >
       <div
-        className={`flex max-h-[90vh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-xl border border-[#232B40] bg-[#111520] shadow-2xl`}
+        ref={panelRef}
+        tabIndex={-1}
+        className={`flex max-h-[90vh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-xl border border-[#232B40] bg-[#111520] shadow-2xl focus:outline-none`}
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4 border-b border-[#1F2638] px-5 py-4">
@@ -105,9 +189,12 @@ export function Modal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            disabled={!dismissible}
+            onClick={() => {
+              if (dismissible) onClose();
+            }}
             aria-label="Close modal"
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
           >
             <X className="h-5 w-5" />
           </button>

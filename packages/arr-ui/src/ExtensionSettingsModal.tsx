@@ -11,8 +11,14 @@ function isSecretLikeSettingKey(key: string): boolean {
     lower.includes('password') ||
     lower.includes('apikey') ||
     lower.includes('api_key') ||
+    lower.includes('api-key') ||
+    lower.includes('x-api-key') ||
+    lower.includes('authorization') ||
     lower.includes('token') ||
-    lower.includes('cookie')
+    lower.includes('cookie') ||
+    lower.includes('passphrase') ||
+    lower.includes('private_key') ||
+    lower.includes('credential')
   );
 }
 
@@ -183,6 +189,7 @@ export function ExtensionSettingsModal({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (saving) return;
     setError(null);
     const updates: Record<string, unknown> = {};
     for (const entry of entries) {
@@ -231,6 +238,7 @@ export function ExtensionSettingsModal({
       title={`Settings — ${extensionName}`}
       subtitle="Per-extension settings stored locally. Leave stored secret fields blank to keep their current value."
       onClose={onClose}
+      dismissible={!saving}
       maxWidthClass="max-w-lg"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
@@ -257,13 +265,17 @@ export function ExtensionSettingsModal({
                       <span className="text-[11px] font-normal text-emerald-300">Stored</span>
                     ) : null}
                   </label>
-                  {!secret && entry.valueKind === 'json' ? (
+                  {entry.valueKind === 'json' ? (
                     <textarea
                       id={inputId}
                       rows={3}
+                      autoComplete="off"
+                      spellCheck={false}
                       value={entry.value}
                       onChange={(event) => handleEntryChange(entry.key, event.target.value)}
-                      placeholder="Enter JSON value"
+                      placeholder={
+                        isStoredSecret ? 'Stored (leave blank to keep)' : 'Enter JSON value'
+                      }
                       className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
                     />
                   ) : !secret && entry.valueKind === 'boolean' ? (

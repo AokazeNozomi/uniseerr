@@ -192,8 +192,11 @@ final class JobWorkerHarness {
     String? stage,
     String? error,
     String? downloadId,
+    DateTime? timestamp,
   }) {
-    final now = formatSqliteUtcTimestamp(DateTime.now());
+    final now = formatSqliteUtcTimestamp(
+      timestamp ?? DateTime.utc(2026, 12, 1, 0, 0, 0),
+    );
     database.requests.insert(
       FulfillmentRequestRecord(
         remoteRequestId: remoteRequestId,

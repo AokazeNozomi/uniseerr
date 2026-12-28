@@ -2,10 +2,10 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import '../errors/domain_errors.dart';
-import '../fulfillment/runner_rpc_models.dart';
-import '../security/secret_redactor.dart';
-import '../security/service_http_client.dart';
+import '../../errors/domain_errors.dart';
+import '../../fulfillment/runner_rpc_models.dart';
+import '../../security/secret_redactor.dart';
+import '../../security/service_http_client.dart';
 
 /// Shared authenticated JSON RPC transport for `*arr` receiver servers calling
 /// isolated runner sidecars (`inkarr-runner`, `phonarr-runner`).
@@ -25,7 +25,11 @@ final class ArrRunnerRpcTransport {
   }) : _token = token,
        redactor = redactor ?? SecretRedactor() {
     this.redactor.register(token);
-    _serviceClient = (baseUrl == null || baseUrl.trim().isEmpty)
+    _serviceClient =
+        (baseUrl == null ||
+            baseUrl.trim().isEmpty ||
+            token == null ||
+            token.isEmpty)
         ? null
         : ServiceHttpClient(
             baseUrl: baseUrl,

@@ -41,37 +41,20 @@ void registerFulfillmentRoutes({
     return jsonResponse(200, page.toJson());
   });
 
-  registry.addProtected('GET', '/api/v1/catalog/cover', (
-    shelf.Request request,
-  ) async {
-    final ref = request.requestedUri.queryParameters['ref'] ?? '';
-    final cover = await coverCacheService.fetchCover(ref);
-    return shelf.Response.ok(
-      cover.bytes,
-      headers: <String, String>{
-        'content-type': cover.contentType,
-        'x-content-type-options': 'nosniff',
-        'content-security-policy': sandboxAssetContentSecurityPolicy,
-        'cache-control': 'private, max-age=3600',
-      },
-    );
-  });
+  registry.addProtected(
+    'GET',
+    '/api/v1/catalog/cover',
+    (shelf.Request request) => _serveCover(
+      coverCacheService,
+      request.requestedUri.queryParameters['ref'] ?? '',
+    ),
+  );
 
-  registry.addProtected1('GET', '/api/v1/catalog/cover/<ref>', (
-    shelf.Request request,
-    String ref,
-  ) async {
-    final cover = await coverCacheService.fetchCover(ref);
-    return shelf.Response.ok(
-      cover.bytes,
-      headers: <String, String>{
-        'content-type': cover.contentType,
-        'x-content-type-options': 'nosniff',
-        'content-security-policy': sandboxAssetContentSecurityPolicy,
-        'cache-control': 'private, max-age=3600',
-      },
-    );
-  });
+  registry.addProtected1(
+    'GET',
+    '/api/v1/catalog/cover/<ref>',
+    (shelf.Request request, String ref) => _serveCover(coverCacheService, ref),
+  );
 
   registry.addProtected2('GET', '/api/v1/catalog/<providerId>/<externalId>', (
     shelf.Request request,
@@ -274,6 +257,22 @@ void registerFulfillmentRoutes({
         decodeRouteParam(filePath, 'filePath'),
       );
       return shelf.Response.ok(served.bytes, headers: served.toHeaders());
+    },
+  );
+}
+
+Future<shelf.Response> _serveCover(
+  CoverCacheService coverCacheService,
+  String ref,
+) async {
+  final cover = await coverCacheService.fetchCover(ref);
+  return shelf.Response.ok(
+    cover.bytes,
+    headers: <String, String>{
+      'content-type': cover.contentType,
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': sandboxAssetContentSecurityPolicy,
+      'cache-control': 'private, max-age=3600',
     },
   );
 }

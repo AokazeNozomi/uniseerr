@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:logging/logging.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/anilist_client.dart';
@@ -22,12 +25,16 @@ class DiscoverService {
     this.tmdbClient,
     this.anilistClient,
     TtlCache<String, Object?>? cache,
+    SecretRedactor? redactor,
+    Logger? logger,
   }) : cache =
            cache ??
            TtlCache<String, Object?>(
              maxEntries: 500,
              defaultTtl: const Duration(minutes: 5),
-           );
+           ),
+       _redactor = redactor ?? SecretRedactor(),
+       _logger = logger ?? Logger('uniseerr.discover');
 
   final UniseerrDatabase database;
   final UniseerrConfig config;
@@ -36,6 +43,8 @@ class DiscoverService {
   final TmdbClient? tmdbClient;
   final AniListClient? anilistClient;
   final TtlCache<String, Object?> cache;
+  final SecretRedactor _redactor;
+  final Logger _logger;
 
   /// Clears all cached discovery responses (called when adult policy changes).
   void invalidateCache() => cache.clear();
@@ -76,7 +85,12 @@ class DiscoverService {
         'items': <Map<String, Object?>>[],
       };
     }
-    final cacheKey = '$scope:discover:$normalizedFilter:$page';
+    final cacheKey = jsonEncode(<Object?>[
+      scope,
+      'discover',
+      normalizedFilter,
+      page,
+    ]);
     final cached = cache.get(cacheKey);
     List<Map<String, Object?>> rails;
     if (cached is List<Map<String, Object?>>) {
@@ -177,8 +191,14 @@ class DiscoverService {
         normalizedProvider != null && normalizedProvider.isNotEmpty
         ? normalizedProvider
         : 'any';
-    final cacheKey =
-        '$scope:search:$normalizedType:$providerSegment:$page:$trimmedQuery';
+    final cacheKey = jsonEncode(<Object?>[
+      scope,
+      'search',
+      normalizedType,
+      providerSegment,
+      page,
+      trimmedQuery,
+    ]);
     final cached = cache.get(cacheKey);
     List<CatalogItem> items;
     if (cached is List<CatalogItem>) {
@@ -263,8 +283,15 @@ class DiscoverService {
         ? normalizedProvider
         : 'any';
     final normalizedQuery = query?.trim() ?? '';
-    final cacheKey =
-        '$scope:browse:$normalizedType:$providerSegment:$normalizedQuery:$page:$limit';
+    final cacheKey = jsonEncode(<Object?>[
+      scope,
+      'browse',
+      normalizedType,
+      providerSegment,
+      normalizedQuery,
+      page,
+      limit,
+    ]);
     final cached = cache.get(cacheKey);
     List<CatalogItem> items;
     if (cached is List<CatalogItem>) {
@@ -514,8 +541,11 @@ class DiscoverService {
                 if (candidate.seeders != null) 'seeders': candidate.seeders,
               },
           ];
-        } on Object {
-          // One unreachable fulfillment instance must not fail sibling results.
+        } on Object catch (error) {
+          _logger.warning(
+            'Release search failed on instance=${instance.id}: '
+            '${_redactor.redactString(error.toString())}',
+          );
           return const <Map<String, Object?>>[];
         } finally {
           client.close();
@@ -554,7 +584,11 @@ class DiscoverService {
               'mediaType': MediaType.movie.wireValue,
               'items': movies,
             };
-          } on Object {
+          } on Object catch (error) {
+            _logger.warning(
+              'TMDB movie discovery failed: '
+              '${_redactor.redactString(error.toString())}',
+            );
             return null;
           }
         }());
@@ -572,7 +606,11 @@ class DiscoverService {
               'mediaType': MediaType.tv.wireValue,
               'items': shows,
             };
-          } on Object {
+          } on Object catch (error) {
+            _logger.warning(
+              'TMDB TV discovery failed: '
+              '${_redactor.redactString(error.toString())}',
+            );
             return null;
           }
         }());
@@ -594,7 +632,11 @@ class DiscoverService {
               'mediaType': MediaType.anime.wireValue,
               'items': anime,
             };
-          } on Object {
+          } on Object catch (error) {
+            _logger.warning(
+              'AniList anime discovery failed: '
+              '${_redactor.redactString(error.toString())}',
+            );
             return null;
           }
         }());
@@ -613,7 +655,11 @@ class DiscoverService {
               'mediaType': MediaType.manga.wireValue,
               'items': manga,
             };
-          } on Object {
+          } on Object catch (error) {
+            _logger.warning(
+              'AniList manga discovery failed: '
+              '${_redactor.redactString(error.toString())}',
+            );
             return null;
           }
         }());
@@ -701,7 +747,11 @@ class DiscoverService {
                   enabledDomains.contains(item.id.mediaType))
                 item,
           ];
-        } on Object {
+        } on Object catch (error) {
+          _logger.warning(
+            'TMDB multi search failed: '
+            '${_redactor.redactString(error.toString())}',
+          );
           return const <CatalogItem>[];
         }
       }());
@@ -717,7 +767,11 @@ class DiscoverService {
               page: page,
               allowAdult: allowAdult,
             );
-          } on Object {
+          } on Object catch (error) {
+            _logger.warning(
+              'AniList anime search failed: '
+              '${_redactor.redactString(error.toString())}',
+            );
             return const <CatalogItem>[];
           }
         }());
@@ -731,7 +785,11 @@ class DiscoverService {
               page: page,
               allowAdult: allowAdult,
             );
-          } on Object {
+          } on Object catch (error) {
+            _logger.warning(
+              'AniList manga search failed: '
+              '${_redactor.redactString(error.toString())}',
+            );
             return const <CatalogItem>[];
           }
         }());
@@ -1012,8 +1070,11 @@ class DiscoverService {
             );
           }
           return mapped;
-        } on Object {
-          // Ignore unreachable instance.
+        } on Object catch (error) {
+          _logger.warning(
+            'Fulfillment catalog query failed on instance=${instance.id}: '
+            '${_redactor.redactString(error.toString())}',
+          );
           return const <CatalogItem>[];
         } finally {
           client.close();
@@ -1073,7 +1134,11 @@ class DiscoverService {
         );
       } on NotFoundError {
         continue;
-      } on Object {
+      } on Object catch (error) {
+        _logger.fine(
+          'Fulfillment detail lookup failed on instance=${instance.id}: '
+          '${_redactor.redactString(error.toString())}',
+        );
         continue;
       } finally {
         client.close();

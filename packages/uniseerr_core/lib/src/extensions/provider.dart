@@ -59,8 +59,12 @@ final class ProviderExtension {
     return resolved;
   }
 
+  static final RegExp _providerIdPattern = RegExp(
+    r'^[a-z0-9][a-z0-9_-]{0,63}$',
+  );
+
   static Future<ProviderExtension> load(String id) async {
-    if (!RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$').hasMatch(id)) {
+    if (!_providerIdPattern.hasMatch(id)) {
       throw const ValidationError('Invalid provider ID.');
     }
     final root = await directory();
@@ -91,7 +95,11 @@ final class ProviderExtension {
       await for (final file in root.list(followLinks: false)) {
         final name = file.uri.pathSegments.last;
         if (file is File && name.endsWith('.js')) {
-          result.add(await load(name.substring(0, name.length - 3)));
+          final id = name.substring(0, name.length - 3);
+          if (!_providerIdPattern.hasMatch(id)) {
+            continue;
+          }
+          result.add(await load(id));
         }
       }
       return result;

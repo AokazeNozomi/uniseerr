@@ -22,8 +22,9 @@ COPY apps/inkarr/runner/pubspec.yaml apps/inkarr/runner/pubspec.yaml
 COPY apps/phonarr/server/pubspec.yaml apps/phonarr/server/pubspec.yaml
 COPY apps/phonarr/runner/pubspec.yaml apps/phonarr/runner/pubspec.yaml
 RUN dart pub get
-COPY packages/uniseerr_core/ packages/uniseerr_core/
-COPY apps/inkarr/runner/ apps/inkarr/runner/
+COPY packages/uniseerr_core/lib/ packages/uniseerr_core/lib/
+COPY apps/inkarr/runner/bin/ apps/inkarr/runner/bin/
+COPY apps/inkarr/runner/lib/ apps/inkarr/runner/lib/
 RUN dart build cli --target=apps/inkarr/runner/bin/inkarr_runner.dart --output=/out
 
 FROM debian:trixie-slim AS runtime

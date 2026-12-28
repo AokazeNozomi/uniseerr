@@ -15,7 +15,7 @@ describe('LibraryView', () => {
     let hasComicInfo = false;
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=50') {
         return jsonResponse({
           items: [
             {
@@ -109,7 +109,7 @@ describe('LibraryView', () => {
   it('derives hydrated status from hydratedSource/hydratedExternalId and maps hasComicInfo', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=50') {
         return jsonResponse({
           items: [
             {
@@ -157,7 +157,7 @@ describe('LibraryView', () => {
 
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=50') {
         return jsonResponse({
           items: [
             {

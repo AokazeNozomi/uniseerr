@@ -58,27 +58,22 @@ void registerDiscoverRoutes(
     },
   );
 
-  routes.get('/api/v1/discover/<mediaType>/<providerId>/<externalId>', (
-    shelf.Request request,
-    String mediaType,
-    String providerId,
-    String externalId,
-  ) async {
-    final auth = authService.requireAuth(authRequestContextFromShelf(request));
-    final mediaId = CanonicalMediaId(
-      mediaType: PortalSerializers.parseMediaType(
-        decodePathParam(mediaType, 'mediaType'),
-      ),
-      providerId: decodePathParam(providerId, 'providerId').toLowerCase(),
-      externalId: decodePathParam(externalId, 'externalId'),
-    );
-    final detail = await discoverService.getItemDetail(
-      mediaId: mediaId,
-      serverAllowAdult: auth.serverAllowAdult,
-      userAllowAdult: auth.user.allowAdult,
-    );
-    return jsonResponse(detail);
-  });
+  routes.get(
+    '/api/v1/discover/<mediaType>/<providerId>/<externalId>',
+    (
+      shelf.Request request,
+      String mediaType,
+      String providerId,
+      String externalId,
+    ) => _handleItemDetail(
+      request,
+      mediaType: mediaType,
+      providerId: providerId,
+      externalId: externalId,
+      authService: authService,
+      discoverService: discoverService,
+    ),
+  );
 
   routes.get('/api/v1/search', (shelf.Request request) async {
     final auth = authService.requireAuth(authRequestContextFromShelf(request));
@@ -97,7 +92,11 @@ void registerDiscoverRoutes(
   routes.get('/api/v1/catalog/browse', (shelf.Request request) async {
     final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final query = request.url.queryParameters;
-    final limit = int.tryParse(query['limit'] ?? '24') ?? 24;
+    final limit = _parsePositiveQueryInt(
+      query['limit'],
+      name: 'limit',
+      fallback: 24,
+    );
     final result = await discoverService.browseCatalog(
       mediaTypeFilter: query['mediaType'],
       providerId: query['providerId'],
@@ -110,27 +109,22 @@ void registerDiscoverRoutes(
     return jsonResponse(result);
   });
 
-  routes.get('/api/v1/catalog/<mediaType>/<providerId>/<externalId>', (
-    shelf.Request request,
-    String mediaType,
-    String providerId,
-    String externalId,
-  ) async {
-    final auth = authService.requireAuth(authRequestContextFromShelf(request));
-    final mediaId = CanonicalMediaId(
-      mediaType: PortalSerializers.parseMediaType(
-        decodePathParam(mediaType, 'mediaType'),
-      ),
-      providerId: decodePathParam(providerId, 'providerId').toLowerCase(),
-      externalId: decodePathParam(externalId, 'externalId'),
-    );
-    final detail = await discoverService.getItemDetail(
-      mediaId: mediaId,
-      serverAllowAdult: auth.serverAllowAdult,
-      userAllowAdult: auth.user.allowAdult,
-    );
-    return jsonResponse(detail);
-  });
+  routes.get(
+    '/api/v1/catalog/<mediaType>/<providerId>/<externalId>',
+    (
+      shelf.Request request,
+      String mediaType,
+      String providerId,
+      String externalId,
+    ) => _handleItemDetail(
+      request,
+      mediaType: mediaType,
+      providerId: providerId,
+      externalId: externalId,
+      authService: authService,
+      discoverService: discoverService,
+    ),
+  );
 
   routes.get('/api/v1/releases/search', (shelf.Request request) async {
     final auth = authService.requireAuth(authRequestContextFromShelf(request));
@@ -205,7 +199,46 @@ void registerDiscoverRoutes(
   });
 }
 
-int _parsePage(String? rawPage) {
-  final parsed = int.tryParse(rawPage ?? '1') ?? 1;
-  return parsed < 1 ? 1 : parsed;
+Future<shelf.Response> _handleItemDetail(
+  shelf.Request request, {
+  required String mediaType,
+  required String providerId,
+  required String externalId,
+  required AuthService authService,
+  required DiscoverService discoverService,
+}) async {
+  final auth = authService.requireAuth(authRequestContextFromShelf(request));
+  final mediaId = CanonicalMediaId(
+    mediaType: PortalSerializers.parseMediaType(
+      decodePathParam(mediaType, 'mediaType'),
+    ),
+    providerId: decodePathParam(providerId, 'providerId'),
+    externalId: decodePathParam(externalId, 'externalId'),
+  );
+  final detail = await discoverService.getItemDetail(
+    mediaId: mediaId,
+    serverAllowAdult: auth.serverAllowAdult,
+    userAllowAdult: auth.user.allowAdult,
+  );
+  return jsonResponse(detail);
+}
+
+int _parsePage(String? rawPage) =>
+    _parsePositiveQueryInt(rawPage, name: 'page', fallback: 1);
+
+int _parsePositiveQueryInt(
+  String? rawValue, {
+  required String name,
+  required int fallback,
+}) {
+  if (rawValue == null || rawValue.trim().isEmpty) {
+    return fallback;
+  }
+  final parsed = int.tryParse(rawValue.trim());
+  if (parsed == null || parsed < 1) {
+    throw ValidationError(
+      'Query parameter "$name" must be a positive integer.',
+    );
+  }
+  return parsed;
 }

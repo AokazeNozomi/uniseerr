@@ -24,7 +24,8 @@ export function WatchRulesPage() {
   const [mediaType, setMediaType] = useState<MediaDomain>('manga');
   const [providerId, setProviderId] = useState('');
   const [query, setQuery] = useState('');
-  const [maxPages, setMaxPages] = useState(3);
+  const [maxPagesInput, setMaxPagesInput] = useState('3');
+  const [maxPagesError, setMaxPagesError] = useState<string | null>(null);
   const [isAdult, setIsAdult] = useState(false);
 
   const rulesQuery = useQuery({
@@ -33,7 +34,7 @@ export function WatchRulesPage() {
   });
 
   const createMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (maxPages: number) =>
       apiFetch<WatchRule>('/api/v1/watch-rules', {
         method: 'POST',
         body: JSON.stringify({
@@ -49,7 +50,8 @@ export function WatchRulesPage() {
       pushToast('Watch rule created', 'success');
       setName('');
       setQuery('');
-      setMaxPages(3);
+      setMaxPagesInput('3');
+      setMaxPagesError(null);
       setIsAdult(false);
       await queryClient.invalidateQueries({ queryKey: ['watch-rules'] });
     },
@@ -98,7 +100,14 @@ export function WatchRulesPage() {
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          createMutation.mutate();
+          const rawPages = maxPagesInput.trim();
+          const parsedPages = /^\d+$/.test(rawPages) ? Number(rawPages) : Number.NaN;
+          if (!Number.isInteger(parsedPages) || parsedPages < 1 || parsedPages > 20) {
+            setMaxPagesError('Max pages must be an integer between 1 and 20.');
+            return;
+          }
+          setMaxPagesError(null);
+          createMutation.mutate(parsedPages);
         }}
         className="grid gap-4 rounded-2xl border border-slate-800/90 bg-[#141c2f] p-5 md:grid-cols-6"
       >
@@ -157,12 +166,31 @@ export function WatchRulesPage() {
             type="number"
             min={1}
             max={20}
-            value={maxPages}
-            onChange={(event) =>
-              setMaxPages(Math.min(20, Math.max(1, Number(event.target.value) || 3)))
-            }
+            value={maxPagesInput}
+            onChange={(event) => {
+              setMaxPagesInput(event.target.value);
+              if (maxPagesError) {
+                setMaxPagesError(null);
+              }
+            }}
+            onBlur={() => {
+              const rawPages = maxPagesInput.trim();
+              if (rawPages.length === 0) {
+                setMaxPagesError('Max pages must be an integer between 1 and 20.');
+                return;
+              }
+              const parsedPages = /^\d+$/.test(rawPages) ? Number(rawPages) : Number.NaN;
+              if (!Number.isInteger(parsedPages) || parsedPages < 1 || parsedPages > 20) {
+                setMaxPagesError('Max pages must be an integer between 1 and 20.');
+              }
+            }}
             className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
           />
+          {maxPagesError ? (
+            <p role="alert" className="mt-1 text-xs text-rose-300">
+              {maxPagesError}
+            </p>
+          ) : null}
         </div>
 
         <div className="flex items-end">
@@ -247,13 +275,14 @@ export function WatchRulesPage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={updateMutation.isPending || deleteMutation.isPending}
                   onClick={() =>
                     updateMutation.mutate({
                       id: rule.id,
                       patch: { enabled: !rule.enabled, autoPaused: false },
                     })
                   }
-                  className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                  className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
                     rule.enabled && !rule.autoPaused
                       ? 'bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
                       : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
@@ -263,9 +292,10 @@ export function WatchRulesPage() {
                 </button>
                 <button
                   type="button"
+                  disabled={updateMutation.isPending || deleteMutation.isPending}
                   onClick={() => deleteMutation.mutate(rule.id)}
                   aria-label={`Delete ${rule.name}`}
-                  className="rounded-xl border border-slate-700 p-2 text-slate-400 hover:border-rose-500/50 hover:text-rose-300"
+                  className="rounded-xl border border-slate-700 p-2 text-slate-400 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-50"
                 >
                   <Trash2 className="h-4 w-4" />
                 </button>

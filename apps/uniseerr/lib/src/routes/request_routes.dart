@@ -1,4 +1,5 @@
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../services/auth_service.dart';
 import '../services/portal_serializers.dart';
@@ -42,10 +43,22 @@ void registerRequestRoutes(
   ) async {
     final auth = authService.requireAdmin(authRequestContextFromShelf(request));
     final requestId = parsePositiveIntParam(id, 'id');
+    final body = await readJsonObject(request);
+    final rawTarget = body['targetInstanceId'];
+    String? targetInstanceId;
+    if (body.containsKey('targetInstanceId') && rawTarget != null) {
+      if (rawTarget is! String || rawTarget.trim().isEmpty) {
+        throw const ValidationError(
+          'Field "targetInstanceId" must be a non-empty string.',
+        );
+      }
+      targetInstanceId = rawTarget.trim();
+    }
     final updated = await requestService.approveRequest(
       admin: auth.user,
       serverAllowAdult: auth.serverAllowAdult,
       requestId: requestId,
+      targetInstanceId: targetInstanceId,
     );
     return jsonResponse(updated);
   });

@@ -10,6 +10,8 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
+
 final List<int> _jpegBytes = <int>[
   0xFF,
   0xD8,
@@ -24,10 +26,11 @@ final List<int> _jpegBytes = <int>[
 Future<void> main() async {
   const coverHost = 'covers.example.org';
 
+  const fixedTimestamp = '2026-12-01T00:00:00.000Z';
   late Directory tempDir;
 
   setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('phonarr_api_test_');
+    tempDir = await createPackageTestTempDir('phonarr_api_test_');
   });
 
   tearDown(() async {
@@ -74,7 +77,7 @@ Future<void> main() async {
           hasScripts: false,
           hasExtras: true,
           extrasCount: 1,
-          updatedAt: DateTime.now().toUtc().toIso8601String(),
+          updatedAt: fixedTimestamp,
         ),
       );
 
@@ -370,7 +373,7 @@ Future<void> main() async {
       );
 
       // Cancelling completed or failed requests returns 409 Conflict.
-      final now = DateTime.now().toUtc().toIso8601String();
+      final now = fixedTimestamp;
       for (final status in const <String>['completed', 'failed']) {
         final terminalId = 'req_$status';
         db.requests.insert(
@@ -513,7 +516,7 @@ Future<void> main() async {
         hasScripts: false,
         hasExtras: false,
         extrasCount: 0,
-        updatedAt: DateTime.now().toUtc().toIso8601String(),
+        updatedAt: fixedTimestamp,
       ),
     );
     db.settings.setMany(const <String, String>{'otherSetting': 'value'});
@@ -780,4 +783,102 @@ Future<void> main() async {
       expect(detail.canonicalUrl, isNull, reason: 'should reject $badUrl');
     }
   });
+
+  test(
+    'returns 409 on ambiguous externalId and 400 on invalid settings values',
+    () async {
+      final db = PhonarrDatabase.inMemory();
+      for (final provider in const <String>['provider-a', 'provider-b']) {
+        db.works.upsert(
+          AsmrWorkRecord(
+            externalId: 'shared-id',
+            providerId: provider,
+            title: 'Work $provider',
+            voiceActors: const <String>[],
+            tags: const <String>[],
+            isAdult: false,
+            relativePath: 'work-$provider',
+            trackCount: 1,
+            hasScripts: false,
+            hasExtras: false,
+            extrasCount: 0,
+            updatedAt: fixedTimestamp,
+          ),
+        );
+      }
+
+      final app = PhonarrApp.create(
+        config: PhonarrConfig(
+          configDir: path.join(tempDir.path, 'config'),
+          dataDir: path.join(tempDir.path, 'data'),
+          asmrDir: path.join(tempDir.path, 'data', 'media', 'asmr'),
+          doujinshiDir: path.join(tempDir.path, 'data', 'doujinshi'),
+          apiKey: 'phonarr-api-key-test',
+        ),
+        database: db,
+      );
+      addTearDown(app.close);
+
+      const authHeaders = <String, String>{
+        'x-api-key': 'phonarr-api-key-test',
+        'content-type': 'application/json',
+      };
+
+      expect(
+        () => db.works.findByExternalId('shared-id'),
+        throwsA(isA<ConflictError>()),
+      );
+      final ambiguousResponse = await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8090/api/v1/library/shared-id'),
+          headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+        ),
+      );
+      expect(ambiguousResponse.statusCode, 409);
+
+      for (final badSettings in const <Map<String, Object?>>[
+        <String, Object?>{'defaultLrcMode': 'jp-only'},
+        <String, Object?>{'preferLossless': 'maybe'},
+        <String, Object?>{'transcodeWavToFlac': 'invalid'},
+      ]) {
+        final response = await app.handler(
+          shelf.Request(
+            'PUT',
+            Uri.parse('http://localhost:8090/api/v1/settings'),
+            headers: authHeaders,
+            body: jsonEncode(<String, Object?>{'settings': badSettings}),
+          ),
+        );
+        expect(
+          response.statusCode,
+          400,
+          reason: 'Expected 400 for invalid settings $badSettings',
+        );
+      }
+
+      final validResponse = await app.handler(
+        shelf.Request(
+          'PUT',
+          Uri.parse('http://localhost:8090/api/v1/settings'),
+          headers: authHeaders,
+          body: jsonEncode(const <String, Object?>{
+            'settings': <String, Object?>{
+              'defaultLrcMode': 'en',
+              'preferLossless': 'true',
+              'transcodeWavToFlac': '0',
+            },
+          }),
+        ),
+      );
+      expect(validResponse.statusCode, 200);
+      final saved =
+          (jsonDecode(await validResponse.readAsString())
+                  as Map<String, Object?>)['settings']
+              as Map<String, Object?>;
+      expect(saved['defaultLrcMode'], 'en-only');
+      expect(saved['preferLossless'], 'true');
+      expect(saved['transcodeWavToFlac'], 'false');
+    },
+  );
 }

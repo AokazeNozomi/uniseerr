@@ -30,8 +30,10 @@ COPY apps/inkarr/runner/pubspec.yaml apps/inkarr/runner/pubspec.yaml
 COPY apps/phonarr/server/pubspec.yaml apps/phonarr/server/pubspec.yaml
 COPY apps/phonarr/runner/pubspec.yaml apps/phonarr/runner/pubspec.yaml
 RUN dart pub get
-COPY packages/uniseerr_core/ packages/uniseerr_core/
-COPY apps/inkarr/server/ apps/inkarr/server/
+COPY packages/uniseerr_core/bin/ packages/uniseerr_core/bin/
+COPY packages/uniseerr_core/lib/ packages/uniseerr_core/lib/
+COPY apps/inkarr/server/bin/ apps/inkarr/server/bin/
+COPY apps/inkarr/server/lib/ apps/inkarr/server/lib/
 RUN dart run uniseerr_core:copy_providers /providers inkarr
 RUN dart build cli --target=apps/inkarr/server/bin/inkarr.dart --output=/out
 
@@ -49,7 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R 1000:10000 /app /config /data
 
 WORKDIR /app
-COPY --from=dart-builder /providers/ /app/providers/
+COPY --from=dart-builder --chown=1000:10000 /providers/ /app/providers/
 ENV PROVIDER_DIRECTORY=/app/providers
 COPY --from=dart-builder --chown=1000:10000 /out/bundle/ /app/
 COPY --from=frontend-builder --chown=1000:10000 /src/apps/inkarr/frontend/dist/ /app/static/

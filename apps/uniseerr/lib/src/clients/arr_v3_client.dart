@@ -1,3 +1,4 @@
+import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
@@ -92,4 +93,65 @@ List<Map<String, Object?>> requireArrObjectList(
     for (final entry in decoded)
       if (entry is Map) Map<String, Object?>.from(entry),
   ];
+}
+
+/// Shared base client for Radarr, Sonarr, and Whisparr v3 API endpoints.
+abstract class ArrV3Client {
+  ArrV3Client({
+    required String baseUrl,
+    required this._apiKey,
+    required this.serviceName,
+    http.Client? httpClient,
+    SecretRedactor? redactor,
+    Duration timeout = const Duration(seconds: 30),
+  }) : client = ServiceHttpClient(
+         baseUrl: baseUrl,
+         serviceName: serviceName,
+         httpClient: httpClient,
+         redactor: redactor,
+         timeout: timeout,
+       ) {
+    client.redactor.register(_apiKey);
+  }
+
+  final String _apiKey;
+  final String serviceName;
+  final ServiceHttpClient client;
+
+  Map<String, String> get headers => <String, String>{'X-Api-Key': _apiKey};
+
+  Future<ArrSystemStatus> getSystemStatus() async {
+    final decoded = await client.sendJson(
+      'GET',
+      '/api/v3/system/status',
+      headers: headers,
+    );
+    return ArrSystemStatus.fromJson(requireArrObject(decoded, serviceName));
+  }
+
+  Future<List<ArrRootFolder>> getRootFolders() async {
+    final decoded = await client.sendJson(
+      'GET',
+      '/api/v3/rootfolder',
+      headers: headers,
+    );
+    return requireArrObjectList(
+      decoded,
+      serviceName,
+    ).map(ArrRootFolder.fromJson).toList(growable: false);
+  }
+
+  Future<List<ArrQualityProfile>> getQualityProfiles() async {
+    final decoded = await client.sendJson(
+      'GET',
+      '/api/v3/qualityprofile',
+      headers: headers,
+    );
+    return requireArrObjectList(
+      decoded,
+      serviceName,
+    ).map(ArrQualityProfile.fromJson).toList(growable: false);
+  }
+
+  void close() => client.close();
 }

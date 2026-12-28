@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { UserProfile } from '../../core/api/types';
@@ -87,5 +87,100 @@ describe('UsersSection', () => {
 
     resolvePatch(Response.json({ ...bob, allowAdult: true }));
     await waitFor(() => expect(screen.getByLabelText('Role for bob')).toBeEnabled());
+  });
+
+  it('commits quota on Enter and shows inline error for invalid non-empty input', async () => {
+    const user = userEvent.setup();
+    const bob: UserProfile = {
+      id: 'u2',
+      username: 'bob',
+      role: 'user',
+      allowAdult: false,
+      autoApprove: false,
+      quotaLimit: 5,
+      enabled: true,
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      if (init?.method === 'PATCH') {
+        patches.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        Object.assign(bob, patches[patches.length - 1]);
+        return Response.json(bob);
+      }
+      return Response.json({ items: [bob] });
+    });
+
+    renderWithProviders(<UsersSection />);
+    const quotaInput = await screen.findByLabelText('Quota for bob');
+
+    await user.clear(quotaInput);
+    await user.type(quotaInput, '-3{Enter}');
+    expect(await screen.findByRole('alert')).toHaveTextContent('non-negative integer');
+    expect(patches).toHaveLength(0);
+
+    await user.clear(quotaInput);
+    await user.type(quotaInput, '14{Enter}');
+    await waitFor(() => expect(patches).toEqual([{ quotaLimit: 14 }]));
+  });
+
+  it('prevents duplicate Enter+blur PATCH, skips blind retry after failed PATCH, and rejects unsafe integers', async () => {
+    const user = userEvent.setup();
+    const bob: UserProfile = {
+      id: 'u2',
+      username: 'bob',
+      role: 'user',
+      allowAdult: false,
+      autoApprove: false,
+      quotaLimit: 5,
+      enabled: true,
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    let shouldFail = true;
+    let resolvePendingPatch: ((value: Response) => void) | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      if (init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patches.push(body);
+        if (shouldFail) {
+          return new Response(
+            JSON.stringify({ error: { code: 'server_error', message: 'Quota save failed' } }),
+            { status: 500 },
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolvePendingPatch = resolve;
+        });
+      }
+      return Response.json({ items: [bob] });
+    });
+
+    renderWithProviders(<UsersSection />);
+    const quotaInput = await screen.findByLabelText('Quota for bob');
+
+    // Unsafe integer must show inline error and never send PATCH (avoiding Infinity -> null).
+    await user.clear(quotaInput);
+    await user.type(quotaInput, '99999999999999999999999999{Enter}');
+    expect(await screen.findByRole('alert')).toHaveTextContent('non-negative integer');
+    expect(patches).toHaveLength(0);
+
+    // Failed PATCH must not re-submit on unrelated blur until edited.
+    await user.clear(quotaInput);
+    await user.type(quotaInput, '12');
+    fireEvent.keyDown(quotaInput, { key: 'Enter' });
+    fireEvent.blur(quotaInput);
+    await waitFor(() => expect(patches).toHaveLength(1));
+    await screen.findByText('Quota save failed');
+    fireEvent.blur(quotaInput);
+    expect(patches).toHaveLength(1);
+
+    // Editing clears failed-draft suppression; Enter+blur sends only one PATCH while pending.
+    shouldFail = false;
+    await user.clear(quotaInput);
+    await user.type(quotaInput, '15');
+    fireEvent.keyDown(quotaInput, { key: 'Enter' });
+    fireEvent.blur(quotaInput);
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]).toEqual({ quotaLimit: 15 });
+    resolvePendingPatch!(Response.json({ ...bob, quotaLimit: 15 }));
   });
 });

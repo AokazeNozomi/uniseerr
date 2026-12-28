@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/arr_runner.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -74,6 +76,17 @@ void main() {
           () => validateProxyUri(badProxy),
           throwsA(isA<ForbiddenError>()),
           reason: 'validateProxyUri should reject "$badProxy"',
+        );
+      }
+
+      for (final badSyntaxProxy in <String>[
+        'http://proxy.example.com:8080/ with space',
+        r'http://proxy.example.com:8080\path',
+      ]) {
+        expect(
+          () => validateProxyUri(badSyntaxProxy),
+          throwsA(isA<ValidationError>()),
+          reason: 'validateProxyUri should reject "$badSyntaxProxy"',
         );
       }
     });
@@ -190,15 +203,23 @@ void main() {
     });
 
     test('drains late responses after send timeout and masks cancel errors on body limit', () async {
-      var lateCancelled = false;
+      final lateResponseGate = Completer<void>();
+      final lateCancelledCompleter = Completer<void>();
       final lateController = StreamController<List<int>>(
         onCancel: () {
-          lateCancelled = true;
+          if (!lateCancelledCompleter.isCompleted) {
+            lateCancelledCompleter.complete();
+          }
         },
       );
-      addTearDown(lateController.close);
+      addTearDown(() async {
+        if (!lateResponseGate.isCompleted) {
+          lateResponseGate.complete();
+        }
+        await lateController.close();
+      });
       final lateClient = _CallbackClient((_) async {
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await lateResponseGate.future;
         return http.StreamedResponse(
           http.ByteStream(lateController.stream),
           200,
@@ -218,8 +239,8 @@ void main() {
         ),
         throwsA(isA<UpstreamError>()),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-      expect(lateCancelled, isTrue);
+      lateResponseGate.complete();
+      await lateCancelledCompleter.future.timeout(const Duration(seconds: 5));
 
       final cancelErrorController = StreamController<List<int>>(
         onCancel: () => throw StateError('cancel failed'),
@@ -278,6 +299,22 @@ void main() {
         () => preflightZipCentralDirectory(
           _buildSyntheticZip(<_ZipSpec>[
             const _ZipSpec(
+              filename: 'strong_secret.txt',
+              payload: <int>[1, 2],
+              uncompressedSize: 2,
+              generalPurposeBitFlag: 0x40,
+            ),
+          ]),
+          maxEntries: 10,
+          maxUncompressedBytes: 1024,
+        ),
+        throwsA(isA<ForbiddenError>()),
+      );
+
+      expect(
+        () => preflightZipCentralDirectory(
+          _buildSyntheticZip(<_ZipSpec>[
+            const _ZipSpec(
               filename: 'fifo',
               payload: <int>[],
               uncompressedSize: 0,
@@ -302,6 +339,58 @@ void main() {
               filename: 'manifest.json',
               payload: <int>[2],
               uncompressedSize: 1,
+            ),
+          ]),
+          maxEntries: 10,
+          maxUncompressedBytes: 1024,
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+
+      // Non-Unix versionMadeBy cannot spoof a directory entry to bypass quotas.
+      expect(
+        () => preflightZipCentralDirectory(
+          _buildSyntheticZip(<_ZipSpec>[
+            const _ZipSpec(
+              filename: 'spoofed_dir',
+              payload: <int>[1, 2],
+              uncompressedSize: 500,
+              versionMadeBy: 0x0A14,
+              externalFileAttributes: 0x41ED0000,
+            ),
+          ]),
+          maxEntries: 10,
+          maxUncompressedBytes: 100,
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+
+      // Directory entries declaring non-zero uncompressed size are rejected.
+      expect(
+        () => preflightZipCentralDirectory(
+          _buildSyntheticZip(<_ZipSpec>[
+            const _ZipSpec(
+              filename: 'dir/',
+              payload: <int>[],
+              uncompressedSize: 128,
+              versionMadeBy: 0x0314,
+              externalFileAttributes: 0x41ED0000,
+            ),
+          ]),
+          maxEntries: 10,
+          maxUncompressedBytes: 1024,
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+      expect(
+        () => preflightZipCentralDirectory(
+          _buildSyntheticZip(<_ZipSpec>[
+            const _ZipSpec(
+              filename: 'unix_dir',
+              payload: <int>[],
+              uncompressedSize: 64,
+              versionMadeBy: 0x0314,
+              externalFileAttributes: 0x41ED0000,
             ),
           ]),
           maxEntries: 10,
@@ -351,6 +440,24 @@ void main() {
         throwsA(isA<ValidationError>()),
       );
       expect(oversized.materialized, isFalse);
+
+      // Negative and unknown-length increments fail closed.
+      expect(
+        () => advanceArchiveByteQuota(
+          bytesWritten: 2,
+          remainingBytes: 10,
+          count: -1,
+          onQuotaExceeded: ValidationError.new,
+          label: 'ZIP',
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+      final negativeStream = _OversizedLengthInputStream(reportedLength: -1);
+      expect(
+        () => guarded.writeStream(negativeStream),
+        throwsA(isA<ValidationError>()),
+      );
+      expect(negativeStream.materialized, isFalse);
     });
 
     test('extractZipEntriesBounded extracts valid files and enforces cumulative quotas', () {
@@ -389,6 +496,208 @@ void main() {
       );
     });
   });
+
+  group('ExtensionCookieJar & MultiHeaderStreamedResponse', () {
+    test('clamps huge Max-Age and purges expired entries before evicting live entries', () {
+      final baseTime = DateTime.utc(2026, 3, 1, 12, 0, 0);
+      final jar = ExtensionCookieJar();
+
+      jar.recordSetCookies('example.com', const <String>[
+        'huge=val; Max-Age=9999999999999999999',
+      ], now: baseTime);
+      expect(jar.headerForHost('example.com', now: baseTime), 'huge=val');
+
+      // Fill per-host cookies with 1 short-lived cookie and 62 live cookies,
+      // then trigger capacity with a new cookie after the short-lived expires.
+      jar.recordSetCookies('cap.example.com', <String>[
+        'expired=old; Max-Age=5',
+        for (var i = 0; i < ExtensionCookieJar.maxCookiesPerHost - 1; i++)
+          'live$i=v$i; Max-Age=300',
+      ], now: baseTime);
+      final later = baseTime.add(const Duration(seconds: 10));
+      jar.recordSetCookies('cap.example.com', const <String>[
+        'fresh=new; Max-Age=300',
+      ], now: later);
+      final header = jar.headerForHost('cap.example.com', now: later)!;
+      expect(header, contains('live0=v0'));
+      expect(header, contains('fresh=new'));
+      expect(header, isNot(contains('expired=')));
+
+      // Fill host table with 1 expired host + (maxHosts - 1) live hosts.
+      final hostJar = ExtensionCookieJar();
+      hostJar.recordSetCookies('old.example.com', const <String>[
+        'a=1; Max-Age=5',
+      ], now: baseTime);
+      for (var i = 0; i < ExtensionCookieJar.maxHosts - 1; i++) {
+        hostJar.recordSetCookies('live$i.example.com', const <String>[
+          'a=1; Max-Age=300',
+        ], now: baseTime);
+      }
+      hostJar.recordSetCookies('new.example.com', const <String>[
+        'a=1; Max-Age=300',
+      ], now: later);
+      expect(hostJar.headerForHost('live0.example.com', now: later), 'a=1');
+      expect(hostJar.headerForHost('new.example.com', now: later), 'a=1');
+      expect(hostJar.headerForHost('old.example.com', now: later), isNull);
+    });
+
+    test('preserves multiple Set-Cookie headers with comma Expires via MultiHeaderStreamedResponse', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        request.response.headers.add(
+          HttpHeaders.setCookieHeader,
+          'session=abc123; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/',
+        );
+        request.response.headers.add(
+          HttpHeaders.setCookieHeader,
+          'prefs=dark; Expires=Thu, 22 Oct 2099 07:28:00 GMT; Path=/',
+        );
+        request.response.write('ok');
+        await request.response.close();
+      });
+
+      final rawClient = NoRedirectHttpClient();
+      addTearDown(rawClient.close);
+      final streamed = await rawClient.send(
+        http.Request(
+          'GET',
+          Uri.parse('http://127.0.0.1:${server.port}/cookies'),
+        ),
+      );
+      expect(streamed, isA<MultiHeaderStreamedResponse>());
+      final rawCookies =
+          (streamed as MultiHeaderStreamedResponse).rawHeaders['set-cookie'];
+      expect(rawCookies, hasLength(2));
+      expect(rawCookies![0], contains('Wed, 21 Oct 2099'));
+      expect(rawCookies[1], contains('Thu, 22 Oct 2099'));
+      await streamed.stream.drain<void>();
+
+      final jar = ExtensionCookieJar();
+      final executor = OutboundHttpExecutor(
+        directClient: _CallbackClient(
+          (_) async => MultiHeaderStreamedResponse(
+            http.ByteStream.fromBytes(utf8.encode('ok')),
+            200,
+            rawHeaders: <String, List<String>>{'set-cookie': rawCookies},
+            headers: <String, String>{'set-cookie': rawCookies.join(', ')},
+          ),
+        ),
+      );
+      addTearDown(executor.close);
+      await executor.execute(
+        url: 'https://example.com/cookies',
+        allowedHosts: const <String>['example.com'],
+        jpProxyPolicy: JpProxyPolicy.never,
+        maxBytes: 1024,
+        cookieJar: jar,
+      );
+      expect(
+        jar.headerForHost('example.com', isHttps: true),
+        'session=abc123; prefs=dark',
+      );
+    });
+  });
+
+  group('ArrRunnerRpcServer & AsyncSerialQueue', () {
+    test(
+      'disables autoCompress and enforces X-Runner-Token on RPC routes',
+      () async {
+        final rpcServer = ArrRunnerRpcServer(
+          runnerToken: 'runner-secret-token',
+          mediaFetcher: RunnerMediaFetcher(
+            httpExecutor: OutboundHttpExecutor(
+              directClient: MockClient((_) async => http.Response('ok', 200)),
+            ),
+          ),
+          onStageArtifact: (request) async => const StageArtifactResponse(
+            stagedId: 'ext_1',
+            sha256: 'abc',
+            sizeBytes: 3,
+          ),
+          onDeleteArtifact: (_) async {},
+          registerRoutes: (router) {
+            router.post('/rpc/v1/echo', (shelf.Request request) async {
+              final body = await ArrRunnerRpcServer.readJsonBody(request);
+              return ArrRunnerRpcServer.jsonResponse(<String, Object?>{
+                'value': ArrRunnerRpcServer.requireString(body, 'value'),
+                'padding': 'x' * 4096,
+              });
+            });
+          },
+        );
+        final server = await rpcServer.start(bindHost: '127.0.0.1', port: 0);
+        addTearDown(() => rpcServer.close(force: true));
+
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final request = await client.post(
+          '127.0.0.1',
+          server.port,
+          '/rpc/v1/echo',
+        );
+        request.headers.set('accept-encoding', 'gzip');
+        request.headers.set('content-type', 'application/json');
+        request.headers.set('x-runner-token', 'runner-secret-token');
+        request.write(jsonEncode(<String, Object?>{'value': 'hello'}));
+        final response = await request.close();
+        expect(response.statusCode, 200);
+        expect(
+          response.headers.value(HttpHeaders.contentEncodingHeader),
+          isNull,
+        );
+        final body = await response.transform(utf8.decoder).join();
+        expect(jsonDecode(body)['value'], 'hello');
+        expect(response.headers.value('cache-control'), 'no-store');
+        expect(response.headers.value('x-content-type-options'), 'nosniff');
+
+        final unauthRequest = await client.post(
+          '127.0.0.1',
+          server.port,
+          '/rpc/v1/echo',
+        );
+        unauthRequest.headers.set('content-type', 'application/json');
+        unauthRequest.write('{}');
+        final unauthResponse = await unauthRequest.close();
+        expect(unauthResponse.statusCode, 401);
+        await unauthResponse.drain<void>();
+      },
+    );
+
+    test(
+      'AsyncSerialQueue runs tasks strictly in FIFO order even after errors',
+      () async {
+        final queue = AsyncSerialQueue();
+        final order = <String>[];
+        final gate = Completer<void>();
+
+        final first = queue.run<void>(() async {
+          order.add('first-start');
+          await gate.future;
+          order.add('first-end');
+        });
+        final second = queue.run<void>(() async {
+          order.add('second-throw');
+          throw StateError('boom');
+        });
+        final third = queue.run<String>(() async {
+          order.add('third');
+          return 'ok';
+        });
+
+        gate.complete();
+        await first;
+        await expectLater(second, throwsA(isA<StateError>()));
+        expect(await third, 'ok');
+        expect(order, <String>[
+          'first-start',
+          'first-end',
+          'second-throw',
+          'third',
+        ]);
+      },
+    );
+  });
 }
 
 final class _ZipSpec {
@@ -397,6 +706,7 @@ final class _ZipSpec {
     required this.payload,
     required this.uncompressedSize,
     this.generalPurposeBitFlag = 0,
+    this.versionMadeBy = 0x0314,
     this.externalFileAttributes = 0x81A40000,
   });
 
@@ -404,6 +714,7 @@ final class _ZipSpec {
   final List<int> payload;
   final int uncompressedSize;
   final int generalPurposeBitFlag;
+  final int versionMadeBy;
   final int externalFileAttributes;
 }
 
@@ -433,7 +744,7 @@ Uint8List _buildSyntheticZip(List<_ZipSpec> entries) {
 
     final cdHeader = ByteData(46)
       ..setUint32(0, 0x02014B50, Endian.little)
-      ..setUint16(4, 0x0314, Endian.little)
+      ..setUint16(4, entry.versionMadeBy, Endian.little)
       ..setUint16(6, 20, Endian.little)
       ..setUint16(8, entry.generalPurposeBitFlag, Endian.little)
       ..setUint16(10, 0, Endian.little)

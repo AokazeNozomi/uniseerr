@@ -81,6 +81,7 @@ final class LibraryPromotionService {
   final JellyfinNotifier jellyfinNotifier;
   final KeigoSubClient keigoSubClient;
   final Logger _logger;
+  final Set<String> _reservedFolders = <String>{};
 
   /// Promotes [request] via [asmrImporter], records it in SQLite, schedules a
   /// Jellyfin refresh, and optionally submits a KeigoSub subtitle job.
@@ -98,39 +99,67 @@ final class LibraryPromotionService {
       fallback: database.settings.getDefaultLrcMode(),
     );
 
-    final staged = await asmrImporter.stageAndPromoteWork(
-      AsmrStageRequest(
+    String? reservedFolderKey;
+    final AsmrStageResult staged;
+    final List<String> warnings;
+    final AsmrWorkRecord workRecord;
+    try {
+      staged = await asmrImporter.stageAndPromoteWork(
+        AsmrStageRequest(
+          providerId: request.providerId,
+          externalId: request.externalId,
+          workCode: request.workCode,
+          title: request.title,
+          circle: request.circle,
+          voiceActors: request.voiceActors,
+          preferLossless: preferLossless,
+          transcodeWavToFlac: transcodeWavToFlac,
+          stagingId: request.stagingId,
+          beforePublish: request.beforePublish,
+          reserveFolder: (candidateFolderName) {
+            final key = candidateFolderName.toLowerCase();
+            if (_reservedFolders.contains(key)) {
+              return false;
+            }
+            final existing = database.works.findByRelativePath(
+              candidateFolderName,
+            );
+            if (existing != null &&
+                (existing.providerId != request.providerId ||
+                    existing.externalId != request.externalId)) {
+              return false;
+            }
+            _reservedFolders.add(key);
+            reservedFolderKey = key;
+            return true;
+          },
+          sourceDirectory: request.sourceDirectory,
+        ),
+      );
+      warnings = List<String>.from(staged.warnings);
+
+      workRecord = AsmrWorkRecord(
         externalId: request.externalId,
+        providerId: request.providerId,
         workCode: request.workCode,
         title: request.title,
         circle: request.circle,
         voiceActors: request.voiceActors,
-        preferLossless: preferLossless,
-        transcodeWavToFlac: transcodeWavToFlac,
-        stagingId: request.stagingId,
-        beforePublish: request.beforePublish,
-        sourceDirectory: request.sourceDirectory,
-      ),
-    );
-    final warnings = List<String>.from(staged.warnings);
-
-    final workRecord = AsmrWorkRecord(
-      externalId: request.externalId,
-      providerId: request.providerId,
-      workCode: request.workCode,
-      title: request.title,
-      circle: request.circle,
-      voiceActors: request.voiceActors,
-      tags: request.tags,
-      isAdult: request.isAdult,
-      relativePath: staged.relativePath,
-      trackCount: staged.trackCount,
-      hasScripts: staged.hasScripts,
-      hasExtras: staged.hasExtras,
-      extrasCount: staged.extrasCount,
-      updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
-    );
-    database.works.upsert(workRecord);
+        tags: request.tags,
+        isAdult: request.isAdult,
+        relativePath: staged.relativePath,
+        trackCount: staged.trackCount,
+        hasScripts: staged.hasScripts,
+        hasExtras: staged.hasExtras,
+        extrasCount: staged.extrasCount,
+        updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
+      );
+      database.works.upsert(workRecord);
+    } finally {
+      if (reservedFolderKey != null) {
+        _reservedFolders.remove(reservedFolderKey);
+      }
+    }
     jellyfinNotifier.scheduleRefresh();
 
     var keigosubSubmitted = false;
@@ -184,9 +213,16 @@ final class LibraryPromotionService {
             folder.relativePath,
             fallback: folder.relativePath,
           );
-      final existing =
-          database.works.findByRelativePath(folder.relativePath) ??
-          database.works.findByExternalId(fallbackExternalId);
+      AsmrWorkRecord? existing = database.works.findByRelativePath(
+        folder.relativePath,
+      );
+      if (existing == null) {
+        try {
+          existing = database.works.findByExternalId(fallbackExternalId);
+        } on ConflictError {
+          existing = null;
+        }
+      }
       database.works.upsert(
         AsmrWorkRecord(
           externalId: existing?.externalId ?? fallbackExternalId,

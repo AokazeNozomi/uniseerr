@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr/uniseerr.dart';
@@ -13,13 +15,7 @@ Future<void> main() async {
   late Directory tempDir;
 
   setUp(() {
-    tempDir = Directory.systemTemp.createTempSync('uniseerr_webhooks_test_');
-  });
-
-  tearDown(() {
-    if (tempDir.existsSync()) {
-      tempDir.deleteSync(recursive: true);
-    }
+    tempDir = createPackageTestTempDir('uniseerr_webhooks_test_');
   });
 
   test(
@@ -222,5 +218,81 @@ Future<void> main() async {
       database.getMediaRequestById(requestRow.id)!.status,
       RequestStatus.available,
     );
+  });
+
+  test('Signed webhook with blank stage, remoteRequestId, and error succeeds without 400 or blank notification', () async {
+    final now = DateTime.utc(2026, 12, 23, 21, 0);
+    final notifications = <Map<String, Object?>>[];
+    final database = UniseerrDatabase.inMemory()
+      ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+      ..createInstance(
+        id: 'inkarr-a',
+        kind: ServiceInstanceKind.inkarr,
+        name: 'Inkarr A',
+        baseUrl: 'http://inkarr-a:8080',
+        apiKey: 'key-a',
+        webhookSecret: 'secret-a',
+      );
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path),
+      database: database,
+      notificationHttpClient: MockClient((request) async {
+        notifications.add(jsonDecode(request.body) as Map<String, Object?>);
+        return http.Response('ok', 200);
+      }),
+      clock: () => now,
+    );
+    addTearDown(app.close);
+
+    final requestRow = database.createMediaRequest(
+      mediaId: CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: testStore.key,
+        externalId: 'RJ222222',
+      ),
+      title: 'Blank Field Manga',
+      isAdult: false,
+      status: RequestStatus.submitted,
+      stage: 'downloading',
+      fulfillmentInstanceId: 'inkarr-a',
+      remoteRequestId: 'remote-blank-test',
+    );
+    final ts = '${now.millisecondsSinceEpoch ~/ 1000}';
+    final body = utf8.encode(
+      jsonEncode(<String, Object?>{
+        'instanceId': 'inkarr-a',
+        'remoteRequestId': '   ',
+        'uniseerrRequestId': requestRow.id,
+        'status': 'failed',
+        'progressPercent': 40.0,
+        'stage': '   ',
+        'error': '   ',
+        'isAdult': false,
+      }),
+    );
+    final resp = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8080/api/v1/webhooks/fulfillment/inkarr-a'),
+        headers: <String, String>{
+          'content-type': 'application/json',
+          'x-uniseerr-signature': HmacWebhookSigner.sign(
+            secret: 'secret-a',
+            timestamp: ts,
+            body: body,
+          ),
+          'x-uniseerr-timestamp': ts,
+        },
+        body: body,
+      ),
+    );
+    expect(resp.statusCode, 200);
+    final updated = database.getMediaRequestById(requestRow.id)!;
+    expect(updated.status, RequestStatus.failed);
+    expect(updated.remoteRequestId, 'remote-blank-test');
+    expect(updated.stage, 'downloading');
+    expect(updated.error, isNull);
+    expect(notifications, hasLength(1));
+    expect(notifications.single['message'], 'Fulfillment failed in Inkarr A.');
   });
 }

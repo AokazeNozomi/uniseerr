@@ -10,12 +10,13 @@ import 'package:phonarr/phonarr.dart';
 import 'package:test/test.dart';
 
 import 'job_worker_fixture.dart';
+import 'test_support.dart';
 
 void main() {
   late Directory tempDir;
 
   setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('phonarr_fulfill_test_');
+    tempDir = await createPackageTestTempDir('phonarr_fulfill_test_');
   });
 
   tearDown(() async {

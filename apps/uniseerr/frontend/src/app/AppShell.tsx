@@ -1,4 +1,3 @@
-import { useQueryClient } from '@tanstack/react-query';
 import {
   Compass,
   Eye,
@@ -13,10 +12,10 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { NavLink } from 'react-router-dom';
-import { apiFetch } from '../core/api/client';
+import { apiFetch, ApiError } from '../core/api/client';
 import { Badge } from '../core/ui/Badge';
 import { useToast } from '../core/ui/ToastProvider';
-import { useAuth } from './AuthGate';
+import { useAuth, useSessionReset } from './AuthGate';
 
 interface NavEntry {
   to: string;
@@ -36,7 +35,7 @@ const NAV_ITEMS: NavEntry[] = [
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const auth = useAuth();
-  const queryClient = useQueryClient();
+  const resetSession = useSessionReset();
   const { pushToast } = useToast();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -46,11 +45,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   async function handleSignOut() {
     try {
       await apiFetch('/api/v1/auth/logout', { method: 'POST' });
-      queryClient.clear();
-      await queryClient.invalidateQueries({ queryKey: ['auth-status'] });
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : 'Sign out failed', 'error');
+      if (!(error instanceof ApiError && error.status === 401)) {
+        pushToast(error instanceof Error ? error.message : 'Sign out failed', 'error');
+        return;
+      }
     }
+    await resetSession();
   }
 
   return (

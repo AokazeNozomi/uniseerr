@@ -5,19 +5,25 @@ import 'package:archive/archive.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
+import 'package:shelf/shelf.dart' as shelf;
+import 'package:shelf_router/shelf_router.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+
+import 'test_support.dart';
 
 void main() {
   final fixedWidthUtcPattern = RegExp(
     r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$',
   );
 
-  test('extractWorkCode matches uppercase RJ/BJ/VJ codes', () {
+  test('extractWorkCode matches uppercase RJ/BJ/VJ codes including underscore delimiters', () {
     expect(extractWorkCode('Title [rj01234567] FLAC'), 'RJ01234567');
+    expect(extractWorkCode('track_rj01234567_flac'), 'RJ01234567');
     expect(extractWorkCode('VJ123456'), 'VJ123456');
     expect(extractWorkCode('BJ65432109'), 'BJ65432109');
+    expect(extractWorkCode('XRJ01234567'), isNull);
     expect(extractWorkCode('No code here'), isNull);
   });
 
@@ -107,7 +113,9 @@ void main() {
       );
 
       final requests = FulfillmentRequestRepository(manager);
-      final nowFormatted = formatSqliteUtcTimestamp(DateTime.now());
+      final nowFormatted = formatSqliteUtcTimestamp(
+        DateTime.utc(2026, 1, 1, 0, 0, 0),
+      );
       requests.insert(
         FulfillmentRequestRecord(
           remoteRequestId: 'req-1',
@@ -378,13 +386,7 @@ void main() {
     late Directory tempDirectory;
 
     setUp(() {
-      tempDirectory = Directory.systemTemp.createTempSync('arr_extract_');
-    });
-
-    tearDown(() {
-      if (tempDirectory.existsSync()) {
-        tempDirectory.deleteSync(recursive: true);
-      }
+      tempDirectory = createPackageTestTempDir('arr_extract_');
     });
 
     test('recognizes .tbz2 and .txz and classifies terminal errors', () {
@@ -466,25 +468,54 @@ void main() {
         expect(checks, 2);
       },
     );
+
+    test(
+      'avoids colliding with existing files or directories in extractionRoot',
+      () async {
+        final zipOne = File(path.join(tempDirectory.path, 'chapter.zip'))
+          ..writeAsBytesSync(
+            ZipEncoder().encode(
+              Archive()..addFile(ArchiveFile.string('page.txt', 'from-zip')),
+            ),
+          );
+        final outDir = Directory(path.join(tempDirectory.path, 'out_collision'))
+          ..createSync(recursive: true);
+        File(path.join(outDir.path, '000_chapter')).writeAsStringSync('loose');
+        Directory(path.join(outDir.path, '000_chapter_1')).createSync();
+
+        const session = ArchiveExtractionSession();
+        await session.extractAll(
+          <File>[zipOne],
+          outDir,
+          deleteSourceArchives: false,
+        );
+
+        expect(
+          File(path.join(outDir.path, '000_chapter')).readAsStringSync(),
+          'loose',
+        );
+        expect(
+          File(path.join(outDir.path, '000_chapter_2', 'page.txt'))
+              .readAsStringSync(),
+          'from-zip',
+        );
+      },
+    );
   });
 
   group('ArrDownloadPoller & CoverCacheService', () {
     late Directory tempDirectory;
 
     setUp(() {
-      tempDirectory = Directory.systemTemp.createTempSync('arr_poller_');
-    });
-
-    tearDown(() {
-      if (tempDirectory.existsSync()) {
-        tempDirectory.deleteSync(recursive: true);
-      }
+      tempDirectory = createPackageTestTempDir('arr_poller_');
     });
 
     test('maps SABnzbd failed and qBittorrent error/missingFiles to DownloadFailed and deduplicates progress', () async {
+      final redactor = SecretRedactor();
       final sabClient = SabnzbdClient(
         baseUrl: 'http://sab.local:8080',
         apiKey: 'sab-key',
+        redactor: redactor,
         httpClient: MockClient((_) async {
           return http.Response(
             jsonEncode(<String, Object?>{
@@ -510,11 +541,13 @@ void main() {
         dataDirectory: tempDirectory,
         category: 'asmr',
         sabnzbdClient: sabClient,
+        redactor: redactor,
       );
       final sabOutcome = await sabPoller.poll(externalId: 'RJ01234567');
       expect(sabOutcome, isA<DownloadFailed>());
       expect((sabOutcome as DownloadFailed).client, 'sabnzbd');
       expect(sabOutcome.errorMessage, contains('CRC error'));
+      expect(sabOutcome.errorMessage, isNot(contains('sab-key')));
 
       for (final state in <String>['error', 'missingFiles']) {
         final qbtClient = QbittorrentClient(
@@ -599,5 +632,277 @@ void main() {
         );
       },
     );
+
+    test(
+      'CoverCacheService enforces exactHostOnly for direct cover fetches',
+      () async {
+        final service = CoverCacheService(
+          coversDirectory: Directory(path.join(tempDirectory.path, 'covers')),
+          fetchRunnerMedia: (_) async => throw UnimplementedError(),
+          publicHttpClient: MockClient((_) async {
+            return http.Response('unexpected', 200);
+          }),
+        );
+        addTearDown(service.close);
+
+        final token = service.registerCover(
+          providerId: 'anilist',
+          url: 'https://evil.s4.anilist.co/cover.jpg',
+        );
+        await expectLater(
+          service.fetchCover(token),
+          throwsA(isA<ForbiddenError>()),
+        );
+      },
+    );
   });
+
+  test('setting redaction matches header keys and skips metadata tokens', () {
+    for (final key in const <String>[
+      'authorization',
+      'x-api-key',
+      'api-key',
+      'passphrase',
+      'private_key',
+      'credential',
+    ]) {
+      expect(isSecretLikeSettingKey(key), isTrue, reason: key);
+    }
+
+    final collected = collectSecretSettingValues(<String, Object?>{
+      'tokenType': 'Bearer',
+      'cookieMode': 'manual-sync',
+      'authorization': 'Bearer',
+      'authorizationHeader': 'Bearer sk-live-authorization-header',
+      'cookieHeader': 'session=live-cookie-header-value',
+      'credentials': <String, Object?>{
+        'header': 'X-Auth-Token',
+        'hint': 'Paste key',
+        'type': 'custom_v1',
+        'value': 'nested-secret-credential',
+      },
+      'shortToken': '12345',
+      'apiKey': 'super-secret-value',
+      'passphrase': 'vault-passphrase-123',
+      'cookies': <String, Object?>{
+        'session_id': 'long-session-cookie-value',
+        'cookieName': 'SESSIONID',
+      },
+    }).toList();
+    expect(
+      collected,
+      containsAll(<String>[
+        'super-secret-value',
+        'vault-passphrase-123',
+        'long-session-cookie-value',
+        'Bearer sk-live-authorization-header',
+        'session=live-cookie-header-value',
+        'nested-secret-credential',
+      ]),
+    );
+    expect(collected, isNot(contains('Bearer')));
+    expect(collected, isNot(contains('manual-sync')));
+    expect(collected, isNot(contains('12345')));
+    expect(collected, isNot(contains('SESSIONID')));
+    expect(collected, isNot(contains('X-Auth-Token')));
+    expect(collected, isNot(contains('Paste key')));
+    expect(collected, isNot(contains('custom_v1')));
+  });
+
+  test('JobQueueRepository handles malformed payload_json defensively', () {
+    final manager = SqliteDatabaseManager.inMemory();
+    addTearDown(manager.close);
+    createArrCoreTables(manager.database);
+    final fixedNow = DateTime.utc(2026, 2, 1, 12, 0, 0);
+    final ts = formatSqliteUtcTimestamp(fixedNow);
+    manager.database.execute(
+      'INSERT INTO job_queue (job_type, payload_json, status, attempts, '
+      'max_attempts, next_run_at, created_at, updated_at) '
+      "VALUES ('download', '{not-json', 'running', 3, 3, ?, ?, ?);",
+      <Object?>[ts, ts, ts],
+    );
+
+    final jobs = JobQueueRepository(manager);
+    expect(jobs.listRecent().single.payload, isEmpty);
+    final recovered = jobs.recoverInterruptedJobsWithFailedRequests(
+      now: fixedNow,
+    );
+    expect(recovered.recoveredCount, 1);
+    expect(recovered.failedRequests, isEmpty);
+  });
+
+  test('ArrRunnerRpcTransport and WebhookDispatcher stay unconfigured without secrets', () {
+    final transport = ArrRunnerRpcTransport(
+      baseUrl: 'http://runner:8081',
+      token: '',
+      serviceName: 'test-runner',
+      maxResponseBytes: 1024,
+    );
+    addTearDown(transport.close);
+    expect(transport.isConfigured, isFalse);
+
+    final dispatcher = WebhookDispatcher(
+      webhookUrl: 'http://uniseerr:5055/hook',
+      webhookSecret: '',
+      instanceId: 'inst-1',
+    );
+    addTearDown(dispatcher.close);
+    expect(dispatcher.isConfigured, isFalse);
+  });
+
+  test('registerArrSystemDocsRoutes HTML-escapes appName in title', () async {
+    final manager = SqliteDatabaseManager.inMemory();
+    addTearDown(manager.close);
+    createArrCoreTables(manager.database);
+    final authService = AuthService(
+      config: _TestArrAuthConfig(),
+      authRepository: AuthRepository(manager),
+      clock: () => DateTime.utc(2026, 1, 1),
+    );
+    final router = Router();
+    final registry = RouteRegistry(router: router, authService: authService);
+    registerArrSystemDocsRoutes(
+      appName: '<script>alert("x")</script>',
+      registry: registry,
+      systemStatusProvider: () => const <String, Object?>{'ok': true},
+      summaryProvider: () => const <String, Object?>{'ok': true},
+    );
+
+    final response = await router.call(
+      shelf.Request(
+        'GET',
+        Uri.parse('https://app.example.com/api-docs'),
+        headers: const <String, String>{'x-api-key': 'test-key'},
+      ),
+    );
+    final html = await response.readAsString();
+    expect(
+      html,
+      contains('&lt;script&gt;alert(&quot;x&quot;)&lt;&#47;script&gt;'),
+    );
+    expect(html, isNot(contains('<script>alert')));
+  });
+
+  test('registerExtensionSettingsRoutes and ArrRunnerCatalogClient honor shared contracts', () async {
+    final manager = SqliteDatabaseManager.inMemory();
+    addTearDown(manager.close);
+    createArrCoreTables(manager.database);
+    final settingsRepo = SettingsRepository(manager);
+    final authService = AuthService(
+      config: _TestArrAuthConfig(),
+      authRepository: AuthRepository(manager),
+      clock: () => DateTime.utc(2026, 1, 1),
+    );
+    final router = Router();
+    final registry = RouteRegistry(router: router, authService: authService);
+    registerExtensionSettingsRoutes(
+      registry: registry,
+      listRepositories: () => const <Map<String, Object?>>[],
+      createRepository: (body) => <String, Object?>{'id': 'r1', ...body},
+      deleteRepository: (_) {},
+      syncRepository: (_) => const <Map<String, Object?>>[],
+      listExtensions: () => const <Map<String, Object?>>[],
+      installExtension: (id) => <String, Object?>{'id': id},
+      approveExtension: (id, {required expectedSha256}) => <String, Object?>{
+        'id': id,
+        'sha256': expectedSha256,
+      },
+      disableExtension: (id) => <String, Object?>{'id': id, 'disabled': true},
+      updateExtensionSettings: (id, updates) => <String, Object?>{
+        'id': id,
+        'settings': updates,
+      },
+      getSettings: settingsRepo.getAll,
+      saveSettings: settingsRepo.setMany,
+    );
+
+    final handler = const shelf.Pipeline()
+        .addMiddleware(domainErrorMiddleware())
+        .addHandler(router.call);
+    final rejected = await handler(
+      shelf.Request(
+        'PUT',
+        Uri.parse('https://app.example.com/api/v1/settings'),
+        headers: const <String, String>{
+          'x-api-key': 'test-key',
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(<String, Object?>{'authorization': 'secret'}),
+      ),
+    );
+    expect(rejected.statusCode, 400);
+
+    final saved = await handler(
+      shelf.Request(
+        'PUT',
+        Uri.parse('https://app.example.com/api/v1/settings'),
+        headers: const <String, String>{
+          'x-api-key': 'test-key',
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(<String, Object?>{'theme': 'dark'}),
+      ),
+    );
+    expect(saved.statusCode, 200);
+    expect(settingsRepo.get('theme'), 'dark');
+
+    final redactor = SecretRedactor();
+    final transport = ArrRunnerRpcTransport(
+      baseUrl: 'http://runner:8081',
+      token: 'runner-tok',
+      serviceName: 'test-runner',
+      redactor: redactor,
+      maxResponseBytes: 4096,
+      httpClient: MockClient((request) async {
+        expect(request.url.path, '/rpc/v1/sessions/browse');
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'items': <Object>[
+              <String, Object?>{
+                'providerId': 'ext',
+                'externalId': '1',
+                'title': 'Work',
+                'contentRating': 'unknown',
+              },
+            ],
+            'hasMore': true,
+          }),
+          200,
+        );
+      }),
+    );
+    addTearDown(transport.close);
+    final catalog = ArrRunnerCatalogClient(transport);
+    final page = await catalog.browse(
+      stagedId: 'ext_1',
+      mode: 'popular',
+      settings: const <String, Object?>{
+        'apiKey': 'ephemeral-extension-secret',
+        'tokenType': 'Bearer',
+      },
+    );
+    expect(page.hasMore, isTrue);
+    expect(page.items.single.title, 'Work');
+    expect(
+      redactor.redactString('leak ephemeral-extension-secret Bearer'),
+      'leak [REDACTED] Bearer',
+    );
+  });
+}
+
+final class _TestArrAuthConfig implements ArrAuthConfig {
+  @override
+  AuthMode get authMode => AuthMode.local;
+
+  @override
+  String? get apiKey => 'test-key';
+
+  @override
+  String? get publicBaseUrl => 'https://app.example.com';
+
+  @override
+  TrustedProxyPolicy get trustedProxyPolicy => TrustedProxyPolicy.parse('');
+
+  @override
+  bool get hasValidTrustedProxyPolicy => false;
 }

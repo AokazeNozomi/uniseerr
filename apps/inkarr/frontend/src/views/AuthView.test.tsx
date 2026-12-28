@@ -22,7 +22,7 @@ describe('Auth gate', () => {
           201,
         );
       }
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=50') {
         return jsonResponse({ items: [] });
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -70,7 +70,7 @@ describe('Auth gate', () => {
           expiresAt: '2026-12-30T00:00:00Z',
         });
       }
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=50') {
         return jsonResponse({ items: [] });
       }
       throw new Error(`Unexpected fetch: ${url}`);

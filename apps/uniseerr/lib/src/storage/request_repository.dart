@@ -4,7 +4,6 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
-import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 
 /// SQLite repository for media requests and rolling quota usage events.
@@ -424,15 +423,27 @@ final class RequestRepository {
       ''',
       <Object?>[
         (status ?? existing.status).wireValue,
-        normalizeOptionalText(fulfillmentInstanceId) ??
-            existing.fulfillmentInstanceId,
-        normalizeOptionalText(remoteRequestId) ?? existing.remoteRequestId,
+        fulfillmentInstanceId != null
+            ? requireNonEmptyText(
+                fulfillmentInstanceId,
+                'fulfillmentInstanceId',
+              )
+            : existing.fulfillmentInstanceId,
+        remoteRequestId != null
+            ? requireNonEmptyText(remoteRequestId, 'remoteRequestId')
+            : existing.remoteRequestId,
         progressPercent ?? existing.progressPercent,
-        stage ?? existing.stage,
+        stage != null ? requireNonEmptyText(stage, 'stage') : existing.stage,
         clearMessage
             ? null
-            : (normalizeOptionalText(message) ?? existing.message),
-        clearError ? null : (normalizeOptionalText(error) ?? existing.error),
+            : (message != null
+                  ? requireNonEmptyText(message, 'message')
+                  : existing.message),
+        clearError
+            ? null
+            : (error != null
+                  ? requireNonEmptyText(error, 'error')
+                  : existing.error),
         timestamp,
         existing.id,
       ],

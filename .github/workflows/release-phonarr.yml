@@ -12,124 +12,15 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  REGISTRY: ghcr.io
-  CORE_IMAGE: ghcr.io/aokazenozomi/phonarr
-  RUNNER_IMAGE: ghcr.io/aokazenozomi/phonarr-runner
-
 jobs:
-  build-push:
-    name: Build & Push (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build & push Phonarr Core (${{ matrix.arch }})
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/phonarr/Dockerfile
-          push: true
-          tags: ${{ env.CORE_IMAGE }}:build-${{ github.sha }}-${{ matrix.arch }}
-          cache-from: type=gha,scope=phonarr-core-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=phonarr-core-${{ matrix.arch }}
-
-      - name: Build & push Phonarr Runner (${{ matrix.arch }})
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/phonarr/Dockerfile.runner
-          push: true
-          tags: ${{ env.RUNNER_IMAGE }}:build-${{ github.sha }}-${{ matrix.arch }}
-          cache-from: type=gha,scope=phonarr-runner-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=phonarr-runner-${{ matrix.arch }}
-
-  merge-manifests:
-    name: Merge Multi-Arch Manifests
-    needs: build-push
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish multi-arch manifests
-        env:
-          REF_NAME: ${{ github.ref_name }}
-          SHA_SHORT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          TAGS=("sha-${SHA_SHORT:0:7}")
-          if [[ "$REF_NAME" == phonarr-v* ]]; then
-            VER="${REF_NAME#phonarr-v}"
-            MINOR="${VER%.*}"
-            TAGS+=("$VER" "$MINOR")
-            if [[ "$VER" != *-* ]]; then
-              TAGS+=("latest")
-            fi
-          fi
-
-          CORE_ARGS=()
-          RUNNER_ARGS=()
-          for T in "${TAGS[@]}"; do
-            CORE_ARGS+=(-t "${CORE_IMAGE}:${T}")
-            RUNNER_ARGS+=(-t "${RUNNER_IMAGE}:${T}")
-          done
-
-          docker buildx imagetools create "${CORE_ARGS[@]}" \
-            "${CORE_IMAGE}:build-${GITHUB_SHA}-amd64" \
-            "${CORE_IMAGE}:build-${GITHUB_SHA}-arm64"
-
-          docker buildx imagetools create "${RUNNER_ARGS[@]}" \
-            "${RUNNER_IMAGE}:build-${GITHUB_SHA}-amd64" \
-            "${RUNNER_IMAGE}:build-${GITHUB_SHA}-arm64"
-
   release:
-    name: Create GitHub Release
-    needs: merge-manifests
-    runs-on: ubuntu-24.04
-    if: startsWith(github.ref, 'refs/tags/phonarr-v')
+    uses: ./.github/workflows/_release-arr.yml
     permissions:
       contents: write
-    steps:
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            exit 0
-          fi
-          ARGS=(--repo "$GITHUB_REPOSITORY" --generate-notes --title "$RELEASE_TAG")
-          VERSION="${RELEASE_TAG#phonarr-v}"
-          if [[ "$VERSION" == *-* ]]; then
-            ARGS+=(--prerelease)
-          fi
-          gh release create "$RELEASE_TAG" "${ARGS[@]}"
+      packages: write
+    with:
+      app: phonarr
+      display_name: Phonarr
+      core_image: ghcr.io/aokazenozomi/phonarr
+      runner_image: ghcr.io/aokazenozomi/phonarr-runner
+      tag_prefix: phonarr-v

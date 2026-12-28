@@ -88,12 +88,20 @@ class WebhookService {
       );
     }
 
+    final normalizedRemoteRequestId = normalizeOptionalText(
+      event.remoteRequestId,
+    );
+    final normalizedStage = normalizeOptionalText(event.stage);
+    final normalizedError = normalizeOptionalText(event.error);
+
     final target = event.uniseerrRequestId != null
         ? database.getMediaRequestById(event.uniseerrRequestId!)
-        : database.getMediaRequestByRemote(
-            fulfillmentInstanceId: instanceId,
-            remoteRequestId: event.remoteRequestId,
-          );
+        : (normalizedRemoteRequestId != null
+              ? database.getMediaRequestByRemote(
+                  fulfillmentInstanceId: instanceId,
+                  remoteRequestId: normalizedRemoteRequestId,
+                )
+              : null);
     if (target == null) {
       throw const NotFoundError('Referenced media request was not found.');
     }
@@ -107,7 +115,8 @@ class WebhookService {
     }
 
     if (target.remoteRequestId != null &&
-        target.remoteRequestId != event.remoteRequestId) {
+        normalizedRemoteRequestId != null &&
+        target.remoteRequestId != normalizedRemoteRequestId) {
       throw const ForbiddenError(
         'Webhook refers to a different fulfillment job.',
       );
@@ -151,23 +160,25 @@ class WebhookService {
       predicate: (current) =>
           current.fulfillmentInstanceId == instanceId &&
           (current.remoteRequestId == null ||
-              current.remoteRequestId == event.remoteRequestId) &&
+              normalizedRemoteRequestId == null ||
+              current.remoteRequestId == normalizedRemoteRequestId) &&
           RequestService.acceptsFulfillmentUpdate(
             current,
             nextStatus,
             event.progressPercent,
           ) &&
-          !(current.remoteRequestId == event.remoteRequestId &&
+          !((normalizedRemoteRequestId == null ||
+                  current.remoteRequestId == normalizedRemoteRequestId) &&
               current.status == nextStatus &&
               current.progressPercent == event.progressPercent &&
-              current.stage == event.stage),
+              (normalizedStage == null || current.stage == normalizedStage)),
       status: nextStatus,
-      remoteRequestId: event.remoteRequestId,
+      remoteRequestId: normalizedRemoteRequestId,
       progressPercent: event.progressPercent,
-      stage: event.stage,
+      stage: normalizedStage,
       clearMessage: true,
-      error: event.error,
-      clearError: event.error == null,
+      error: normalizedError,
+      clearError: normalizedError == null,
       now: _clock(),
     );
     if (updated == null) {
@@ -182,7 +193,8 @@ class WebhookService {
         );
       }
       if (latest.remoteRequestId != null &&
-          latest.remoteRequestId != event.remoteRequestId) {
+          normalizedRemoteRequestId != null &&
+          latest.remoteRequestId != normalizedRemoteRequestId) {
         throw const ForbiddenError(
           'Webhook refers to a different fulfillment job.',
         );
@@ -226,7 +238,7 @@ class WebhookService {
               : 'Request failed: ${updated.title}',
           message: nextStatus == RequestStatus.available
               ? 'Completed by ${instance.name}.'
-              : (event.error ?? 'Fulfillment failed in ${instance.name}.'),
+              : (normalizedError ?? 'Fulfillment failed in ${instance.name}.'),
           isAdult: effectiveIsAdult,
           mediaType: updated.mediaType,
           timestamp: _clock(),

@@ -1,0 +1,153 @@
+name: Release *arr App (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: App directory name under apps/ (e.g. inkarr, phonarr)
+        required: true
+        type: string
+      display_name:
+        description: Human-readable app name for step titles (e.g. Inkarr, Phonarr)
+        required: true
+        type: string
+      core_image:
+        description: Full GHCR image name for the core server image
+        required: true
+        type: string
+      runner_image:
+        description: Full GHCR image name for the runner sidecar image
+        required: true
+        type: string
+      tag_prefix:
+        description: Git tag prefix before semver (e.g. inkarr-v, phonarr-v)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build-push:
+    name: Build & Push (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push ${{ inputs.display_name }} Core (${{ matrix.arch }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/${{ inputs.app }}/Dockerfile
+          push: true
+          tags: ${{ inputs.core_image }}:build-${{ github.sha }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ inputs.app }}-core-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.app }}-core-${{ matrix.arch }}
+
+      - name: Build & push ${{ inputs.display_name }} Runner (${{ matrix.arch }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/${{ inputs.app }}/Dockerfile.runner
+          push: true
+          tags: ${{ inputs.runner_image }}:build-${{ github.sha }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ inputs.app }}-runner-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.app }}-runner-${{ matrix.arch }}
+
+  merge-manifests:
+    name: Merge Multi-Arch Manifests
+    needs: build-push
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish multi-arch manifests
+        env:
+          CORE_IMAGE: ${{ inputs.core_image }}
+          RUNNER_IMAGE: ${{ inputs.runner_image }}
+          TAG_PREFIX: ${{ inputs.tag_prefix }}
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          SHA_SHORT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAGS=("sha-${SHA_SHORT:0:7}")
+          if [[ "$REF" == "refs/tags/${TAG_PREFIX}"* ]]; then
+            VER="${REF_NAME#${TAG_PREFIX}}"
+            TAGS+=("$VER")
+            if [[ "$VER" != *-* ]]; then
+              MINOR="${VER%.*}"
+              TAGS+=("$MINOR" "latest")
+            fi
+          fi
+
+          CORE_ARGS=()
+          RUNNER_ARGS=()
+          for T in "${TAGS[@]}"; do
+            CORE_ARGS+=(-t "${CORE_IMAGE}:${T}")
+            RUNNER_ARGS+=(-t "${RUNNER_IMAGE}:${T}")
+          done
+
+          docker buildx imagetools create "${CORE_ARGS[@]}" \
+            "${CORE_IMAGE}:build-${GITHUB_SHA}-amd64" \
+            "${CORE_IMAGE}:build-${GITHUB_SHA}-arm64"
+
+          docker buildx imagetools create "${RUNNER_ARGS[@]}" \
+            "${RUNNER_IMAGE}:build-${GITHUB_SHA}-amd64" \
+            "${RUNNER_IMAGE}:build-${GITHUB_SHA}-arm64"
+
+  release:
+    name: Create GitHub Release
+    needs: merge-manifests
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, format('refs/tags/{0}', inputs.tag_prefix))
+    permissions:
+      contents: write
+    steps:
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          TAG_PREFIX: ${{ inputs.tag_prefix }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
+          ARGS=(--repo "$GITHUB_REPOSITORY" --generate-notes --title "$RELEASE_TAG")
+          VERSION="${RELEASE_TAG#${TAG_PREFIX}}"
+          if [[ "$VERSION" == *-* ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" "${ARGS[@]}"

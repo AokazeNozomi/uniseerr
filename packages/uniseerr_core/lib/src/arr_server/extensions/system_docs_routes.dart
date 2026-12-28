@@ -1,13 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 
-import '../errors/domain_errors.dart';
-import '../files/path_safety.dart';
-import 'http_json.dart';
-import 'route_registry.dart';
+import '../../errors/domain_errors.dart';
+import '../../files/path_safety.dart';
+import '../http/http_json.dart';
+import '../http/route_registry.dart';
 
 const Map<String, String> _swaggerUiAssetContentTypes = <String, String>{
   'swagger-ui.css': 'text/css; charset=utf-8',
@@ -28,13 +29,14 @@ const String _swaggerInitScript =
 });
 ''';
 
-String _buildSwaggerDocsHtml(String appName) =>
-    '''<!doctype html>
+String _buildSwaggerDocsHtml(String appName) {
+  final escapedAppName = const HtmlEscape().convert(appName);
+  return '''<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>$appName API Docs</title>
+  <title>$escapedAppName API Docs</title>
   <link rel="stylesheet" href="/swagger-ui/swagger-ui.css" />
 </head>
 <body>
@@ -44,6 +46,7 @@ String _buildSwaggerDocsHtml(String appName) =>
 </body>
 </html>
 ''';
+}
 
 /// Registers health check, Fulfillment system status, redacted configuration
 /// summary, and authenticated zero-CDN Swagger UI routes for an `*arr` server.

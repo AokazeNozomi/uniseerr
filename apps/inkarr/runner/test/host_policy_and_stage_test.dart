@@ -9,19 +9,14 @@ import 'package:inkarr_runner/inkarr_runner.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
 import 'test_zip_builder.dart';
 
 void main() {
   late Directory tempDirectory;
 
-  setUp(() async {
-    tempDirectory = await Directory.systemTemp.createTemp('inkarr_stage_');
-  });
-
-  tearDown(() async {
-    if (await tempDirectory.exists()) {
-      await tempDirectory.delete(recursive: true);
-    }
+  setUp(() {
+    tempDirectory = createPackageTestTempDir('inkarr_stage_');
   });
 
   group('host policy and SSRF checks', () {
@@ -407,6 +402,52 @@ void main() {
         ),
       );
     });
+
+    test('preserves existing .meta.json when re-stage fails writing artifact', () async {
+      final store = ArtifactStageStore(stageDirectory: tempDirectory);
+      final bytes = buildSampleAixZip(id: 'demo.restage-preserve');
+      final digest = sha256.convert(bytes).toString();
+      final request = StageArtifactRequest(
+        ecosystem: 'aidoku',
+        artifactId: 'demo.restage-preserve',
+        expectedSha256: digest,
+        base64Bytes: base64Encode(bytes),
+      );
+      final staged = await store.stage(request);
+      final artifactPath =
+          '${tempDirectory.path}${Platform.pathSeparator}${staged.stagedId}.bin';
+      final metadataFile = File(
+        '${tempDirectory.path}${Platform.pathSeparator}${staged.stagedId}.meta.json',
+      );
+      expect(await metadataFile.exists(), isTrue);
+
+      var binTypeChecks = 0;
+      await IOOverrides.runZoned(
+        () async {
+          await expectLater(
+            store.stage(request),
+            throwsA(isA<ForbiddenError>()),
+          );
+        },
+        fseGetType: (String entityPath, bool followLinks) async {
+          if (entityPath == artifactPath) {
+            binTypeChecks += 1;
+            if (binTypeChecks >= 2) {
+              return FileSystemEntityType.link;
+            }
+          }
+          return FileSystemEntity.typeSync(
+            entityPath,
+            followLinks: followLinks,
+          );
+        },
+      );
+
+      expect(binTypeChecks, greaterThanOrEqualTo(2));
+      expect(await metadataFile.exists(), isTrue);
+      final reloaded = await store.loadArtifact(staged.stagedId);
+      expect(reloaded.sha256, digest);
+    });
   });
 
   group('Tachi gating and JvmArtifactStaticScanner', () {
@@ -537,5 +578,271 @@ void main() {
         throwsA(isA<ValidationError>()),
       );
     });
+
+    test('detects System.load in compiled .class constant pool and .dex method table without false positives', () {
+      const scanner = JvmArtifactStaticScanner();
+
+      final evilClassJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(
+          name: 'com/example/Loader.class',
+          data: _buildMinimalClassFile(
+            className: 'java/lang/System',
+            methodName: 'load',
+            descriptor: '(Ljava/lang/String;)V',
+          ),
+        ),
+      ]);
+      expect(
+        scanner.scanZipBytes(evilClassJar).map((f) => f.token),
+        contains(JvmArtifactStaticScanner.systemLoadFindingToken),
+      );
+
+      final benignClassJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(
+          name: 'com/example/Benign.class',
+          data: _buildMinimalClassFile(
+            className: 'java/lang/System',
+            methodName: 'currentTimeMillis',
+            descriptor: '()J',
+            extraUtf8: const <String>['load', 'loadConfig'],
+          ),
+        ),
+      ]);
+      expect(scanner.scanZipBytes(benignClassJar), isEmpty);
+
+      final evilDexJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(
+          name: 'classes.dex',
+          data: _buildMinimalDexFile(
+            classDescriptor: 'Ljava/lang/System;',
+            methodName: 'load',
+          ),
+        ),
+      ]);
+      expect(
+        scanner.scanZipBytes(evilDexJar).map((f) => f.token),
+        contains(JvmArtifactStaticScanner.systemLoadFindingToken),
+      );
+
+      final benignDexJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(
+          name: 'classes.dex',
+          data: _buildMinimalDexFile(
+            classDescriptor: 'Ljava/lang/System;',
+            methodName: 'currentTimeMillis',
+            extraStrings: const <String>['load'],
+          ),
+        ),
+      ]);
+      expect(scanner.scanZipBytes(benignDexJar), isEmpty);
+    });
+
+    test('rejects crafted large-string .dex in linear time and still flags System.load', () {
+      const scanner = JvmArtifactStaticScanner();
+      final hugeString = 'A' * 65536;
+
+      final craftedBenignDex = _buildCraftedRepeatedStringDex(
+        strings: <String>[hugeString],
+        typeStringIndices: const <int>[0],
+        methodSpecs: List<(int, int)>.filled(25000, (0, 0)),
+      );
+      final benignJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(name: 'classes.dex', data: craftedBenignDex),
+      ]);
+      expect(scanner.scanZipBytes(benignJar), isEmpty);
+
+      final craftedEvilDex = _buildCraftedRepeatedStringDex(
+        strings: <String>[hugeString, 'Ljava/lang/System;', 'load'],
+        typeStringIndices: const <int>[0, 1],
+        methodSpecs: <(int, int)>[
+          ...List<(int, int)>.filled(5000, (0, 0)),
+          (1, 2),
+        ],
+      );
+      final evilJar = buildCustomZip(<RawZipEntry>[
+        RawZipEntry(name: 'classes.dex', data: craftedEvilDex),
+      ]);
+      expect(
+        scanner.scanZipBytes(evilJar).map((finding) => finding.token),
+        contains(JvmArtifactStaticScanner.systemLoadFindingToken),
+      );
+    });
   });
+}
+
+Uint8List _buildMinimalClassFile({
+  required String className,
+  required String methodName,
+  required String descriptor,
+  List<String> extraUtf8 = const <String>[],
+}) {
+  final out = BytesBuilder(copy: false);
+  void writeU1(int v) => out.addByte(v & 0xFF);
+  void writeU2(int v) => out.add(<int>[(v >> 8) & 0xFF, v & 0xFF]);
+  void writeU4(int v) => out.add(<int>[
+    (v >> 24) & 0xFF,
+    (v >> 16) & 0xFF,
+    (v >> 8) & 0xFF,
+    v & 0xFF,
+  ]);
+  void writeUtf8(String value) {
+    final encoded = utf8.encode(value);
+    writeU1(1);
+    writeU2(encoded.length);
+    out.add(encoded);
+  }
+
+  // Constant pool:
+  // 1: Utf8 className, 2: Class(1), 3: Utf8 methodName, 4: Utf8 descriptor,
+  // 5: NameAndType(3, 4), 6: Methodref(2, 5), 7..: extra Utf8 entries.
+  final cpCount = 7 + extraUtf8.length;
+  writeU4(0xCAFEBABE);
+  writeU2(0); // minor
+  writeU2(55); // major
+  writeU2(cpCount);
+  writeUtf8(className);
+  writeU1(7);
+  writeU2(1);
+  writeUtf8(methodName);
+  writeUtf8(descriptor);
+  writeU1(12);
+  writeU2(3);
+  writeU2(4);
+  writeU1(10);
+  writeU2(2);
+  writeU2(5);
+  for (final value in extraUtf8) {
+    writeUtf8(value);
+  }
+  return out.takeBytes();
+}
+
+Uint8List _buildMinimalDexFile({
+  required String classDescriptor,
+  required String methodName,
+  List<String> extraStrings = const <String>[],
+}) {
+  final strings = <String>[classDescriptor, methodName, ...extraStrings];
+  const headerSize = 112;
+  const stringIdsOff = headerSize;
+  final typeIdsOff = stringIdsOff + strings.length * 4;
+  final methodIdsOff = typeIdsOff + 4;
+  final dataOff = methodIdsOff + 8;
+
+  final stringData = BytesBuilder(copy: false);
+  final stringOffsets = <int>[];
+  for (final value in strings) {
+    stringOffsets.add(dataOff + stringData.length);
+    final encoded = utf8.encode(value);
+    stringData
+      ..addByte(encoded.length)
+      ..add(encoded)
+      ..addByte(0);
+  }
+  final dataBytes = stringData.takeBytes();
+  final totalSize = dataOff + dataBytes.length;
+  final bytes = Uint8List(totalSize);
+  final view = ByteData.sublistView(bytes);
+  // Magic: dex\n035\0
+  bytes.setRange(0, 8, const <int>[
+    0x64,
+    0x65,
+    0x78,
+    0x0A,
+    0x30,
+    0x33,
+    0x35,
+    0x00,
+  ]);
+  view
+    ..setUint32(32, totalSize, Endian.little)
+    ..setUint32(56, strings.length, Endian.little)
+    ..setUint32(60, stringIdsOff, Endian.little)
+    ..setUint32(64, 1, Endian.little)
+    ..setUint32(68, typeIdsOff, Endian.little)
+    ..setUint32(88, 1, Endian.little)
+    ..setUint32(92, methodIdsOff, Endian.little);
+  for (var i = 0; i < stringOffsets.length; i++) {
+    view.setUint32(stringIdsOff + i * 4, stringOffsets[i], Endian.little);
+  }
+  view
+    ..setUint32(typeIdsOff, 0, Endian.little) // type[0] -> classDescriptor
+    ..setUint16(methodIdsOff, 0, Endian.little) // class_idx = 0
+    ..setUint16(methodIdsOff + 2, 0, Endian.little) // proto_idx = 0
+    ..setUint32(
+      methodIdsOff + 4,
+      1,
+      Endian.little,
+    ); // name_idx = 1 (methodName)
+  bytes.setRange(dataOff, totalSize, dataBytes);
+  return bytes;
+}
+
+Uint8List _buildCraftedRepeatedStringDex({
+  required List<String> strings,
+  required List<int> typeStringIndices,
+  required List<(int classIndex, int nameIndex)> methodSpecs,
+}) {
+  const headerSize = 112;
+  const stringIdsOff = headerSize;
+  final typeIdsOff = stringIdsOff + strings.length * 4;
+  final methodIdsOff = typeIdsOff + typeStringIndices.length * 4;
+  final dataOff = methodIdsOff + methodSpecs.length * 8;
+
+  final stringData = BytesBuilder(copy: false);
+  final stringOffsets = <int>[];
+  for (final value in strings) {
+    stringOffsets.add(dataOff + stringData.length);
+    final encoded = utf8.encode(value);
+    var remaining = encoded.length;
+    do {
+      var chunk = remaining & 0x7F;
+      remaining >>= 7;
+      if (remaining != 0) {
+        chunk |= 0x80;
+      }
+      stringData.addByte(chunk);
+    } while (remaining != 0);
+    stringData
+      ..add(encoded)
+      ..addByte(0);
+  }
+  final dataBytes = stringData.takeBytes();
+  final totalSize = dataOff + dataBytes.length;
+  final bytes = Uint8List(totalSize);
+  final view = ByteData.sublistView(bytes);
+  bytes.setRange(0, 8, const <int>[
+    0x64,
+    0x65,
+    0x78,
+    0x0A,
+    0x30,
+    0x33,
+    0x35,
+    0x00,
+  ]);
+  view
+    ..setUint32(32, totalSize, Endian.little)
+    ..setUint32(56, strings.length, Endian.little)
+    ..setUint32(60, stringIdsOff, Endian.little)
+    ..setUint32(64, typeStringIndices.length, Endian.little)
+    ..setUint32(68, typeIdsOff, Endian.little)
+    ..setUint32(88, methodSpecs.length, Endian.little)
+    ..setUint32(92, methodIdsOff, Endian.little);
+  for (var i = 0; i < stringOffsets.length; i++) {
+    view.setUint32(stringIdsOff + i * 4, stringOffsets[i], Endian.little);
+  }
+  for (var i = 0; i < typeStringIndices.length; i++) {
+    view.setUint32(typeIdsOff + i * 4, typeStringIndices[i], Endian.little);
+  }
+  for (var i = 0; i < methodSpecs.length; i++) {
+    final (classIndex, nameIndex) = methodSpecs[i];
+    final entryOff = methodIdsOff + i * 8;
+    view
+      ..setUint16(entryOff, classIndex, Endian.little)
+      ..setUint16(entryOff + 2, 0, Endian.little)
+      ..setUint32(entryOff + 4, nameIndex, Endian.little);
+  }
+  bytes.setRange(dataOff, totalSize, dataBytes);
+  return bytes;
 }

@@ -28,6 +28,32 @@ export function extractOrigin(rawUrl: string): string | null {
   }
 }
 
+function ClearSecretCheckbox({
+  checked,
+  label,
+  sizeClass = 'h-4 w-4',
+  className = 'flex items-center gap-2',
+  onToggle,
+}: {
+  checked: boolean;
+  label: string;
+  sizeClass?: string;
+  className?: string;
+  onToggle: (checked: boolean) => void;
+}) {
+  return (
+    <label className={className}>
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(event) => onToggle(event.target.checked)}
+        className={`${sizeClass} accent-amber-500`}
+      />
+      {label}
+    </label>
+  );
+}
+
 export function InstanceForm({
   editing,
   values,
@@ -149,35 +175,25 @@ export function InstanceForm({
             {editing?.apiKeySet || editing?.webhookSecretSet ? (
               <div className="flex flex-wrap gap-4 pl-6 text-amber-50">
                 {editing.apiKeySet ? (
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={values.clearApiKey}
-                      onChange={(event) => {
-                        const checked = event.target.checked;
-                        onChange({ clearApiKey: checked, ...(checked ? { apiKey: '' } : {}) });
-                      }}
-                      className="h-4 w-4 accent-amber-500"
-                    />
-                    Clear stored API key
-                  </label>
+                  <ClearSecretCheckbox
+                    checked={values.clearApiKey}
+                    label="Clear stored API key"
+                    onToggle={(checked) =>
+                      onChange({ clearApiKey: checked, ...(checked ? { apiKey: '' } : {}) })
+                    }
+                  />
                 ) : null}
                 {editing.webhookSecretSet ? (
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={values.clearWebhookSecret}
-                      onChange={(event) => {
-                        const checked = event.target.checked;
-                        onChange({
-                          clearWebhookSecret: checked,
-                          ...(checked ? { webhookSecret: '' } : {}),
-                        });
-                      }}
-                      className="h-4 w-4 accent-amber-500"
-                    />
-                    Clear stored webhook secret
-                  </label>
+                  <ClearSecretCheckbox
+                    checked={values.clearWebhookSecret}
+                    label="Clear stored webhook secret"
+                    onToggle={(checked) =>
+                      onChange({
+                        clearWebhookSecret: checked,
+                        ...(checked ? { webhookSecret: '' } : {}),
+                      })
+                    }
+                  />
                 ) : null}
               </div>
             ) : null}
@@ -207,18 +223,15 @@ export function InstanceForm({
             className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
           />
           {editing?.apiKeySet && !originChanged ? (
-            <label className="mt-1.5 flex items-center gap-2 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={values.clearApiKey}
-                onChange={(event) => {
-                  const checked = event.target.checked;
-                  onChange({ clearApiKey: checked, ...(checked ? { apiKey: '' } : {}) });
-                }}
-                className="h-3.5 w-3.5 accent-amber-500"
-              />
-              Clear stored API key
-            </label>
+            <ClearSecretCheckbox
+              checked={values.clearApiKey}
+              label="Clear stored API key"
+              sizeClass="h-3.5 w-3.5"
+              className="mt-1.5 flex items-center gap-2 text-xs text-slate-300"
+              onToggle={(checked) =>
+                onChange({ clearApiKey: checked, ...(checked ? { apiKey: '' } : {}) })
+              }
+            />
           ) : null}
           {values.kind === 'scryer' && (
             <p id="scryer-key-help" className="mt-1 text-xs text-slate-300">
@@ -248,21 +261,18 @@ export function InstanceForm({
             className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
           />
           {editing?.webhookSecretSet && !originChanged ? (
-            <label className="mt-1.5 flex items-center gap-2 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={values.clearWebhookSecret}
-                onChange={(event) => {
-                  const checked = event.target.checked;
-                  onChange({
-                    clearWebhookSecret: checked,
-                    ...(checked ? { webhookSecret: '' } : {}),
-                  });
-                }}
-                className="h-3.5 w-3.5 accent-amber-500"
-              />
-              Clear stored webhook secret
-            </label>
+            <ClearSecretCheckbox
+              checked={values.clearWebhookSecret}
+              label="Clear stored webhook secret"
+              sizeClass="h-3.5 w-3.5"
+              className="mt-1.5 flex items-center gap-2 text-xs text-slate-300"
+              onToggle={(checked) =>
+                onChange({
+                  clearWebhookSecret: checked,
+                  ...(checked ? { webhookSecret: '' } : {}),
+                })
+              }
+            />
           ) : null}
         </div>
       </div>

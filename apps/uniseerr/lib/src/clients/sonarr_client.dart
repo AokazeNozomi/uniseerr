@@ -1,6 +1,4 @@
-import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'arr_v3_client.dart';
 
@@ -56,73 +54,26 @@ final class SonarrSeries {
 }
 
 /// API client for Sonarr v3 and Whisparr v3 series management.
-class SonarrClient {
+class SonarrClient extends ArrV3Client {
   SonarrClient({
-    required String baseUrl,
-    required this._apiKey,
-    this.serviceName = 'Sonarr',
-    http.Client? httpClient,
-    SecretRedactor? redactor,
-    Duration timeout = const Duration(seconds: 30),
-  }) : _client = ServiceHttpClient(
-         baseUrl: baseUrl,
-         serviceName: serviceName,
-         httpClient: httpClient,
-         redactor: redactor,
-         timeout: timeout,
-       ) {
-    _client.redactor.register(_apiKey);
-  }
-
-  final String _apiKey;
-  final String serviceName;
-  final ServiceHttpClient _client;
-
-  Map<String, String> get _headers => <String, String>{'X-Api-Key': _apiKey};
-
-  Future<ArrSystemStatus> getSystemStatus() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/system/status',
-      headers: _headers,
-    );
-    return ArrSystemStatus.fromJson(requireArrObject(decoded, serviceName));
-  }
+    required super.baseUrl,
+    required super.apiKey,
+    super.serviceName = 'Sonarr',
+    super.httpClient,
+    super.redactor,
+    super.timeout,
+  });
 
   Future<List<SonarrSeries>> getSeries() async {
-    final decoded = await _client.sendJson(
+    final decoded = await client.sendJson(
       'GET',
       '/api/v3/series',
-      headers: _headers,
+      headers: headers,
     );
     return requireArrObjectList(
       decoded,
       serviceName,
     ).map(SonarrSeries.fromJson).toList(growable: false);
-  }
-
-  Future<List<ArrRootFolder>> getRootFolders() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/rootfolder',
-      headers: _headers,
-    );
-    return requireArrObjectList(
-      decoded,
-      serviceName,
-    ).map(ArrRootFolder.fromJson).toList(growable: false);
-  }
-
-  Future<List<ArrQualityProfile>> getQualityProfiles() async {
-    final decoded = await _client.sendJson(
-      'GET',
-      '/api/v3/qualityprofile',
-      headers: _headers,
-    );
-    return requireArrObjectList(
-      decoded,
-      serviceName,
-    ).map(ArrQualityProfile.fromJson).toList(growable: false);
   }
 
   Future<SonarrSeries> addSeries({
@@ -136,10 +87,10 @@ class SonarrClient {
     bool searchForMissingEpisodes = true,
     List<int> tags = const <int>[],
   }) async {
-    final decoded = await _client.sendJson(
+    final decoded = await client.sendJson(
       'POST',
       '/api/v3/series',
-      headers: _headers,
+      headers: headers,
       body: <String, Object?>{
         'tvdbId': tvdbId,
         'title': title,
@@ -156,6 +107,4 @@ class SonarrClient {
     );
     return SonarrSeries.fromJson(requireArrObject(decoded, serviceName));
   }
-
-  void close() => _client.close();
 }

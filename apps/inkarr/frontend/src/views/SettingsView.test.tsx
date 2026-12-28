@@ -245,10 +245,26 @@ describe('SettingsView', () => {
 
     expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
     expect(checkbox).toBeChecked();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
 
-    resolveStaleRefresh(jsonResponse({ settings: { autoHydrateAniList: 'false' } }));
+    let markTextCompleted!: () => void;
+    const textCompleted = new Promise<void>((resolve) => {
+      markTextCompleted = resolve;
+    });
+    const staleResponse = jsonResponse({ settings: { autoHydrateAniList: 'false' } });
+    const originalText = staleResponse.text.bind(staleResponse);
+    staleResponse.text = async () => {
+      const body = await originalText();
+      markTextCompleted();
+      return body;
+    };
+
+    resolveStaleRefresh(staleResponse);
     await staleRefreshPromise;
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await textCompleted;
+    await Promise.resolve();
+    await Promise.resolve();
     expect(checkbox).toBeChecked();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
   });
 });

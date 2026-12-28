@@ -48,7 +48,12 @@ class BoundedRateLimiter {
     var timestamps = _buckets.remove(key);
     if (timestamps == null) {
       if (_buckets.length >= maxBuckets) {
-        _buckets.remove(_buckets.keys.first);
+        _buckets.removeWhere(
+          (_, bucket) => bucket.isEmpty || !bucket.last.isAfter(cutoff),
+        );
+        if (_buckets.length >= maxBuckets) {
+          _buckets.remove(_buckets.keys.first);
+        }
       }
       timestamps = Queue<DateTime>();
     } else {

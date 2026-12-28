@@ -173,6 +173,11 @@ class SqliteDatabaseManager {
     _inTransaction = true;
     try {
       final result = action(database);
+      if (result is Future) {
+        throw StateError(
+          'runInImmediateTransaction action must be synchronous and must not return a Future.',
+        );
+      }
       database.execute('COMMIT;');
       return result;
     } catch (_) {
@@ -232,7 +237,7 @@ class SqliteDatabaseManager {
           <Object?>[
             migration.version,
             migration.description,
-            DateTime.now().toUtc().toIso8601String(),
+            formatSqliteUtcTimestamp(DateTime.now()),
           ],
         );
         return true;

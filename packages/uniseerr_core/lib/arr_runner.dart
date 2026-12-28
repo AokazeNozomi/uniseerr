@@ -4,9 +4,17 @@
 /// must NEVER be imported by the pure-API `apps/uniseerr` portal.
 library;
 
+export 'src/arr_runner/arr_runner_rpc_server.dart';
 export 'src/arr_runner/artifact_stage_helpers.dart';
+export 'src/arr_runner/async_serial_queue.dart';
 export 'src/arr_runner/host_policy.dart';
 export 'src/arr_runner/outbound_http_executor.dart';
 export 'src/arr_runner/runner_media_fetcher.dart';
 export 'src/files/zip_preflight.dart';
 export 'src/fulfillment/runner_rpc_models.dart';
+export 'src/security/public_http_client.dart'
+    show
+        MultiHeaderStreamedResponse,
+        maxBufferedRequestBodyBytes,
+        readBoundedRequestBody;
+export 'src/security/setting_redaction.dart';

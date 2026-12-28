@@ -607,11 +607,39 @@ bool isPublicIpAddress(InternetAddress address) {
       return false;
     }
 
+    // 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+    if (bytes[0] == 0x00 &&
+        bytes[1] == 0x64 &&
+        bytes[2] == 0xff &&
+        bytes[3] == 0x9b &&
+        bytes[4] == 0x00 &&
+        bytes[5] == 0x01) {
+      return false;
+    }
+
     // 2001:0000::/32 (Teredo)
     if (bytes[0] == 0x20 &&
         bytes[1] == 0x01 &&
         bytes[2] == 0x00 &&
         bytes[3] == 0x00) {
+      return false;
+    }
+
+    // 2001:2::/48 (benchmarking)
+    if (bytes[0] == 0x20 &&
+        bytes[1] == 0x01 &&
+        bytes[2] == 0x00 &&
+        bytes[3] == 0x02 &&
+        bytes[4] == 0x00 &&
+        bytes[5] == 0x00) {
+      return false;
+    }
+
+    // 2001:10::/28 (ORCHID) and 2001:20::/28 (ORCHIDv2)
+    if (bytes[0] == 0x20 &&
+        bytes[1] == 0x01 &&
+        bytes[2] == 0x00 &&
+        ((bytes[3] & 0xf0) == 0x10 || (bytes[3] & 0xf0) == 0x20)) {
       return false;
     }
 
@@ -625,6 +653,11 @@ bool isPublicIpAddress(InternetAddress address) {
 
     // 2002::/16 (6to4)
     if (bytes[0] == 0x20 && bytes[1] == 0x02) return false;
+
+    // 3fff::/20 (RFC 9637 documentation)
+    if (bytes[0] == 0x3f && bytes[1] == 0xff && (bytes[2] & 0xf0) == 0x00) {
+      return false;
+    }
 
     // fc00::/7 (unique-local IPv6)
     if ((bytes[0] & 0xfe) == 0xfc) return false;

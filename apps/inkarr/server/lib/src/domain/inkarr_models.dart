@@ -268,3 +268,11 @@ final class MangaWorkRecord {
     'updatedAt': updatedAt,
   };
 }
+
+/// Converts a dynamic-keyed decoded JSON map into a `Map<String, Object?>`,
+/// skipping any non-string keys.
+Map<String, Object?> stringKeyMap(Map<Object?, Object?> raw) =>
+    <String, Object?>{
+      for (final entry in raw.entries)
+        if (entry.key is String) entry.key as String: entry.value,
+    };

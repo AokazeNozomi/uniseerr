@@ -6,8 +6,8 @@ import 'package:http/http.dart' as http;
 import '../errors/domain_errors.dart';
 import '../security/secret_redactor.dart';
 import '../security/service_http_client.dart';
-import '_json_helpers.dart';
 import 'fulfillment_models.dart';
+import 'json_readers.dart';
 
 /// Client for communicating with Inkarr and Phonarr over Fulfillment Protocol v1.
 ///

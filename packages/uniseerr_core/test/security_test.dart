@@ -13,8 +13,11 @@ import 'package:uniseerr_core/src/security/proxy_trust.dart';
 import 'package:uniseerr_core/src/security/public_http_client.dart';
 import 'package:uniseerr_core/src/security/rate_limiter.dart';
 import 'package:uniseerr_core/src/security/secret_redactor.dart';
+import 'package:uniseerr_core/src/security/service_http_client.dart';
 import 'package:uniseerr_core/src/security/shelf_security_middleware.dart';
 import 'package:uniseerr_core/src/security/url_policy.dart';
+
+import 'test_support.dart';
 
 void main() {
   group('DomainError', () {
@@ -504,6 +507,44 @@ void main() {
         );
       },
     );
+
+    test('validateStrictPublicHttpUrl and isReservedOrSingleLabelDomain block internal names', () {
+      for (final internal in <String>[
+        'localhost',
+        'LOCALHOST.',
+        'sub.localhost',
+        'printer.local',
+        'api.internal',
+        'router.home.arpa',
+        'intranet',
+      ]) {
+        expect(
+          isReservedOrSingleLabelDomain(internal),
+          isTrue,
+          reason: '$internal should be reserved or single-label',
+        );
+        expect(
+          validateStrictPublicHttpUrl('https://$internal/path'),
+          isNull,
+          reason: 'validateStrictPublicHttpUrl should reject $internal',
+        );
+      }
+
+      expect(isReservedOrSingleLabelDomain('example.com'), isFalse);
+      expect(
+        validateStrictPublicHttpUrl('https://example.com/path')?.host,
+        'example.com',
+      );
+      expect(
+        validateStrictPublicHttpUrl('http://example.com/path', httpsOnly: true),
+        isNull,
+      );
+      expect(
+        validateStrictPublicHttpUrl('https://93.184.216.34/path')?.host,
+        '93.184.216.34',
+      );
+      expect(validateStrictPublicHttpUrl('https://127.0.0.1/path'), isNull);
+    });
   });
 
   group('TrustedProxyPolicy and IP normalization', () {
@@ -643,8 +684,10 @@ void main() {
 
   group('PublicHttpClient and NoRedirectHttpClient', () {
     late HttpServer server;
+    late List<Completer<void>> stalledRouteGates;
 
     setUp(() async {
+      stalledRouteGates = <Completer<void>>[];
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((request) async {
         switch (request.uri.path) {
@@ -680,38 +723,49 @@ void main() {
               ..headers.set(HttpHeaders.locationHeader, '/echo-headers');
             await request.response.close();
           case '/slow':
-            await Future<void>.delayed(const Duration(milliseconds: 500));
-            request.response
-              ..statusCode = HttpStatus.ok
-              ..write('too late');
-            await request.response.close();
+            final gate = Completer<void>();
+            stalledRouteGates.add(gate);
+            await gate.future;
+            try {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..write('too late');
+              await request.response.close();
+            } on Object {
+              // Client timed out and closed the connection.
+            }
           case '/redirect-stalled-body':
+            final gate = Completer<void>();
+            stalledRouteGates.add(gate);
             request.response
               ..statusCode = HttpStatus.found
               ..bufferOutput = false
               ..headers.set(HttpHeaders.locationHeader, '/echo-headers');
             request.response.write('partial');
             await request.response.flush();
-            await Future<void>.delayed(const Duration(seconds: 5));
+            await gate.future;
             try {
               await request.response.close();
             } on Object {
               // Client cancelled the discarded redirect stream.
             }
           case '/oversized-declared':
+            final gate = Completer<void>();
+            stalledRouteGates.add(gate);
             request.response
               ..statusCode = HttpStatus.ok
               ..bufferOutput = false
               ..contentLength = 1024 * 1024;
             request.response.write('partial');
             await request.response.flush();
-            await Future<void>.delayed(const Duration(seconds: 5));
+            await gate.future;
             try {
               await request.response.close();
             } on Object {
               // Client cancelled the rejected oversized response stream.
             }
           case '/slow-drip':
+            const dripInterval = Duration(milliseconds: 50);
             request.response
               ..statusCode = HttpStatus.ok
               ..bufferOutput = false;
@@ -722,7 +776,7 @@ void main() {
               } on Object {
                 break;
               }
-              await Future<void>.delayed(const Duration(milliseconds: 50));
+              await Future<void>.delayed(dripInterval); // policy:allow-sleep
             }
             try {
               await request.response.close();
@@ -777,6 +831,11 @@ void main() {
     });
 
     tearDown(() async {
+      for (final gate in stalledRouteGates) {
+        if (!gate.isCompleted) {
+          gate.complete();
+        }
+      }
       await server.close(force: true);
     });
 
@@ -1059,7 +1118,7 @@ void main() {
             throwsA(anything),
           );
 
-          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await pumpEventQueue(times: 20);
         },
         (error, _) {
           uncaughtErrors.add(error);
@@ -1403,10 +1462,14 @@ void main() {
       'PublicHttpClient and NoRedirectHttpClient preserve RFC 9112 Host header',
       () async {
         String? lastHostHeader;
+        String? lastConnectionHeader;
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
         addTearDown(() => server.close(force: true));
         server.listen((HttpRequest request) async {
           lastHostHeader = request.headers.value(HttpHeaders.hostHeader);
+          lastConnectionHeader = request.headers.value(
+            HttpHeaders.connectionHeader,
+          );
           request.response
             ..statusCode = HttpStatus.ok
             ..write('ok');
@@ -1439,8 +1502,57 @@ void main() {
         );
         expect(publicResponse.statusCode, 200);
         expect(lastHostHeader, 'example.com:${server.port}');
+        expect(lastConnectionHeader?.toLowerCase(), 'close');
       },
     );
+
+    test('applyManagedRequestHeaders preserves Proxy-Authorization, persistentConnection, and IPv6 Host brackets', () {
+      final preservedRequest = _RecordingHttpClientRequest(
+        initialHeaders: <String, List<String>>{
+          'proxy-authorization': <String>['Basic dXNlcjpwYXNz'],
+          'user-agent': <String>['Dart/3.x'],
+        },
+      );
+      applyManagedRequestHeaders(
+        preservedRequest,
+        Uri.parse('http://[::1]:8080/api'),
+        const <String, String>{
+          'Host': 'spoofed.example',
+          'Connection': 'keep-alive',
+          'X-Test': 'ok',
+        },
+        persistentConnection: false,
+      );
+      expect(preservedRequest.headers.cleared, isTrue);
+      expect(preservedRequest.headers.host, '[::1]');
+      expect(preservedRequest.headers.port, 8080);
+      expect(
+        preservedRequest.headers[HttpHeaders.proxyAuthorizationHeader],
+        const <String>['Basic dXNlcjpwYXNz'],
+      );
+      expect(preservedRequest.headers['x-test'], const <String>['ok']);
+      expect(preservedRequest.headers['user-agent'], isNull);
+      expect(preservedRequest.persistentConnection, isFalse);
+      expect(preservedRequest.events.last, 'persistentConnection=false');
+
+      final overriddenRequest = _RecordingHttpClientRequest(
+        initialHeaders: <String, List<String>>{
+          'proxy-authorization': <String>['Basic old'],
+        },
+      );
+      applyManagedRequestHeaders(
+        overriddenRequest,
+        Uri.parse('http://example.com:8080/api'),
+        const <String, String>{'Proxy-Authorization': 'Basic caller'},
+        persistentConnection: true,
+      );
+      expect(
+        overriddenRequest.headers[HttpHeaders.proxyAuthorizationHeader],
+        const <String>['Basic caller'],
+      );
+      expect(overriddenRequest.headers.host, 'example.com');
+      expect(overriddenRequest.persistentConnection, isTrue);
+    });
 
     test('SecretRedactor redacts x-runner-token, bounds ephemeral secrets, and unregisters', () {
       final redactor = SecretRedactor();
@@ -1500,8 +1612,7 @@ void main() {
     });
 
     test('createSpaFallbackHandler blocks encoded, mixed-case, and malformed reserved prefixes', () async {
-      final tempDir = Directory.systemTemp.createTempSync('uniseerr_spa_');
-      addTearDown(() => tempDir.deleteSync(recursive: true));
+      final tempDir = createPackageTestTempDir('uniseerr_spa_');
       File('${tempDir.path}/index.html').writeAsStringSync('<html>SPA</html>');
 
       final handler = createSpaFallbackHandler(staticDirectory: tempDir.path);
@@ -1532,8 +1643,21 @@ void main() {
           200,
           reason: 'Should allow $allowedPath',
         );
+        expect(spaResponse.headers['cache-control'], 'no-cache');
         expect(await spaResponse.readAsString(), '<html>SPA</html>');
       }
+
+      final postMiss = await handler(
+        shelf.Request('POST', Uri.parse('https://app.example.com/missing')),
+      );
+      expect(postMiss.statusCode, 404);
+      expect(
+        postMiss.headers['content-type'],
+        'application/json; charset=utf-8',
+      );
+      final postBody =
+          jsonDecode(await postMiss.readAsString()) as Map<String, Object?>;
+      expect((postBody['error']! as Map<String, Object?>)['code'], 'not_found');
     });
 
     test('sameOriginCsrfMiddleware rejects chunked DELETE without JSON content-type', () async {
@@ -1556,6 +1680,60 @@ void main() {
         ),
       );
       expect(response.statusCode, 415);
+    });
+
+    test(
+      'blocks RFC 8215, benchmarking, ORCHID, and RFC 9637 IPv6 prefixes',
+      () {
+        for (final blocked in const <String>[
+          '64:ff9b:1::1',
+          '2001:2::1',
+          '2001:10::1',
+          '2001:20::1',
+          '3fff::1',
+        ]) {
+          final address = InternetAddress.tryParse(blocked)!;
+          expect(
+            isPublicIpAddress(address),
+            isFalse,
+            reason: 'Should block $blocked',
+          );
+        }
+      },
+    );
+
+    test(
+      'BoundedRateLimiter purges expired buckets before evicting live buckets',
+      () {
+        var now = DateTime.utc(2026, 4, 1, 10, 0, 0);
+        final limiter = BoundedRateLimiter(
+          maxRequests: 1,
+          window: const Duration(seconds: 60),
+          maxBuckets: 2,
+          clock: () => now,
+        );
+
+        limiter.check('expired-key');
+        now = now.add(const Duration(seconds: 30));
+        limiter.check('live-key');
+        now = now.add(const Duration(seconds: 40));
+        limiter.check('new-key');
+
+        expect(limiter.bucketCount, 2);
+        expect(() => limiter.check('live-key'), throwsA(isA<RateLimitError>()));
+      },
+    );
+
+    test('ServiceHttpClient maps HTTP 415 to UnsupportedMediaTypeError', () {
+      final client = ServiceHttpClient(
+        baseUrl: 'http://inkarr-runner:8081',
+        serviceName: 'inkarr-runner',
+      );
+      addTearDown(client.close);
+      expect(
+        client.mapHttpError(415, 'unsupported archive'),
+        isA<UnsupportedMediaTypeError>(),
+      );
     });
   });
 }
@@ -1583,4 +1761,78 @@ class _RecordingMockHasher implements PasswordHasher {
     }
     return verify(password, storedHash);
   }
+}
+
+class _RecordingHttpHeaders implements HttpHeaders {
+  _RecordingHttpHeaders(this._events, Map<String, List<String>> initial) {
+    for (final entry in initial.entries) {
+      _values[entry.key.toLowerCase()] = List<String>.of(entry.value);
+    }
+  }
+
+  final List<String> _events;
+  final Map<String, List<String>> _values = <String, List<String>>{};
+  bool cleared = false;
+
+  @override
+  String? host;
+
+  @override
+  int? port;
+
+  @override
+  List<String>? operator [](String name) => _values[name.toLowerCase()];
+
+  @override
+  void clear() {
+    cleared = true;
+    _events.add('clear');
+    _values.clear();
+  }
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    _values[name.toLowerCase()] = <String>[value.toString()];
+  }
+
+  @override
+  void add(String name, Object value, {bool preserveHeaderCase = false}) {
+    (_values[name.toLowerCase()] ??= <String>[]).add(value.toString());
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _RecordingHttpClientRequest implements HttpClientRequest {
+  factory _RecordingHttpClientRequest({
+    Map<String, List<String>> initialHeaders = const <String, List<String>>{},
+  }) {
+    final events = <String>[];
+    return _RecordingHttpClientRequest._(
+      events,
+      _RecordingHttpHeaders(events, initialHeaders),
+    );
+  }
+
+  _RecordingHttpClientRequest._(this.events, this.headers);
+
+  final List<String> events;
+
+  @override
+  final _RecordingHttpHeaders headers;
+
+  bool _persistentConnection = true;
+
+  @override
+  bool get persistentConnection => _persistentConnection;
+
+  @override
+  set persistentConnection(bool value) {
+    _persistentConnection = value;
+    events.add('persistentConnection=$value');
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

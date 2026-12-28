@@ -222,6 +222,7 @@ export function ArrQueueView({
             <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
             <input
               type="search"
+              aria-label="Search releases"
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
               placeholder={searchPlaceholder}
@@ -255,7 +256,7 @@ export function ArrQueueView({
                 </thead>
                 <tbody className="divide-y divide-[#1A2030]">
                   {searchResults.map((release) => (
-                    <tr key={release.id} className="hover:bg-[#151B2A]">
+                    <tr key={`${release.indexerId}:${release.id}`} className="hover:bg-[#151B2A]">
                       <td className="py-3 pr-4 font-medium text-slate-100">{release.title}</td>
                       <td className="py-3 pr-4 text-xs text-slate-400">{release.indexer}</td>
                       <td className="py-3 pr-4 text-xs text-slate-300 tabular-nums">
@@ -310,12 +311,24 @@ export function ArrQueueView({
                     <Badge tone={jobTone(job.status)}>{job.status}</Badge>
                   </div>
                   {typeof job.progress === 'number' ? (
-                    <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-[#1C2336]">
-                      <div
-                        className="h-full rounded-full bg-indigo-500 transition-all"
-                        style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}
-                      />
-                    </div>
+                    (() => {
+                      const progressValue = Math.min(100, Math.max(0, job.progress));
+                      return (
+                        <div
+                          role="progressbar"
+                          aria-label={`${job.title} progress`}
+                          aria-valuenow={progressValue}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-[#1C2336]"
+                        >
+                          <div
+                            className="h-full rounded-full bg-indigo-500 transition-all"
+                            style={{ width: `${progressValue}%` }}
+                          />
+                        </div>
+                      );
+                    })()
                   ) : null}
                   {job.message ? <p className="mt-2 text-xs text-slate-400">{job.message}</p> : null}
                 </li>

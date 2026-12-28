@@ -1,4 +1,4 @@
-import '../storage/sqlite_helpers.dart';
+import '../../storage/sqlite_helpers.dart';
 
 /// Repository for non-secret application key-value settings stored in
 /// `app_settings`.

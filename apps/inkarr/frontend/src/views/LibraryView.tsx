@@ -55,7 +55,7 @@ export function LibraryView() {
     setLoading(true);
     setError(null);
     try {
-      const items = await api.getLibrary();
+      const items = await api.getLibrary(handle.signal);
       if (!handle.isCurrent()) return;
       setWorks(items);
     } catch (caught) {

@@ -6,6 +6,8 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
+
 final class _FakePasswordHasher implements PasswordHasher {
   @override
   Future<String> hash(String password) async =>
@@ -33,14 +35,8 @@ final class _FakePasswordHasher implements PasswordHasher {
 void main() {
   late Directory tempDir;
 
-  setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('inkarr_auth_test_');
-  });
-
-  tearDown(() async {
-    if (await tempDir.exists()) {
-      await tempDir.delete(recursive: true);
-    }
+  setUp(() {
+    tempDir = createPackageTestTempDir('inkarr_auth_test_');
   });
 
   InkarrConfig buildConfig({

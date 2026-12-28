@@ -1,10 +1,29 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:path/path.dart' as path;
 import 'package:pointycastle/export.dart';
+import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+
+/// Creates an isolated temporary directory under `.dart_tool/test_tmp/` and
+/// registers automatic cleanup via [addTearDown].
+Directory createPackageTestTempDir(String prefix) {
+  final root = Directory(
+    path.join(Directory.current.path, '.dart_tool', 'test_tmp'),
+  );
+  root.createSync(recursive: true);
+  final tempDirectory = root.createTempSync(prefix);
+  addTearDown(() {
+    if (tempDirectory.existsSync()) {
+      tempDirectory.deleteSync(recursive: true);
+    }
+  });
+  return tempDirectory;
+}
 
 final class FakePasswordHasher implements PasswordHasher {
   @override

@@ -1,14 +1,11 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   AlertTriangle,
-  CheckCircle2,
   Globe,
-  Plus,
   RefreshCw,
   Settings,
   ShieldAlert,
   ShieldCheck,
-  Trash2,
 } from 'lucide-react';
 import type {
   ArrExtensionBundle,
@@ -17,9 +14,11 @@ import type {
   ArrExtensionsApi,
 } from './api';
 import { isAbortError, useBusyIds, useLatestRequest } from './async';
+import { ExtensionReposSection } from './ExtensionReposSection';
 import { ExtensionSettingsModal } from './ExtensionSettingsModal';
+import { ExtensionTrustModal } from './ExtensionTrustModal';
 import { ApiError, formatShortSha } from './http';
-import { Badge, ErrorBanner, Modal, NoticeBanner, type BadgeTone } from './ui';
+import { Badge, ErrorBanner, NoticeBanner, type BadgeTone } from './ui';
 
 export type {
   ArrExtensionBundle,
@@ -83,10 +82,27 @@ export function ArrExtensionsView({
   const [addingRepo, setAddingRepo] = useState(false);
 
   const [reviewBundle, setReviewBundle] = useState<ArrExtensionBundle | null>(null);
+  const [trustError, setTrustError] = useState<string | null>(null);
   const [settingsBundle, setSettingsBundle] = useState<ArrExtensionBundle | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const { addBusyId, removeBusyId, isBusy } = useBusyIds();
   const loadRequest = useLatestRequest();
+  const extensionsRef = useRef<ArrExtensionBundle[]>([]);
+  const reviewBundleRef = useRef<ArrExtensionBundle | null>(null);
+  const settingsBundleRef = useRef<ArrExtensionBundle | null>(null);
+
+  useEffect(() => {
+    extensionsRef.current = extensions;
+  }, [extensions]);
+
+  useEffect(() => {
+    reviewBundleRef.current = reviewBundle;
+    setTrustError(null);
+  }, [reviewBundle]);
+
+  useEffect(() => {
+    settingsBundleRef.current = settingsBundle;
+  }, [settingsBundle]);
 
   const loadExtensions = useCallback(async () => {
     const handle = loadRequest.begin();
@@ -98,6 +114,7 @@ export function ArrExtensionsView({
         api.getExtensions(),
       ]);
       if (!handle.isCurrent()) return;
+      extensionsRef.current = bundleItems;
       setRepos(repoItems);
       setExtensions(bundleItems);
     } catch (caught) {
@@ -116,6 +133,7 @@ export function ArrExtensionsView({
 
   async function handleAddRepo(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (addingRepo) return;
     if (!repoName.trim() || !repoUrl.trim()) return;
     setAddingRepo(true);
     setError(null);
@@ -129,7 +147,10 @@ export function ArrExtensionsView({
         input.ecosystem = repoEcosystem;
       }
       const created = await api.addExtensionRepo(input);
-      setRepos((current) => [...current, created]);
+      setRepos((current) => [
+        ...current.filter((item) => item.id !== created.id),
+        created,
+      ]);
       setRepoName('');
       setRepoUrl('');
       setNotice(
@@ -150,6 +171,7 @@ export function ArrExtensionsView({
     setNotice(null);
     try {
       const synced = await api.syncExtensionRepo(repo.id);
+      const syncedById = new Map(synced.map((item) => [item.id, item]));
       setExtensions((current) => {
         const byId = new Map(current.map((item) => [item.id, item]));
         for (const item of synced) {
@@ -157,6 +179,8 @@ export function ArrExtensionsView({
         }
         return Array.from(byId.values());
       });
+      setReviewBundle((current) => (current ? (syncedById.get(current.id) ?? current) : null));
+      setSettingsBundle((current) => (current ? (syncedById.get(current.id) ?? current) : null));
       setNotice(
         `Synced repository "${repo.name}" (${synced.length} bundle${synced.length === 1 ? '' : 's'}).`,
       );
@@ -173,8 +197,16 @@ export function ArrExtensionsView({
     setNotice(null);
     try {
       await api.deleteExtensionRepo(repo.id);
+      extensionsRef.current = extensionsRef.current.filter((item) => item.repoId !== repo.id);
       setRepos((current) => current.filter((item) => item.id !== repo.id));
       setExtensions((current) => current.filter((item) => item.repoId !== repo.id));
+      if (reviewBundleRef.current?.repoId === repo.id) {
+        reviewBundleRef.current = null;
+        setTrustError(null);
+      }
+      if (settingsBundleRef.current?.repoId === repo.id) {
+        settingsBundleRef.current = null;
+      }
       setReviewBundle((current) => (current?.repoId === repo.id ? null : current));
       setSettingsBundle((current) => (current?.repoId === repo.id ? null : current));
       setNotice(`Removed repository "${repo.name}".`);
@@ -191,15 +223,25 @@ export function ArrExtensionsView({
     setNotice(null);
     try {
       const installed = await api.installExtension(bundle.id);
+      const stillExists = extensionsRef.current.some((item) => item.id === bundle.id);
       setExtensions((current) =>
         current.map((item) => (item.id === bundle.id ? installed : item)),
       );
       if (
-        installed.trustStatus === 'pending_approval' ||
-        installed.trustStatus === 'digest_changed'
+        stillExists &&
+        (installed.trustStatus === 'pending_approval' ||
+          installed.trustStatus === 'digest_changed')
       ) {
-        setReviewBundle(installed);
-      } else {
+        if (settingsBundleRef.current !== null) {
+          setNotice(
+            `Installed "${installed.name}". Close Settings and select Review Trust Gate to approve it.`,
+          );
+        } else {
+          setReviewBundle((current) =>
+            current === null || current.id === bundle.id ? installed : current,
+          );
+        }
+      } else if (stillExists) {
         setNotice(`Installed "${installed.name}".`);
       }
     } catch (caught) {
@@ -211,17 +253,30 @@ export function ArrExtensionsView({
 
   async function handleApprove(bundle: ArrExtensionBundle) {
     addBusyId(bundle.id);
-    setError(null);
+    if (reviewBundleRef.current?.id === bundle.id) {
+      setTrustError(null);
+    } else {
+      setError(null);
+    }
     setNotice(null);
     try {
       const updated = await api.approveExtension(bundle.id, bundle.sha256);
       setExtensions((current) =>
         current.map((item) => (item.id === bundle.id ? updated : item)),
       );
-      setReviewBundle(null);
+      if (reviewBundleRef.current?.id === bundle.id) {
+        reviewBundleRef.current = null;
+        setTrustError(null);
+      }
+      setReviewBundle((current) => (current?.id === bundle.id ? null : current));
       setNotice(`Approved "${bundle.name}" (${formatShortSha(bundle.sha256)}).`);
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : 'Failed to approve extension.');
+      const message = caught instanceof ApiError ? caught.message : 'Failed to approve extension.';
+      if (reviewBundleRef.current?.id === bundle.id) {
+        setTrustError(message);
+      } else {
+        setError(message);
+      }
     } finally {
       removeBusyId(bundle.id);
     }
@@ -229,17 +284,30 @@ export function ArrExtensionsView({
 
   async function handleDisable(bundle: ArrExtensionBundle) {
     addBusyId(bundle.id);
-    setError(null);
+    if (reviewBundleRef.current?.id === bundle.id) {
+      setTrustError(null);
+    } else {
+      setError(null);
+    }
     setNotice(null);
     try {
       const updated = await api.disableExtension(bundle.id);
       setExtensions((current) =>
         current.map((item) => (item.id === bundle.id ? updated : item)),
       );
-      setReviewBundle(null);
+      if (reviewBundleRef.current?.id === bundle.id) {
+        reviewBundleRef.current = null;
+        setTrustError(null);
+      }
+      setReviewBundle((current) => (current?.id === bundle.id ? null : current));
       setNotice(`Disabled "${bundle.name}".`);
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : 'Failed to disable extension.');
+      const message = caught instanceof ApiError ? caught.message : 'Failed to disable extension.';
+      if (reviewBundleRef.current?.id === bundle.id) {
+        setTrustError(message);
+      } else {
+        setError(message);
+      }
     } finally {
       removeBusyId(bundle.id);
     }
@@ -254,7 +322,10 @@ export function ArrExtensionsView({
         current.map((item) => (item.id === bundle.id ? updated : item)),
       );
       setError(null);
-      setSettingsBundle(null);
+      if (settingsBundleRef.current?.id === bundle.id) {
+        settingsBundleRef.current = null;
+      }
+      setSettingsBundle((current) => (current?.id === bundle.id ? null : current));
       setNotice(`Saved settings for "${bundle.name}".`);
     } catch (caught) {
       const message =
@@ -314,98 +385,23 @@ export function ArrExtensionsView({
         </div>
       ) : null}
 
-      <section className="rounded-xl border border-[#1F2638] bg-[#111520] p-5">
-        <h2 className="text-base font-semibold text-white">Extension Repositories</h2>
-        <form
-          onSubmit={handleAddRepo}
-          className={`mt-4 grid grid-cols-1 gap-3 ${
-            hasEcosystems ? 'sm:grid-cols-[1fr_2fr_auto_auto]' : 'sm:grid-cols-[1fr_2fr_auto]'
-          }`}
-        >
-          <input
-            type="text"
-            required
-            value={repoName}
-            onChange={(event) => setRepoName(event.target.value)}
-            placeholder="Repository name"
-            className="rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-          />
-          <input
-            type="url"
-            required
-            value={repoUrl}
-            onChange={(event) => setRepoUrl(event.target.value)}
-            placeholder={repoUrlPlaceholder}
-            className="rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-          />
-          {hasEcosystems && ecosystems ? (
-            <select
-              aria-label="Repository ecosystem"
-              value={repoEcosystem}
-              onChange={(event) => setRepoEcosystem(event.target.value)}
-              className="rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
-            >
-              {ecosystems.map((ecosystem) => (
-                <option key={ecosystem} value={ecosystem}>
-                  {ecosystem}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          <button
-            type="submit"
-            disabled={addingRepo}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
-          >
-            <Plus className="h-4 w-4" />
-            Add Repo
-          </button>
-        </form>
-
-        {repos.length === 0 ? (
-          <p className="mt-5 text-center text-xs text-slate-500">
-            No extension repositories configured.
-          </p>
-        ) : (
-          <ul className="mt-4 divide-y divide-[#1F2638]">
-            {repos.map((repo) => (
-              <li key={repo.id} className="flex items-center justify-between gap-4 py-3">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <p className="truncate text-sm font-medium text-white">{repo.name}</p>
-                    {hasEcosystems && repo.ecosystem ? (
-                      <Badge tone="indigo">{repo.ecosystem}</Badge>
-                    ) : null}
-                  </div>
-                  <p className="truncate text-xs text-slate-400">{repo.indexUrl}</p>
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={isBusy(repo.id)}
-                    onClick={() => void handleSyncRepo(repo)}
-                    aria-label={`Sync repository ${repo.name}`}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#263049] px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-indigo-500/40 hover:bg-indigo-500/10 hover:text-indigo-200 disabled:opacity-50"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Sync
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isBusy(repo.id)}
-                    onClick={() => void handleDeleteRepo(repo)}
-                    aria-label={`Remove repository ${repo.name}`}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#263049] px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-200 disabled:opacity-50"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Remove
-                  </button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      <ExtensionReposSection
+        repos={repos}
+        repoName={repoName}
+        repoUrl={repoUrl}
+        repoEcosystem={repoEcosystem}
+        addingRepo={addingRepo}
+        repoUrlPlaceholder={repoUrlPlaceholder}
+        hasEcosystems={hasEcosystems}
+        ecosystems={ecosystems}
+        isBusy={isBusy}
+        onRepoNameChange={setRepoName}
+        onRepoUrlChange={setRepoUrl}
+        onRepoEcosystemChange={setRepoEcosystem}
+        onAddRepo={handleAddRepo}
+        onSyncRepo={(repo) => void handleSyncRepo(repo)}
+        onDeleteRepo={(repo) => void handleDeleteRepo(repo)}
+      />
 
       <section className="rounded-xl border border-[#1F2638] bg-[#111520] p-5">
         <h2 className="mb-4 text-base font-semibold text-white">Installed & Available Bundles</h2>
@@ -483,7 +479,11 @@ export function ArrExtensionsView({
                     {needsReview ? (
                       <button
                         type="button"
-                        onClick={() => setReviewBundle(bundle)}
+                        onClick={() => {
+                          reviewBundleRef.current = bundle;
+                          setTrustError(null);
+                          setReviewBundle(bundle);
+                        }}
                         className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400"
                       >
                         Review Trust Gate
@@ -493,7 +493,11 @@ export function ArrExtensionsView({
                     {bundle.trustStatus === 'approved' || bundle.trustStatus === 'disabled' ? (
                       <button
                         type="button"
-                        onClick={() => setReviewBundle(bundle)}
+                        onClick={() => {
+                          reviewBundleRef.current = bundle;
+                          setTrustError(null);
+                          setReviewBundle(bundle);
+                        }}
                         className="rounded-lg border border-[#263049] bg-[#141926] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1C2336]"
                       >
                         Inspect
@@ -502,7 +506,10 @@ export function ArrExtensionsView({
 
                     <button
                       type="button"
-                      onClick={() => setSettingsBundle(bundle)}
+                      onClick={() => {
+                        settingsBundleRef.current = bundle;
+                        setSettingsBundle(bundle);
+                      }}
                       aria-label={`Settings for ${bundle.name}`}
                       className="inline-flex items-center gap-1 rounded-lg border border-[#263049] bg-[#141926] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1C2336]"
                     >
@@ -529,133 +536,21 @@ export function ArrExtensionsView({
       </section>
 
       {reviewBundle ? (
-        <Modal
-          title={`${trustGateName} — ${reviewBundle.name}`}
-          subtitle={`Version ${reviewBundle.version} · Status: ${trustBadge(reviewBundle.trustStatus).label}`}
-          onClose={() => setReviewBundle(null)}
-          maxWidthClass="max-w-xl"
-        >
-          <div className="space-y-4">
-            {reviewBundle.trustStatus === 'digest_changed' ? (
-              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
-                <p className="font-semibold">Warning: Bundle SHA-256 digest changed</p>
-                <p className="mt-1">
-                  The upstream bundle differs from your previously approved digest. Verify the new
-                  checksum before approving.
-                </p>
-              </div>
-            ) : null}
-
-            {!reviewBundle.installed || !reviewBundle.sha256.trim() ? (
-              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
-                Install the bundle first so its SHA-256 digest can be verified.
-              </div>
-            ) : null}
-
-            <div className="space-y-3 rounded-lg border border-[#1F2638] bg-[#0B0D14] p-4 text-xs">
-              {(hasEcosystems && reviewBundle.ecosystem) ||
-              reviewBundle.contentRating ||
-              reviewBundle.apiFamily ||
-              (reviewBundle.languages && reviewBundle.languages.length > 0) ? (
-                <div className="grid grid-cols-2 gap-3">
-                  {hasEcosystems && reviewBundle.ecosystem ? (
-                    <div>
-                      <div className="font-medium text-slate-400">Ecosystem</div>
-                      <p className="mt-1 font-mono text-indigo-200">{reviewBundle.ecosystem}</p>
-                    </div>
-                  ) : null}
-                  {reviewBundle.contentRating ? (
-                    <div>
-                      <div className="font-medium text-slate-400">Content Rating</div>
-                      <p className="mt-1 font-mono text-slate-200">{reviewBundle.contentRating}</p>
-                    </div>
-                  ) : null}
-                  {reviewBundle.apiFamily ? (
-                    <div>
-                      <div className="font-medium text-slate-400">API Family</div>
-                      <p className="mt-1 font-mono text-slate-200">{reviewBundle.apiFamily}</p>
-                    </div>
-                  ) : null}
-                  {reviewBundle.languages && reviewBundle.languages.length > 0 ? (
-                    <div>
-                      <div className="font-medium text-slate-400">Languages</div>
-                      <p className="mt-1 font-mono text-slate-200">
-                        {reviewBundle.languages.join(', ')}
-                      </p>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              <div>
-                <div className="font-medium text-slate-400">SHA-256 Digest</div>
-                <code className="mt-1 block break-all rounded bg-[#141926] p-2 font-mono text-[11px] text-indigo-200">
-                  {reviewBundle.sha256}
-                </code>
-              </div>
-
-              {reviewBundle.previousSha256 ? (
-                <div>
-                  <div className="font-medium text-slate-400">Previously Approved Digest</div>
-                  <code className="mt-1 block break-all rounded bg-[#141926] p-2 font-mono text-[11px] text-slate-400">
-                    {reviewBundle.previousSha256}
-                  </code>
-                </div>
-              ) : null}
-
-              {reviewBundle.allowedHosts !== undefined ? (
-                <div>
-                  <div className="font-medium text-slate-400">Allowed Hosts (egress allowlist)</div>
-                  {reviewBundle.allowedHosts.length === 0 ? (
-                    <p className="mt-1 text-slate-500">No external hosts declared.</p>
-                  ) : (
-                    <ul className="mt-1 flex flex-wrap gap-1.5">
-                      {reviewBundle.allowedHosts.map((host) => (
-                        <li
-                          key={host}
-                          className="rounded border border-[#263049] bg-[#141926] px-2 py-0.5 font-mono text-[11px] text-slate-200"
-                        >
-                          {host}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              ) : null}
-
-              {reviewBundle.jpProxyPolicy !== undefined ? (
-                <div>
-                  <div className="font-medium text-slate-400">JP Proxy Policy</div>
-                  <p className="mt-1 font-mono text-slate-200">{reviewBundle.jpProxyPolicy}</p>
-                </div>
-              ) : null}
-            </div>
-
-            <div className="flex justify-end gap-2 border-t border-[#1F2638] pt-4">
-              <button
-                type="button"
-                disabled={isBusy(reviewBundle.id)}
-                onClick={() => void handleDisable(reviewBundle)}
-                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-sm font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
-              >
-                Disable
-              </button>
-              <button
-                type="button"
-                disabled={
-                  isBusy(reviewBundle.id) ||
-                  !reviewBundle.installed ||
-                  !reviewBundle.sha256.trim()
-                }
-                onClick={() => void handleApprove(reviewBundle)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
-              >
-                <CheckCircle2 className="h-4 w-4" />
-                Approve
-              </button>
-            </div>
-          </div>
-        </Modal>
+        <ExtensionTrustModal
+          bundle={reviewBundle}
+          trustGateName={trustGateName}
+          statusLabel={trustBadge(reviewBundle.trustStatus).label}
+          hasEcosystems={hasEcosystems}
+          busy={isBusy(reviewBundle.id)}
+          error={trustError}
+          onApprove={(target) => void handleApprove(target)}
+          onDisable={(target) => void handleDisable(target)}
+          onClose={() => {
+            reviewBundleRef.current = null;
+            setTrustError(null);
+            setReviewBundle(null);
+          }}
+        />
       ) : null}
 
       {settingsBundle ? (
@@ -665,7 +560,10 @@ export function ArrExtensionsView({
           settings={settingsBundle.settings ?? EMPTY_EXTENSION_SETTINGS}
           saving={savingSettings}
           onSave={(updates) => handleSaveSettings(settingsBundle, updates)}
-          onClose={() => setSettingsBundle(null)}
+          onClose={() => {
+            settingsBundleRef.current = null;
+            setSettingsBundle(null);
+          }}
         />
       ) : null}
     </div>

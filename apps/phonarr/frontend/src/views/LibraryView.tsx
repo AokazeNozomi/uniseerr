@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   BookOpen,
-  Download,
   FileText,
-  FolderPlus,
   Image as ImageIcon,
   Languages,
   Music,
@@ -12,17 +10,18 @@ import {
   Sparkles,
   Subtitles,
 } from 'lucide-react';
-import { api, ApiError, formatBytes, isSafeHttpOrRelativeUrl } from '../api/client';
+import { api, ApiError, normalizeKeigoSubStatus } from '../api/client';
 import type { KeigoSubStatus, LibraryWork, WorkExtrasResponse } from '../api/types';
 import {
   Badge,
   ErrorBanner,
   isAbortError,
-  Modal,
   NoticeBanner,
+  useBusyIds,
   useLatestRequest,
   type BadgeTone,
 } from '@uniseerr/arr-ui';
+import { WorkExtrasModal } from './WorkExtrasModal';
 
 function keigoSubBadge(status: KeigoSubStatus): { label: string; tone: BadgeTone } {
   switch (status) {
@@ -48,27 +47,16 @@ export function LibraryView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [busyWorkIds, setBusyWorkIds] = useState<Set<string>>(() => new Set());
+  const workActionsBusy = useBusyIds();
+  const cbzExportBusy = useBusyIds();
   const loadRequest = useLatestRequest();
-  const extrasRequestIdRef = useRef(0);
-
-  function setWorkBusy(workId: string, busy: boolean) {
-    setBusyWorkIds((current) => {
-      const next = new Set(current);
-      if (busy) {
-        next.add(workId);
-      } else {
-        next.delete(workId);
-      }
-      return next;
-    });
-  }
+  const extrasModalRequest = useLatestRequest();
 
   const [selectedWork, setSelectedWork] = useState<LibraryWork | null>(null);
   const [extras, setExtras] = useState<WorkExtrasResponse | null>(null);
   const [extrasLoading, setExtrasLoading] = useState(false);
   const [extrasError, setExtrasError] = useState<string | null>(null);
-  const [savingCbz, setSavingCbz] = useState(false);
+  const [extrasNotice, setExtrasNotice] = useState<string | null>(null);
 
   const loadLibrary = useCallback(async () => {
     const handle = loadRequest.begin();
@@ -93,29 +81,31 @@ export function LibraryView() {
   }, [loadLibrary]);
 
   async function handleGenerateSubtitles(work: LibraryWork) {
-    setWorkBusy(work.id, true);
+    workActionsBusy.addBusyId(work.id);
     setError(null);
     setNotice(null);
     try {
       const result = await api.generateSubtitles(work.id);
+      const nextStatus: KeigoSubStatus =
+        result.status && result.status.trim().length > 0
+          ? normalizeKeigoSubStatus(result.status, 'queued')
+          : 'queued';
       setWorks((current) =>
         current.map((item) =>
-          item.id === work.id
-            ? { ...item, keigoSubStatus: (result.status as KeigoSubStatus | undefined) ?? 'queued' }
-            : item,
+          item.id === work.id ? { ...item, keigoSubStatus: nextStatus } : item,
         ),
       );
       setNotice(result.message ?? `Queued KeigoSub generation for "${work.title}".`);
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to queue subtitle generation.');
     } finally {
-      setWorkBusy(work.id, false);
+      workActionsBusy.removeBusyId(work.id);
     }
   }
 
   async function handleToggleLrcMode(work: LibraryWork) {
     const nextMode: 'en-only' | 'bilingual' = work.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
-    setWorkBusy(work.id, true);
+    workActionsBusy.addBusyId(work.id);
     setError(null);
     setNotice(null);
     try {
@@ -132,51 +122,65 @@ export function LibraryView() {
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to switch LRC mode.');
     } finally {
-      setWorkBusy(work.id, false);
+      workActionsBusy.removeBusyId(work.id);
     }
   }
 
   async function openExtrasModal(work: LibraryWork) {
-    const requestId = ++extrasRequestIdRef.current;
+    const handle = extrasModalRequest.begin();
     setSelectedWork(work);
     setExtras(null);
     setExtrasError(null);
+    setExtrasNotice(null);
     setExtrasLoading(true);
     try {
       const data = await api.getWorkExtras(work.id);
-      if (extrasRequestIdRef.current === requestId) {
+      if (handle.isCurrent()) {
         setExtras(data);
       }
     } catch (caught) {
-      if (extrasRequestIdRef.current === requestId) {
+      if (handle.isCurrent() && !isAbortError(caught)) {
         setExtrasError(caught instanceof ApiError ? caught.message : 'Failed to load extras.');
       }
     } finally {
-      if (extrasRequestIdRef.current === requestId) {
+      if (handle.isCurrent()) {
         setExtrasLoading(false);
       }
     }
   }
 
   function closeExtrasModal() {
-    extrasRequestIdRef.current += 1;
+    extrasModalRequest.cancel();
     setSelectedWork(null);
     setExtras(null);
     setExtrasError(null);
+    setExtrasNotice(null);
     setExtrasLoading(false);
   }
 
   async function handleSaveCbzToDoujinshi(work: LibraryWork) {
-    setSavingCbz(true);
+    if (cbzExportBusy.isBusy(work.id)) {
+      return;
+    }
+    const modalGeneration = extrasModalRequest.begin().id;
+    cbzExportBusy.addBusyId(work.id);
     setExtrasError(null);
-    setNotice(null);
+    setExtrasNotice(null);
     try {
       const result = await api.exportExtrasCbz(work.id);
-      setNotice(result.message ?? `Saved CBZ for "${work.title}" to Doujinshi library.`);
+      if (extrasModalRequest.isCurrent(modalGeneration)) {
+        setExtrasNotice(
+          result.message ?? `Saved CBZ for "${work.title}" to Doujinshi library.`,
+        );
+      }
     } catch (caught) {
-      setExtrasError(caught instanceof ApiError ? caught.message : 'Failed to save CBZ to Doujinshi.');
+      if (extrasModalRequest.isCurrent(modalGeneration)) {
+        setExtrasError(
+          caught instanceof ApiError ? caught.message : 'Failed to save CBZ to Doujinshi.',
+        );
+      }
     } finally {
-      setSavingCbz(false);
+      cbzExportBusy.removeBusyId(work.id);
     }
   }
 
@@ -204,6 +208,7 @@ export function LibraryView() {
             <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
             <input
               type="search"
+              aria-label="Filter library works"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="Filter works…"
@@ -243,7 +248,7 @@ export function LibraryView() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {filteredWorks.map((work) => {
             const subtitleBadgeInfo = keigoSubBadge(work.keigoSubStatus);
-            const busy = busyWorkIds.has(work.id);
+            const busy = workActionsBusy.isBusy(work.id);
             const nextLrcLabel = work.lrcMode === 'bilingual' ? 'Switch to EN LRC' : 'Switch to Bilingual LRC';
 
             return (
@@ -332,99 +337,16 @@ export function LibraryView() {
       )}
 
       {selectedWork ? (
-        <Modal
-          title={`${selectedWork.title} — Extras`}
-          subtitle={selectedWork.workCode ?? undefined}
+        <WorkExtrasModal
+          work={selectedWork}
+          extras={extras}
+          loading={extrasLoading}
+          error={extrasError}
+          notice={extrasNotice}
+          savingCbz={cbzExportBusy.isBusy(selectedWork.id)}
           onClose={closeExtrasModal}
-          maxWidthClass="max-w-4xl"
-        >
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#1F2638] bg-[#0B0D14] px-4 py-3">
-              <div className="text-xs text-slate-400">
-                Export bundled artwork and booklets as a CBZ archive or send directly to your Doujinshi library.
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {extras && isSafeHttpOrRelativeUrl(extras.cbzDownloadUrl) ? (
-                  <a
-                    href={extras.cbzDownloadUrl}
-                    download
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3550] bg-[#161C2B] px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-[#1E263A]"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    Download CBZ
-                  </a>
-                ) : null}
-                <button
-                  type="button"
-                  disabled={savingCbz || extrasLoading || !extras?.canSaveToDoujinshi}
-                  onClick={() => void handleSaveCbzToDoujinshi(selectedWork)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
-                >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  {savingCbz ? 'Saving…' : 'Save CBZ to Doujinshi'}
-                </button>
-              </div>
-            </div>
-
-            {extrasError ? <ErrorBanner message={extrasError} /> : null}
-
-            {extrasLoading ? (
-              <div className="py-10 text-center text-sm text-slate-400">Loading extras…</div>
-            ) : extras && extras.items.length === 0 ? (
-              <div className="py-10 text-center text-sm text-slate-400">No extras attached to this work.</div>
-            ) : extras ? (
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {extras.items.map((item) => {
-                  const previewUrl = isSafeHttpOrRelativeUrl(item.previewUrl) ? item.previewUrl : null;
-                  const downloadUrl = isSafeHttpOrRelativeUrl(item.downloadUrl) ? item.downloadUrl : null;
-
-                  return (
-                    <div
-                      key={item.id}
-                      className="flex flex-col overflow-hidden rounded-lg border border-[#1F2638] bg-[#0B0D14]"
-                    >
-                      <div className="flex h-40 items-center justify-center bg-[#090B11]">
-                        {item.kind === 'image' && previewUrl ? (
-                          <img
-                            src={previewUrl}
-                            alt={item.name}
-                            className="h-full w-full object-contain"
-                            loading="lazy"
-                          />
-                        ) : (
-                          <FileText className="h-10 w-10 text-slate-600" />
-                        )}
-                      </div>
-                      <div className="flex flex-1 flex-col justify-between gap-2 p-3">
-                        <div className="min-w-0">
-                          <p className="truncate text-xs font-medium text-slate-200" title={item.name}>
-                            {item.name}
-                          </p>
-                          <p className="mt-0.5 text-[11px] text-slate-500">
-                            {item.mimeType} · {formatBytes(item.sizeBytes)}
-                          </p>
-                        </div>
-                        {downloadUrl ? (
-                          <a
-                            href={downloadUrl}
-                            download={item.name}
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center justify-center gap-1.5 rounded border border-[#263049] bg-[#141926] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1C2336]"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                            Download
-                          </a>
-                        ) : (
-                          <span className="text-[11px] text-rose-400">Unsafe link blocked</span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
-        </Modal>
+          onSaveCbz={(work) => void handleSaveCbzToDoujinshi(work)}
+        />
       ) : null}
     </div>
   );

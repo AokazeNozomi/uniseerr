@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -10,17 +11,13 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
+
 void main() {
   late Directory tempDir;
 
-  setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('inkarr_trust_test_');
-  });
-
-  tearDown(() async {
-    if (await tempDir.exists()) {
-      await tempDir.delete(recursive: true);
-    }
+  setUp(() {
+    tempDir = createPackageTestTempDir('inkarr_trust_test_');
   });
 
   test('enforces pending_approval -> approved -> digest_changed TrustGate with purge across ecosystems', () async {
@@ -291,15 +288,17 @@ void main() {
     await artifactFile.writeAsBytes(bundle);
 
     db.extensions.upsertDiscoveredExtension(
-      id: 'my-ext',
       repoId: 'repo-1',
-      ecosystem: ExtensionEcosystem.mangayomi,
-      name: 'Mangayomi Ext',
-      version: '1.0.0',
-      downloadUrl: 'https://repo.example.com/my-ext.js',
-      sha256: sha,
-      languages: const <String>['en'],
-      contentRating: 'safe',
+      entry: DiscoveredExtensionInput(
+        id: 'my-ext',
+        ecosystem: ExtensionEcosystem.mangayomi,
+        name: 'Mangayomi Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/my-ext.js',
+        sha256: sha,
+        languages: const <String>['en'],
+        contentRating: 'safe',
+      ),
     );
     db.extensions.setInstalledArtifact(
       id: 'my-ext',
@@ -429,19 +428,21 @@ void main() {
         ecosystem: ExtensionEcosystem.mangayomi,
         indexUrl: 'https://repo.example.com/mangayomi/index.json',
         enabled: true,
-        createdAt: DateTime.now().toUtc().toIso8601String(),
+        createdAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
       ),
     );
     db.extensions.upsertDiscoveredExtension(
-      id: 'my-restart',
       repoId: 'repo-my',
-      ecosystem: ExtensionEcosystem.mangayomi,
-      name: 'Mangayomi Restart Ext',
-      version: '1.0.0',
-      downloadUrl: 'https://repo.example.com/mangayomi/my-restart.js',
-      sha256: sha,
-      languages: const <String>['en'],
-      contentRating: 'safe',
+      entry: DiscoveredExtensionInput(
+        id: 'my-restart',
+        ecosystem: ExtensionEcosystem.mangayomi,
+        name: 'Mangayomi Restart Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/mangayomi/my-restart.js',
+        sha256: sha,
+        languages: const <String>['en'],
+        contentRating: 'safe',
+      ),
     );
     db.extensions.setInstalledArtifact(
       id: 'my-restart',
@@ -547,15 +548,18 @@ void main() {
   test('masks secret-like per-extension settings, preserves on redacted/partial updates, and registers with SecretRedactor', () async {
     final db = InkarrDatabase.inMemory();
     db.extensions.upsertDiscoveredExtension(
-      id: 'secret-ext',
       repoId: 'repo-secret',
-      ecosystem: ExtensionEcosystem.aidoku,
-      name: 'Secret Ext',
-      version: '1.0.0',
-      downloadUrl: 'https://repo.example.com/secret.aix',
-      sha256: 'a' * 64,
-      languages: const <String>['en'],
-      contentRating: 'safe',
+      entry: const DiscoveredExtensionInput(
+        id: 'secret-ext',
+        ecosystem: ExtensionEcosystem.aidoku,
+        name: 'Secret Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/secret.aix',
+        sha256:
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        languages: <String>['en'],
+        contentRating: 'safe',
+      ),
     );
     // Pre-existing stored secret should be registered during app startup.
     db.extensions.updateSettings('secret-ext', const <String, Object?>{
@@ -751,15 +755,17 @@ void main() {
     await artifactFile.writeAsBytes(bundle);
 
     db.extensions.upsertDiscoveredExtension(
-      id: 'trust-ext',
       repoId: 'repo-t',
-      ecosystem: ExtensionEcosystem.aidoku,
-      name: 'Trust Ext',
-      version: '1.0.0',
-      downloadUrl: 'https://repo.example.com/trust.aix',
-      sha256: sha,
-      languages: const <String>['en'],
-      contentRating: 'safe',
+      entry: DiscoveredExtensionInput(
+        id: 'trust-ext',
+        ecosystem: ExtensionEcosystem.aidoku,
+        name: 'Trust Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/trust.aix',
+        sha256: sha,
+        languages: const <String>['en'],
+        contentRating: 'safe',
+      ),
     );
     db.extensions.setInstalledArtifact(
       id: 'trust-ext',
@@ -1047,15 +1053,18 @@ void main() {
   test('redacts, preserves, and registers nested extension secrets using shared helpers', () async {
     final db = InkarrDatabase.inMemory();
     db.extensions.upsertDiscoveredExtension(
-      id: 'nested-secret-ext',
       repoId: 'repo-nested',
-      ecosystem: ExtensionEcosystem.aidoku,
-      name: 'Nested Secret Ext',
-      version: '1.0.0',
-      downloadUrl: 'https://repo.example.com/nested.aix',
-      sha256: 'c' * 64,
-      languages: const <String>['en'],
-      contentRating: 'safe',
+      entry: const DiscoveredExtensionInput(
+        id: 'nested-secret-ext',
+        ecosystem: ExtensionEcosystem.aidoku,
+        name: 'Nested Secret Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/nested.aix',
+        sha256:
+            'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+        languages: <String>['en'],
+        contentRating: 'safe',
+      ),
     );
     db.extensions.updateSettings('nested-secret-ext', const <String, Object?>{
       'auth': <String, Object?>{
@@ -1132,5 +1141,248 @@ void main() {
       redactor.redactString('k=nested-new-api-key-789'),
       isNot(contains('nested-new-api-key-789')),
     );
+  });
+
+  test('preserves lastSyncedAt on repo upsert, rejects >105-char IDs, enforces CAS conflicts, and unstages if revoked mid-stage', () async {
+    final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+    addTearDown(db.close);
+    final extDir = Directory('${tempDir.path}/cas_ext');
+    await extDir.create(recursive: true);
+
+    final bundleV1 = Uint8List.fromList(utf8.encode('cas-bundle-v1'));
+    final shaV1 = sha256.convert(bundleV1).toString();
+    final shaV2 = sha256.convert(utf8.encode('cas-bundle-v2')).toString();
+
+    final downloadStarted = Completer<void>();
+    final downloadGate = Completer<void>();
+    final stageStarted = Completer<void>();
+    final stageGate = Completer<void>();
+    final deletedStagedIds = <String>[];
+    var catalogVersion = '1.0.0';
+    var catalogSha = shaV1;
+    var catalogUrl = 'https://repo.example.com/cas-v1.aix';
+
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'runner-secret',
+      httpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/rpc/v1/catalogs/fetch') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'cas-ext',
+                  'ecosystem': 'aidoku',
+                  'name': 'CAS Ext',
+                  'version': catalogVersion,
+                  'downloadUrl': catalogUrl,
+                  'sha256': catalogSha,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/rpc/v1/artifacts/stage') {
+          stageStarted.complete();
+          await stageGate.future;
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'stagedId': 'staged-mid-revoke',
+              'sha256': shaV1,
+              'sizeBytes': bundleV1.length,
+            }),
+            200,
+          );
+        }
+        if (request.method == 'DELETE' &&
+            request.url.path.startsWith('/rpc/v1/artifacts/')) {
+          deletedStagedIds.add(request.url.path);
+          return http.Response('', 204);
+        }
+        return http.Response('unexpected', 404);
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: runnerClient,
+      clock: () => fixedTestUtcNow,
+      publicHttpClient: MockClient((_) async {
+        if (!downloadStarted.isCompleted) {
+          downloadStarted.complete();
+          await downloadGate.future;
+        }
+        return http.Response.bytes(bundleV1, 200);
+      }),
+    );
+    addTearDown(service.close);
+
+    final repo = service.addRepository(
+      name: 'CAS Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/cas/index.json',
+    );
+    await service.syncRepository(repo.id);
+    final syncedAt = db.extensions.getRepository(repo.id)!.lastSyncedAt;
+    expect(syncedAt, isNotNull);
+
+    // Re-upserting repository with null lastSyncedAt preserves existing timestamp.
+    db.extensions.upsertRepository(
+      ExtensionRepository(
+        id: repo.id,
+        name: 'CAS Repo Renamed',
+        ecosystem: ExtensionEcosystem.aidoku,
+        indexUrl: repo.indexUrl,
+        enabled: true,
+        lastSyncedAt: null,
+        createdAt: repo.createdAt,
+      ),
+    );
+    expect(db.extensions.getRepository(repo.id)!.lastSyncedAt, syncedAt);
+
+    // ID > 105 chars, .., or leading punctuation are rejected so
+    // deriveStagedArtifactId cannot truncate/collide or traverse.
+    for (final invalidId in <String>[
+      'a' * 106,
+      'foo..bar',
+      '.hidden',
+      '-dash',
+      '_under',
+    ]) {
+      expect(
+        () => service.addRepository(
+          name: 'Invalid ID Repo',
+          ecosystem: ExtensionEcosystem.paperback,
+          indexUrl: 'https://repo.example.com/invalid/index.json',
+          id: invalidId,
+        ),
+        throwsA(isA<ValidationError>()),
+        reason: 'Expected "$invalidId" to be rejected',
+      );
+    }
+
+    // Sync changing manifest while installExtension download is in flight -> CAS 409.
+    final installFuture = service.installExtension('cas-ext');
+    await downloadStarted.future;
+    catalogVersion = '2.0.0';
+    catalogSha = shaV2;
+    catalogUrl = 'https://repo.example.com/cas-v2.aix';
+    await service.syncRepository(repo.id);
+    downloadGate.complete();
+    await expectLater(installFuture, throwsA(isA<ConflictError>()));
+
+    // Direct CAS mismatch on approveExtension throws 409.
+    db.extensions.setInstalledArtifact(
+      id: 'cas-ext',
+      artifactPath: '${extDir.path}/cas-ext.aix',
+      sha256: shaV1,
+    );
+    await File('${extDir.path}/cas-ext.aix').writeAsBytes(bundleV1);
+    expect(
+      () => db.extensions.approveExtension(
+        'cas-ext',
+        shaV1,
+        expectedArtifactPath: '${extDir.path}/stale.aix',
+      ),
+      throwsA(isA<ConflictError>()),
+    );
+    db.extensions.approveExtension(
+      'cas-ext',
+      shaV1,
+      expectedArtifactPath: '${extDir.path}/cas-ext.aix',
+    );
+
+    // Revoking approval in DB while stageArtifact is in flight immediately unstages.
+    final stageFuture = service.ensureApprovedAndStage('cas-ext');
+    await stageStarted.future;
+    db.extensions.setStatus('cas-ext', ExtensionStatus.disabled);
+    stageGate.complete();
+    await expectLater(stageFuture, throwsA(isA<ForbiddenError>()));
+    expect(deletedStagedIds, contains('/rpc/v1/artifacts/staged-mid-revoke'));
+  });
+
+  test('deleteRepository removes DB rows before async runner unstage and file cleanup', () async {
+    final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+    addTearDown(db.close);
+    final extDir = Directory('${tempDir.path}/delete_order_ext');
+    await extDir.create(recursive: true);
+
+    final bundle = Uint8List.fromList(utf8.encode('delete-order-bundle'));
+    final sha = sha256.convert(bundle).toString();
+    late final ExtensionRepository repo;
+    bool? repoRowDuringDelete;
+    bool? extRowDuringDelete;
+
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'runner-secret',
+      httpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/rpc/v1/catalogs/fetch') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'del-order-ext',
+                  'ecosystem': 'aidoku',
+                  'name': 'Delete Order Ext',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/del.aix',
+                  'sha256': sha,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/rpc/v1/artifacts/stage') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'stagedId': 'staged-del-order',
+              'sha256': sha,
+              'sizeBytes': bundle.length,
+            }),
+            200,
+          );
+        }
+        if (request.method == 'DELETE' &&
+            request.url.path == '/rpc/v1/artifacts/staged-del-order') {
+          repoRowDuringDelete = db.extensions.getRepository(repo.id) != null;
+          extRowDuringDelete =
+              db.extensions.getExtension('del-order-ext') != null;
+          return http.Response('', 204);
+        }
+        return http.Response('unexpected', 404);
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient(
+        (_) async => http.Response.bytes(bundle, 200),
+      ),
+      clock: () => fixedTestUtcNow,
+    );
+    addTearDown(service.close);
+
+    repo = service.addRepository(
+      name: 'Delete Order Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/del/index.json',
+    );
+    await service.syncRepository(repo.id);
+    final installed = await service.installExtension('del-order-ext');
+    await service.approveExtension('del-order-ext', expectedSha256: sha);
+    await service.ensureApprovedAndStage('del-order-ext');
+
+    await service.deleteRepository(repo.id);
+    expect(repoRowDuringDelete, isFalse);
+    expect(extRowDuringDelete, isFalse);
+    expect(await File(installed.artifactPath!).exists(), isFalse);
   });
 }

@@ -72,11 +72,11 @@ enum ContentRating {
 /// provider-specific external identifier.
 @immutable
 final class CanonicalMediaId {
-  const CanonicalMediaId({
+  CanonicalMediaId({
     required this.mediaType,
-    required this.providerId,
+    required String providerId,
     required this.externalId,
-  });
+  }) : providerId = providerId.trim().toLowerCase();
 
   factory CanonicalMediaId.fromJson(Map<String, Object?> json) {
     final rawMediaType = json['mediaType'];

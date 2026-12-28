@@ -1,6 +1,6 @@
 import 'package:meta/meta.dart';
 
-import '_json_helpers.dart';
+import 'json_readers.dart';
 
 /// Provider metadata advertised by a fulfillment service.
 @immutable

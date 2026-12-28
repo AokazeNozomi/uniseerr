@@ -205,6 +205,39 @@ final class FulfillmentService {
   List<JobRecord> listQueue({int limit = 100}) =>
       database.jobs.listRecent(limit: limit.clamp(1, 500));
 
+  /// Returns non-secret persisted application settings.
+  Map<String, String> getSettings() => database.settings.getAll();
+
+  /// Validates and persists non-secret application settings.
+  void saveSettings(Map<String, String> updates) {
+    final normalized = <String, String>{};
+    for (final entry in updates.entries) {
+      final key = entry.key;
+      final value = entry.value;
+      if (key == 'defaultLrcMode') {
+        final mode = tryNormalizeLrcMode(value);
+        if (mode == null) {
+          throw ValidationError(
+            'Setting "defaultLrcMode" must be one of: ${validLrcModes.join(', ')}.',
+          );
+        }
+        normalized[key] = mode;
+      } else if (key == 'preferLossless' || key == 'transcodeWavToFlac') {
+        final lower = value.trim().toLowerCase();
+        if (lower == 'true' || lower == '1' || lower == 'yes') {
+          normalized[key] = 'true';
+        } else if (lower == 'false' || lower == '0' || lower == 'no') {
+          normalized[key] = 'false';
+        } else {
+          throw ValidationError('Setting "$key" must be a boolean value.');
+        }
+      } else {
+        normalized[key] = value;
+      }
+    }
+    database.settings.setMany(normalized);
+  }
+
   /// Scans `ASMR_DIR` and reconciles discovered work folders with SQLite.
   Future<int> scanLibrary() => libraryPromotionService.scanLibrary();
 

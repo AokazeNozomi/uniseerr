@@ -1,6 +1,6 @@
 import 'package:sqlite3/sqlite3.dart';
 
-import '../storage/sqlite_helpers.dart';
+import '../../storage/sqlite_helpers.dart';
 import 'arr_records.dart';
 
 /// Persistent SQLite repository for `fulfillment_requests`.

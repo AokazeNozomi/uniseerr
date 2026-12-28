@@ -2,10 +2,10 @@ import 'dart:convert';
 
 import 'package:shelf/shelf.dart' as shelf;
 
-import '../errors/domain_errors.dart';
+import '../../errors/domain_errors.dart';
+import '../http/http_json.dart';
+import '../http/route_registry.dart';
 import 'auth_service.dart';
-import 'http_json.dart';
-import 'route_registry.dart';
 
 /// Registers local admin setup/login/logout and authentication status routes.
 void registerAuthRoutes(RouteRegistry registry, AuthService authService) {

@@ -4,12 +4,12 @@ import 'dart:math';
 import 'package:meta/meta.dart';
 import 'package:shelf/shelf.dart' as shelf;
 
-import '../errors/domain_errors.dart';
-import '../security/argon2_ffi.dart';
-import '../security/constant_time.dart';
-import '../security/proxy_trust.dart';
-import '../security/rate_limiter.dart';
-import '../security/url_policy.dart';
+import '../../errors/domain_errors.dart';
+import '../../security/argon2_ffi.dart';
+import '../../security/constant_time.dart';
+import '../../security/proxy_trust.dart';
+import '../../security/rate_limiter.dart';
+import '../../security/url_policy.dart';
 import 'auth_config.dart';
 import 'auth_repository.dart';
 

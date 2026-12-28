@@ -40,11 +40,18 @@ Monorepo housing **UniSeerr** (`apps/uniseerr`), **Inkarr** (`apps/inkarr/{serve
 - Per-extension settings (including redacted secret credentials) are configured directly in Phonarr's Extensions UI via `PUT /api/v1/extensions/{id}/settings`, and approved extensions are browsed in the built-in Browse tab.
 - **KeigoSub** is an optional companion AI subtitle service currently in development and releasing soon.
 
-## 3. Documentation Sync
+## 3. Testing Philosophy
+Follow [docs/architecture/TESTING.md](docs/architecture/TESTING.md):
+- Default to **Testing Trophy vertical slices** (`shelf` routes -> services -> SQLite -> fake external HTTP boundary; real frontend views + hooks/React Query over fake `fetch`).
+- Never write 1:1 unit tests for internal helpers or mock owned sibling subsystems; substitute only true external HTTP/OS/process boundaries.
+- Zero wall-clock sleeps (`Future.delayed`, `sleep`, `setTimeout`), zero uninjected `DateTime.now()` flakes, and zero `Directory.systemTemp` leaks — use package-local `.dart_tool/test_tmp/` helpers enforced by `packages/uniseerr_core/test/architecture_policy_test.dart`.
+- Reserve narrow unit tests for adversarial security/SSRF/archive-bomb/traversal/bytecode/magic-header fuzzing, binary/timestamp parsing, OpenAPI route coverage (`verifyOpenApiRouteCoverage`), and stable `@uniseerr/arr-ui` primitives.
+
+## 4. Documentation Sync
 - Keep each app's `docs/api/openapi.yaml` synced with all registered `shelf` routes (enforced by `verifyOpenApiRouteCoverage` tests) and its per-app MkDocs docs (`apps/<app>/docs/`, `apps/<app>/mkdocs.yml`, `.env.example`, `compose.yaml`) updated in the same commit.
 - All `.github/workflows/*.yml` actions must be pinned to 40-char commit SHAs with trailing `# vX.Y.Z` comments and target Node 24+ (kept current by `.github/dependabot.yml`).
 
-## 4. Verification Before Committing
+## 5. Verification Before Committing
 ```bash
 dart pub get
 dart format --output=none --set-exit-if-changed packages apps

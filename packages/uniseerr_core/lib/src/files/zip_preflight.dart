@@ -73,7 +73,7 @@ void preflightZipCentralDirectoryStream(
       verify: true,
       files: false,
     )) {
-      if ((header.generalPurposeBitFlag & 0x1) != 0) {
+      if ((header.generalPurposeBitFlag & 0x41) != 0) {
         throw ForbiddenError(
           'Blocked encrypted entry in $label archive: ${header.filename}',
         );
@@ -112,8 +112,14 @@ void preflightZipCentralDirectoryStream(
           (allowBackslashDirectories && rawName.endsWith(r'\')) ||
           ((header.versionMadeBy >> 8) == 0 &&
               (header.externalFileAttributes & 0x10) != 0) ||
-          (unixMode != 0 && (unixMode & 0xF000) == 0x4000);
+          ((header.versionMadeBy >> 8) == 3 && (unixMode & 0xF000) == 0x4000);
       if (isDirectory) {
+        if (header.uncompressedSize != 0) {
+          throw quotaError(
+            'Directory entry in $label archive declares non-zero '
+            'uncompressed size: $rawName',
+          );
+        }
         continue;
       }
 
@@ -143,6 +149,65 @@ void preflightZipCentralDirectoryStream(
   }
 }
 
+/// Validates that adding [count] bytes will not underflow or exceed
+/// [remainingBytes] minus [bytesWritten], throwing [onQuotaExceeded] otherwise.
+int advanceArchiveByteQuota({
+  required int bytesWritten,
+  required int remainingBytes,
+  required int count,
+  required DomainError Function(String message) onQuotaExceeded,
+  required String label,
+}) {
+  if (count < 0 || count > remainingBytes - bytesWritten) {
+    throw onQuotaExceeded(
+      '$label archive exceeds cumulative uncompressed size quota.',
+    );
+  }
+  return bytesWritten + count;
+}
+
+/// Copies [stream] in bounded chunks, rejecting negative or oversized declared
+/// lengths before allocating and stopping immediately when [availableBytes]
+/// would be exceeded.
+void copyBoundedArchiveStream(
+  InputStream stream, {
+  required int Function() availableBytes,
+  required void Function(Uint8List chunk, int length) onChunk,
+  required DomainError Function(String message) onQuotaExceeded,
+  required String label,
+}) {
+  final expectedLength = stream.length;
+  final initialAvailable = availableBytes();
+  if (expectedLength < 0 || expectedLength > initialAvailable) {
+    throw onQuotaExceeded(
+      '$label archive exceeds cumulative uncompressed size quota.',
+    );
+  }
+  if (expectedLength == 0 && stream.isEOS) {
+    return;
+  }
+  final savedPosition = stream.position;
+  try {
+    final chunkSize = expectedLength > 0 && expectedLength < 65536
+        ? expectedLength
+        : 65536;
+    final scratch = Uint8List(chunkSize);
+    while (!stream.isEOS) {
+      final available = availableBytes();
+      final requestSize = available + 1 < scratch.length
+          ? available + 1
+          : scratch.length;
+      final read = stream.readInto(scratch, 0, requestSize);
+      if (read <= 0) {
+        break;
+      }
+      onChunk(scratch, read);
+    }
+  } finally {
+    stream.setPosition(savedPosition);
+  }
+}
+
 /// In-memory [OutputStream] enforcing a strict byte ceiling during streaming
 /// archive extraction.
 final class BoundedMemoryOutputStream extends OutputStream {
@@ -161,12 +226,13 @@ final class BoundedMemoryOutputStream extends OutputStream {
   int bytesWritten = 0;
 
   void _record(int count) {
-    if (count < 0 || count > remainingBytes - bytesWritten) {
-      throw _onQuotaExceeded(
-        '$label archive exceeds cumulative uncompressed size quota.',
-      );
-    }
-    bytesWritten += count;
+    bytesWritten = advanceArchiveByteQuota(
+      bytesWritten: bytesWritten,
+      remainingBytes: remainingBytes,
+      count: count,
+      onQuotaExceeded: _onQuotaExceeded,
+      label: label,
+    );
   }
 
   void _ensureCapacity(int requiredLength) {
@@ -267,38 +333,18 @@ final class BoundedMemoryOutputStream extends OutputStream {
 
   @override
   void writeStream(InputStream stream) {
-    final expectedLength = stream.length;
-    if (expectedLength < 0 || expectedLength > remainingBytes - bytesWritten) {
-      throw _onQuotaExceeded(
-        '$label archive exceeds cumulative uncompressed size quota.',
-      );
-    }
-    if (expectedLength == 0 && stream.isEOS) {
-      return;
-    }
-    final savedPosition = stream.position;
-    try {
-      final chunkSize = expectedLength > 0 && expectedLength < 65536
-          ? expectedLength
-          : 65536;
-      final scratch = Uint8List(chunkSize);
-      while (!stream.isEOS) {
-        final available = remainingBytes - bytesWritten;
-        final requestSize = available + 1 < scratch.length
-            ? available + 1
-            : scratch.length;
-        final read = stream.readInto(scratch, 0, requestSize);
-        if (read <= 0) {
-          break;
-        }
+    copyBoundedArchiveStream(
+      stream,
+      availableBytes: () => remainingBytes - bytesWritten,
+      onChunk: (chunk, read) {
         _record(read);
         _ensureCapacity(_length + read);
-        _buffer.setRange(_length, _length + read, scratch, 0);
+        _buffer.setRange(_length, _length + read, chunk, 0);
         _length += read;
-      }
-    } finally {
-      stream.setPosition(savedPosition);
-    }
+      },
+      onQuotaExceeded: _onQuotaExceeded,
+      label: label,
+    );
   }
 
   @override

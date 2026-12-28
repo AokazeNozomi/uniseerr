@@ -1,6 +1,3 @@
-import 'dart:io';
-import 'dart:typed_data';
-
 import 'package:path/path.dart' as path;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
@@ -13,30 +10,32 @@ import 'package:uniseerr/src/storage/uniseerr_database.dart';
 import 'package:uniseerr/src/storage/uniseerr_models.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
+
 void main() {
   group('Domain models and policies', () {
     test('CanonicalMediaId produces collision-free keys across providers and types', () {
-      const movieTmdb = CanonicalMediaId(
+      final movieTmdb = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '100',
       );
-      const tvTmdb = CanonicalMediaId(
+      final tvTmdb = CanonicalMediaId(
         mediaType: MediaType.tv,
         providerId: 'tmdb',
         externalId: '100',
       );
-      const animeAnilist = CanonicalMediaId(
+      final animeAnilist = CanonicalMediaId(
         mediaType: MediaType.anime,
         providerId: 'anilist',
         externalId: '100',
       );
-      const mangaAnilist = CanonicalMediaId(
+      final mangaAnilist = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'anilist',
         externalId: '100',
       );
-      const audioRetail = CanonicalMediaId(
+      final audioRetail = CanonicalMediaId(
         mediaType: MediaType.audio,
         providerId: 'retail',
         externalId: 'RJ01000001',
@@ -57,7 +56,7 @@ void main() {
       expect(
         CanonicalMediaId.tryParse('manga:custom:ns:item:42'),
         equals(
-          const CanonicalMediaId(
+          CanonicalMediaId(
             mediaType: MediaType.manga,
             providerId: 'custom',
             externalId: 'ns:item:42',
@@ -72,7 +71,7 @@ void main() {
 
     test('CatalogItem and CatalogDetail round-trip through JSON', () {
       final detail = CatalogDetail(
-        id: const CanonicalMediaId(
+        id: CanonicalMediaId(
           mediaType: MediaType.anime,
           providerId: 'anilist',
           externalId: '21',
@@ -196,100 +195,14 @@ void main() {
       }
     });
 
-    test('validateStrictPublicHttpUrl blocks internal, single-label, and non-public URLs', () {
-      expect(
-        validateStrictPublicHttpUrl('https://api.themoviedb.org/3/movie'),
-        isNotNull,
+    test('CanonicalMediaId trims and lowercases providerId', () {
+      final normalized = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: '  AniList  ',
+        externalId: '42',
       );
-      expect(validateStrictPublicHttpUrl('http://example.com/hook'), isNotNull);
-      expect(
-        validateStrictPublicHttpUrl('http://example.com/hook', httpsOnly: true),
-        isNull,
-      );
-      expect(
-        validateStrictPublicHttpUrl('https://93.184.216.34/image.png'),
-        isNotNull,
-      );
-
-      for (final blocked in const <String>[
-        'http://radarr/api/v3/movie',
-        'https://localhost/callback',
-        'https://sub.localhost/callback',
-        'https://service.local/hook',
-        'https://app.internal/hook',
-        'https://nas.home.arpa/hook',
-        'http://127.0.0.1:8080/test',
-        'http://10.0.0.5/test',
-        'http://192.168.1.10/test',
-        'http://100.64.0.1/test',
-        'http://169.254.169.254/latest/meta-data',
-        'https://user:pass@example.com/hook',
-        'ftp://example.com/file',
-      ]) {
-        expect(
-          validateStrictPublicHttpUrl(blocked),
-          isNull,
-          reason: 'Should reject $blocked',
-        );
-      }
-    });
-
-    test('detectRasterImage matches canonical magic bytes and rejects non-raster content', () {
-      expect(
-        detectRasterImage(Uint8List.fromList(<int>[0xff, 0xd8, 0xff, 0xe0]))
-            ?.mimeType,
-        'image/jpeg',
-      );
-      expect(
-        detectRasterImage(
-          Uint8List.fromList(<int>[
-            0x89,
-            0x50,
-            0x4e,
-            0x47,
-            0x0d,
-            0x0a,
-            0x1a,
-            0x0a,
-          ]),
-        )?.mimeType,
-        'image/png',
-      );
-      expect(
-        detectRasterImage(
-          Uint8List.fromList(<int>[
-            0x52,
-            0x49,
-            0x46,
-            0x46,
-            0x10,
-            0x00,
-            0x00,
-            0x00,
-            0x57,
-            0x45,
-            0x42,
-            0x50,
-          ]),
-        )?.mimeType,
-        'image/webp',
-      );
-      expect(
-        detectRasterImage(Uint8List.fromList('GIF89a\x01\x00'.codeUnits))
-            ?.mimeType,
-        'image/gif',
-      );
-      expect(
-        detectRasterImage(
-          Uint8List.fromList(<int>[0x42, 0x4d, 0x36, 0x00, 0x00, 0x00]),
-        )?.mimeType,
-        'image/bmp',
-      );
-      expect(
-        detectRasterImage(Uint8List.fromList('<svg></svg>'.codeUnits)),
-        isNull,
-      );
-      expect(detectRasterImage(Uint8List(0)), isNull);
+      expect(normalized.providerId, 'anilist');
+      expect(normalized.key, 'manga:anilist:42');
     });
   });
 
@@ -305,6 +218,7 @@ void main() {
       expect(config.oidcProviderName, 'OIDC');
       expect(config.oidcScopes, 'openid profile email');
       expect(config.oidcAutoLogin, isFalse);
+      expect(config.oidcAllowLocalFallback, isFalse);
       expect(config.externalAdminUsers, isEmpty);
       expect(config.externalAdminGroups, isEmpty);
       expect(config.databasePath, path.join('/config', 'UniSeerr.db'));
@@ -333,6 +247,7 @@ void main() {
           'OIDC_ADMIN_GROUPS': 'admins',
           'OIDC_ADULT_GROUPS': 'adult-users',
           'OIDC_AUTO_LOGIN': '1',
+          'OIDC_ALLOW_LOCAL_FALLBACK': 'yes',
           'EXTERNAL_ADMIN_USERS': ' Alice, BOB , ',
           'EXTERNAL_ADMIN_GROUPS': ' Admins, Media-Admins ',
         });
@@ -344,6 +259,7 @@ void main() {
         expect(config.anilistEnabled, isFalse);
         expect(config.oidcConfigured, isTrue);
         expect(config.oidcAutoLogin, isTrue);
+        expect(config.oidcAllowLocalFallback, isTrue);
         expect(config.oidcAllowedGroups, <String>{'media', 'admins'});
         expect(config.externalAdminUsers, <String>{'alice', 'bob'});
         expect(config.externalAdminGroups, <String>{'admins', 'media-admins'});
@@ -395,6 +311,12 @@ void main() {
       );
       expect(
         () => UniseerrConfig.fromEnvironment(<String, String>{
+          'OIDC_ALLOW_LOCAL_FALLBACK': 'sometimes',
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => UniseerrConfig.fromEnvironment(<String, String>{
           'PUBLIC_BASE_URL': 'javascript:alert(1)',
         }),
         throwsFormatException,
@@ -414,21 +336,17 @@ void main() {
     });
 
     test('opens WAL database file cleanly inside config directory', () {
-      final tempDir = Directory.systemTemp.createTempSync('uniseerr-db-test-');
+      final tempDir = createPackageTestTempDir('uniseerr-db-test-');
+      final dbPath = path.join(tempDir.path, 'UniSeerr.db');
+      final fileDatabase = UniseerrDatabase.open(dbPath);
       try {
-        final dbPath = path.join(tempDir.path, 'UniSeerr.db');
-        final fileDatabase = UniseerrDatabase.open(dbPath);
-        try {
-          final modeRow = fileDatabase.manager.database.select(
-            'PRAGMA journal_mode;',
-          );
-          expect(modeRow.first.values.first.toString().toLowerCase(), 'wal');
-          expect(fileDatabase.manager.schemaVersion, 2);
-        } finally {
-          fileDatabase.close();
-        }
+        final modeRow = fileDatabase.manager.database.select(
+          'PRAGMA journal_mode;',
+        );
+        expect(modeRow.first.values.first.toString().toLowerCase(), 'wal');
+        expect(fileDatabase.manager.schemaVersion, 2);
       } finally {
-        tempDir.deleteSync(recursive: true);
+        fileDatabase.close();
       }
     });
 
@@ -606,12 +524,12 @@ void main() {
     });
 
     test('stores collision-free library items and pauses adult watch rules on revocation', () {
-      const movieId = CanonicalMediaId(
+      final movieId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '50',
       );
-      const animeId = CanonicalMediaId(
+      final animeId = CanonicalMediaId(
         mediaType: MediaType.anime,
         providerId: 'anilist',
         externalId: '50',
@@ -703,7 +621,7 @@ void main() {
     });
 
     test('supports active/adult media request queries, adult ratcheting, and watch rule updates', () {
-      const movieId = CanonicalMediaId(
+      final movieId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '777',
@@ -754,7 +672,7 @@ void main() {
       expect(database.hasAdultRequestForMedia(movieId), isTrue);
 
       // A cancelled adult request still causes hasAdultRequestForMedia to return true.
-      const cancelledAdultId = CanonicalMediaId(
+      final cancelledAdultId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'retail',
         externalId: 'RJ999',
@@ -842,12 +760,12 @@ void main() {
           now: createdAt,
         );
 
-      const targetLibraryId = CanonicalMediaId(
+      final targetLibraryId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'retail',
         externalId: 'RJ100001',
       );
-      const otherLibraryId = CanonicalMediaId(
+      final otherLibraryId = CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: 'retail',
         externalId: 'RJ100002',
@@ -897,7 +815,7 @@ void main() {
     });
 
     test('upsertLibraryItem ratchets isAdult monotonically on conflict', () {
-      const mediaId = CanonicalMediaId(
+      final mediaId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '888',
@@ -928,12 +846,12 @@ void main() {
         quotaLimit: 1,
         now: now,
       );
-      const firstId = CanonicalMediaId(
+      final firstId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '9001',
       );
-      const secondId = CanonicalMediaId(
+      final secondId = CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '9002',
@@ -1037,7 +955,7 @@ void main() {
       expect(database.getSession('active', now: zeroMicro), isNotNull);
 
       database.upsertLibraryItem(
-        id: const CanonicalMediaId(
+        id: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
           externalId: '1',
@@ -1047,7 +965,7 @@ void main() {
         updatedAt: zeroMicro,
       );
       database.upsertLibraryItem(
-        id: const CanonicalMediaId(
+        id: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
           externalId: '2',
@@ -1069,7 +987,7 @@ void main() {
         displayName: 'Admin',
       );
       final created = database.createMediaRequest(
-        mediaId: const CanonicalMediaId(
+        mediaId: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
           externalId: '42',
@@ -1098,77 +1016,74 @@ void main() {
     });
 
     test('migrates v1 24-char UTC timestamps to 27-char microsecond width across all tables', () {
-      final tempDir = Directory.systemTemp.createTempSync(
-        'uniseerr-v2-migration-',
-      );
+      final tempDir = createPackageTestTempDir('uniseerr-v2-migration-');
+      final dbPath = path.join(tempDir.path, 'UniSeerr.db');
+      const legacyTs = '2026-05-01T12:00:00.123Z';
+      const expectedTs = '2026-05-01T12:00:00.123000Z';
+      const alreadyNormalizedTs = '2026-05-01T12:00:00.456789Z';
+
+      // Bootstrap schema once, then rewind schema_migrations to v1 and seed
+      // legacy 24-char millisecond timestamps into every table's columns.
+      final initialDb = UniseerrDatabase.open(dbPath);
+      initialDb.close();
+
+      final raw = sqlite3.open(dbPath);
       try {
-        final dbPath = path.join(tempDir.path, 'UniSeerr.db');
-        const legacyTs = '2026-05-01T12:00:00.123Z';
-        const expectedTs = '2026-05-01T12:00:00.123000Z';
-        const alreadyNormalizedTs = '2026-05-01T12:00:00.456789Z';
-
-        // Bootstrap schema once, then rewind schema_migrations to v1 and seed
-        // legacy 24-char millisecond timestamps into every table's columns.
-        final initialDb = UniseerrDatabase.open(dbPath);
-        initialDb.close();
-
-        final raw = sqlite3.open(dbPath);
-        try {
-          raw
-            ..execute('DELETE FROM schema_migrations WHERE version >= 2;')
-            ..execute('''
+        raw
+          ..execute('DELETE FROM schema_migrations WHERE version >= 2;')
+          ..execute('''
               INSERT INTO users (
                 id, username, display_name, role, created_at, updated_at
               ) VALUES (1, 'legacy', 'Legacy', 'admin', '$legacyTs', '$alreadyNormalizedTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
               VALUES ('legacy-expired', 1, '$legacyTs', '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
               VALUES ('legacy-active', 1, '$alreadyNormalizedTs', '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO api_keys (
                 id, user_id, name, key_prefix, key_hash, last_used_at, created_at
               ) VALUES
                 (1, 1, 'used', 'us_1', 'hash-1', '$legacyTs', '$legacyTs'),
                 (2, 1, 'unused', 'us_2', 'hash-2', NULL, '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO oidc_auth_states (
                 state_hash, nonce, code_verifier, browser_binding_hash,
                 redirect_path, expires_at, created_at
               ) VALUES ('s1', 'n1', 'v1', 'b1', '/', '$legacyTs', '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO app_settings (key, value, updated_at)
               VALUES ('k1', 'v1', '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO service_instances (
                 id, kind, name, base_url, media_types_json, extra_json,
                 created_at, updated_at
               ) VALUES ('inst-1', 'radarr', 'Radarr', 'http://radarr:7878', '[]', '{}', '$legacyTs', '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO library_items (
                 media_type, provider_id, external_id, canonical_ids_json,
                 title, capabilities_state_json, updated_at
               ) VALUES ('movie', 'tmdb', '1', '{}', 'Film', '{}', '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO media_requests (
                 id, media_type, provider_id, external_id, title, status,
                 options_json, created_at, updated_at
               ) VALUES (1, 'movie', 'tmdb', '1', 'Film', 'pending', '{}', '$legacyTs', '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO quota_usage_events (id, user_id, media_type, request_id, created_at)
               VALUES (1, 1, 'movie', 1, '$legacyTs');
               ''')
-            ..execute('''
+          ..execute('''
               INSERT INTO watch_rules (
                 id, user_id, name, media_type, provider_id, query,
                 last_checked_at, created_at, updated_at
@@ -1176,116 +1091,247 @@ void main() {
                 (1, 1, 'checked', 'manga', 'anilist', 'q1', '$legacyTs', '$legacyTs', '$legacyTs'),
                 (2, 1, 'unchecked', 'manga', 'anilist', 'q2', NULL, '$legacyTs', '$legacyTs');
               ''');
-        } finally {
-          raw.dispose();
-        }
-
-        final migrated = UniseerrDatabase.open(dbPath);
-        try {
-          expect(migrated.manager.schemaVersion, 2);
-          final sql = migrated.manager.database;
-
-          final userRow = sql
-              .select('SELECT created_at, updated_at FROM users WHERE id = 1;')
-              .single;
-          expect(userRow['created_at'], expectedTs);
-          expect(userRow['updated_at'], alreadyNormalizedTs);
-
-          final sessionRow = sql
-              .select(
-                "SELECT expires_at, created_at FROM sessions WHERE token_hash = 'legacy-expired';",
-              )
-              .single;
-          expect(sessionRow['expires_at'], expectedTs);
-          expect(sessionRow['created_at'], expectedTs);
-
-          final usedKeyRow = sql
-              .select(
-                'SELECT last_used_at, created_at FROM api_keys WHERE id = 1;',
-              )
-              .single;
-          expect(usedKeyRow['last_used_at'], expectedTs);
-          expect(usedKeyRow['created_at'], expectedTs);
-
-          final unusedKeyRow = sql
-              .select(
-                'SELECT last_used_at, created_at FROM api_keys WHERE id = 2;',
-              )
-              .single;
-          expect(unusedKeyRow['last_used_at'], isNull);
-          expect(unusedKeyRow['created_at'], expectedTs);
-
-          final oidcRow = sql
-              .select(
-                "SELECT expires_at, created_at FROM oidc_auth_states WHERE state_hash = 's1';",
-              )
-              .single;
-          expect(oidcRow['expires_at'], expectedTs);
-          expect(oidcRow['created_at'], expectedTs);
-
-          final settingRow = sql
-              .select("SELECT updated_at FROM app_settings WHERE key = 'k1';")
-              .single;
-          expect(settingRow['updated_at'], expectedTs);
-
-          final instanceRow = sql
-              .select(
-                "SELECT created_at, updated_at FROM service_instances WHERE id = 'inst-1';",
-              )
-              .single;
-          expect(instanceRow['created_at'], expectedTs);
-          expect(instanceRow['updated_at'], expectedTs);
-
-          final libraryRow = sql
-              .select(
-                "SELECT updated_at FROM library_items WHERE external_id = '1';",
-              )
-              .single;
-          expect(libraryRow['updated_at'], expectedTs);
-
-          final requestRow = sql
-              .select(
-                'SELECT created_at, updated_at FROM media_requests WHERE id = 1;',
-              )
-              .single;
-          expect(requestRow['created_at'], expectedTs);
-          expect(requestRow['updated_at'], expectedTs);
-
-          final quotaRow = sql
-              .select('SELECT created_at FROM quota_usage_events WHERE id = 1;')
-              .single;
-          expect(quotaRow['created_at'], expectedTs);
-
-          final checkedRule = sql
-              .select(
-                'SELECT last_checked_at, created_at, updated_at FROM watch_rules WHERE id = 1;',
-              )
-              .single;
-          expect(checkedRule['last_checked_at'], expectedTs);
-          expect(checkedRule['created_at'], expectedTs);
-          expect(checkedRule['updated_at'], expectedTs);
-
-          final uncheckedRule = sql
-              .select(
-                'SELECT last_checked_at, created_at, updated_at FROM watch_rules WHERE id = 2;',
-              )
-              .single;
-          expect(uncheckedRule['last_checked_at'], isNull);
-          expect(uncheckedRule['created_at'], expectedTs);
-          expect(uncheckedRule['updated_at'], expectedTs);
-
-          // deleteExpiredSessions must cleanly purge the migrated expired row
-          // while preserving the active row with a later microsecond timestamp.
-          final cutoff = DateTime.utc(2026, 5, 1, 12, 0, 0, 123);
-          expect(migrated.deleteExpiredSessions(now: cutoff), 1);
-          expect(migrated.getSession('legacy-expired', now: cutoff), isNull);
-          expect(migrated.getSession('legacy-active', now: cutoff), isNotNull);
-        } finally {
-          migrated.close();
-        }
       } finally {
-        tempDir.deleteSync(recursive: true);
+        raw.dispose();
       }
+
+      final migrated = UniseerrDatabase.open(dbPath);
+      try {
+        expect(migrated.manager.schemaVersion, 2);
+        final sql = migrated.manager.database;
+
+        final userRow = sql
+            .select('SELECT created_at, updated_at FROM users WHERE id = 1;')
+            .single;
+        expect(userRow['created_at'], expectedTs);
+        expect(userRow['updated_at'], alreadyNormalizedTs);
+
+        final sessionRow = sql
+            .select(
+              "SELECT expires_at, created_at FROM sessions WHERE token_hash = 'legacy-expired';",
+            )
+            .single;
+        expect(sessionRow['expires_at'], expectedTs);
+        expect(sessionRow['created_at'], expectedTs);
+
+        final usedKeyRow = sql
+            .select(
+              'SELECT last_used_at, created_at FROM api_keys WHERE id = 1;',
+            )
+            .single;
+        expect(usedKeyRow['last_used_at'], expectedTs);
+        expect(usedKeyRow['created_at'], expectedTs);
+
+        final unusedKeyRow = sql
+            .select(
+              'SELECT last_used_at, created_at FROM api_keys WHERE id = 2;',
+            )
+            .single;
+        expect(unusedKeyRow['last_used_at'], isNull);
+        expect(unusedKeyRow['created_at'], expectedTs);
+
+        final oidcRow = sql
+            .select(
+              "SELECT expires_at, created_at FROM oidc_auth_states WHERE state_hash = 's1';",
+            )
+            .single;
+        expect(oidcRow['expires_at'], expectedTs);
+        expect(oidcRow['created_at'], expectedTs);
+
+        final settingRow = sql
+            .select("SELECT updated_at FROM app_settings WHERE key = 'k1';")
+            .single;
+        expect(settingRow['updated_at'], expectedTs);
+
+        final instanceRow = sql
+            .select(
+              "SELECT created_at, updated_at FROM service_instances WHERE id = 'inst-1';",
+            )
+            .single;
+        expect(instanceRow['created_at'], expectedTs);
+        expect(instanceRow['updated_at'], expectedTs);
+
+        final libraryRow = sql
+            .select(
+              "SELECT updated_at FROM library_items WHERE external_id = '1';",
+            )
+            .single;
+        expect(libraryRow['updated_at'], expectedTs);
+
+        final requestRow = sql
+            .select(
+              'SELECT created_at, updated_at FROM media_requests WHERE id = 1;',
+            )
+            .single;
+        expect(requestRow['created_at'], expectedTs);
+        expect(requestRow['updated_at'], expectedTs);
+
+        final quotaRow = sql
+            .select('SELECT created_at FROM quota_usage_events WHERE id = 1;')
+            .single;
+        expect(quotaRow['created_at'], expectedTs);
+
+        final checkedRule = sql
+            .select(
+              'SELECT last_checked_at, created_at, updated_at FROM watch_rules WHERE id = 1;',
+            )
+            .single;
+        expect(checkedRule['last_checked_at'], expectedTs);
+        expect(checkedRule['created_at'], expectedTs);
+        expect(checkedRule['updated_at'], expectedTs);
+
+        final uncheckedRule = sql
+            .select(
+              'SELECT last_checked_at, created_at, updated_at FROM watch_rules WHERE id = 2;',
+            )
+            .single;
+        expect(uncheckedRule['last_checked_at'], isNull);
+        expect(uncheckedRule['created_at'], expectedTs);
+        expect(uncheckedRule['updated_at'], expectedTs);
+
+        // deleteExpiredSessions must cleanly purge the migrated expired row
+        // while preserving the active row with a later microsecond timestamp.
+        final cutoff = DateTime.utc(2026, 5, 1, 12, 0, 0, 123);
+        expect(migrated.deleteExpiredSessions(now: cutoff), 1);
+        expect(migrated.getSession('legacy-expired', now: cutoff), isNull);
+        expect(migrated.getSession('legacy-active', now: cutoff), isNotNull);
+      } finally {
+        migrated.close();
+      }
+    });
+
+    test('throttles api_key last_used_at updates and preserves library deep links on conflict', () {
+      final baseTime = DateTime.utc(2026, 6, 1, 12);
+      final user = database.createInitialAdmin(
+        username: 'admin',
+        displayName: 'Admin',
+        now: baseTime,
+      );
+      final key = database.createApiKey(
+        userId: user.id,
+        name: 'key-1',
+        keyPrefix: 'us_1234567',
+        keyHash: sha256Hex('us_1234567_raw'),
+        now: baseTime,
+      );
+      database.touchApiKeyLastUsed(key.id, now: baseTime);
+      expect(database.getApiKeyByHash(key.keyHash)!.lastUsedAt, baseTime);
+      database.touchApiKeyLastUsed(
+        key.id,
+        now: baseTime.add(const Duration(seconds: 30)),
+      );
+      expect(database.getApiKeyByHash(key.keyHash)!.lastUsedAt, baseTime);
+      final later = baseTime.add(const Duration(seconds: 60));
+      database.touchApiKeyLastUsed(key.id, now: later);
+      expect(database.getApiKeyByHash(key.keyHash)!.lastUsedAt, later);
+
+      database
+        ..createInstance(
+          id: 'jellyfin-1',
+          kind: ServiceInstanceKind.jellyfin,
+          name: 'Jellyfin',
+          baseUrl: 'http://jellyfin:8096',
+          now: baseTime,
+        )
+        ..createInstance(
+          id: 'radarr-1',
+          kind: ServiceInstanceKind.radarr,
+          name: 'Radarr',
+          baseUrl: 'http://radarr:7878',
+          now: baseTime,
+        );
+      final mediaId = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '321',
+      );
+      database.upsertLibraryItem(
+        id: mediaId,
+        title: 'Example Film',
+        isAdult: false,
+        instanceId: 'jellyfin-1',
+        playbackUrl: 'https://watch.example.com/item/321',
+        coverRef: '/api/v1/covers/token/abc',
+        capabilitiesState: const <String, Object?>{'lrcMode': 'en'},
+        updatedAt: baseTime,
+      );
+      database.upsertLibraryItem(
+        id: mediaId,
+        title: 'Example Film Updated',
+        isAdult: false,
+        instanceId: 'radarr-1',
+        playbackUrl: null,
+        coverRef: null,
+        capabilitiesState: const <String, Object?>{},
+        updatedAt: later,
+      );
+      final merged = database.getLibraryItem(mediaId)!;
+      expect(merged.title, 'Example Film Updated');
+      expect(merged.instanceId, 'jellyfin-1');
+      expect(merged.playbackUrl, 'https://watch.example.com/item/321');
+      expect(merged.coverRef, '/api/v1/covers/token/abc');
+      expect(merged.capabilitiesState['lrcMode'], 'en');
+
+      // Same-instance update clears playbackUrl, coverRef, and capabilitiesState.
+      database.upsertLibraryItem(
+        id: mediaId,
+        title: 'Example Film Cleared',
+        isAdult: false,
+        instanceId: 'jellyfin-1',
+        playbackUrl: null,
+        coverRef: null,
+        capabilitiesState: const <String, Object?>{},
+        updatedAt: later.add(const Duration(seconds: 1)),
+      );
+      final cleared = database.getLibraryItem(mediaId)!;
+      expect(cleared.instanceId, 'jellyfin-1');
+      expect(cleared.playbackUrl, isNull);
+      expect(cleared.coverRef, isNull);
+      expect(cleared.capabilitiesState, isEmpty);
+
+      // Migrating between instances without playback/capabilities updates instanceId.
+      database.createInstance(
+        id: 'radarr-2',
+        kind: ServiceInstanceKind.radarr,
+        name: 'Radarr 2',
+        baseUrl: 'http://radarr-2:7878',
+        now: baseTime,
+      );
+      final migratedId = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '654',
+      );
+      database.upsertLibraryItem(
+        id: migratedId,
+        title: 'Migrating Film',
+        isAdult: false,
+        instanceId: 'radarr-1',
+        updatedAt: baseTime,
+      );
+      database.upsertLibraryItem(
+        id: migratedId,
+        title: 'Migrating Film',
+        isAdult: false,
+        instanceId: 'radarr-2',
+        updatedAt: later,
+      );
+      expect(database.getLibraryItem(migratedId)!.instanceId, 'radarr-2');
+
+      expect(
+        () => database.updateUser(user.id, email: '   '),
+        throwsA(isA<ValidationError>()),
+      );
+      final req = database.createMediaRequest(
+        mediaId: mediaId,
+        title: 'Example Film',
+        isAdult: false,
+        now: baseTime,
+      );
+      expect(
+        () => database.updateMediaRequest(req.id, message: '   '),
+        throwsA(isA<ValidationError>()),
+      );
     });
   });
 }

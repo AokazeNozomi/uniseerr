@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
 import { apiFetch, ApiError } from '../../core/api/client';
 import type {
@@ -14,6 +14,24 @@ import {
   InstanceForm,
   type InstanceFormValues,
 } from './InstanceForm';
+
+const INSTANCE_DEPENDENT_QUERY_KEYS = [
+  ['admin-instances'],
+  ['discover'],
+  ['search'],
+  ['library'],
+  ['requests'],
+  ['watch-rules'],
+  ['media-detail'],
+  ['media-releases'],
+  ['library-extras'],
+] as const;
+
+function invalidateInstanceDependentQueries(queryClient: QueryClient): Promise<unknown[]> {
+  return Promise.all(
+    INSTANCE_DEPENDENT_QUERY_KEYS.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+  );
+}
 
 const EMPTY_FORM: InstanceFormValues = {
   name: '',
@@ -140,12 +158,7 @@ export function InstancesSection() {
       if (activeEditingIdRef.current === submittedTargetId) {
         resetForm();
       }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['admin-instances'] }),
-        queryClient.invalidateQueries({ queryKey: ['discover'] }),
-        queryClient.invalidateQueries({ queryKey: ['library'] }),
-        queryClient.invalidateQueries({ queryKey: ['requests'] }),
-      ]);
+      await invalidateInstanceDependentQueries(queryClient);
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Unable to save instance', 'error');
@@ -178,12 +191,7 @@ export function InstancesSection() {
         resetForm();
       }
       pushToast('Instance removed', 'success');
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['admin-instances'] }),
-        queryClient.invalidateQueries({ queryKey: ['discover'] }),
-        queryClient.invalidateQueries({ queryKey: ['library'] }),
-        queryClient.invalidateQueries({ queryKey: ['requests'] }),
-      ]);
+      await invalidateInstanceDependentQueries(queryClient);
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Unable to remove instance', 'error');

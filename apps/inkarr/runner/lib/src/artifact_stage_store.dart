@@ -79,6 +79,7 @@ final class ArtifactStageStore {
   final int maxArtifactBytes;
   final int maxZipEntries;
   final int maxZipUncompressedBytes;
+  final ArtifactStageLock _lock = ArtifactStageLock();
 
   /// Verifies integrity, ZIP safety, and JVM policy before atomically
   /// persisting [request] with `0600` permissions.
@@ -114,52 +115,61 @@ final class ArtifactStageStore {
       artifactId,
       actualSha256,
     );
-    await stageDirectory.create(recursive: true);
+    return _lock.run(() async {
+      await stageDirectory.create(recursive: true);
 
-    final destinationFile = _resolveFile(stagedId, _artifactSuffix);
-    final metadataFile = _resolveFile(stagedId, _metadataSuffix);
-    final alreadyExists =
-        await FileSystemEntity.type(destinationFile.path, followLinks: false) ==
-        FileSystemEntityType.file;
-    if (!alreadyExists) {
-      final currentIds = await listStagedIds();
-      if (currentIds.length >= maxStagedArtifacts) {
-        throw ConflictError(
-          'Artifact stage store reached maximum capacity ($maxStagedArtifacts).',
-        );
+      final destinationFile = _resolveFile(stagedId, _artifactSuffix);
+      final metadataFile = _resolveFile(stagedId, _metadataSuffix);
+      final alreadyExists =
+          await FileSystemEntity.type(
+            destinationFile.path,
+            followLinks: false,
+          ) ==
+          FileSystemEntityType.file;
+      if (!alreadyExists) {
+        final currentIds = await listStagedIds();
+        if (currentIds.length >= maxStagedArtifacts) {
+          throw ConflictError(
+            'Artifact stage store reached maximum capacity ($maxStagedArtifacts).',
+          );
+        }
       }
-    }
 
-    final metadataJson = jsonEncode(<String, Object?>{
-      'stagedId': stagedId,
-      'ecosystem': ecosystem,
-      'artifactId': artifactId,
-      'sha256': actualSha256,
-      'sizeBytes': bytes.length,
-    });
-    await atomicWriteFile(destinationFile, bytes, posixMode: privateFileMode);
-    try {
+      final metadataJson = jsonEncode(<String, Object?>{
+        'stagedId': stagedId,
+        'ecosystem': ecosystem,
+        'artifactId': artifactId,
+        'sha256': actualSha256,
+        'sizeBytes': bytes.length,
+      });
       await atomicWriteFile(
         metadataFile,
         utf8.encode(metadataJson),
         posixMode: privateFileMode,
       );
-    } catch (_) {
       try {
-        if (await destinationFile.exists()) {
-          await destinationFile.delete();
+        await atomicWriteFile(
+          destinationFile,
+          bytes,
+          posixMode: privateFileMode,
+        );
+      } catch (_) {
+        try {
+          if (!alreadyExists && await metadataFile.exists()) {
+            await metadataFile.delete();
+          }
+        } on FileSystemException {
+          // Best-effort rollback when artifact write fails.
         }
-      } on FileSystemException {
-        // Best-effort rollback when metadata write fails.
+        rethrow;
       }
-      rethrow;
-    }
 
-    return StageArtifactResponse(
-      stagedId: stagedId,
-      sha256: actualSha256,
-      sizeBytes: bytes.length,
-    );
+      return StageArtifactResponse(
+        stagedId: stagedId,
+        sha256: actualSha256,
+        sizeBytes: bytes.length,
+      );
+    });
   }
 
   /// Loads and re-verifies a previously staged artifact from disk.
@@ -251,7 +261,7 @@ final class ArtifactStageStore {
   }
 
   /// Deletes a staged artifact and its metadata sidecar from disk.
-  Future<void> delete(String stagedId) async {
+  Future<void> delete(String stagedId) => _lock.run(() async {
     final safeId = validateSafeIdentifier(stagedId, fieldName: 'stagedId');
     final artifactFile = _resolveFile(safeId, _artifactSuffix);
     if (!await artifactFile.exists()) {
@@ -263,10 +273,11 @@ final class ArtifactStageStore {
     if (await metadataFile.exists()) {
       await metadataFile.delete();
     }
-  }
+  });
 
   /// Removes stale entries inside [stageDirectory] without following symlinks.
-  Future<int> purgeAll() => purgeStageDirectory(stageDirectory);
+  Future<int> purgeAll() =>
+      _lock.run(() => purgeStageDirectory(stageDirectory));
 
   /// Lists all currently staged artifact identifiers in sorted order.
   Future<List<String>> listStagedIds() async {

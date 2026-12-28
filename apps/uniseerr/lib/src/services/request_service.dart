@@ -1,6 +1,8 @@
 import 'package:http/http.dart' as http;
+import 'package:logging/logging.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import '../clients/arr_v3_client.dart';
 import '../clients/notification_client.dart';
 import '../clients/radarr_client.dart';
 import '../clients/scryer_client.dart';
@@ -27,8 +29,10 @@ class RequestService {
     this.httpClient,
     this.notificationHttpClient,
     SecretRedactor? redactor,
+    Logger? logger,
     DateTime Function()? clock,
   }) : redactor = redactor ?? SecretRedactor(),
+       _logger = logger ?? Logger('uniseerr.requests'),
        _clock = clock ?? DateTime.now;
 
   final UniseerrDatabase database;
@@ -38,6 +42,7 @@ class RequestService {
   final http.Client? httpClient;
   final http.Client? notificationHttpClient;
   final SecretRedactor redactor;
+  final Logger _logger;
   final DateTime Function() _clock;
 
   /// Lists visible media requests enforcing [AdultPolicy] and RBAC ownership.
@@ -164,11 +169,8 @@ class RequestService {
       );
     }
 
-    if (targetInstance != null &&
-        !targetInstance.mediaTypes.contains(mediaType)) {
-      throw ValidationError(
-        'Service instance "$requestedInstanceId" does not support media type "${mediaType.wireValue}".',
-      );
+    if (targetInstance != null) {
+      _validateTargetInstance(targetInstance, mediaType);
     }
 
     final sanitizedOptions = <String, Object?>{
@@ -236,6 +238,18 @@ class RequestService {
           timestamp: _clock(),
         ),
       );
+    } else if (shouldAutoApprove && record.status == RequestStatus.approved) {
+      await sendNotification(
+        NotificationEvent(
+          eventType: 'request_approved',
+          title: 'Request approved: ${record.title}',
+          message:
+              'Approved for ${requester.username} (${mediaType.wireValue}); awaiting fulfillment instance.',
+          isAdult: record.isAdult,
+          mediaType: record.mediaType,
+          timestamp: _clock(),
+        ),
+      );
     } else {
       await sendNotification(
         NotificationEvent(
@@ -271,18 +285,18 @@ class RequestService {
       throw NotFoundError('Media request $requestId was not found.');
     }
     final rawOptionTarget = existing.options['targetInstanceId'];
-    final resolvedTargetInstanceId =
+    final trimmedOverrideTarget =
         targetInstanceId != null && targetInstanceId.trim().isNotEmpty
         ? targetInstanceId.trim()
-        : (rawOptionTarget is String && rawOptionTarget.trim().isNotEmpty
-              ? rawOptionTarget.trim()
-              : existing.fulfillmentInstanceId);
-    final effectiveIsAdult = _resolveRequestAdult(
-      existing,
-      overrideTargetInstanceId: targetInstanceId,
-    );
+        : null;
+    final resolvedTargetInstanceId =
+        trimmedOverrideTarget ??
+        (rawOptionTarget is String && rawOptionTarget.trim().isNotEmpty
+            ? rawOptionTarget.trim()
+            : existing.fulfillmentInstanceId);
+    final existingIsAdult = _resolveRequestAdult(existing);
     if (!AdultPolicy.canView(
-      isAdult: effectiveIsAdult,
+      isAdult: existingIsAdult,
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: admin.allowAdult,
     )) {
@@ -300,9 +314,10 @@ class RequestService {
         'Only pending requests can be approved (current status: ${existing.status.wireValue}).',
       );
     }
+    ServiceInstanceRecord? resolvedTargetInstance;
     if (resolvedTargetInstanceId != null &&
         resolvedTargetInstanceId.isNotEmpty) {
-      final resolvedTargetInstance = database.getInstanceById(
+      resolvedTargetInstance = database.getInstanceById(
         resolvedTargetInstanceId,
       );
       if (resolvedTargetInstance == null || !resolvedTargetInstance.enabled) {
@@ -310,21 +325,27 @@ class RequestService {
           'Service instance "$resolvedTargetInstanceId" was not found or is disabled.',
         );
       }
-      if (!resolvedTargetInstance.mediaTypes.contains(existing.mediaType)) {
-        throw ValidationError(
-          'Service instance "$resolvedTargetInstanceId" does not support media type "${existing.mediaType.wireValue}".',
-        );
-      }
+      _validateTargetInstance(resolvedTargetInstance, existing.mediaType);
     }
-    final ratcheted = _enforceRequestAdultPolicy(
-      existing,
+    final effectiveIsAdult =
+        existingIsAdult || (resolvedTargetInstance?.isAdult ?? false);
+    if (!AdultPolicy.canView(
+      isAdult: effectiveIsAdult,
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: admin.allowAdult,
-      overrideTargetInstanceId: targetInstanceId,
-    );
+    )) {
+      throw const ForbiddenError(
+        'Adult content is disabled for this account.',
+        code: 'adult_policy_denied',
+      );
+    }
+    if (effectiveIsAdult && !existing.isAdult) {
+      database.ratchetRequestAdult(existing.id, now: _clock());
+      coverStore.ratchetCanonicalMediaAdult(existing.mediaId);
+    }
     var updated = database.approvePendingMediaRequest(requestId, now: _clock());
-    final requester = ratcheted.requestedByUserId != null
-        ? database.getUserById(ratcheted.requestedByUserId!)
+    final requester = existing.requestedByUserId != null
+        ? database.getUserById(existing.requestedByUserId!)
         : null;
     updated = await _dispatchRequest(
       updated,
@@ -448,8 +469,11 @@ class RequestService {
         final client = integrationService.createFulfillmentClient(instance);
         try {
           await client.cancelRequest(ratcheted.remoteRequestId!);
-        } on Object {
-          // Best-effort remote cancel while honoring local cancellation.
+        } on Object catch (error) {
+          _logger.warning(
+            'Best-effort remote cancel failed for request=${ratcheted.id}: '
+            '${redactor.redactString(error.toString())}',
+          );
         } finally {
           client.close();
         }
@@ -501,8 +525,11 @@ class RequestService {
     );
     try {
       await client.send(event);
-    } on Object {
-      // Notification delivery failures never abort request state transitions.
+    } on Object catch (error) {
+      _logger.warning(
+        'Notification delivery failed for event=${event.eventType}: '
+        '${redactor.redactString(error.toString())}',
+      );
     } finally {
       client.close();
     }
@@ -687,37 +714,23 @@ class RequestService {
       redactor: redactor,
     );
     try {
-      final rootFolder =
-          instance.defaultRootFolder ??
-          (await client.getRootFolders()).firstOrNull?.path;
-      final profileId =
-          instance.defaultQualityProfileId ??
-          (await client.getQualityProfiles()).firstOrNull?.id;
-      if (rootFolder == null || profileId == null) {
-        throw const UpstreamError(
-          'Radarr instance has no root folder or quality profile configured.',
-        );
-      }
+      final (rootFolder, profileId) = await _resolveArrDefaults(
+        instance,
+        client,
+      );
       final added = await client.addMovie(
         tmdbId: tmdbId,
         title: request.title,
         rootFolderPath: rootFolder,
         qualityProfileId: profileId,
       );
-      return database.transitionIfAccepted(
-            request.id,
-            predicate: (current) =>
-                acceptsFulfillmentUpdate(current, RequestStatus.submitted, 10),
-            status: RequestStatus.submitted,
-            fulfillmentInstanceId: instance.id,
-            remoteRequestId: '${added.id}',
-            progressPercent: 10,
-            stage: 'submitted',
-            message: 'Queued in ${instance.name}.',
-            now: _clock(),
-          ) ??
-          database.getMediaRequestById(request.id) ??
-          request;
+      return _markSubmitted(
+        request,
+        instance,
+        remoteRequestId: '${added.id}',
+        progressPercent: 10,
+        stage: 'submitted',
+      );
     } finally {
       client.close();
     }
@@ -747,17 +760,10 @@ class RequestService {
       redactor: redactor,
     );
     try {
-      final rootFolder =
-          instance.defaultRootFolder ??
-          (await client.getRootFolders()).firstOrNull?.path;
-      final profileId =
-          instance.defaultQualityProfileId ??
-          (await client.getQualityProfiles()).firstOrNull?.id;
-      if (rootFolder == null || profileId == null) {
-        throw UpstreamError(
-          '${instance.name} has no root folder or quality profile configured.',
-        );
-      }
+      final (rootFolder, profileId) = await _resolveArrDefaults(
+        instance,
+        client,
+      );
       final added = await client.addSeries(
         tvdbId: tvdbId,
         title: request.title,
@@ -765,23 +771,60 @@ class RequestService {
         qualityProfileId: profileId,
         seriesType: request.mediaType == MediaType.anime ? 'anime' : 'standard',
       );
-      return database.transitionIfAccepted(
-            request.id,
-            predicate: (current) =>
-                acceptsFulfillmentUpdate(current, RequestStatus.submitted, 10),
-            status: RequestStatus.submitted,
-            fulfillmentInstanceId: instance.id,
-            remoteRequestId: '${added.id}',
-            progressPercent: 10,
-            stage: 'submitted',
-            message: 'Queued in ${instance.name}.',
-            now: _clock(),
-          ) ??
-          database.getMediaRequestById(request.id) ??
-          request;
+      return _markSubmitted(
+        request,
+        instance,
+        remoteRequestId: '${added.id}',
+        progressPercent: 10,
+        stage: 'submitted',
+      );
     } finally {
       client.close();
     }
+  }
+
+  Future<(String, int)> _resolveArrDefaults(
+    ServiceInstanceRecord instance,
+    ArrV3Client client,
+  ) async {
+    final rootFolder =
+        instance.defaultRootFolder ??
+        (await client.getRootFolders()).firstOrNull?.path;
+    final profileId =
+        instance.defaultQualityProfileId ??
+        (await client.getQualityProfiles()).firstOrNull?.id;
+    if (rootFolder == null || profileId == null) {
+      throw UpstreamError(
+        '${instance.name} has no root folder or quality profile configured.',
+      );
+    }
+    return (rootFolder, profileId);
+  }
+
+  MediaRequestRecord _markSubmitted(
+    MediaRequestRecord request,
+    ServiceInstanceRecord instance, {
+    required String? remoteRequestId,
+    required double progressPercent,
+    required String stage,
+  }) {
+    return database.transitionIfAccepted(
+          request.id,
+          predicate: (current) => acceptsFulfillmentUpdate(
+            current,
+            RequestStatus.submitted,
+            progressPercent,
+          ),
+          status: RequestStatus.submitted,
+          fulfillmentInstanceId: instance.id,
+          remoteRequestId: remoteRequestId,
+          progressPercent: progressPercent,
+          stage: stage,
+          message: 'Queued in ${instance.name}.',
+          now: _clock(),
+        ) ??
+        database.getMediaRequestById(request.id) ??
+        request;
   }
 
   Future<MediaRequestRecord> _dispatchScryer(
@@ -812,20 +855,13 @@ class RequestService {
             : request.options['anilistId']?.toString(),
         rootFolderPath: instance.defaultRootFolder,
       );
-      return database.transitionIfAccepted(
-            request.id,
-            predicate: (current) =>
-                acceptsFulfillmentUpdate(current, RequestStatus.submitted, 15),
-            status: RequestStatus.submitted,
-            fulfillmentInstanceId: instance.id,
-            remoteRequestId: result.titleId,
-            progressPercent: 15,
-            stage: 'queued',
-            message: 'Queued in ${instance.name}.',
-            now: _clock(),
-          ) ??
-          database.getMediaRequestById(request.id) ??
-          request;
+      return _markSubmitted(
+        request,
+        instance,
+        remoteRequestId: normalizeOptionalText(result.titleId),
+        progressPercent: 15,
+        stage: 'queued',
+      );
     } finally {
       client.close();
     }
@@ -907,6 +943,8 @@ class RequestService {
         ),
       );
       final nextStatus = parseFulfillmentStatus(job.status);
+      final normalizedMessage = normalizeOptionalText(job.message);
+      final normalizedError = normalizeOptionalText(job.error);
       return database.transitionIfAccepted(
             request.id,
             predicate: (current) =>
@@ -919,11 +957,11 @@ class RequestService {
                     current.remoteRequestId == job.remoteRequestId),
             status: nextStatus,
             fulfillmentInstanceId: instance.id,
-            remoteRequestId: job.remoteRequestId,
+            remoteRequestId: normalizeOptionalText(job.remoteRequestId),
             progressPercent: job.progressPercent,
-            stage: job.stage,
-            message: job.message,
-            error: job.error,
+            stage: normalizeOptionalText(job.stage),
+            message: normalizedMessage,
+            error: normalizedError,
             now: _clock(),
           ) ??
           database.getMediaRequestById(request.id) ??
@@ -1010,6 +1048,24 @@ class RequestService {
 
   static final RegExp _invalidCoverUrlPattern = RegExp(r'[\s\x00-\x1f\x7f]');
 
+  static void _validateTargetInstance(
+    ServiceInstanceRecord instance,
+    MediaType mediaType,
+  ) {
+    if (instance.kind == ServiceInstanceKind.jellyfin ||
+        instance.kind == ServiceInstanceKind.komga ||
+        instance.kind == ServiceInstanceKind.shoko) {
+      throw ValidationError(
+        'Read-only media server "${instance.kind.wireValue}" cannot accept requests.',
+      );
+    }
+    if (!instance.mediaTypes.contains(mediaType)) {
+      throw ValidationError(
+        'Service instance "${instance.id}" does not support media type "${mediaType.wireValue}".',
+      );
+    }
+  }
+
   static void _validateCoverUrl(String? coverUrl) {
     if (coverUrl == null) {
       return;
@@ -1017,7 +1073,7 @@ class RequestService {
     const coverPrefix = '/api/v1/covers/';
     if (!coverUrl.startsWith(coverPrefix) ||
         coverUrl.length == coverPrefix.length ||
-        coverUrl.contains('..') ||
+        coverUrl.contains('//') ||
         coverUrl.contains(r'\') ||
         coverUrl.contains('?') ||
         coverUrl.contains('#') ||
@@ -1025,6 +1081,47 @@ class RequestService {
       throw const ValidationError(
         'Field "coverUrl" must be a relative /api/v1/covers/ path.',
       );
+    }
+    final suffix = coverUrl.substring(coverPrefix.length);
+    final rawSegments = suffix.split('/');
+    final decodedSegments = <String>[];
+    for (final rawSegment in rawSegments) {
+      if (rawSegment.isEmpty || rawSegment == '.' || rawSegment == '..') {
+        throw const ValidationError(
+          'Field "coverUrl" must be a relative /api/v1/covers/ path.',
+        );
+      }
+      final String decoded;
+      try {
+        decoded = Uri.decodeComponent(rawSegment);
+      } on ArgumentError {
+        throw const ValidationError(
+          'Field "coverUrl" must be a relative /api/v1/covers/ path.',
+        );
+      } on FormatException {
+        throw const ValidationError(
+          'Field "coverUrl" must be a relative /api/v1/covers/ path.',
+        );
+      }
+      if (decoded.isEmpty ||
+          decoded == '.' ||
+          decoded == '..' ||
+          decoded.contains(r'\') ||
+          decoded.contains('?') ||
+          decoded.contains('#') ||
+          _invalidCoverUrlPattern.hasMatch(decoded)) {
+        throw const ValidationError(
+          'Field "coverUrl" must be a relative /api/v1/covers/ path.',
+        );
+      }
+      decodedSegments.add(decoded);
+    }
+    if (rawSegments.first == 'token' || decodedSegments.first == 'token') {
+      if (rawSegments.length != 2 || suffix.contains('%')) {
+        throw const ValidationError(
+          'Field "coverUrl" must be a relative /api/v1/covers/ path.',
+        );
+      }
     }
   }
 

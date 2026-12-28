@@ -2,14 +2,107 @@
 /// per-extension setting values.
 const String redactedSettingSentinel = '[REDACTED]';
 
-/// Returns `true` when [key] matches a credential, token, or cookie naming
-/// pattern (`secret`, `password`, `apikey`, `api_key`, `token`, `cookie`).
+/// Minimum length required before a secret setting value is eligible for
+/// global log-redaction registration.
+const int minimumCollectableSecretLength = 6;
+
+const Set<String> _genericNonSecretSettingValues = <String>{
+  'bearer',
+  'basic',
+  'digest',
+  'apikey',
+  'api_key',
+  'api-key',
+  'cookie',
+  'header',
+  'query',
+  'oauth',
+  'oauth2',
+  'manual',
+  'default',
+  'strict',
+  'custom',
+  'enabled',
+  'disabled',
+  'session',
+  'refresh',
+};
+
+const Set<String> _exactNestedMetadataKeys = <String>{'header'};
+
+const List<String> _secretMetadataKeySuffixes = <String>[
+  'type',
+  'mode',
+  'format',
+  'headername',
+  'header_name',
+  'header-name',
+  'name',
+  'field',
+  'scheme',
+  'prefix',
+  'strategy',
+  'method',
+  'policy',
+  'enabled',
+  'configured',
+  'required',
+  'expiry',
+  'expires',
+  'duration',
+  'maxage',
+  'max_age',
+  'max-age',
+  'ttl',
+  'hint',
+];
+
+bool _isSecretMetadataKey(String key, {required bool insideSecretKey}) {
+  final trimmed = key.trim();
+  final lower = trimmed.toLowerCase();
+  if (insideSecretKey && _exactNestedMetadataKeys.contains(lower)) {
+    return true;
+  }
+  for (final suffix in _secretMetadataKeySuffixes) {
+    if (lower == suffix) {
+      if (insideSecretKey) {
+        return true;
+      }
+      continue;
+    }
+    if (!lower.endsWith(suffix)) {
+      continue;
+    }
+    final prefixEnd = trimmed.length - suffix.length;
+    final precedingChar = trimmed.codeUnitAt(prefixEnd - 1);
+    final suffixFirstChar = trimmed.codeUnitAt(prefixEnd);
+    final isSeparatorBoundary = precedingChar == 0x5F || precedingChar == 0x2D;
+    final isCamelCaseBoundary =
+        suffixFirstChar >= 0x41 &&
+        suffixFirstChar <= 0x5A &&
+        ((precedingChar >= 0x61 && precedingChar <= 0x7A) ||
+            (precedingChar >= 0x30 && precedingChar <= 0x39));
+    if (isSeparatorBoundary || isCamelCaseBoundary) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Returns `true` when [key] matches a credential, token, header, or cookie
+/// naming pattern.
 bool isSecretLikeSettingKey(String key) {
   final lower = key.toLowerCase();
   return lower.contains('secret') ||
       lower.contains('password') ||
       lower.contains('apikey') ||
       lower.contains('api_key') ||
+      lower.contains('api-key') ||
+      lower.contains('authorization') ||
+      lower.contains('x-api-key') ||
+      lower.contains('passphrase') ||
+      lower.contains('private_key') ||
+      lower.contains('credential') ||
       lower.contains('token') ||
       lower.contains('cookie');
 }
@@ -78,9 +171,11 @@ Object? _redactSettingValue(
   return value;
 }
 
-/// Yields non-empty string values stored under secret-like keys (including
-/// nested maps and lists under secret-like parent keys), skipping
-/// [redactedSettingSentinel].
+/// Yields non-empty credential strings stored under secret-like keys
+/// (including nested maps and lists under secret-like parent keys), skipping
+/// [redactedSettingSentinel], ultra-short strings (`< 6` characters),
+/// non-secret metadata keys (such as `tokenType` or `cookieMode`), and generic
+/// scheme/enum words (such as `Bearer` or `auto`).
 Iterable<String> collectSecretSettingValues(
   Map<String, Object?> settings, {
   int maxDepth = 16,
@@ -88,6 +183,7 @@ Iterable<String> collectSecretSettingValues(
   yield* _collectSecretValues(
     settings,
     insideSecretKey: false,
+    skipLeafMetadata: false,
     depth: 0,
     maxDepth: maxDepth,
   );
@@ -96,6 +192,7 @@ Iterable<String> collectSecretSettingValues(
 Iterable<String> _collectSecretValues(
   Object? value, {
   required bool insideSecretKey,
+  required bool skipLeafMetadata,
   required int depth,
   required int maxDepth,
 }) sync* {
@@ -111,9 +208,14 @@ Iterable<String> _collectSecretValues(
       if (key is! String) {
         continue;
       }
+      final isMetadata = _isSecretMetadataKey(
+        key,
+        insideSecretKey: insideSecretKey,
+      );
       yield* _collectSecretValues(
         entry.value,
         insideSecretKey: insideSecretKey || isSecretLikeSettingKey(key),
+        skipLeafMetadata: isMetadata,
         depth: depth + 1,
         maxDepth: maxDepth,
       );
@@ -128,18 +230,24 @@ Iterable<String> _collectSecretValues(
       yield* _collectSecretValues(
         item,
         insideSecretKey: insideSecretKey,
+        skipLeafMetadata: skipLeafMetadata,
         depth: depth + 1,
         maxDepth: maxDepth,
       );
     }
     return;
   }
-  if (insideSecretKey &&
-      value is String &&
-      value.isNotEmpty &&
-      value != redactedSettingSentinel) {
-    yield value;
+  if (!insideSecretKey || skipLeafMetadata || value is! String) {
+    return;
   }
+  final trimmed = value.trim();
+  if (value.isEmpty ||
+      value == redactedSettingSentinel ||
+      trimmed.length < minimumCollectableSecretLength ||
+      _genericNonSecretSettingValues.contains(trimmed.toLowerCase())) {
+    return;
+  }
+  yield value;
 }
 
 /// Merges [updates] into [existing], recursively preserving existing secret

@@ -246,4 +246,124 @@ describe('AuthGate', () => {
     await waitFor(() => expect(screen.getByText('Portal')).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: /sign out/i })).not.toBeInTheDocument();
   });
+
+  it('submits local login, clears non-auth queries on logout (including 401), and refetches on uniseerr:unauthorized', async () => {
+    const user = userEvent.setup();
+    let authenticated = false;
+    let logoutStatus = 204;
+    const statusRequests: number[] = [];
+    const loggedInStatus: AuthStatus = {
+      initialized: true,
+      authMode: 'local',
+      authenticated: true,
+      oidcEnabled: false,
+      user: {
+        id: 'u1',
+        username: 'alice',
+        role: 'user',
+        allowAdult: false,
+        autoApprove: false,
+        quotaLimit: 5,
+        enabled: true,
+      },
+      effectiveAllowAdult: false,
+    };
+    const loggedOutStatus: AuthStatus = {
+      initialized: true,
+      authMode: 'local',
+      authenticated: false,
+      oidcEnabled: false,
+      user: null,
+      effectiveAllowAdult: false,
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/status')) {
+        statusRequests.push(Date.now());
+        return Response.json(authenticated ? loggedInStatus : loggedOutStatus);
+      }
+      if (url.endsWith('/api/v1/auth/login') && init?.method === 'POST') {
+        authenticated = true;
+        return Response.json({ user: loggedInStatus.user });
+      }
+      if (url.endsWith('/api/v1/auth/logout') && init?.method === 'POST') {
+        if (logoutStatus === 204) {
+          authenticated = false;
+          return new Response(null, { status: 204 });
+        }
+        authenticated = false;
+        return Response.json(
+          { error: { code: 'unauthorized', message: 'Expired' } },
+          { status: 401 },
+        );
+      }
+      return Response.json({ ok: true });
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <AuthGate>
+            <AppShell>
+              <div>Portal</div>
+            </AppShell>
+          </AuthGate>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // 1. Login submit transitions into authenticated shell and clears stale non-auth cache.
+    queryClient.setQueryData(['library'], { items: ['stale'] });
+    await screen.findByRole('button', { name: 'Sign In' });
+    await user.type(screen.getByLabelText('Username'), 'alice');
+    await user.type(screen.getByLabelText('Password'), 'password-1234');
+    await user.click(screen.getByRole('button', { name: 'Sign In' }));
+    expect(await screen.findByText('Portal')).toBeInTheDocument();
+    expect(queryClient.getQueryData(['library'])).toBeUndefined();
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          String(url).endsWith('/api/v1/auth/login') &&
+          JSON.parse(String(init?.body)).password === 'password-1234',
+      ),
+    ).toBe(true);
+
+    // 2. Logout click (204) clears non-auth queries and refetches auth-status back to sign-in.
+    queryClient.setQueryData(['requests'], { items: ['cached'] });
+    await user.click(screen.getByRole('button', { name: /sign out/i }));
+    expect(await screen.findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
+    expect(queryClient.getQueryData(['requests'])).toBeUndefined();
+
+    // 3. Log back in, then expire session so logout returns 401 -> still clears session & refetches.
+    await user.clear(screen.getByLabelText('Username'));
+    await user.clear(screen.getByLabelText('Password'));
+    await user.type(screen.getByLabelText('Username'), 'alice');
+    await user.type(screen.getByLabelText('Password'), 'password-1234');
+    await user.click(screen.getByRole('button', { name: 'Sign In' }));
+    expect(await screen.findByText('Portal')).toBeInTheDocument();
+    logoutStatus = 401;
+    queryClient.setQueryData(['discover'], { rails: ['old'] });
+    await user.click(screen.getByRole('button', { name: /sign out/i }));
+    expect(await screen.findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
+    expect(queryClient.getQueryData(['discover'])).toBeUndefined();
+
+    // 4. uniseerr:unauthorized clears non-auth cache while refetching auth-status.
+    await user.clear(screen.getByLabelText('Username'));
+    await user.clear(screen.getByLabelText('Password'));
+    await user.type(screen.getByLabelText('Username'), 'alice');
+    await user.type(screen.getByLabelText('Password'), 'password-1234');
+    await user.click(screen.getByRole('button', { name: 'Sign In' }));
+    expect(await screen.findByText('Portal')).toBeInTheDocument();
+    queryClient.setQueryData(['watch-rules'], { items: ['secret'] });
+    const countBefore = statusRequests.length;
+    authenticated = false;
+    window.dispatchEvent(new CustomEvent('uniseerr:unauthorized'));
+    expect(await screen.findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
+    expect(queryClient.getQueryData(['watch-rules'])).toBeUndefined();
+    expect(statusRequests.length).toBeGreaterThan(countBefore);
+  });
 });

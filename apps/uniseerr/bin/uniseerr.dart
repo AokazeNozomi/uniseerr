@@ -20,16 +20,13 @@ Future<void> main() async {
   final openApiPath = (environment['OPENAPI_PATH'] ?? '').trim().isNotEmpty
       ? environment['OPENAPI_PATH']!.trim()
       : 'docs/api/openapi.yaml';
-  final allowLocalFallback =
-      (environment['OIDC_ALLOW_LOCAL_FALLBACK'] ?? '').trim().toLowerCase() ==
-      'true';
 
   Logger.root.level = _parseLogLevel(environment['LOG_LEVEL']);
   final logger = Logger('uniseerr');
   final app = UniseerrApp.create(
     config: config,
     openApiPath: openApiPath,
-    allowLocalFallback: allowLocalFallback,
+    allowLocalFallback: config.oidcAllowLocalFallback,
     logger: logger,
   );
 

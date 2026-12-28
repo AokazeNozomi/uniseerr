@@ -1,15 +1,30 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { KeyRound, Loader2, LogIn, RefreshCw, ShieldAlert, Sparkles } from 'lucide-react';
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { apiFetch, ApiError } from '../core/api/client';
 import type { AuthStatus } from '../core/api/types';
 
 const AuthContext = createContext<AuthStatus | null>(null);
+const SessionResetContext = createContext<(() => Promise<void>) | null>(null);
+
+export async function resetSessionQueries(queryClient: QueryClient): Promise<void> {
+  queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== 'auth-status' });
+  queryClient.getMutationCache().clear();
+  await queryClient.refetchQueries({ queryKey: ['auth-status'] });
+}
 
 export function useAuth(): AuthStatus {
   const value = useContext(AuthContext);
   if (!value) {
     throw new Error('useAuth must be used inside AuthGate');
+  }
+  return value;
+}
+
+export function useSessionReset(): () => Promise<void> {
+  const value = useContext(SessionResetContext);
+  if (!value) {
+    throw new Error('useSessionReset must be used inside AuthGate');
   }
   return value;
 }
@@ -37,14 +52,15 @@ export function AuthGate({
     retry: false,
   });
 
+  const resetSession = useCallback(() => resetSessionQueries(queryClient), [queryClient]);
+
   useEffect(() => {
     function handleUnauthorized() {
-      queryClient.clear();
-      void queryClient.refetchQueries({ queryKey: ['auth-status'] });
+      void resetSession();
     }
     window.addEventListener('uniseerr:unauthorized', handleUnauthorized);
     return () => window.removeEventListener('uniseerr:unauthorized', handleUnauthorized);
-  }, [queryClient]);
+  }, [resetSession]);
 
   if (statusQuery.isLoading) {
     return (
@@ -85,7 +101,11 @@ export function AuthGate({
   }
 
   if (status.authenticated && status.user) {
-    return <AuthContext.Provider value={status}>{children}</AuthContext.Provider>;
+    return (
+      <AuthContext.Provider value={status}>
+        <SessionResetContext.Provider value={resetSession}>{children}</SessionResetContext.Provider>
+      </AuthContext.Provider>
+    );
   }
 
   return (
@@ -93,10 +113,7 @@ export function AuthGate({
       status={status}
       onRedirect={onRedirect}
       onRetry={() => void statusQuery.refetch()}
-      onAuthenticated={async () => {
-        queryClient.clear();
-        await queryClient.refetchQueries({ queryKey: ['auth-status'] });
-      }}
+      onAuthenticated={resetSession}
     />
   );
 }

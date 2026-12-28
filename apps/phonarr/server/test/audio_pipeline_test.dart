@@ -5,6 +5,8 @@ import 'package:phonarr/phonarr.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
+
 final List<int> _pngBytes = <int>[
   0x89,
   0x50,
@@ -21,7 +23,7 @@ void main() {
   late Directory tempDir;
 
   setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('phonarr_pipeline_test_');
+    tempDir = await createPackageTestTempDir('phonarr_pipeline_test_');
   });
 
   tearDown(() async {

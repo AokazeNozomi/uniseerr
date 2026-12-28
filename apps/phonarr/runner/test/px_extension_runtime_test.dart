@@ -1113,6 +1113,8 @@ async function search(query) {
 ''';
     var activeCount = 0;
     var peakActiveCount = 0;
+    final releaseFirstBatch = Completer<void>();
+    var released = false;
     final package = const PxPackageLoader().loadBytes(
       buildPxZip(manifest: sampleManifest(), script: fetchBurstScript),
     );
@@ -1123,7 +1125,13 @@ async function search(query) {
           peakActiveCount = activeCount;
         }
         try {
-          await Future<void>.delayed(const Duration(milliseconds: 25));
+          if (activeCount == 2 && !released) {
+            released = true;
+            releaseFirstBatch.complete();
+          }
+          if (!released) {
+            await releaseFirstBatch.future;
+          }
           return http.Response('ok:${request.url.path}', 200);
         } finally {
           activeCount -= 1;
@@ -1183,15 +1191,12 @@ async function search(query) {
     var requestCount = 0;
     final proxyServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => proxyServer.close(force: true));
-    final futureExpires = HttpDate.format(
-      DateTime.now().toUtc().add(const Duration(days: 7)),
-    );
     proxyServer.listen((HttpRequest request) async {
       requestCount += 1;
       if (requestCount == 1) {
         request.response.headers.add(
           HttpHeaders.setCookieHeader,
-          'session=abc; Expires=$futureExpires; Path=/; Secure',
+          'session=abc; Max-Age=604800; Path=/; Secure',
         );
         request.response.headers.add(
           HttpHeaders.setCookieHeader,
@@ -1371,6 +1376,94 @@ function browse() {
             isNot(contains('sid=secret123')),
             isNot(contains('eyJ-nested-token-value')),
             contains('[REDACTED]'),
+          ),
+        ),
+      ),
+    );
+  });
+
+  test('PxExtensionRuntime rejects duplicate case-insensitive relativePath in file_tree download plan', () async {
+    const duplicatePlanScript = r'''
+function getDownloadPlan() {
+  return {
+    kind: 'file_tree',
+    files: [
+      {
+        relativePath: 'tracks/01.flac',
+        url: 'https://media.cdn.example.com/01a.flac',
+      },
+      {
+        relativePath: 'tracks/01.FLAC',
+        url: 'https://media.cdn.example.com/01b.flac',
+      },
+    ],
+  };
+}
+''';
+    final executor = OutboundHttpExecutor();
+    addTearDown(executor.close);
+    final runtime = PxExtensionRuntime(httpExecutor: executor);
+    final archive = const PxPackageLoader().loadBytes(
+      buildPxZip(
+        manifest: sampleManifest(id: 'dup-plan'),
+        script: duplicatePlanScript,
+      ),
+    );
+
+    await expectLater(
+      runtime.getDownloadPlan(
+        extensionKey: 'dup-plan',
+        package: archive,
+        externalId: 'w1',
+      ),
+      throwsA(
+        isA<UpstreamError>().having(
+          (error) => error.message,
+          'message',
+          contains('duplicate relativePath'),
+        ),
+      ),
+    );
+  });
+
+  test('PxExtensionRuntime does not redact short or generic enum values under secret-like keys', () async {
+    final redactor = SecretRedactor();
+    final executor = OutboundHttpExecutor();
+    addTearDown(executor.close);
+    final runtime = PxExtensionRuntime(
+      httpExecutor: executor,
+      redactor: redactor,
+    );
+    final archive = const PxPackageLoader().loadBytes(
+      buildPxZip(
+        manifest: sampleManifest(id: 'enum-safe'),
+        script: r'''
+function browse() {
+  const s = phonarrHost.getSettings();
+  throw new Error('scheme=' + s.authToken + ' short=' + s.cookieCode + ' meta=' + s.tokenType);
+}
+''',
+      ),
+    );
+
+    await expectLater(
+      runtime.browse(
+        extensionKey: 'enum-safe',
+        package: archive,
+        settings: const <String, Object?>{
+          'authToken': 'Bearer',
+          'cookieCode': 'abc',
+          'tokenType': 'session-token-type',
+        },
+      ),
+      throwsA(
+        isA<UpstreamError>().having(
+          (error) => error.message,
+          'message',
+          allOf(
+            contains('scheme=Bearer'),
+            contains('short=abc'),
+            contains('meta=session-token-type'),
           ),
         ),
       ),

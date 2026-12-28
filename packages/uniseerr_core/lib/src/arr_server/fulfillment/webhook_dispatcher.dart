@@ -3,11 +3,11 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
-import '../errors/domain_errors.dart';
-import '../fulfillment/fulfillment_models.dart';
-import '../security/constant_time.dart';
-import '../security/secret_redactor.dart';
-import '../security/service_http_client.dart';
+import '../../errors/domain_errors.dart';
+import '../../fulfillment/fulfillment_models.dart';
+import '../../security/constant_time.dart';
+import '../../security/secret_redactor.dart';
+import '../../security/service_http_client.dart';
 
 /// Sends timestamped HMAC-SHA256 signed Fulfillment Protocol v1 webhooks.
 final class WebhookDispatcher {
@@ -22,7 +22,11 @@ final class WebhookDispatcher {
     Duration timeout = const Duration(seconds: 15),
   }) : _logger = logger ?? Logger('arr.webhook'),
        _clock = clock ?? DateTime.now,
-       _serviceClient = webhookUrl == null || webhookUrl.trim().isEmpty
+       _serviceClient =
+           (webhookUrl == null ||
+               webhookUrl.trim().isEmpty ||
+               webhookSecret == null ||
+               webhookSecret.isEmpty)
            ? null
            : ServiceHttpClient(
                baseUrl: webhookUrl,
@@ -31,6 +35,9 @@ final class WebhookDispatcher {
                redactor: redactor,
                timeout: timeout,
              ) {
+    if (webhookSecret != null && webhookSecret!.isNotEmpty) {
+      redactor?.register(webhookSecret);
+    }
     _serviceClient?.redactor.register(webhookSecret);
   }
 

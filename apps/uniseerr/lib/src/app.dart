@@ -1,10 +1,6 @@
-import 'dart:io';
-
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
-import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
-import 'package:shelf_static/shelf_static.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'clients/anilist_client.dart';
@@ -114,6 +110,7 @@ class UniseerrApp {
     UniseerrDatabase? database,
     PasswordHasher? passwordHasher,
     BoundedRateLimiter? loginRateLimiter,
+    BoundedRateLimiter? oidcLoginRateLimiter,
     OidcClient? oidcClient,
     TmdbClient? tmdbClient,
     AniListClient? anilistClient,
@@ -125,319 +122,354 @@ class UniseerrApp {
     SecretRedactor? redactor,
     Logger? logger,
     String openApiPath = 'docs/api/openapi.yaml',
-    bool allowLocalFallback = false,
+    bool? allowLocalFallback,
     String? Function(shelf.Request request)? directHostResolver,
     DateTime Function()? clock,
   }) {
     final ownsDatabase = database == null;
     final resolvedDatabase =
         database ?? UniseerrDatabase.open(config.databasePath);
-    final resolvedRedactor = redactor ?? SecretRedactor();
-    config.registerSecrets(resolvedRedactor);
-
-    final storedSfwWebhook = resolvedDatabase.getSetting('sfwWebhookUrl');
-    final storedAdultWebhook = resolvedDatabase.getSetting('adultWebhookUrl');
-    final storedWebhookSecret = resolvedDatabase.getSetting('webhookSecret');
-    resolvedRedactor
-      ..register(storedSfwWebhook)
-      ..register(storedAdultWebhook)
-      ..register(storedWebhookSecret);
-
     final ownedHttpClients = <http.Client>[];
+    CoverStore? coverStore;
+    TmdbClient? resolvedTmdbClient;
+    AniListClient? resolvedAniListClient;
+    OidcClient? resolvedOidcClient;
 
-    final coverPublicClient =
-        publicCoverHttpClient ??
-        PublicHttpClient(
-          httpsOnly: true,
-          maxRedirects: 0,
-          exactHostOnly: true,
-          maxResponseBytes: CoverStore.defaultMaxImageBytes,
-        );
-    if (publicCoverHttpClient == null) {
-      ownedHttpClients.add(coverPublicClient);
-    }
+    try {
+      final resolvedRedactor = redactor ?? SecretRedactor();
+      config.registerSecrets(resolvedRedactor);
 
-    final resolvedNotificationClient =
-        notificationHttpClient ?? PublicHttpClient(httpsOnly: false);
-    if (notificationHttpClient == null) {
-      ownedHttpClients.add(resolvedNotificationClient);
-    }
+      final storedSfwWebhook = resolvedDatabase.getSetting('sfwWebhookUrl');
+      final storedAdultWebhook = resolvedDatabase.getSetting('adultWebhookUrl');
+      final storedWebhookSecret = resolvedDatabase.getSetting('webhookSecret');
+      resolvedRedactor
+        ..register(storedSfwWebhook)
+        ..register(storedAdultWebhook)
+        ..register(storedWebhookSecret);
 
-    final needsOidcClient =
-        oidcClient == null &&
-        config.authMode == AuthMode.oidc &&
-        config.oidcConfigured;
-    final resolvedOidcHttpClient =
-        oidcHttpClient ??
-        (needsOidcClient ? PublicHttpClient(httpsOnly: true) : null);
-    if (oidcHttpClient == null && resolvedOidcHttpClient != null) {
-      ownedHttpClients.add(resolvedOidcHttpClient);
-    }
-
-    final needsPooledCatalog =
-        (tmdbClient == null &&
-            config.tmdbApiKey != null &&
-            config.tmdbApiKey!.isNotEmpty) ||
-        (anilistClient == null && config.anilistEnabled);
-    final pooledCatalogHttpClient = needsPooledCatalog
-        ? PublicHttpClient(
+      final coverPublicClient =
+          publicCoverHttpClient ??
+          PublicHttpClient(
             httpsOnly: true,
-            allowedHosts: const <String>{
-              'api.themoviedb.org',
-              'graphql.anilist.co',
-            },
             maxRedirects: 0,
-          )
-        : null;
-    if (pooledCatalogHttpClient != null) {
-      ownedHttpClients.add(pooledCatalogHttpClient);
-    }
-
-    final resolvedInternalHttpClient =
-        internalHttpClient ?? NoRedirectHttpClient();
-    if (internalHttpClient == null) {
-      ownedHttpClients.add(resolvedInternalHttpClient);
-    }
-
-    final resolvedExtrasInternalHttpClient =
-        extrasInternalHttpClient ??
-        (internalHttpClient ??
-            NoRedirectHttpClient(
-              maxResponseBytes: LibrarySyncService.defaultMaxExtraFileBytes,
-            ));
-    if (extrasInternalHttpClient == null && internalHttpClient == null) {
-      ownedHttpClients.add(resolvedExtrasInternalHttpClient);
-    }
-
-    final transports = UniseerrTransports(
-      coverPublicClient: coverPublicClient,
-      notificationPublicClient: resolvedNotificationClient,
-      oidcPublicClient: resolvedOidcHttpClient,
-      catalogPublicClient: pooledCatalogHttpClient,
-      internalClient: resolvedInternalHttpClient,
-      extrasInternalClient: resolvedExtrasInternalHttpClient,
-      ownedClients: ownedHttpClients,
-    );
-
-    final resolvedOidcClient =
-        oidcClient ??
-        (needsOidcClient
-            ? OidcClient(
-                issuerUrl: config.oidcIssuerUrl!,
-                clientId: config.oidcClientId!,
-                clientSecret: config.oidcClientSecret,
-                httpClient: resolvedOidcHttpClient,
-                redactor: resolvedRedactor,
-                clock: clock,
-              )
-            : null);
-
-    final resolvedTmdbClient =
-        tmdbClient ??
-        (config.tmdbApiKey != null && config.tmdbApiKey!.isNotEmpty
-            ? TmdbClient(
-                apiKey: config.tmdbApiKey!,
-                httpClient: pooledCatalogHttpClient,
-                redactor: resolvedRedactor,
-              )
-            : null);
-
-    final resolvedAniListClient =
-        anilistClient ??
-        (config.anilistEnabled
-            ? AniListClient(
-                httpClient: pooledCatalogHttpClient,
-                redactor: resolvedRedactor,
-              )
-            : null);
-
-    final authService = AuthService(
-      database: resolvedDatabase,
-      config: config,
-      passwordHasher: passwordHasher,
-      loginRateLimiter: loginRateLimiter,
-      oidcClient: resolvedOidcClient,
-      allowLocalFallback: allowLocalFallback,
-      redactor: resolvedRedactor,
-      clock: clock,
-    );
-
-    final integrationService = IntegrationService(
-      database: resolvedDatabase,
-      redactor: resolvedRedactor,
-      httpClient: resolvedInternalHttpClient,
-      clock: clock,
-    );
-
-    final coverStore = CoverStore(
-      configDir: config.configDir,
-      database: resolvedDatabase,
-      integrationService: integrationService,
-      publicHttpClient: coverPublicClient,
-      internalHttpClient: resolvedInternalHttpClient,
-      redactor: resolvedRedactor,
-    );
-
-    final discoverService = DiscoverService(
-      database: resolvedDatabase,
-      config: config,
-      integrationService: integrationService,
-      coverStore: coverStore,
-      tmdbClient: resolvedTmdbClient,
-      anilistClient: resolvedAniListClient,
-    );
-
-    final requestService = RequestService(
-      database: resolvedDatabase,
-      config: config,
-      integrationService: integrationService,
-      coverStore: coverStore,
-      httpClient: resolvedInternalHttpClient,
-      notificationHttpClient: resolvedNotificationClient,
-      redactor: resolvedRedactor,
-      clock: clock,
-    );
-
-    final librarySyncService = LibrarySyncService(
-      database: resolvedDatabase,
-      integrationService: integrationService,
-      coverStore: coverStore,
-      httpClient: resolvedInternalHttpClient,
-      extrasHttpClient: resolvedExtrasInternalHttpClient,
-      redactor: resolvedRedactor,
-      clock: clock,
-    );
-
-    final watchRuleService = WatchRuleService(
-      database: resolvedDatabase,
-      discoverService: discoverService,
-      clock: clock,
-    );
-
-    final webhookService = WebhookService(
-      database: resolvedDatabase,
-      requestService: requestService,
-      clock: clock,
-    );
-
-    final adminService = AdminService(
-      database: resolvedDatabase,
-      config: config,
-      authService: authService,
-      integrationService: integrationService,
-      coverStore: coverStore,
-      discoverService: discoverService,
-      watchRuleService: watchRuleService,
-      redactor: resolvedRedactor,
-    );
-
-    final routeRegistry = RouteRegistry();
-    registerDocsRoutes(
-      routeRegistry,
-      authService: authService,
-      openApiPath: openApiPath,
-      staticDir: config.staticDir,
-    );
-    registerAuthRoutes(routeRegistry, authService: authService);
-    registerDiscoverRoutes(
-      routeRegistry,
-      authService: authService,
-      discoverService: discoverService,
-      coverStore: coverStore,
-    );
-    registerRequestRoutes(
-      routeRegistry,
-      authService: authService,
-      requestService: requestService,
-    );
-    registerLibraryRoutes(
-      routeRegistry,
-      authService: authService,
-      librarySyncService: librarySyncService,
-    );
-    registerWatchRuleRoutes(
-      routeRegistry,
-      authService: authService,
-      watchRuleService: watchRuleService,
-    );
-    registerAdminRoutes(
-      routeRegistry,
-      authService: authService,
-      adminService: adminService,
-    );
-    registerWebhookRoutes(routeRegistry, webhookService: webhookService);
-
-    final fallbackHandler = _createSpaOrNotFoundHandler(config.staticDir);
-    final apiHandler = shelf.Cascade()
-        .add(routeRegistry.router.call)
-        .add(fallbackHandler)
-        .handler;
-
-    final csrfMiddleware = sameOriginCsrfMiddleware(
-      proxyPolicy: config.trustedProxies,
-      publicBaseUrl: config.publicBaseUrl,
-      directHostResolver: directHostResolver,
-      redactor: resolvedRedactor,
-    );
-
-    shelf.Handler csrfWrapper(shelf.Handler inner) {
-      final guarded = csrfMiddleware(inner);
-      return (shelf.Request request) {
-        if (_isFulfillmentWebhookPost(request)) {
-          return inner(request);
-        }
-        return guarded(request);
-      };
-    }
-
-    shelf.Handler directHostContextMiddleware(shelf.Handler inner) {
-      if (directHostResolver == null) {
-        return inner;
+            exactHostOnly: true,
+            maxResponseBytes: CoverStore.defaultMaxImageBytes,
+          );
+      if (publicCoverHttpClient == null) {
+        ownedHttpClients.add(coverPublicClient);
       }
-      return (shelf.Request request) {
-        final resolvedHost = directHostResolver(request);
-        final nextContext = <String, Object>{
-          directHostResolvedContextKey: true,
-          directHostContextKey: ?resolvedHost,
+
+      final resolvedNotificationClient =
+          notificationHttpClient ?? PublicHttpClient(httpsOnly: false);
+      if (notificationHttpClient == null) {
+        ownedHttpClients.add(resolvedNotificationClient);
+      }
+
+      final needsOidcClient =
+          oidcClient == null &&
+          config.authMode == AuthMode.oidc &&
+          config.oidcConfigured;
+      final resolvedOidcHttpClient =
+          oidcHttpClient ??
+          (needsOidcClient ? PublicHttpClient(httpsOnly: true) : null);
+      if (oidcHttpClient == null && resolvedOidcHttpClient != null) {
+        ownedHttpClients.add(resolvedOidcHttpClient);
+      }
+
+      final needsPooledCatalog =
+          (tmdbClient == null &&
+              config.tmdbApiKey != null &&
+              config.tmdbApiKey!.isNotEmpty) ||
+          (anilistClient == null && config.anilistEnabled);
+      final pooledCatalogHttpClient = needsPooledCatalog
+          ? PublicHttpClient(
+              httpsOnly: true,
+              allowedHosts: const <String>{
+                'api.themoviedb.org',
+                'graphql.anilist.co',
+              },
+              maxRedirects: 0,
+            )
+          : null;
+      if (pooledCatalogHttpClient != null) {
+        ownedHttpClients.add(pooledCatalogHttpClient);
+      }
+
+      final resolvedInternalHttpClient =
+          internalHttpClient ?? NoRedirectHttpClient();
+      if (internalHttpClient == null) {
+        ownedHttpClients.add(resolvedInternalHttpClient);
+      }
+
+      final resolvedExtrasInternalHttpClient =
+          extrasInternalHttpClient ??
+          (internalHttpClient ??
+              NoRedirectHttpClient(
+                maxResponseBytes: LibrarySyncService.defaultMaxExtraFileBytes,
+              ));
+      if (extrasInternalHttpClient == null && internalHttpClient == null) {
+        ownedHttpClients.add(resolvedExtrasInternalHttpClient);
+      }
+
+      final transports = UniseerrTransports(
+        coverPublicClient: coverPublicClient,
+        notificationPublicClient: resolvedNotificationClient,
+        oidcPublicClient: resolvedOidcHttpClient,
+        catalogPublicClient: pooledCatalogHttpClient,
+        internalClient: resolvedInternalHttpClient,
+        extrasInternalClient: resolvedExtrasInternalHttpClient,
+        ownedClients: ownedHttpClients,
+      );
+
+      resolvedOidcClient =
+          oidcClient ??
+          (needsOidcClient
+              ? OidcClient(
+                  issuerUrl: config.oidcIssuerUrl!,
+                  clientId: config.oidcClientId!,
+                  clientSecret: config.oidcClientSecret,
+                  httpClient: resolvedOidcHttpClient,
+                  redactor: resolvedRedactor,
+                  clock: clock,
+                )
+              : null);
+
+      resolvedTmdbClient =
+          tmdbClient ??
+          (config.tmdbApiKey != null && config.tmdbApiKey!.isNotEmpty
+              ? TmdbClient(
+                  apiKey: config.tmdbApiKey!,
+                  httpClient: pooledCatalogHttpClient,
+                  redactor: resolvedRedactor,
+                )
+              : null);
+
+      resolvedAniListClient =
+          anilistClient ??
+          (config.anilistEnabled
+              ? AniListClient(
+                  httpClient: pooledCatalogHttpClient,
+                  redactor: resolvedRedactor,
+                )
+              : null);
+
+      final authService = AuthService(
+        database: resolvedDatabase,
+        config: config,
+        passwordHasher: passwordHasher,
+        loginRateLimiter: loginRateLimiter,
+        oidcLoginRateLimiter: oidcLoginRateLimiter,
+        oidcClient: resolvedOidcClient,
+        allowLocalFallback: allowLocalFallback ?? config.oidcAllowLocalFallback,
+        redactor: resolvedRedactor,
+        clock: clock,
+      );
+
+      final integrationService = IntegrationService(
+        database: resolvedDatabase,
+        redactor: resolvedRedactor,
+        httpClient: resolvedInternalHttpClient,
+        clock: clock,
+      );
+
+      coverStore = CoverStore(
+        configDir: config.configDir,
+        database: resolvedDatabase,
+        integrationService: integrationService,
+        publicHttpClient: coverPublicClient,
+        internalHttpClient: resolvedInternalHttpClient,
+        redactor: resolvedRedactor,
+        logger: logger,
+      );
+
+      final discoverService = DiscoverService(
+        database: resolvedDatabase,
+        config: config,
+        integrationService: integrationService,
+        coverStore: coverStore,
+        tmdbClient: resolvedTmdbClient,
+        anilistClient: resolvedAniListClient,
+        redactor: resolvedRedactor,
+        logger: logger,
+      );
+
+      final requestService = RequestService(
+        database: resolvedDatabase,
+        config: config,
+        integrationService: integrationService,
+        coverStore: coverStore,
+        httpClient: resolvedInternalHttpClient,
+        notificationHttpClient: resolvedNotificationClient,
+        redactor: resolvedRedactor,
+        logger: logger,
+        clock: clock,
+      );
+
+      final librarySyncService = LibrarySyncService(
+        database: resolvedDatabase,
+        integrationService: integrationService,
+        coverStore: coverStore,
+        httpClient: resolvedInternalHttpClient,
+        extrasHttpClient: resolvedExtrasInternalHttpClient,
+        redactor: resolvedRedactor,
+        logger: logger,
+        clock: clock,
+      );
+
+      final watchRuleService = WatchRuleService(
+        database: resolvedDatabase,
+        discoverService: discoverService,
+        clock: clock,
+      );
+
+      final webhookService = WebhookService(
+        database: resolvedDatabase,
+        requestService: requestService,
+        clock: clock,
+      );
+
+      final adminService = AdminService(
+        database: resolvedDatabase,
+        config: config,
+        authService: authService,
+        integrationService: integrationService,
+        coverStore: coverStore,
+        discoverService: discoverService,
+        watchRuleService: watchRuleService,
+        redactor: resolvedRedactor,
+      );
+
+      final routeRegistry = RouteRegistry();
+      registerDocsRoutes(
+        routeRegistry,
+        authService: authService,
+        openApiPath: openApiPath,
+        staticDir: config.staticDir,
+      );
+      registerAuthRoutes(routeRegistry, authService: authService);
+      registerDiscoverRoutes(
+        routeRegistry,
+        authService: authService,
+        discoverService: discoverService,
+        coverStore: coverStore,
+      );
+      registerRequestRoutes(
+        routeRegistry,
+        authService: authService,
+        requestService: requestService,
+      );
+      registerLibraryRoutes(
+        routeRegistry,
+        authService: authService,
+        librarySyncService: librarySyncService,
+      );
+      registerWatchRuleRoutes(
+        routeRegistry,
+        authService: authService,
+        watchRuleService: watchRuleService,
+      );
+      registerAdminRoutes(
+        routeRegistry,
+        authService: authService,
+        adminService: adminService,
+      );
+      registerWebhookRoutes(routeRegistry, webhookService: webhookService);
+
+      final fallbackHandler = createSpaFallbackHandler(
+        staticDirectory: config.staticDir,
+        reservedPrefixes: _reservedPrefixes,
+      );
+      final apiHandler = shelf.Cascade()
+          .add(routeRegistry.router.call)
+          .add(fallbackHandler)
+          .handler;
+
+      final csrfMiddleware = sameOriginCsrfMiddleware(
+        proxyPolicy: config.trustedProxies,
+        publicBaseUrl: config.publicBaseUrl,
+        directHostResolver: directHostResolver,
+        redactor: resolvedRedactor,
+      );
+
+      shelf.Handler csrfWrapper(shelf.Handler inner) {
+        final guarded = csrfMiddleware(inner);
+        return (shelf.Request request) {
+          if (_isFulfillmentWebhookPost(request)) {
+            return inner(request);
+          }
+          return guarded(request);
         };
-        return inner(request.change(context: nextContext));
-      };
+      }
+
+      shelf.Handler directHostContextMiddleware(shelf.Handler inner) {
+        if (directHostResolver == null) {
+          return inner;
+        }
+        return (shelf.Request request) {
+          final resolvedHost = directHostResolver(request);
+          final nextContext = <String, Object>{
+            directHostResolvedContextKey: true,
+            directHostContextKey: ?resolvedHost,
+          };
+          return inner(request.change(context: nextContext));
+        };
+      }
+
+      final handler = const shelf.Pipeline()
+          .addMiddleware(directHostContextMiddleware)
+          .addMiddleware(
+            securityHeadersMiddleware(
+              preserveStricterCsp: true,
+              isNoStorePath: (uri) =>
+                  matchesReservedPathPrefix(uri, _reservedPrefixes),
+            ),
+          )
+          .addMiddleware(
+            domainErrorMiddleware(redactor: resolvedRedactor, logger: logger),
+          )
+          .addMiddleware(csrfWrapper)
+          .addHandler(apiHandler);
+
+      return UniseerrApp(
+        config: config,
+        database: resolvedDatabase,
+        redactor: resolvedRedactor,
+        transports: transports,
+        authService: authService,
+        integrationService: integrationService,
+        coverStore: coverStore,
+        discoverService: discoverService,
+        requestService: requestService,
+        librarySyncService: librarySyncService,
+        watchRuleService: watchRuleService,
+        webhookService: webhookService,
+        adminService: adminService,
+        routeRegistry: routeRegistry,
+        handler: handler,
+        tmdbClient: tmdbClient == null ? resolvedTmdbClient : null,
+        anilistClient: anilistClient == null ? resolvedAniListClient : null,
+        oidcClient: oidcClient == null ? resolvedOidcClient : null,
+        ownsDatabase: ownsDatabase,
+      );
+    } catch (_) {
+      coverStore?.close();
+      if (tmdbClient == null) {
+        resolvedTmdbClient?.close();
+      }
+      if (anilistClient == null) {
+        resolvedAniListClient?.close();
+      }
+      if (oidcClient == null) {
+        resolvedOidcClient?.close();
+      }
+      for (final client in ownedHttpClients) {
+        client.close();
+      }
+      if (ownsDatabase) {
+        resolvedDatabase.close();
+      }
+      rethrow;
     }
-
-    final handler = const shelf.Pipeline()
-        .addMiddleware(directHostContextMiddleware)
-        .addMiddleware(
-          _securityHeadersPreservingSandboxMiddleware(
-            isNoStorePath: _isReservedPath,
-          ),
-        )
-        .addMiddleware(
-          domainErrorMiddleware(redactor: resolvedRedactor, logger: logger),
-        )
-        .addMiddleware(csrfWrapper)
-        .addHandler(apiHandler);
-
-    return UniseerrApp(
-      config: config,
-      database: resolvedDatabase,
-      redactor: resolvedRedactor,
-      transports: transports,
-      authService: authService,
-      integrationService: integrationService,
-      coverStore: coverStore,
-      discoverService: discoverService,
-      requestService: requestService,
-      librarySyncService: librarySyncService,
-      watchRuleService: watchRuleService,
-      webhookService: webhookService,
-      adminService: adminService,
-      routeRegistry: routeRegistry,
-      handler: handler,
-      tmdbClient: tmdbClient == null ? resolvedTmdbClient : null,
-      anilistClient: anilistClient == null ? resolvedAniListClient : null,
-      oidcClient: oidcClient == null ? resolvedOidcClient : null,
-      ownsDatabase: ownsDatabase,
-    );
   }
 
   /// Releases owned resources cleanly.
@@ -470,104 +502,4 @@ class UniseerrApp {
     'api-docs',
     'swagger-ui',
   };
-
-  static bool _isReservedPath(Uri uri) {
-    final rawPath = uri.path;
-    if (_matchesReservedPrefix(rawPath)) {
-      return true;
-    }
-    try {
-      final decodedPath = Uri.decodeComponent(rawPath);
-      if (_matchesReservedPrefix(decodedPath)) {
-        return true;
-      }
-      final firstSegment = uri.pathSegments
-          .where((segment) => segment.isNotEmpty)
-          .firstOrNull
-          ?.toLowerCase();
-      if (firstSegment != null) {
-        if (_reservedPrefixes.contains(firstSegment) ||
-            _matchesReservedPrefix(firstSegment)) {
-          return true;
-        }
-      }
-    } on FormatException {
-      return true;
-    } on ArgumentError {
-      return true;
-    }
-    return false;
-  }
-
-  static bool _matchesReservedPrefix(String pathValue) {
-    final normalized = pathValue.toLowerCase().replaceFirst(RegExp(r'^/+'), '');
-    for (final prefix in _reservedPrefixes) {
-      if (normalized == prefix || normalized.startsWith('$prefix/')) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  static shelf.Middleware _securityHeadersPreservingSandboxMiddleware({
-    required bool Function(Uri uri) isNoStorePath,
-  }) {
-    final baselineMiddleware = securityHeadersMiddleware(
-      isNoStorePath: isNoStorePath,
-    );
-    return (shelf.Handler innerHandler) {
-      return (shelf.Request request) async {
-        final innerResponse = await innerHandler(request);
-        final existingCsp = innerResponse.headers['content-security-policy'];
-        final wrapped = await baselineMiddleware((_) async => innerResponse)(
-          request,
-        );
-        if (existingCsp == sandboxAssetContentSecurityPolicy) {
-          return wrapped.change(
-            headers: const <String, Object>{
-              'content-security-policy': sandboxAssetContentSecurityPolicy,
-            },
-          );
-        }
-        return wrapped;
-      };
-    };
-  }
-
-  static shelf.Handler _createSpaOrNotFoundHandler(String? staticDir) {
-    final hasStaticDir =
-        staticDir != null &&
-        staticDir.trim().isNotEmpty &&
-        Directory(staticDir).existsSync();
-    final staticHandler = hasStaticDir
-        ? createStaticHandler(staticDir, defaultDocument: 'index.html')
-        : null;
-    final indexFile = hasStaticDir
-        ? File(path.join(staticDir, 'index.html'))
-        : null;
-
-    return (shelf.Request request) async {
-      if (_isReservedPath(request.url)) {
-        return const NotFoundError('Route not found.').toShelfResponse();
-      }
-      if (staticHandler != null) {
-        final staticResponse = await staticHandler(request);
-        if (staticResponse.statusCode != 404) {
-          return staticResponse;
-        }
-        if (request.method.toUpperCase() == 'GET' &&
-            indexFile != null &&
-            await indexFile.exists()) {
-          return shelf.Response.ok(
-            await indexFile.readAsBytes(),
-            headers: const <String, Object>{
-              'content-type': 'text/html; charset=utf-8',
-              'cache-control': 'no-cache',
-            },
-          );
-        }
-      }
-      return const NotFoundError('Route not found.').toShelfResponse();
-    };
-  }
 }

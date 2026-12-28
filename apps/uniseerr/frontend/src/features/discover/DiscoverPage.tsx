@@ -14,6 +14,7 @@ import {
 import { EmptyState } from '../../core/ui/EmptyState';
 import { LoadingState } from '../../core/ui/LoadingState';
 import { MediaCard } from '../../core/ui/MediaCard';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { MediaDetailModal } from './MediaDetailModal';
 
 export function DiscoverPage() {
@@ -126,10 +127,10 @@ export function DiscoverPage() {
         searchQuery.isLoading ? (
           <LoadingState label="Searching…" className="py-16" />
         ) : searchQuery.isError ? (
-          <EmptyState
-            icon={Compass}
-            title="Search failed"
-            description={searchQuery.error instanceof Error ? searchQuery.error.message : 'Unable to query providers.'}
+          <QueryErrorBanner
+            error={searchQuery.error}
+            fallbackMessage="Unable to query providers."
+            onRetry={() => void searchQuery.refetch()}
           />
         ) : searchResults.length === 0 ? (
           <EmptyState
@@ -157,10 +158,10 @@ export function DiscoverPage() {
       ) : discoverQuery.isLoading ? (
         <LoadingState label="Loading discovery rails…" className="py-16" />
       ) : discoverQuery.isError ? (
-        <EmptyState
-          icon={Compass}
-          title="Could not load discovery feed"
-          description={discoverQuery.error instanceof Error ? discoverQuery.error.message : 'Provider request failed.'}
+        <QueryErrorBanner
+          error={discoverQuery.error}
+          fallbackMessage="Provider request failed."
+          onRetry={() => void discoverQuery.refetch()}
         />
       ) : rails.length === 0 && fallbackItems.length === 0 ? (
         <EmptyState

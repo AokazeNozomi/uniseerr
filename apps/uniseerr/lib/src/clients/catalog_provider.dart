@@ -32,6 +32,11 @@ class CatalogProvider {
   ) async {
     final items = await extension.items('detail', input);
     if (items.isEmpty) throw const NotFoundError('Media not found.');
+    if (items.length != 1) {
+      throw const UpstreamError(
+        'Catalog provider returned multiple items for detail lookup.',
+      );
+    }
     final item = CatalogDetail.fromJson(items.single);
     if (!AdultPolicy.canView(
       isAdult: item.isAdult,

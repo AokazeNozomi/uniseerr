@@ -1,7 +1,7 @@
 import 'package:meta/meta.dart';
 
-import '../errors/domain_errors.dart';
-import '../storage/sqlite_helpers.dart';
+import '../../errors/domain_errors.dart';
+import '../../storage/sqlite_helpers.dart';
 
 String _utcNowIso() => formatSqliteUtcTimestamp(DateTime.now());
 

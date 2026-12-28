@@ -17,7 +17,7 @@ Future<void> main() async {
   late Directory tempDir;
 
   setUp(() {
-    tempDir = Directory.systemTemp.createTempSync('uniseerr_auth_test_');
+    tempDir = createPackageTestTempDir('uniseerr_auth_test_');
     final swaggerDir = Directory(
       path.join(tempDir.path, 'static', 'swagger-ui'),
     )..createSync(recursive: true);
@@ -27,12 +27,6 @@ Future<void> main() async {
         .writeAsStringSync('// swagger js');
     File(path.join(tempDir.path, 'static', 'index.html'))
         .writeAsStringSync('<html><body>SPA</body></html>');
-  });
-
-  tearDown(() {
-    if (tempDir.existsSync()) {
-      tempDir.deleteSync(recursive: true);
-    }
   });
 
   group('Local auth, CSRF, API keys, and Swagger UI security', () {

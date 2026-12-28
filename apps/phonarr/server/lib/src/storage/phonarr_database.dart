@@ -6,6 +6,41 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/phonarr_models.dart';
 
+/// Validated repository extension entry ready to be persisted atomically inside
+/// a single SQLite transaction.
+final class DiscoveredExtensionEntry {
+  const DiscoveredExtensionEntry({
+    required this.id,
+    required this.name,
+    required this.version,
+    required this.downloadUrl,
+    required this.sha256,
+    required this.allowedHosts,
+    required this.jpProxyPolicy,
+    required this.contentRating,
+    required this.capabilities,
+  });
+
+  final String id;
+  final String name;
+  final String version;
+  final String downloadUrl;
+  final String sha256;
+  final List<String> allowedHosts;
+  final JpProxyPolicy jpProxyPolicy;
+  final String contentRating;
+  final List<String> capabilities;
+}
+
+/// Pair of previous and newly saved extension records returned from an atomic
+/// repository sync commit so stale artifacts are cleaned up post-commit.
+final class SyncedExtensionChange {
+  const SyncedExtensionChange({required this.saved, this.prior});
+
+  final InstalledExtension saved;
+  final InstalledExtension? prior;
+}
+
 /// Versioned SQLite migrations for `Phonarr.db`.
 final List<DatabaseMigration> phonarrMigrations = <DatabaseMigration>[
   DatabaseMigration(
@@ -196,16 +231,30 @@ final class ExtensionRepositoryStore {
     );
   }
 
-  void deleteRepository(String id) {
-    _manager.runInImmediateTransaction((database) {
-      database
-        ..execute(
-          'DELETE FROM installed_extensions WHERE repo_id = ?;',
+  List<InstalledExtension> deleteRepository(String id) =>
+      _manager.runInImmediateTransaction((database) {
+        final existingRepo = database.select(
+          'SELECT id FROM extension_repos WHERE id = ? LIMIT 1;',
           <Object?>[id],
-        )
-        ..execute('DELETE FROM extension_repos WHERE id = ?;', <Object?>[id]);
-    });
-  }
+        );
+        if (existingRepo.isEmpty) {
+          throw NotFoundError('Extension repository "$id" was not found.');
+        }
+        final extensionRows = database.select(
+          'SELECT * FROM installed_extensions WHERE repo_id = ?;',
+          <Object?>[id],
+        );
+        final deletedExtensions = extensionRows
+            .map(_mapExtension)
+            .toList(growable: false);
+        database
+          ..execute(
+            'DELETE FROM installed_extensions WHERE repo_id = ?;',
+            <Object?>[id],
+          )
+          ..execute('DELETE FROM extension_repos WHERE id = ?;', <Object?>[id]);
+        return deletedExtensions;
+      });
 
   List<InstalledExtension> listExtensions({ExtensionStatus? status}) {
     final rows = status == null
@@ -234,9 +283,10 @@ final class ExtensionRepositoryStore {
   /// - Rejects cross-repository hijacking of an existing extension `id`.
   /// - New extensions always start in [ExtensionStatus.pendingApproval].
   /// - Previously approved extensions whose `sha256`, normalized
-  ///   `allowedHosts`, `jpProxyPolicy`, or `downloadUrl` changes transition to
-  ///   [ExtensionStatus.digestChanged] and clear `artifact_path` until an
-  ///   administrator explicitly re-installs and re-approves.
+  ///   `allowedHosts`, `jpProxyPolicy`, `downloadUrl`, or `contentRating`
+  ///   changes transition to [ExtensionStatus.digestChanged] and clear
+  ///   `artifact_path` until an administrator explicitly re-installs and
+  ///   re-approves.
   InstalledExtension upsertDiscoveredExtension({
     required String id,
     required String repoId,
@@ -249,92 +299,151 @@ final class ExtensionRepositoryStore {
     required String contentRating,
     required List<String> capabilities,
   }) {
-    final normalizedDigest = sha256.trim().toLowerCase();
-    final normalizedAllowedHosts = canonicalizeAllowedHosts(allowedHosts);
+    final now = _utcNowIso();
+    return _manager
+        .runInImmediateTransaction(
+          (database) => _upsertDiscoveredInTransaction(
+            database,
+            repoId: repoId,
+            entry: DiscoveredExtensionEntry(
+              id: id,
+              name: name,
+              version: version,
+              downloadUrl: downloadUrl,
+              sha256: sha256,
+              allowedHosts: allowedHosts,
+              jpProxyPolicy: jpProxyPolicy,
+              contentRating: contentRating,
+              capabilities: capabilities,
+            ),
+            now: now,
+          ),
+        )
+        .saved;
+  }
+
+  /// Atomically persists all validated [entries] and updates `last_synced_at`
+  /// for [repoId] inside a single `IMMEDIATE` transaction.
+  List<SyncedExtensionChange> commitRepositorySync({
+    required String repoId,
+    required List<DiscoveredExtensionEntry> entries,
+  }) {
     final now = _utcNowIso();
     return _manager.runInImmediateTransaction((database) {
-      final existingRows = database.select(
-        'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
-        <Object?>[id],
-      );
-      if (existingRows.isEmpty) {
-        database.execute(
-          'INSERT INTO installed_extensions ('
-          '  id, repo_id, name, version, download_url, sha256, approved_sha256, '
-          '  status, allowed_hosts_json, jp_proxy_policy, content_rating, '
-          '  capabilities_json, settings_json, artifact_path, updated_at'
-          ') VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?);',
-          <Object?>[
-            id,
-            repoId,
-            name,
-            version,
-            downloadUrl,
-            normalizedDigest,
-            ExtensionStatus.pendingApproval.wireValue,
-            jsonEncode(normalizedAllowedHosts),
-            jpProxyPolicy.wireValue,
-            contentRating,
-            jsonEncode(capabilities),
-            '{}',
-            now,
-          ],
-        );
-      } else {
-        final existing = _mapExtension(existingRows.first);
-        if (existing.repoId != repoId) {
-          throw ConflictError(
-            'Extension "$id" is already owned by repository "${existing.repoId}" '
-            'and cannot be overwritten by "$repoId".',
-          );
-        }
-        final existingAllowedHosts = canonicalizeAllowedHosts(
-          existing.allowedHosts,
-        );
-        final trustChanged =
-            existing.sha256 != normalizedDigest ||
-            (existing.approvedSha256 != null &&
-                existing.approvedSha256 != normalizedDigest) ||
-            !_sameStringList(existingAllowedHosts, normalizedAllowedHosts) ||
-            existing.jpProxyPolicy != jpProxyPolicy ||
-            existing.downloadUrl != downloadUrl;
-        final nextStatus = trustChanged
-            ? ((existing.status == ExtensionStatus.approved ||
-                      existing.approvedSha256 != null)
-                  ? ExtensionStatus.digestChanged
-                  : ExtensionStatus.pendingApproval)
-            : existing.status;
-        final nextArtifactPath = trustChanged ? null : existing.artifactPath;
-        database.execute(
-          'UPDATE installed_extensions SET '
-          '  repo_id = ?, name = ?, version = ?, download_url = ?, sha256 = ?, '
-          '  status = ?, allowed_hosts_json = ?, jp_proxy_policy = ?, '
-          '  content_rating = ?, capabilities_json = ?, artifact_path = ?, '
-          '  updated_at = ? '
-          'WHERE id = ?;',
-          <Object?>[
-            repoId,
-            name,
-            version,
-            downloadUrl,
-            normalizedDigest,
-            nextStatus.wireValue,
-            jsonEncode(normalizedAllowedHosts),
-            jpProxyPolicy.wireValue,
-            contentRating,
-            jsonEncode(capabilities),
-            nextArtifactPath,
-            now,
-            id,
-          ],
+      final changes = <SyncedExtensionChange>[];
+      for (final entry in entries) {
+        changes.add(
+          _upsertDiscoveredInTransaction(
+            database,
+            repoId: repoId,
+            entry: entry,
+            now: now,
+          ),
         );
       }
-      final savedRows = database.select(
-        'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
-        <Object?>[id],
+      database.execute(
+        'UPDATE extension_repos SET last_synced_at = ? WHERE id = ?;',
+        <Object?>[now, repoId],
       );
-      return _mapExtension(savedRows.first);
+      return changes;
     });
+  }
+
+  SyncedExtensionChange _upsertDiscoveredInTransaction(
+    Database database, {
+    required String repoId,
+    required DiscoveredExtensionEntry entry,
+    required String now,
+  }) {
+    final normalizedDigest = entry.sha256.trim().toLowerCase();
+    final normalizedAllowedHosts = canonicalizeAllowedHosts(entry.allowedHosts);
+    final existingRows = database.select(
+      'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
+      <Object?>[entry.id],
+    );
+    InstalledExtension? prior;
+    if (existingRows.isEmpty) {
+      database.execute(
+        'INSERT INTO installed_extensions ('
+        '  id, repo_id, name, version, download_url, sha256, approved_sha256, '
+        '  status, allowed_hosts_json, jp_proxy_policy, content_rating, '
+        '  capabilities_json, settings_json, artifact_path, updated_at'
+        ') VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?);',
+        <Object?>[
+          entry.id,
+          repoId,
+          entry.name,
+          entry.version,
+          entry.downloadUrl,
+          normalizedDigest,
+          ExtensionStatus.pendingApproval.wireValue,
+          jsonEncode(normalizedAllowedHosts),
+          entry.jpProxyPolicy.wireValue,
+          entry.contentRating,
+          jsonEncode(entry.capabilities),
+          '{}',
+          now,
+        ],
+      );
+    } else {
+      final existing = _mapExtension(existingRows.first);
+      prior = existing;
+      if (existing.repoId != repoId) {
+        throw ConflictError(
+          'Extension "${entry.id}" is already owned by repository "${existing.repoId}" '
+          'and cannot be overwritten by "$repoId".',
+        );
+      }
+      final existingAllowedHosts = canonicalizeAllowedHosts(
+        existing.allowedHosts,
+      );
+      final trustChanged =
+          existing.sha256 != normalizedDigest ||
+          (existing.approvedSha256 != null &&
+              existing.approvedSha256 != normalizedDigest) ||
+          !_sameStringList(existingAllowedHosts, normalizedAllowedHosts) ||
+          existing.jpProxyPolicy != entry.jpProxyPolicy ||
+          existing.downloadUrl != entry.downloadUrl ||
+          existing.contentRating.trim() != entry.contentRating.trim();
+      final nextStatus = trustChanged
+          ? ((existing.status == ExtensionStatus.approved ||
+                    existing.approvedSha256 != null)
+                ? ExtensionStatus.digestChanged
+                : ExtensionStatus.pendingApproval)
+          : existing.status;
+      final nextArtifactPath = trustChanged ? null : existing.artifactPath;
+      database.execute(
+        'UPDATE installed_extensions SET '
+        '  repo_id = ?, name = ?, version = ?, download_url = ?, sha256 = ?, '
+        '  status = ?, allowed_hosts_json = ?, jp_proxy_policy = ?, '
+        '  content_rating = ?, capabilities_json = ?, artifact_path = ?, '
+        '  updated_at = ? '
+        'WHERE id = ?;',
+        <Object?>[
+          repoId,
+          entry.name,
+          entry.version,
+          entry.downloadUrl,
+          normalizedDigest,
+          nextStatus.wireValue,
+          jsonEncode(normalizedAllowedHosts),
+          entry.jpProxyPolicy.wireValue,
+          entry.contentRating,
+          jsonEncode(entry.capabilities),
+          nextArtifactPath,
+          now,
+          entry.id,
+        ],
+      );
+    }
+    final savedRows = database.select(
+      'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
+      <Object?>[entry.id],
+    );
+    return SyncedExtensionChange(
+      saved: _mapExtension(savedRows.first),
+      prior: prior,
+    );
   }
 
   void setArtifactPath(String id, String artifactPath) {
@@ -344,6 +453,37 @@ final class ExtensionRepositoryStore {
       <Object?>[artifactPath, _utcNowIso(), id],
     );
   }
+
+  /// Persists [artifactPath] for [id] only if the row still exists and its
+  /// manifest `sha256` still matches [expectedSha256], returning the previous
+  /// `artifact_path` (if any).
+  String? setArtifactPathIfDigestMatches(
+    String id, {
+    required String expectedSha256,
+    required String artifactPath,
+  }) => _manager.runInImmediateTransaction((database) {
+    final rows = database.select(
+      'SELECT sha256, artifact_path FROM installed_extensions WHERE id = ? LIMIT 1;',
+      <Object?>[id],
+    );
+    if (rows.isEmpty) {
+      throw NotFoundError('Extension "$id" was not found.');
+    }
+    final currentSha = (rows.first['sha256'] as String).trim().toLowerCase();
+    final normalizedExpected = expectedSha256.trim().toLowerCase();
+    if (!constantTimeEqualsString(currentSha, normalizedExpected)) {
+      throw ConflictError(
+        'Extension "$id" manifest digest changed while downloading; refusing install.',
+      );
+    }
+    final previousArtifactPath = rows.first['artifact_path'] as String?;
+    database.execute(
+      'UPDATE installed_extensions SET artifact_path = ?, updated_at = ? '
+      'WHERE id = ?;',
+      <Object?>[artifactPath, _utcNowIso(), id],
+    );
+    return previousArtifactPath;
+  });
 
   void clearArtifactPath(String id) {
     _manager.database.execute(
@@ -412,6 +552,21 @@ final class ExtensionRepositoryStore {
   );
 }
 
+/// Minimal identity metadata used to detect sanitized CBZ filename collisions.
+final class AsmrWorkIdentity {
+  const AsmrWorkIdentity({
+    required this.providerId,
+    required this.externalId,
+    this.workCode,
+    required this.title,
+  });
+
+  final String providerId;
+  final String externalId;
+  final String? workCode;
+  final String title;
+}
+
 /// Repository for `asmr_works`.
 final class AsmrWorkRepository {
   const AsmrWorkRepository(this._manager);
@@ -462,14 +617,44 @@ final class AsmrWorkRepository {
     return rows.map(_mapWork).toList(growable: false);
   }
 
+  /// Returns lightweight identities for all works except
+  /// ([excludeProviderId], [excludeExternalId]) for filename collision checks.
+  List<AsmrWorkIdentity> listOtherIdentities({
+    required String excludeProviderId,
+    required String excludeExternalId,
+  }) {
+    final rows = _manager.database.select(
+      'SELECT provider_id, external_id, work_code, title FROM asmr_works '
+      'WHERE NOT (provider_id = ? AND external_id = ?);',
+      <Object?>[excludeProviderId, excludeExternalId],
+    );
+    return rows
+        .map(
+          (row) => AsmrWorkIdentity(
+            providerId: row['provider_id'] as String,
+            externalId: row['external_id'] as String,
+            workCode: row['work_code'] as String?,
+            title: row['title'] as String,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  /// Finds the unique work matching [externalId], throwing [ConflictError] if
+  /// multiple providers own rows with that same identifier.
   AsmrWorkRecord? findByExternalId(String externalId) {
     final rows = _manager.database.select(
       'SELECT * FROM asmr_works WHERE external_id = ? '
-      'ORDER BY updated_at DESC, provider_id ASC LIMIT 1;',
+      'ORDER BY updated_at DESC, provider_id ASC LIMIT 2;',
       <Object?>[externalId],
     );
     if (rows.isEmpty) {
       return null;
+    }
+    if (rows.length > 1) {
+      throw ConflictError(
+        'Multiple library works match externalId "$externalId".',
+      );
     }
     return _mapWork(rows.first);
   }

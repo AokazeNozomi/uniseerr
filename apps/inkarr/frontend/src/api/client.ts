@@ -45,8 +45,10 @@ interface RawInkarrSystemSummary extends RawSystemSummaryBase {
   komgaUsernameConfigured?: boolean;
   komgaPasswordConfigured?: boolean;
   komgaLibraryId?: string | null;
-  anilistEnabled?: boolean;
 }
+
+const LIBRARY_PAGE_LIMIT = 50;
+const MAX_LIBRARY_PAGES = 200;
 
 function hasNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -192,9 +194,31 @@ const {
 export const api = {
   ...commonApi,
 
-  async getLibrary(): Promise<LibraryWork[]> {
-    const payload = await requestJson<{ items?: RawLibraryItem[] }>('/api/v1/library');
-    return (payload.items ?? []).map(mapLibraryItem);
+  async getLibrary(signal?: AbortSignal): Promise<LibraryWork[]> {
+    const allItems: LibraryWork[] = [];
+    const seen = new Set<string>();
+    for (let page = 1; page <= MAX_LIBRARY_PAGES; page += 1) {
+      const payload = await requestJson<{ items?: RawLibraryItem[] }>(
+        `/api/v1/library?page=${page}&limit=${LIBRARY_PAGE_LIMIT}`,
+        signal ? { signal } : undefined,
+      );
+      const batch = payload.items ?? [];
+      let added = 0;
+      for (const rawItem of batch) {
+        const work = mapLibraryItem(rawItem);
+        const key = `${work.providerId}:${work.id}`;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        allItems.push(work);
+        added += 1;
+      }
+      if (batch.length < LIBRARY_PAGE_LIMIT || added === 0) {
+        break;
+      }
+    }
+    return allItems;
   },
 
   async scanLibrary(): Promise<ActionResult> {

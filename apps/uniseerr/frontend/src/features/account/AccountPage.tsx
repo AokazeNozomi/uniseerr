@@ -5,6 +5,8 @@ import { useAuth } from '../../app/AuthGate';
 import { apiFetch, ApiError } from '../../core/api/client';
 import type { CreatedApiKey, PersonalApiKey } from '../../core/api/types';
 import { Badge } from '../../core/ui/Badge';
+import { LoadingState } from '../../core/ui/LoadingState';
+import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
 
 export function AccountPage() {
@@ -13,7 +15,7 @@ export function AccountPage() {
   const { pushToast } = useToast();
 
   const [newKeyName, setNewKeyName] = useState('');
-  const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const [revealedKey, setRevealedKey] = useState<{ id: string; key: string } | null>(null);
 
   const apiKeysQuery = useQuery({
     queryKey: ['personal-api-keys'],
@@ -28,7 +30,7 @@ export function AccountPage() {
       }),
     onSuccess: async (created) => {
       setNewKeyName('');
-      setRevealedKey(created.key);
+      setRevealedKey({ id: created.id, key: created.key });
       pushToast('API key created — copy it now, it will not be shown again', 'success');
       await queryClient.invalidateQueries({ queryKey: ['personal-api-keys'] });
     },
@@ -40,7 +42,8 @@ export function AccountPage() {
   const deleteKeyMutation = useMutation({
     mutationFn: (id: string) =>
       apiFetch(`/api/v1/users/me/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-    onSuccess: async () => {
+    onSuccess: async (_data, deletedId) => {
+      setRevealedKey((previous) => (previous?.id === deletedId ? null : previous));
       pushToast('API key revoked', 'success');
       await queryClient.invalidateQueries({ queryKey: ['personal-api-keys'] });
     },
@@ -116,7 +119,7 @@ export function AccountPage() {
             <p className="font-medium">Copy your new API key now — it will not be shown again:</p>
             <div className="mt-2 flex items-center gap-2">
               <code className="flex-1 overflow-x-auto rounded-lg bg-black/40 px-3 py-2 font-mono text-xs">
-                {revealedKey}
+                {revealedKey.key}
               </code>
               <button
                 type="button"
@@ -126,7 +129,7 @@ export function AccountPage() {
                     return;
                   }
                   try {
-                    await navigator.clipboard.writeText(revealedKey);
+                    await navigator.clipboard.writeText(revealedKey.key);
                     pushToast('API key copied', 'success');
                   } catch {
                     pushToast('Failed to copy API key — copy it manually', 'error');
@@ -141,7 +144,15 @@ export function AccountPage() {
           </div>
         ) : null}
 
-        {apiKeys.length === 0 ? (
+        {apiKeysQuery.isLoading ? (
+          <LoadingState label="Loading API keys…" className="py-6" />
+        ) : apiKeysQuery.isError ? (
+          <QueryErrorBanner
+            error={apiKeysQuery.error}
+            fallbackMessage="Unable to load API keys."
+            onRetry={() => void apiKeysQuery.refetch()}
+          />
+        ) : apiKeys.length === 0 ? (
           <p className="text-sm text-slate-400">No personal API keys created yet.</p>
         ) : (
           <div className="divide-y divide-slate-800 rounded-xl border border-slate-800 bg-[#0b0f19]">
@@ -153,9 +164,10 @@ export function AccountPage() {
                 </div>
                 <button
                   type="button"
+                  disabled={deleteKeyMutation.isPending}
                   onClick={() => deleteKeyMutation.mutate(apiKey.id)}
                   aria-label={`Revoke ${apiKey.name}`}
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300 disabled:opacity-50"
                 >
                   <Trash2 className="h-4 w-4" />
                 </button>

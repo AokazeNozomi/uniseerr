@@ -1,6 +1,6 @@
 import 'package:meta/meta.dart';
 
-import '_json_helpers.dart';
+import 'json_readers.dart';
 
 /// Outbound Japanese proxy routing policy for runner media fetches.
 enum JpProxyPolicy {

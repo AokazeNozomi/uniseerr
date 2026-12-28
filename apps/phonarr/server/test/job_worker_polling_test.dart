@@ -10,12 +10,14 @@ import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'job_worker_fixture.dart';
+import 'test_support.dart';
 
 void main() {
+  final dueAt = DateTime.utc(2020, 1, 1);
   late Directory tempDir;
 
   setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('phonarr_polling_test_');
+    tempDir = await createPackageTestTempDir('phonarr_polling_test_');
   });
 
   tearDown(() async {
@@ -100,7 +102,7 @@ void main() {
           },
           'pollCount': 0,
         },
-        nextRunAt: DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+        nextRunAt: dueAt,
       );
       expect(await worker.processNextAvailable(), isTrue);
       expect(sabPollCalls, 0);
@@ -124,7 +126,7 @@ void main() {
           'downloadId': 'expected-nzo-id',
           'pollCount': 0,
         },
-        nextRunAt: DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+        nextRunAt: dueAt,
       );
       expect(await worker.processNextAvailable(), isTrue);
       expect(await worker.processNextAvailable(), isTrue);
@@ -155,7 +157,7 @@ void main() {
           'pollCount': 0,
         },
         maxAttempts: 60,
-        nextRunAt: DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+        nextRunAt: dueAt,
       );
       expect(await worker.processNextAvailable(), isTrue);
       final failedRequest = harness.database.requests.findById(
@@ -193,7 +195,7 @@ void main() {
           'pollCount': 0,
         },
         maxAttempts: 1,
-        nextRunAt: DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+        nextRunAt: dueAt,
       );
       expect(await worker.processNextAvailable(), isTrue);
       expect(
@@ -250,7 +252,7 @@ void main() {
           'pollCount': 0,
         },
         maxAttempts: 1,
-        nextRunAt: DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+        nextRunAt: dueAt,
       );
       expect(await boundaryWorker.processNextAvailable(), isTrue);
       expect(
@@ -348,9 +350,7 @@ void main() {
             'pollCount': 0,
           },
           maxAttempts: 60,
-          nextRunAt: DateTime.now().toUtc().subtract(
-            const Duration(seconds: 1),
-          ),
+          nextRunAt: dueAt,
         );
       }
 
@@ -386,7 +386,7 @@ void main() {
           },
           'pollCount': 0,
         },
-        nextRunAt: DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+        nextRunAt: dueAt,
       );
 
       // Three polls at identical 50% progress emit only one progress webhook.
@@ -530,7 +530,7 @@ void main() {
         (job) => job.jobType == 'poll_download',
       );
       expect(sabPollJob.payload.containsKey('downloadId'), isFalse);
-      expect(sabPollJob.payload['prowlarrGuid'], 'prowlarr-indexer-guid-abc');
+      expect(sabPollJob.payload.containsKey('prowlarrGuid'), isFalse);
       expect(await worker.processNextAvailable(), isTrue);
       expect(
         harness.database.requests.findById('req_grab_sab')!.status,

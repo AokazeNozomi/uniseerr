@@ -17,10 +17,14 @@ void registerLibraryRoutes(
   routes.get('/api/v1/library', (shelf.Request request) {
     final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final query = request.url.queryParameters;
+    final rawMediaType = query['mediaType']?.trim();
+    final mediaType = rawMediaType != null && rawMediaType.isNotEmpty
+        ? PortalSerializers.parseMediaType(rawMediaType)
+        : null;
     final items = librarySyncService.listLibrary(
       serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
-      mediaType: MediaType.tryParse(query['mediaType']),
+      mediaType: mediaType,
       instanceId: query['instanceId'],
     );
     return jsonResponse(<String, Object?>{'items': items});
@@ -45,13 +49,7 @@ void registerLibraryRoutes(
         authRequestContextFromShelf(request),
       );
       final parameters = await readJsonObject(request);
-      final mediaId = CanonicalMediaId(
-        mediaType: PortalSerializers.parseMediaType(
-          decodePathParam(mediaType, 'mediaType'),
-        ),
-        providerId: decodePathParam(providerId, 'providerId').toLowerCase(),
-        externalId: decodePathParam(externalId, 'externalId'),
-      );
+      final mediaId = _parseMediaIdParams(mediaType, providerId, externalId);
       final result = await librarySyncService.runAction(
         mediaId: mediaId,
         action: decodePathParam(action, 'action'),
@@ -70,60 +68,35 @@ void registerLibraryRoutes(
       String mediaType,
       String providerId,
       String externalId,
-    ) async {
-      final auth = authService.requireAuth(
-        authRequestContextFromShelf(request),
-      );
-      final assetId =
-          request.url.queryParameters['id'] ??
-          request.url.queryParameters['asset'] ??
-          '';
-      if (assetId.isEmpty) {
-        throw const ValidationError('Query parameter "id" is required.');
-      }
-      final mediaId = CanonicalMediaId(
-        mediaType: PortalSerializers.parseMediaType(
-          decodePathParam(mediaType, 'mediaType'),
-        ),
-        providerId: decodePathParam(providerId, 'providerId').toLowerCase(),
-        externalId: decodePathParam(externalId, 'externalId'),
-      );
-      final asset = await librarySyncService.fetchExtraFile(
-        mediaId: mediaId,
-        assetId: assetId,
-        serverAllowAdult: auth.serverAllowAdult,
-        userAllowAdult: auth.user.allowAdult,
-      );
-      return _extraFileResponse(asset);
-    },
+    ) => _handleFetchExtraFile(
+      request,
+      parseMediaId: () =>
+          _parseMediaIdParams(mediaType, providerId, externalId),
+      authService: authService,
+      librarySyncService: librarySyncService,
+    ),
   );
 
-  routes.get('/api/v1/library/<mediaType>/<providerId>/<externalId>/extras', (
-    shelf.Request request,
-    String mediaType,
-    String providerId,
-    String externalId,
-  ) async {
-    final auth = authService.requireAuth(authRequestContextFromShelf(request));
-    final mediaId = CanonicalMediaId(
-      mediaType: PortalSerializers.parseMediaType(
-        decodePathParam(mediaType, 'mediaType'),
-      ),
-      providerId: decodePathParam(providerId, 'providerId').toLowerCase(),
-      externalId: decodePathParam(externalId, 'externalId'),
-    );
-    final items = await librarySyncService.listExtras(
-      mediaId: mediaId,
-      serverAllowAdult: auth.serverAllowAdult,
-      userAllowAdult: auth.user.allowAdult,
-    );
-    return jsonResponse(<String, Object?>{'items': items});
-  });
+  routes.get(
+    '/api/v1/library/<mediaType>/<providerId>/<externalId>/extras',
+    (
+      shelf.Request request,
+      String mediaType,
+      String providerId,
+      String externalId,
+    ) => _handleListExtras(
+      request,
+      parseMediaId: () =>
+          _parseMediaIdParams(mediaType, providerId, externalId),
+      authService: authService,
+      librarySyncService: librarySyncService,
+    ),
+  );
 
   routes.post('/api/v1/library/<itemKey>/hydrate', (
     shelf.Request request,
     String itemKey,
-  ) async {
+  ) {
     return _handleCompositeAction(
       request,
       itemKey: itemKey,
@@ -136,7 +109,7 @@ void registerLibraryRoutes(
   routes.post('/api/v1/library/<itemKey>/subtitles', (
     shelf.Request request,
     String itemKey,
-  ) async {
+  ) {
     return _handleCompositeAction(
       request,
       itemKey: itemKey,
@@ -149,7 +122,7 @@ void registerLibraryRoutes(
   routes.post('/api/v1/library/<itemKey>/lrc', (
     shelf.Request request,
     String itemKey,
-  ) async {
+  ) {
     return _handleCompositeAction(
       request,
       itemKey: itemKey,
@@ -159,41 +132,75 @@ void registerLibraryRoutes(
     );
   });
 
-  routes.get('/api/v1/library/<itemKey>/extras/file', (
-    shelf.Request request,
-    String itemKey,
-  ) async {
-    final auth = authService.requireAuth(authRequestContextFromShelf(request));
-    final assetId =
-        request.url.queryParameters['id'] ??
-        request.url.queryParameters['asset'] ??
-        '';
-    if (assetId.isEmpty) {
-      throw const ValidationError('Query parameter "id" is required.');
-    }
-    final mediaId = LibrarySyncService.parseCompositeKey(itemKey);
-    final asset = await librarySyncService.fetchExtraFile(
-      mediaId: mediaId,
-      assetId: assetId,
-      serverAllowAdult: auth.serverAllowAdult,
-      userAllowAdult: auth.user.allowAdult,
-    );
-    return _extraFileResponse(asset);
-  });
+  routes.get(
+    '/api/v1/library/<itemKey>/extras/file',
+    (shelf.Request request, String itemKey) => _handleFetchExtraFile(
+      request,
+      parseMediaId: () => LibrarySyncService.parseCompositeKey(itemKey),
+      authService: authService,
+      librarySyncService: librarySyncService,
+    ),
+  );
 
-  routes.get('/api/v1/library/<itemKey>/extras', (
-    shelf.Request request,
-    String itemKey,
-  ) async {
-    final auth = authService.requireAuth(authRequestContextFromShelf(request));
-    final mediaId = LibrarySyncService.parseCompositeKey(itemKey);
-    final items = await librarySyncService.listExtras(
-      mediaId: mediaId,
-      serverAllowAdult: auth.serverAllowAdult,
-      userAllowAdult: auth.user.allowAdult,
-    );
-    return jsonResponse(<String, Object?>{'items': items});
-  });
+  routes.get(
+    '/api/v1/library/<itemKey>/extras',
+    (shelf.Request request, String itemKey) => _handleListExtras(
+      request,
+      parseMediaId: () => LibrarySyncService.parseCompositeKey(itemKey),
+      authService: authService,
+      librarySyncService: librarySyncService,
+    ),
+  );
+}
+
+CanonicalMediaId _parseMediaIdParams(
+  String mediaType,
+  String providerId,
+  String externalId,
+) => CanonicalMediaId(
+  mediaType: PortalSerializers.parseMediaType(
+    decodePathParam(mediaType, 'mediaType'),
+  ),
+  providerId: decodePathParam(providerId, 'providerId'),
+  externalId: decodePathParam(externalId, 'externalId'),
+);
+
+Future<shelf.Response> _handleListExtras(
+  shelf.Request request, {
+  required CanonicalMediaId Function() parseMediaId,
+  required AuthService authService,
+  required LibrarySyncService librarySyncService,
+}) async {
+  final auth = authService.requireAuth(authRequestContextFromShelf(request));
+  final items = await librarySyncService.listExtras(
+    mediaId: parseMediaId(),
+    serverAllowAdult: auth.serverAllowAdult,
+    userAllowAdult: auth.user.allowAdult,
+  );
+  return jsonResponse(<String, Object?>{'items': items});
+}
+
+Future<shelf.Response> _handleFetchExtraFile(
+  shelf.Request request, {
+  required CanonicalMediaId Function() parseMediaId,
+  required AuthService authService,
+  required LibrarySyncService librarySyncService,
+}) async {
+  final auth = authService.requireAuth(authRequestContextFromShelf(request));
+  final assetId =
+      request.url.queryParameters['id'] ??
+      request.url.queryParameters['asset'] ??
+      '';
+  if (assetId.isEmpty) {
+    throw const ValidationError('Query parameter "id" is required.');
+  }
+  final asset = await librarySyncService.fetchExtraFile(
+    mediaId: parseMediaId(),
+    assetId: assetId,
+    serverAllowAdult: auth.serverAllowAdult,
+    userAllowAdult: auth.user.allowAdult,
+  );
+  return _extraFileResponse(asset);
 }
 
 Future<shelf.Response> _handleCompositeAction(

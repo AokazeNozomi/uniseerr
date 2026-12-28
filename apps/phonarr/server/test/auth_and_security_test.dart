@@ -6,6 +6,8 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
+
 final class _FakePasswordHasher implements PasswordHasher {
   @override
   Future<String> hash(String password) async =>
@@ -34,7 +36,7 @@ void main() {
   late Directory tempDir;
 
   setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('phonarr_auth_test_');
+    tempDir = await createPackageTestTempDir('phonarr_auth_test_');
   });
 
   tearDown(() async {

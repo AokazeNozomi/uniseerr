@@ -100,25 +100,35 @@ final List<DatabaseMigration> inkarrMigrations = <DatabaseMigration>[
         );
     },
   ),
+  DatabaseMigration(
+    version: 2,
+    description: 'Add index on manga_works.relative_path',
+    up: (Database database) {
+      database.execute(
+        'CREATE INDEX IF NOT EXISTS idx_manga_works_relative_path '
+        'ON manga_works (relative_path);',
+      );
+    },
+  ),
 ];
 
 /// Cohesive persistence facade over `Inkarr.db` exposing typed repositories.
 final class InkarrDatabase {
-  InkarrDatabase._(this.manager)
+  InkarrDatabase._(this.manager, {DateTime Function()? clock})
     : auth = AuthRepository(manager),
       settings = SettingsRepository(manager),
-      extensions = ExtensionRepositoryStore(manager),
+      extensions = ExtensionRepositoryStore(manager, clock: clock),
       works = MangaWorkRepository(manager),
       requests = FulfillmentRequestRepository(manager),
       jobs = JobQueueRepository(manager);
 
   /// Opens (or creates) a persistent SQLite WAL database at [filePath] and runs
   /// pending migrations.
-  factory InkarrDatabase.open(String filePath) {
+  factory InkarrDatabase.open(String filePath, {DateTime Function()? clock}) {
     final manager = SqliteDatabaseManager.open(filePath);
     try {
       manager.migrate(inkarrMigrations);
-      return InkarrDatabase._(manager);
+      return InkarrDatabase._(manager, clock: clock);
     } catch (_) {
       manager.close();
       rethrow;
@@ -126,11 +136,11 @@ final class InkarrDatabase {
   }
 
   /// Opens an isolated in-memory SQLite database and runs pending migrations.
-  factory InkarrDatabase.inMemory() {
+  factory InkarrDatabase.inMemory({DateTime Function()? clock}) {
     final manager = SqliteDatabaseManager.inMemory();
     try {
       manager.migrate(inkarrMigrations);
-      return InkarrDatabase._(manager);
+      return InkarrDatabase._(manager, clock: clock);
     } catch (_) {
       manager.close();
       rethrow;
@@ -150,9 +160,12 @@ final class InkarrDatabase {
 
 /// Repository for `extension_repos` and `installed_extensions` (TrustGate).
 final class ExtensionRepositoryStore {
-  const ExtensionRepositoryStore(this._manager);
+  const ExtensionRepositoryStore(this._manager, {this.clock});
 
   final SqliteDatabaseManager _manager;
+  final DateTime Function()? clock;
+
+  String _utcNowIso() => formatSqliteUtcTimestamp((clock ?? DateTime.now)());
 
   List<ExtensionRepository> listRepositories() {
     final rows = _manager.database.select(
@@ -182,7 +195,7 @@ final class ExtensionRepositoryStore {
       'ON CONFLICT(id) DO UPDATE SET '
       '  name = excluded.name, ecosystem = excluded.ecosystem, '
       '  index_url = excluded.index_url, enabled = excluded.enabled, '
-      '  last_synced_at = excluded.last_synced_at;',
+      '  last_synced_at = COALESCE(excluded.last_synced_at, extension_repos.last_synced_at);',
       <Object?>[
         repository.id,
         repository.name,
@@ -195,21 +208,20 @@ final class ExtensionRepositoryStore {
     );
   }
 
-  void markRepositorySynced(String id) {
-    _manager.database.execute(
-      'UPDATE extension_repos SET last_synced_at = ? WHERE id = ?;',
-      <Object?>[_utcNowIso(), id],
-    );
-  }
-
-  void deleteRepository(String id) {
-    _manager.runInImmediateTransaction((database) {
+  List<InstalledExtension> deleteRepository(String id) {
+    return _manager.runInImmediateTransaction((database) {
+      final rows = database.select(
+        'SELECT * FROM installed_extensions WHERE repo_id = ?;',
+        <Object?>[id],
+      );
+      final deleted = rows.map(_mapExtension).toList(growable: false);
       database
         ..execute(
           'DELETE FROM installed_extensions WHERE repo_id = ?;',
           <Object?>[id],
         )
         ..execute('DELETE FROM extension_repos WHERE id = ?;', <Object?>[id]);
+      return deleted;
     });
   }
 
@@ -244,32 +256,15 @@ final class ExtensionRepositoryStore {
   ///   [ExtensionStatus.digestChanged] and clear `artifact_path` until an
   ///   administrator explicitly re-installs and re-approves.
   InstalledExtension upsertDiscoveredExtension({
-    required String id,
     required String repoId,
-    required ExtensionEcosystem ecosystem,
-    required String name,
-    required String version,
-    required String downloadUrl,
-    required String sha256,
-    required List<String> languages,
-    required String contentRating,
-    String? apiFamily,
+    required DiscoveredExtensionInput entry,
   }) {
-    final normalizedDigest = sha256.trim().toLowerCase();
     final now = _utcNowIso();
     return _manager.runInImmediateTransaction(
       (database) => _upsertDiscoveredExtensionInTransaction(
         database,
         repoId: repoId,
-        id: id,
-        ecosystem: ecosystem,
-        name: name,
-        version: version,
-        downloadUrl: downloadUrl,
-        normalizedDigest: normalizedDigest,
-        languages: languages,
-        contentRating: contentRating,
-        apiFamily: apiFamily,
+        entry: entry,
         now: now,
       ).saved,
     );
@@ -314,15 +309,7 @@ final class ExtensionRepositoryStore {
           _upsertDiscoveredExtensionInTransaction(
             database,
             repoId: repoId,
-            id: entry.id,
-            ecosystem: entry.ecosystem,
-            name: entry.name,
-            version: entry.version,
-            downloadUrl: entry.downloadUrl,
-            normalizedDigest: entry.sha256.trim().toLowerCase(),
-            languages: entry.languages,
-            contentRating: entry.contentRating,
-            apiFamily: entry.apiFamily,
+            entry: entry,
             now: now,
           ),
         );
@@ -339,17 +326,18 @@ final class ExtensionRepositoryStore {
   _upsertDiscoveredExtensionInTransaction(
     Database database, {
     required String repoId,
-    required String id,
-    required ExtensionEcosystem ecosystem,
-    required String name,
-    required String version,
-    required String downloadUrl,
-    required String normalizedDigest,
-    required List<String> languages,
-    required String contentRating,
-    String? apiFamily,
+    required DiscoveredExtensionInput entry,
     required String now,
   }) {
+    final id = entry.id;
+    final ecosystem = entry.ecosystem;
+    final name = entry.name;
+    final version = entry.version;
+    final downloadUrl = entry.downloadUrl;
+    final normalizedDigest = entry.sha256.trim().toLowerCase();
+    final languages = entry.languages;
+    final contentRating = entry.contentRating;
+    final apiFamily = entry.apiFamily;
     final existingRows = database.select(
       'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
       <Object?>[id],
@@ -445,39 +433,87 @@ final class ExtensionRepositoryStore {
 
   /// Stores the downloaded artifact path and computed SHA-256 digest (for
   /// repositories whose catalog index omitted a digest).
+  ///
+  /// When optional CAS preconditions ([expectedDownloadUrl], [expectedVersion],
+  /// [expectedSha256]) are supplied, throws [ConflictError] if the row no
+  /// longer matches.
   void setInstalledArtifact({
     required String id,
     required String artifactPath,
     String? sha256,
+    String? expectedDownloadUrl,
+    String? expectedVersion,
+    String? expectedSha256,
   }) {
     final normalizedDigest = sha256?.trim().toLowerCase();
-    if (normalizedDigest != null && normalizedDigest.isNotEmpty) {
-      _manager.database.execute(
-        'UPDATE installed_extensions SET artifact_path = ?, sha256 = ?, '
-        'updated_at = ? WHERE id = ?;',
-        <Object?>[artifactPath, normalizedDigest, _utcNowIso(), id],
-      );
-    } else {
-      _manager.database.execute(
-        'UPDATE installed_extensions SET artifact_path = ?, updated_at = ? '
-        'WHERE id = ?;',
-        <Object?>[artifactPath, _utcNowIso(), id],
+    final setClauses = <String>[
+      'artifact_path = ?',
+      if (normalizedDigest != null && normalizedDigest.isNotEmpty) 'sha256 = ?',
+      'updated_at = ?',
+    ];
+    final args = <Object?>[
+      artifactPath,
+      if (normalizedDigest != null && normalizedDigest.isNotEmpty)
+        normalizedDigest,
+      _utcNowIso(),
+    ];
+    final whereClauses = <String>['id = ?'];
+    args.add(id);
+    if (expectedDownloadUrl != null) {
+      whereClauses.add('download_url = ?');
+      args.add(expectedDownloadUrl);
+    }
+    if (expectedVersion != null) {
+      whereClauses.add('version = ?');
+      args.add(expectedVersion);
+    }
+    if (expectedSha256 != null) {
+      whereClauses.add('sha256 = ?');
+      args.add(expectedSha256.trim().toLowerCase());
+    }
+    _manager.database.execute(
+      'UPDATE installed_extensions SET ${setClauses.join(', ')} '
+      'WHERE ${whereClauses.join(' AND ')};',
+      args,
+    );
+    if (_manager.database.updatedRows == 0) {
+      throw ConflictError(
+        'Extension "$id" changed while installing; retry after syncing.',
       );
     }
   }
 
-  void approveExtension(String id, String verifiedSha256) {
+  /// Marks [id] approved only when its persisted `sha256` (and optional
+  /// [expectedArtifactPath]) still matches [verifiedSha256].
+  void approveExtension(
+    String id,
+    String verifiedSha256, {
+    String? expectedArtifactPath,
+  }) {
+    final normalizedSha = verifiedSha256.trim().toLowerCase();
+    final whereClauses = <String>['id = ?', 'sha256 = ?'];
+    final args = <Object?>[
+      normalizedSha,
+      ExtensionStatus.approved.wireValue,
+      _utcNowIso(),
+      id,
+      normalizedSha,
+    ];
+    if (expectedArtifactPath != null) {
+      whereClauses.add('artifact_path = ?');
+      args.add(expectedArtifactPath);
+    }
     _manager.database.execute(
       'UPDATE installed_extensions SET '
       '  approved_sha256 = ?, status = ?, updated_at = ? '
-      'WHERE id = ?;',
-      <Object?>[
-        verifiedSha256.trim().toLowerCase(),
-        ExtensionStatus.approved.wireValue,
-        _utcNowIso(),
-        id,
-      ],
+      'WHERE ${whereClauses.join(' AND ')};',
+      args,
     );
+    if (_manager.database.updatedRows == 0) {
+      throw ConflictError(
+        'Extension "$id" changed while approving; retry after reviewing the updated manifest.',
+      );
+    }
   }
 
   void setStatus(String id, ExtensionStatus status) {
@@ -588,7 +624,9 @@ final class MangaWorkRepository {
 
   List<MangaWorkRecord> list({int limit = 50, int offset = 0}) {
     final rows = _manager.database.select(
-      'SELECT * FROM manga_works ORDER BY updated_at DESC LIMIT ? OFFSET ?;',
+      'SELECT * FROM manga_works '
+      'ORDER BY updated_at DESC, provider_id ASC, external_id ASC '
+      'LIMIT ? OFFSET ?;',
       <Object?>[limit, offset],
     );
     return rows.map(_mapWork).toList(growable: false);
@@ -610,6 +648,18 @@ final class MangaWorkRepository {
     final rows = _manager.database.select(
       'SELECT * FROM manga_works WHERE provider_id = ? AND external_id = ? LIMIT 1;',
       <Object?>[providerId, externalId],
+    );
+    if (rows.isEmpty) {
+      return null;
+    }
+    return _mapWork(rows.first);
+  }
+
+  MangaWorkRecord? findByRelativePath(String relativePath) {
+    final rows = _manager.database.select(
+      'SELECT * FROM manga_works WHERE relative_path = ? '
+      'ORDER BY updated_at DESC, provider_id ASC LIMIT 1;',
+      <Object?>[relativePath],
     );
     if (rows.isEmpty) {
       return null;
@@ -639,8 +689,6 @@ final class MangaWorkRepository {
   );
 }
 
-String _utcNowIso() => formatSqliteUtcTimestamp(DateTime.now());
-
 List<String> _decodeStringList(String raw) {
   final decoded = jsonDecode(raw);
   if (decoded is! List) {
@@ -666,8 +714,5 @@ Map<String, Object?> _decodeObjectMap(String raw) {
   if (decoded is! Map) {
     return const <String, Object?>{};
   }
-  return <String, Object?>{
-    for (final entry in decoded.entries)
-      if (entry.key is String) entry.key as String: entry.value,
-  };
+  return stringKeyMap(decoded);
 }

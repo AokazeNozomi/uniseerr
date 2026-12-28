@@ -2,10 +2,11 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { BookOpen } from 'lucide-react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArrAppShell } from './AppShell';
+import { ArrSettingsShell } from './ArrSettingsShell';
 import { ArrAuthView } from './AuthView';
 import { ArrBrowseView } from './BrowseView';
 import { ExtensionSettingsModal } from './ExtensionSettingsModal';
-import { ApiError, requestJson } from './http';
+import { ApiError, isSafeHttpOrRelativeUrl, requestJson } from './http';
 import { Layout } from './Layout';
 import { ArrQueueView } from './QueueView';
 import { Modal } from './ui';
@@ -36,6 +37,64 @@ describe('Modal', () => {
     fireEvent.mouseDown(dialog);
     fireEvent.mouseUp(dialog);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('moves focus inside on open, traps Tab/Shift+Tab, and restores focus on close', () => {
+    const onClose = vi.fn();
+    function Harness({ open }: { open: boolean }) {
+      return (
+        <div>
+          <button type="button">Launcher</button>
+          {open ? (
+            <Modal title="Focus Trap" onClose={onClose}>
+              <button type="button">First</button>
+              <button type="button">Last</button>
+            </Modal>
+          ) : null}
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness open={false} />);
+    const launcher = screen.getByRole('button', { name: 'Launcher' });
+    launcher.focus();
+    expect(launcher).toHaveFocus();
+
+    rerender(<Harness open />);
+    const closeButton = screen.getByRole('button', { name: 'Close modal' });
+    const lastButton = screen.getByRole('button', { name: 'Last' });
+    expect(closeButton).toHaveFocus();
+
+    // Shift+Tab from first focusable wraps to last.
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(lastButton).toHaveFocus();
+
+    // Tab from last focusable wraps back to first.
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(closeButton).toHaveFocus();
+
+    rerender(<Harness open={false} />);
+    expect(launcher).toHaveFocus();
+  });
+
+  it('blocks Escape, backdrop click, and close button when dismissible is false', () => {
+    const onClose = vi.fn();
+    render(
+      <Modal title="Busy Modal" onClose={onClose} dismissible={false}>
+        <button type="button">Action</button>
+      </Modal>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const closeButton = screen.getByRole('button', { name: 'Close modal' });
+    expect(closeButton).toBeDisabled();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.mouseDown(dialog);
+    fireEvent.mouseUp(dialog);
+    fireEvent.click(closeButton);
+
+    expect(onClose).not.toHaveBeenCalled();
   });
 });
 
@@ -147,6 +206,28 @@ describe('requestJson', () => {
     expect(caught).toBeInstanceOf(ApiError);
     expect(caught).toMatchObject({ status: 502, message: 'Bad Gateway' });
     expect(textSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('isSafeHttpOrRelativeUrl', () => {
+  it('allows safe relative paths and http(s) URLs while rejecting backslash protocol-relative URLs', () => {
+    expect(isSafeHttpOrRelativeUrl('/api/v1/catalog/cover/abc')).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('/api/v1/covers/token/abc')).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('https://example.org/cover.jpg')).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('//evil.example/cover.jpg')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('/\\evil.com')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('javascript:alert(1)')).toBe(false);
+  });
+
+  it('rejects ASCII control characters and WHATWG tab/CR/LF relative URL tricks', () => {
+    expect(isSafeHttpOrRelativeUrl('/\t/evil.com')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('/\n/evil.com')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('/\r/evil.com')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('\x00')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('\x1f')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('/api/v1/covers/token/\x00abc')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('/api/v1/covers/token/\x1fabc')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('/api/v1/covers/token/\x7fabc')).toBe(false);
   });
 });
 
@@ -556,6 +637,65 @@ describe('ArrBrowseView', () => {
       expect(within(screen.getByRole('dialog')).queryByRole('alert')).not.toBeInTheDocument();
     });
   });
+
+  it.each(['erotica', '18+'])('classifies contentRating %s as isAdult: true when queuing download', async (contentRating) => {
+    let capturedBody: unknown = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/system/status') {
+        return new Response(
+          JSON.stringify({ providers: [{ id: 'ext-1', name: 'Source One', enabled: true }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('/api/v1/catalog/browse')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                providerId: 'ext-1',
+                externalId: 'ADULT-1',
+                title: 'Adult Work',
+                contentRating,
+              },
+            ],
+            hasMore: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/api/v1/catalog/ext-1/ADULT-1') {
+        return new Response(
+          JSON.stringify({
+            providerId: 'ext-1',
+            externalId: 'ADULT-1',
+            title: 'Adult Work',
+            contentRating,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/api/v1/requests' && init?.method === 'POST') {
+        capturedBody = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ remoteRequestId: 'req-adult' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<ArrBrowseView appName="Inkarr" username="alice" onOpenExtensions={vi.fn()} />);
+    fireEvent.click(await screen.findByText('Adult Work'));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Download' }));
+
+    await waitFor(() =>
+      expect(capturedBody).toMatchObject({
+        options: { isAdult: true },
+      }),
+    );
+  });
 });
 
 describe('ExtensionSettingsModal', () => {
@@ -720,6 +860,71 @@ describe('ExtensionSettingsModal', () => {
       }),
     );
   });
+
+  it('redacts authorization and header keys and preserves newlines for secret JSON objects', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const multilineSecret = { Authorization: 'Bearer abc', 'X-Api-Key': 'secret-1' };
+    render(
+      <ExtensionSettingsModal
+        extensionName="Header Ext"
+        settings={{
+          authorization: '[REDACTED]',
+          'x-api-key': '[REDACTED]',
+          passphrase: '[REDACTED]',
+          private_key: '[REDACTED]',
+          credential_headers: multilineSecret,
+        }}
+        saving={false}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText(/authorization/)).toHaveAttribute('type', 'password');
+    expect(screen.getByLabelText(/x-api-key/)).toHaveAttribute('type', 'password');
+    expect(screen.getByLabelText(/passphrase/)).toHaveAttribute('type', 'password');
+    expect(screen.getByLabelText(/private_key/)).toHaveAttribute('type', 'password');
+
+    const jsonTextarea = screen.getByLabelText('credential_headers');
+    expect(jsonTextarea.tagName).toBe('TEXTAREA');
+    expect(jsonTextarea).toHaveValue(JSON.stringify(multilineSecret, null, 2));
+    expect((jsonTextarea as HTMLTextAreaElement).value).toContain('\n');
+
+    const updatedJson = '{\n  "Authorization": "Bearer updated"\n}';
+    fireEvent.change(jsonTextarea, { target: { value: updatedJson } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledWith({
+        credential_headers: { Authorization: 'Bearer updated' },
+      }),
+    );
+  });
+
+  it('ignores form Enter submit and blocks modal dismissal while saving', () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+    render(
+      <ExtensionSettingsModal
+        extensionName="Saving Ext"
+        settings={{ region: 'jp' }}
+        saving
+        onSave={onSave}
+        onClose={onClose}
+      />,
+    );
+
+    const regionInput = screen.getByLabelText('region');
+    fireEvent.change(regionInput, { target: { value: 'us' } });
+    const form = regionInput.closest('form');
+    expect(form).not.toBeNull();
+    fireEvent.submit(form!);
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    expect(onSave).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Close modal' })).toBeDisabled();
+  });
 });
 
 describe('ArrAppShell', () => {
@@ -801,5 +1006,120 @@ describe('ArrQueueView', () => {
       expect(cancelOne).toBeEnabled();
       expect(cancelTwo).toBeEnabled();
     });
+  });
+
+  it('exposes progressbar ARIA, search input label, and composite keys for duplicate release IDs', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const searchReleases = vi.fn().mockResolvedValue([
+      {
+        id: 'dup-guid',
+        indexerId: 1,
+        title: 'Release From One',
+        indexer: 'Indexer One',
+        protocol: 'torrent',
+        sizeBytes: 1024,
+      },
+      {
+        id: 'dup-guid',
+        indexerId: 2,
+        title: 'Release From Two',
+        indexer: 'Indexer Two',
+        protocol: 'usenet',
+        sizeBytes: 2048,
+      },
+    ]);
+
+    render(
+      <ArrQueueView
+        username="admin"
+        subtitle="Manage jobs"
+        searchDescription="Search"
+        searchPlaceholder="Query"
+        grabLabel="Grab"
+        getQueue={vi.fn().mockResolvedValue([
+          { id: 'job-1', title: 'Active Job', kind: 'download', status: 'running', progress: 42 },
+          { id: 'job-2', title: 'Overflow Job', kind: 'download', status: 'running', progress: 150 },
+        ])}
+        getRequests={vi.fn().mockResolvedValue([])}
+        cancelRequest={vi.fn()}
+        searchReleases={searchReleases}
+        createRequest={vi.fn()}
+      />,
+    );
+
+    const activeBar = await screen.findByRole('progressbar', { name: 'Active Job progress' });
+    expect(activeBar).toHaveAttribute('aria-valuemin', '0');
+    expect(activeBar).toHaveAttribute('aria-valuemax', '100');
+    expect(activeBar).toHaveAttribute('aria-valuenow', '42');
+
+    const overflowBar = screen.getByRole('progressbar', { name: 'Overflow Job progress' });
+    expect(overflowBar).toHaveAttribute('aria-valuenow', '100');
+
+    fireEvent.change(screen.getByLabelText('Search releases'), { target: { value: 'test' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search Releases' }));
+
+    expect(await screen.findByText('Release From One')).toBeInTheDocument();
+    expect(screen.getByText('Release From Two')).toBeInTheDocument();
+    const keyWarnings = errorSpy.mock.calls.filter((call) =>
+      call.some((arg) => typeof arg === 'string' && arg.includes('same key')),
+    );
+    expect(keyWarnings).toHaveLength(0);
+  });
+});
+
+describe('ArrSettingsShell', () => {
+  it('renders integrations, read-only paths, banners, and delegates submit and refresh', () => {
+    const onRefresh = vi.fn();
+    const onSubmit = vi.fn((event: { preventDefault: () => void }) => event.preventDefault());
+
+    render(
+      <ArrSettingsShell
+        description="Runtime defaults."
+        docsUrl="https://example.org/docs"
+        integrations={[
+          {
+            id: 'prowlarr',
+            name: 'Prowlarr',
+            envVar: 'PROWLARR_URL',
+            configured: true,
+            enabled: true,
+            endpoint: 'http://prowlarr:9696',
+          },
+        ]}
+        paths={[
+          {
+            id: 'manga',
+            label: 'Manga Library Directory',
+            envVar: 'MANGA_DIR',
+            path: '/data/media/manga',
+          },
+        ]}
+        loading={false}
+        saving={false}
+        hasData
+        error={null}
+        notice="Settings saved."
+        onRefresh={onRefresh}
+        onSubmit={onSubmit}
+        preferencesTitle="Preferences"
+        preferencesDescription="Saved locally."
+      >
+        <label>
+          <span>Auto-hydrate</span>
+          <input type="checkbox" defaultChecked />
+        </label>
+      </ArrSettingsShell>,
+    );
+
+    expect(screen.getByRole('status')).toHaveTextContent('Settings saved.');
+    expect(screen.getByText('PROWLARR_URL')).toBeInTheDocument();
+    expect(screen.getByText('MANGA_DIR')).toBeInTheDocument();
+    expect(screen.getByLabelText('Auto-hydrate')).toBeChecked();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 });

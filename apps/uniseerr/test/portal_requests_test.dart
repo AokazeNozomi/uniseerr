@@ -15,16 +15,11 @@ Future<void> main() async {
   late Directory tempDir;
 
   setUp(() {
-    tempDir = Directory.systemTemp.createTempSync('uniseerr_requests_test_');
-  });
-
-  tearDown(() {
-    if (tempDir.existsSync()) {
-      tempDir.deleteSync(recursive: true);
-    }
+    tempDir = createPackageTestTempDir('uniseerr_requests_test_');
   });
 
   test('Request dispatch routes to Radarr/Sonarr/Scryer/Inkarr/Phonarr with quotas', () async {
+    final fixedNow = DateTime.utc(2026, 12, 23, 21, 0);
     late final UniseerrApp app;
     final capturedCalls = <String>[];
     final mockInternal = MockClient((request) async {
@@ -136,7 +131,7 @@ Future<void> main() async {
               'isAdult': false,
             }),
           );
-          final ts = '${DateTime.now().millisecondsSinceEpoch ~/ 1000}';
+          final ts = '${fixedNow.millisecondsSinceEpoch ~/ 1000}';
           final callback = await app.handler(
             shelf.Request(
               'POST',
@@ -193,6 +188,7 @@ Future<void> main() async {
       config: UniseerrConfig(configDir: tempDir.path),
       database: database,
       internalHttpClient: mockInternal,
+      clock: () => fixedNow,
     );
     addTearDown(app.close);
 
@@ -576,17 +572,17 @@ Future<void> main() async {
     // R3-M2: Pending SFW requests whose canonical media later becomes adult via
     // library_items, coverStore, or another adult request.
     final sources = <String, CanonicalMediaId>{
-      'library': const CanonicalMediaId(
+      'library': CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '601',
       ),
-      'cover': const CanonicalMediaId(
+      'cover': CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '602',
       ),
-      'request': const CanonicalMediaId(
+      'request': CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '603',
@@ -648,17 +644,17 @@ Future<void> main() async {
     // R3-L1: GET /api/v1/discover/<type>/<provider>/<id> returns 403 to SFW users
     // when locally marked adult (library_items, media_requests, or coverStore),
     // and returns isAdult: true to adult users even when upstream reports adult: false.
-    const discoverLibAdultId = CanonicalMediaId(
+    final discoverLibAdultId = CanonicalMediaId(
       mediaType: MediaType.movie,
       providerId: 'tmdb',
       externalId: '701',
     );
-    const discoverReqAdultId = CanonicalMediaId(
+    final discoverReqAdultId = CanonicalMediaId(
       mediaType: MediaType.movie,
       providerId: 'tmdb',
       externalId: '702',
     );
-    const discoverCoverAdultId = CanonicalMediaId(
+    final discoverCoverAdultId = CanonicalMediaId(
       mediaType: MediaType.movie,
       providerId: 'tmdb',
       externalId: '703',
@@ -824,7 +820,7 @@ Future<void> main() async {
       remoteUrl: 'https://$testCoverHost/rj910001.jpg',
     );
     final otherSfwReq = database.createMediaRequest(
-      mediaId: const CanonicalMediaId(
+      mediaId: CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
         externalId: '910002',

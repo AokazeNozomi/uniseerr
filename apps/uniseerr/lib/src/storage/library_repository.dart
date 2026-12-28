@@ -4,7 +4,6 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
-import 'storage_helpers.dart';
 import 'uniseerr_models.dart';
 
 /// SQLite repository for synced library ownership records.
@@ -41,10 +40,39 @@ final class LibraryRepository {
         title = excluded.title,
         subtitle = excluded.subtitle,
         is_adult = MAX(library_items.is_adult, excluded.is_adult),
-        instance_id = excluded.instance_id,
-        playback_url = excluded.playback_url,
-        cover_ref = excluded.cover_ref,
-        capabilities_state_json = excluded.capabilities_state_json,
+        instance_id = CASE
+          WHEN excluded.instance_id IS NULL THEN library_items.instance_id
+          WHEN excluded.instance_id = library_items.instance_id
+          THEN excluded.instance_id
+          WHEN library_items.instance_id IS NOT NULL
+            AND library_items.capabilities_state_json NOT IN ('', '{}')
+            AND excluded.capabilities_state_json IN ('', '{}')
+          THEN library_items.instance_id
+          WHEN library_items.instance_id IS NOT NULL
+            AND library_items.playback_url IS NOT NULL
+            AND excluded.playback_url IS NULL
+            AND excluded.capabilities_state_json IN ('', '{}')
+          THEN library_items.instance_id
+          ELSE excluded.instance_id
+        END,
+        playback_url = CASE
+          WHEN excluded.instance_id = library_items.instance_id
+          THEN excluded.playback_url
+          ELSE COALESCE(excluded.playback_url, library_items.playback_url)
+        END,
+        cover_ref = CASE
+          WHEN excluded.instance_id = library_items.instance_id
+          THEN excluded.cover_ref
+          ELSE COALESCE(excluded.cover_ref, library_items.cover_ref)
+        END,
+        capabilities_state_json = CASE
+          WHEN excluded.instance_id = library_items.instance_id
+          THEN excluded.capabilities_state_json
+          WHEN excluded.capabilities_state_json IN ('', '{}')
+            AND library_items.capabilities_state_json NOT IN ('', '{}')
+          THEN library_items.capabilities_state_json
+          ELSE excluded.capabilities_state_json
+        END,
         updated_at = excluded.updated_at;
       ''',
       <Object?>[

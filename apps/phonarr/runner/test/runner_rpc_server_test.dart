@@ -9,6 +9,7 @@ import 'package:phonarr_runner/phonarr_runner.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
 import 'test_zip_builder.dart';
 
 const String _rpcScript = r'''
@@ -88,7 +89,7 @@ void main() {
   ]);
 
   setUp(() async {
-    tempDirectory = await Directory.systemTemp.createTemp('phonarr_rpc_');
+    tempDirectory = await createPackageTestTempDir('phonarr_rpc_');
     executor = OutboundHttpExecutor(
       directClient: MockClient((http.Request request) async {
         if (request.url.path == '/cover.png') {
@@ -130,15 +131,22 @@ void main() {
     'content-type': 'application/json',
   };
 
-  test('GET /healthz is unauthenticated and returns ok', () async {
-    final response = await client.get(baseUri.resolve('/healthz'));
-    expect(response.statusCode, equals(200));
-    expect(
-      jsonDecode(response.body),
-      equals(<String, Object?>{'status': 'ok'}),
-    );
-    expect(response.headers['x-content-type-options'], equals('nosniff'));
-  });
+  test(
+    'GET /healthz is unauthenticated, returns ok, and disables autoCompress',
+    () async {
+      final response = await client.get(
+        baseUri.resolve('/healthz'),
+        headers: const <String, String>{'accept-encoding': 'gzip'},
+      );
+      expect(response.statusCode, equals(200));
+      expect(response.headers['content-encoding'], isNull);
+      expect(
+        jsonDecode(response.body),
+        equals(<String, Object?>{'status': 'ok'}),
+      );
+      expect(response.headers['x-content-type-options'], equals('nosniff'));
+    },
+  );
 
   test('all /rpc/v1 routes require valid X-Runner-Token', () async {
     final routes = <(String, String)>[
@@ -433,6 +441,119 @@ async function getWorkDetail(id) {
     );
     expect(afterDelete.title, equals('none'));
   });
+
+  test(
+    'normalizes padded stagedId so DELETE clears session cookie jar',
+    () async {
+      final pxBytes = buildPxZip(
+        manifest: sampleManifest(),
+        script: r'''
+async function getWorkDetail(id) {
+  const res = await phonarrHost.fetch({ url: 'https://audio.example.com/item' });
+  return {
+    providerId: 'example.audio',
+    externalId: id,
+    title: res.body,
+    contentRating: 'safe',
+  };
+}
+''',
+      );
+      final cookieExecutor = OutboundHttpExecutor(
+        directClient: MockClient((http.Request request) async {
+          return http.Response(
+            request.headers['cookie'] ?? 'none',
+            200,
+            headers: const <String, String>{
+              'set-cookie': 'session=padded-1; Path=/',
+            },
+          );
+        }),
+      );
+      addTearDown(cookieExecutor.close);
+      final store = ArtifactStageStore(stageDirectory: tempDirectory);
+      final runtime = PxExtensionRuntime(httpExecutor: cookieExecutor);
+      final cookieServer = RunnerRpcServer(
+        runnerToken: runnerToken,
+        stageStore: store,
+        extensionRuntime: runtime,
+        mediaFetcher: RunnerMediaFetcher(httpExecutor: cookieExecutor),
+      );
+      final httpServer = await cookieServer.start(
+        bindHost: '127.0.0.1',
+        port: 0,
+      );
+      final localBase = Uri.parse('http://127.0.0.1:${httpServer.port}');
+      addTearDown(() => cookieServer.close(force: true));
+
+      final digest = sha256.convert(pxBytes).toString();
+      final staged = await store.stage(
+        StageArtifactRequest(
+          ecosystem: 'phonarr',
+          artifactId: 'padded.cookie',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(pxBytes),
+        ),
+      );
+
+      final firstItem = await client.post(
+        localBase.resolve('/rpc/v1/sessions/item'),
+        headers: authJsonHeaders(),
+        body: jsonEncode(<String, Object?>{
+          'stagedId': '  ${staged.stagedId}  ',
+          'externalId': 'w1',
+        }),
+      );
+      expect(firstItem.statusCode, equals(200));
+      expect(
+        (jsonDecode(firstItem.body) as Map<String, Object?>)['title'],
+        equals('none'),
+      );
+
+      // Second request with normalized stagedId sees cookie from padded call.
+      final secondItem = await client.post(
+        localBase.resolve('/rpc/v1/sessions/item'),
+        headers: authJsonHeaders(),
+        body: jsonEncode(<String, Object?>{
+          'stagedId': staged.stagedId,
+          'externalId': 'w2',
+        }),
+      );
+      expect(secondItem.statusCode, equals(200));
+      expect(
+        (jsonDecode(secondItem.body) as Map<String, Object?>)['title'],
+        equals('session=padded-1'),
+      );
+
+      final deleteRes = await client.delete(
+        localBase.resolve('/rpc/v1/artifacts/${staged.stagedId}'),
+        headers: const <String, String>{'x-runner-token': runnerToken},
+      );
+      expect(deleteRes.statusCode, equals(200));
+
+      await store.stage(
+        StageArtifactRequest(
+          ecosystem: 'phonarr',
+          artifactId: 'padded.cookie',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(pxBytes),
+        ),
+      );
+      final afterDelete = await client.post(
+        localBase.resolve('/rpc/v1/sessions/item'),
+        headers: authJsonHeaders(),
+        body: jsonEncode(<String, Object?>{
+          'stagedId': staged.stagedId,
+          'externalId': 'w3',
+        }),
+      );
+      expect(afterDelete.statusCode, equals(200));
+      expect(
+        (jsonDecode(afterDelete.body) as Map<String, Object?>)['title'],
+        equals('none'),
+      );
+    },
+  );
 
   test(
     'bin/phonarr_runner.dart exits non-zero when RUNNER_TOKEN is unset',

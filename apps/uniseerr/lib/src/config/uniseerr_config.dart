@@ -53,6 +53,7 @@ final class UniseerrConfig {
     Set<String> oidcAdminGroups = const <String>{},
     Set<String> oidcAdultGroups = const <String>{},
     this.oidcAutoLogin = false,
+    this.oidcAllowLocalFallback = false,
     Set<String> externalAdminUsers = const <String>{},
     Set<String> externalAdminGroups = const <String>{},
     this.staticDir,
@@ -114,6 +115,11 @@ final class UniseerrConfig {
       name: 'OIDC_AUTO_LOGIN',
       fallback: false,
     );
+    final oidcAllowLocalFallback = _parseBoolean(
+      env['OIDC_ALLOW_LOCAL_FALLBACK'],
+      name: 'OIDC_ALLOW_LOCAL_FALLBACK',
+      fallback: false,
+    );
 
     return UniseerrConfig(
       port: port,
@@ -134,6 +140,7 @@ final class UniseerrConfig {
       oidcAdminGroups: _parseCsvSet(env['OIDC_ADMIN_GROUPS']),
       oidcAdultGroups: _parseCsvSet(env['OIDC_ADULT_GROUPS']),
       oidcAutoLogin: oidcAutoLogin,
+      oidcAllowLocalFallback: oidcAllowLocalFallback,
       externalAdminUsers: _parseCsvSet(
         env['EXTERNAL_ADMIN_USERS'],
         lowercase: true,
@@ -164,6 +171,7 @@ final class UniseerrConfig {
   final Set<String> oidcAdminGroups;
   final Set<String> oidcAdultGroups;
   final bool oidcAutoLogin;
+  final bool oidcAllowLocalFallback;
   final Set<String> externalAdminUsers;
   final Set<String> externalAdminGroups;
   final String? staticDir;
@@ -210,6 +218,7 @@ final class UniseerrConfig {
     'oidcAdminGroups': oidcAdminGroups.toList(growable: false)..sort(),
     'oidcAdultGroups': oidcAdultGroups.toList(growable: false)..sort(),
     'oidcAutoLogin': oidcAutoLogin,
+    'oidcAllowLocalFallback': oidcAllowLocalFallback,
     'externalAdminUsersConfigured': externalAdminUsers.isNotEmpty,
     'externalAdminUserCount': externalAdminUsers.length,
     'externalAdminGroupsConfigured': externalAdminGroups.isNotEmpty,

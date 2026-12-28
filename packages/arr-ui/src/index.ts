@@ -16,6 +16,11 @@ export {
 } from './api';
 export { ArrAppShell, type ArrShellAuthStatus } from './AppShell';
 export {
+  ArrSettingsShell,
+  type ArrSettingsPathItem,
+  type ArrSettingsShellProps,
+} from './ArrSettingsShell';
+export {
   isAbortError,
   useBusyIds,
   useLatestRequest,

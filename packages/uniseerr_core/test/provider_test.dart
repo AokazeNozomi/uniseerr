@@ -7,6 +7,7 @@ import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../bin/copy_providers.dart' as pack;
+import 'test_support.dart';
 
 void main() {
   test(
@@ -124,8 +125,7 @@ void main() {
     'copyProviders packages only matching JS metadata extensions per app',
     () async {
       Future<Set<String>> packageFor(String app) async {
-        final output = await Directory.systemTemp.createTemp('copy_providers_');
-        addTearDown(() => output.delete(recursive: true));
+        final output = createPackageTestTempDir('copy_providers_');
         await pack.copyProviders(output, app);
         return output
             .listSync()
@@ -159,4 +159,71 @@ void main() {
       );
     },
   );
+
+  test(
+    'ProviderExtension.installed skips non-matching .js filenames',
+    () async {
+      final dir = createPackageTestTempDir('provider_stray_');
+      File('${dir.path}/STRAY.js').writeAsStringSync('// ignored');
+      File('${dir.path}/valid_ext.js').writeAsStringSync(
+        'export function manifest() { return { id: "valid_ext" }; }',
+      );
+      ProviderExtension.setDirectoryOverride(dir);
+      addTearDown(() => ProviderExtension.setDirectoryOverride(null));
+
+      final installed = await ProviderExtension.installed();
+      expect(installed.map((entry) => entry.id), <String>['valid_ext']);
+    },
+  );
+
+  test('CatalogExtension rejects traversal/backslash/control paths and empty querySecret', () async {
+    final dir = createPackageTestTempDir('catalog_path_');
+    for (final entry in <String, String>{
+      'traversal': '/3/../admin',
+      'backslash': r'/3\admin',
+      'control': '/3/search\r\nX-Inject: 1',
+    }.entries) {
+      File('${dir.path}/ext_${entry.key}.js').writeAsStringSync('''
+function* provider() {
+  yield { path: ${jsonEncode(entry.value)}, query: {}, credential: 'api_key' };
+  return { items: [] };
+}
+''');
+    }
+    File('${dir.path}/ext_empty_secret.js').writeAsStringSync('''
+function* provider() {
+  const response = yield { path: '/3/ok', query: {}, credential: 'api_key' };
+  return { items: [{ ok: response.body === 'clean' }] };
+}
+''');
+    ProviderExtension.setDirectoryOverride(dir);
+    addTearDown(() => ProviderExtension.setDirectoryOverride(null));
+
+    final mockClient = MockClient((_) async => http.Response('clean', 200));
+    for (final key in <String>['traversal', 'backslash', 'control']) {
+      final ext = CatalogExtension(
+        'ext_$key',
+        'api.example.com',
+        client: mockClient,
+        querySecret: 'fixture-key',
+      );
+      await expectLater(
+        ext.items('search', const <String, Object?>{}),
+        throwsA(isA<ForbiddenError>()),
+        reason: 'Should reject $key path',
+      );
+    }
+
+    final emptySecretExt = CatalogExtension(
+      'ext_empty_secret',
+      'api.example.com',
+      client: mockClient,
+      querySecret: '',
+    );
+    final items = await emptySecretExt.items(
+      'search',
+      const <String, Object?>{},
+    );
+    expect(items.single['ok'], isTrue);
+  });
 }

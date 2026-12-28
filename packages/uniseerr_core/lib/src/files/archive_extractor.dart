@@ -48,20 +48,6 @@ class ArchiveExtractor {
   static String validateEntryPath(String rawPath) =>
       validateArchiveEntryPath(rawPath);
 
-  /// Strictly parses `7zz l -slt` output and enforces path, link, mode, folder,
-  /// and quota invariants.
-  static List<ArchivePreflightEntry> parseSevenZipSltOutput(
-    String output, {
-    ArchiveQuotas quotas = const ArchiveQuotas(),
-  }) => parseSevenZipSltListing(output, quotas: quotas);
-
-  /// Strictly parses `bsdtar -tvf` output and enforces path, link, and quota
-  /// invariants.
-  static List<ArchivePreflightEntry> parseBsdtarVerboseOutput(
-    String output, {
-    ArchiveQuotas quotas = const ArchiveQuotas(),
-  }) => parseBsdtarVerboseListing(output, quotas: quotas);
-
   /// Dispatches archive extraction by file extension.
   ///
   /// Rejects raw single-stream `.gz`, `.bz2`, and `.xz` files because they are
@@ -174,7 +160,7 @@ class ArchiveExtractor {
         timeout: quotas.listTimeout,
         operation: 'archive inspection',
       );
-      parseBsdtarVerboseOutput(listOutput, quotas: quotas);
+      parseBsdtarVerboseListing(listOutput, quotas: quotas);
       extractCommand = <String>[
         bsdtar,
         '-xf',
@@ -191,7 +177,7 @@ class ArchiveExtractor {
         timeout: quotas.listTimeout,
         operation: 'archive inspection',
       );
-      parseSevenZipSltOutput(listOutput, quotas: quotas);
+      parseSevenZipSltListing(listOutput, quotas: quotas);
       extractCommand = <String>[
         sevenZip,
         'x',
@@ -791,14 +777,19 @@ final class _QuotaCountingOutputStream extends OutputStream {
   final int remainingBytes;
   int bytesWritten = 0;
 
+  static DomainError _quotaError(String _) => const UpstreamError(
+    'Archive exceeds cumulative uncompressed size quota.',
+    code: 'archive_quota_exceeded',
+  );
+
   void _record(int count) {
-    bytesWritten += count;
-    if (bytesWritten > remainingBytes) {
-      throw const UpstreamError(
-        'Archive exceeds cumulative uncompressed size quota.',
-        code: 'archive_quota_exceeded',
-      );
-    }
+    bytesWritten = advanceArchiveByteQuota(
+      bytesWritten: bytesWritten,
+      remainingBytes: remainingBytes,
+      count: count,
+      onQuotaExceeded: _quotaError,
+      label: 'ZIP',
+    );
   }
 
   @override
@@ -809,6 +800,7 @@ final class _QuotaCountingOutputStream extends OutputStream {
 
   @override
   void clear() {
+    bytesWritten = 0;
     _inner.clear();
   }
 
@@ -834,24 +826,50 @@ final class _QuotaCountingOutputStream extends OutputStream {
   @override
   void writeBytes(List<int> bytes, {int? length}) {
     final writeLength = length ?? bytes.length;
+    if (writeLength < 0 || writeLength > bytes.length) {
+      throw RangeError.range(writeLength, 0, bytes.length, 'length');
+    }
+    if (writeLength == 0) {
+      return;
+    }
     _record(writeLength);
-    _inner.writeBytes(bytes, length: length);
+    _inner.writeBytes(bytes, length: writeLength);
   }
 
   @override
   void writeRange(Uint8List bytes, int start, int end) {
-    _record(end - start);
+    if (start < 0 || end < start || end > bytes.length) {
+      throw RangeError(
+        'Invalid range [$start, $end) for length ${bytes.length}.',
+      );
+    }
+    final writeLength = end - start;
+    if (writeLength == 0) {
+      return;
+    }
+    _record(writeLength);
     _inner.writeRange(bytes, start, end);
   }
 
   @override
   void writeStream(InputStream stream) {
-    _record(stream.length);
-    _inner.writeStream(stream);
+    copyBoundedArchiveStream(
+      stream,
+      availableBytes: () => remainingBytes - bytesWritten,
+      onChunk: (chunk, read) {
+        _record(read);
+        _inner.writeRange(chunk, 0, read);
+      },
+      onQuotaExceeded: _quotaError,
+      label: 'ZIP',
+    );
   }
 
   @override
   void writeBackReference(int distance, int count) {
+    if (count <= 0) {
+      return;
+    }
     _record(count);
     _inner.writeBackReference(distance, count);
   }

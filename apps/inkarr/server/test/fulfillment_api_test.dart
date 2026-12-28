@@ -9,6 +9,8 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import 'test_support.dart';
+
 final List<int> _jpegBytes = <int>[
   0xFF,
   0xD8,
@@ -25,14 +27,8 @@ Future<void> main() async {
 
   late Directory tempDir;
 
-  setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('inkarr_api_test_');
-  });
-
-  tearDown(() async {
-    if (await tempDir.exists()) {
-      await tempDir.delete(recursive: true);
-    }
+  setUp(() {
+    tempDir = createPackageTestTempDir('inkarr_api_test_');
   });
 
   test('Fulfillment v1 routes, Prowlarr [7000, 7030], KomgaNotifier, sandbox CSP, and OpenAPI parity', () async {
@@ -403,7 +399,7 @@ Future<void> main() async {
       200,
     );
 
-    final now = DateTime.now().toUtc().toIso8601String();
+    final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
     for (final terminalStatus in const <String>['completed', 'failed']) {
       final terminalId = 'req_$terminalStatus';
       db.requests.insert(
@@ -759,5 +755,193 @@ Future<void> main() async {
     expect(inspectedA.comicInfo?.title, 'Targeted Hydrate');
     final inspectedB = await inspectCbzFile(packB.cbzFile);
     expect(inspectedB.comicInfo?.title, 'Work B');
+  });
+
+  test(
+    'clamps AniList catalog limit to [1, 50] before computing hasMore',
+    () async {
+      final requestedLimits = <int>[];
+      final app = InkarrApp.create(
+        config: InkarrConfig(
+          configDir: path.join(tempDir.path, 'config_limit'),
+          dataDir: path.join(tempDir.path, 'data_limit'),
+          mangaDir: path.join(tempDir.path, 'data_limit', 'media', 'manga'),
+          doujinshiDir: path.join(tempDir.path, 'data_limit', 'doujinshi'),
+          apiKey: 'inkarr-api-key-test',
+        ),
+        database: InkarrDatabase.inMemory(clock: () => fixedTestUtcNow),
+        clock: () => fixedTestUtcNow,
+        aniListHttpClient: MockClient((http.Request request) async {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          final variables = body['variables'] as Map<String, Object?>;
+          final perPage = variables['perPage'] as int;
+          requestedLimits.add(perPage);
+          final media = List<Map<String, Object?>>.generate(
+            perPage,
+            (index) => <String, Object?>{
+              'id': 1000 + index,
+              'isAdult': false,
+              'siteUrl': 'https://anilist.co/manga/${1000 + index}',
+              'countryOfOrigin': 'JP',
+              'title': <String, Object?>{'english': 'Manga ${index + 1}'},
+            },
+          );
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'data': <String, Object?>{
+                'Page': <String, Object?>{'media': media},
+              },
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(app.close);
+
+      const authHeaders = <String, String>{'x-api-key': 'inkarr-api-key-test'};
+      final zeroLimit = jsonDecode(
+        await (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse(
+              'http://localhost:8092/api/v1/catalog/search?providerId=anilist&query=test&limit=0',
+            ),
+            headers: authHeaders,
+          ),
+        )).readAsString(),
+      ) as Map<String, Object?>;
+      expect(requestedLimits.last, 1);
+      expect(zeroLimit['items'], hasLength(1));
+      expect(zeroLimit['hasMore'], isTrue);
+
+      final overLimit = jsonDecode(
+        await (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse(
+              'http://localhost:8092/api/v1/catalog/browse?providerId=anilist&query=test&limit=100',
+            ),
+            headers: authHeaders,
+          ),
+        )).readAsString(),
+      ) as Map<String, Object?>;
+      expect(requestedLimits.last, 50);
+      expect(overLimit['items'], hasLength(50));
+      expect(overLimit['hasMore'], isTrue);
+    },
+  );
+
+  test('omits limit on extension catalog browse/search RPC when query param omitted', () async {
+    final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+    final extDir = Directory(
+      path.join(tempDir.path, 'config_ext_nolimit', 'extensions'),
+    );
+    await extDir.create(recursive: true);
+    final artifactFile = File(path.join(extDir.path, 'cat-ext.aix'));
+    await artifactFile.writeAsBytes(const <int>[1, 2, 3]);
+    // SHA-256 of [1, 2, 3].
+    const sha =
+        '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81';
+    db.extensions.upsertDiscoveredExtension(
+      repoId: 'repo-nolimit',
+      entry: const DiscoveredExtensionInput(
+        id: 'cat-ext',
+        ecosystem: ExtensionEcosystem.aidoku,
+        name: 'Catalog Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/cat.aix',
+        sha256: sha,
+        languages: <String>['en'],
+        contentRating: 'safe',
+      ),
+    );
+    db.extensions.setInstalledArtifact(
+      id: 'cat-ext',
+      artifactPath: artifactFile.path,
+    );
+    db.extensions.approveExtension('cat-ext', sha);
+
+    final rpcBodies = <String, Map<String, Object?>>{};
+    final app = InkarrApp.create(
+      config: InkarrConfig(
+        configDir: path.join(tempDir.path, 'config_ext_nolimit'),
+        dataDir: path.join(tempDir.path, 'data_ext_nolimit'),
+        mangaDir: path.join(tempDir.path, 'data_ext_nolimit', 'media', 'manga'),
+        doujinshiDir: path.join(tempDir.path, 'data_ext_nolimit', 'doujinshi'),
+        apiKey: 'inkarr-api-key-test',
+        runnerUrl: 'http://runner.internal:8093',
+        runnerToken: 'runner-secret',
+      ),
+      database: db,
+      clock: () => fixedTestUtcNow,
+      runnerHttpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/rpc/v1/artifacts/stage') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'stagedId': 'st-nolimit',
+              'sha256': sha,
+              'sizeBytes': 3,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/rpc/v1/sessions/browse' ||
+            request.url.path == '/rpc/v1/sessions/search') {
+          rpcBodies[request.url.path] =
+              jsonDecode(request.body) as Map<String, Object?>;
+          final items = List<Map<String, Object?>>.generate(
+            30,
+            (index) => <String, Object?>{
+              'providerId': 'cat-ext',
+              'externalId': 'item-${index + 1}',
+              'title': 'Item ${index + 1}',
+              'creators': const <String>[],
+              'tags': const <String>[],
+              'contentRating': 'safe',
+              'metrics': const <String, Object?>{},
+            },
+          );
+          return http.Response(
+            jsonEncode(<String, Object?>{'items': items, 'hasMore': false}),
+            200,
+          );
+        }
+        return http.Response('unexpected', 404);
+      }),
+    );
+    addTearDown(app.close);
+
+    const authHeaders = <String, String>{'x-api-key': 'inkarr-api-key-test'};
+    final browseResponse = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8092/api/v1/catalog/browse?providerId=cat-ext',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(browseResponse.statusCode, 200);
+    final browseJson =
+        jsonDecode(await browseResponse.readAsString()) as Map<String, Object?>;
+    expect(rpcBodies['/rpc/v1/sessions/browse']!.containsKey('limit'), false);
+    expect(browseJson['items'], hasLength(30));
+    expect(browseJson['hasMore'], isFalse);
+
+    final searchResponse = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8092/api/v1/catalog/search?providerId=cat-ext&query=test',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(searchResponse.statusCode, 200);
+    final searchJson =
+        jsonDecode(await searchResponse.readAsString()) as Map<String, Object?>;
+    expect(rpcBodies['/rpc/v1/sessions/search']!.containsKey('limit'), false);
+    expect(searchJson['items'], hasLength(30));
+    expect(searchJson['hasMore'], isFalse);
   });
 }

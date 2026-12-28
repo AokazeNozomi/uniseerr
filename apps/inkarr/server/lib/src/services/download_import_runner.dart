@@ -1,0 +1,390 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
+
+import '../domain/inkarr_models.dart';
+import '../pipeline/cbz_packager.dart';
+import '../storage/inkarr_database.dart';
+import 'extension_fulfillment_runner.dart';
+import 'library_service.dart';
+
+/// Handles Prowlarr release grabbing, download client polling, cumulative
+/// multi-archive extraction, and CBZ import packaging.
+final class DownloadImportRunner {
+  const DownloadImportRunner({
+    required this.database,
+    required this.dataDirectory,
+    required this.downloadPoller,
+    required this.archiveSession,
+    required this.libraryService,
+    required this.downloadGate,
+    required this.packageGate,
+    required this.downloadPollDelay,
+    required this.maxPollAttempts,
+    required this.clock,
+    required this.isRequestInactive,
+    required this.updateAndNotify,
+    required this.maybeAutoHydrateAniList,
+  });
+
+  final InkarrDatabase database;
+  final Directory dataDirectory;
+  final ArrDownloadPoller downloadPoller;
+  final ArchiveExtractionSession archiveSession;
+  final LibraryService libraryService;
+  final ConcurrencyGate downloadGate;
+  final ConcurrencyGate packageGate;
+  final Duration downloadPollDelay;
+  final int maxPollAttempts;
+  final DateTime Function() clock;
+  final bool Function(String remoteRequestId) isRequestInactive;
+  final Future<void> Function({
+    required String remoteRequestId,
+    required String status,
+    required double progressPercent,
+    required String stage,
+    String? message,
+    String? error,
+    String? libraryExternalId,
+    String? downloadClient,
+    String? downloadId,
+  })
+  updateAndNotify;
+  final Future<void> Function({
+    required String providerId,
+    required String externalId,
+    required List<String> warnings,
+  })
+  maybeAutoHydrateAniList;
+
+  /// Grabs [request.releaseOverride] from Prowlarr and enqueues a
+  /// `poll_download` job matching by release title / work code.
+  Future<void> grabReleaseOverride({
+    required String remoteRequestId,
+    required FulfillmentRequestPayload request,
+  }) async {
+    if (downloadPoller.prowlarrClient == null) {
+      throw const TerminalJobError(
+        'Release override requires Prowlarr to be configured.',
+      );
+    }
+    final grabbed = await downloadGate.run(() async {
+      if (isRequestInactive(remoteRequestId)) {
+        return false;
+      }
+      await downloadPoller.grabRelease(
+        guid: request.releaseOverride!.guid,
+        indexerId: request.releaseOverride!.indexerId,
+      );
+      return true;
+    });
+    if (!grabbed || isRequestInactive(remoteRequestId)) {
+      return;
+    }
+    await updateAndNotify(
+      remoteRequestId: remoteRequestId,
+      status: 'downloading',
+      progressPercent: 10,
+      stage: 'downloading',
+      message: 'Release grabbed from Prowlarr.',
+      downloadClient: 'prowlarr',
+    );
+    if (isRequestInactive(remoteRequestId)) {
+      return;
+    }
+    // Never store Prowlarr's guid as downloadId; match via releaseTitle / work code.
+    database.jobs.enqueue(
+      jobType: 'poll_download',
+      payload: <String, Object?>{
+        'remoteRequestId': remoteRequestId,
+        'request': request.toJson(),
+        'downloadClient': 'prowlarr',
+        'releaseTitle': request.title,
+        'pollCount': 0,
+      },
+      nextRunAt: clock().toUtc().add(downloadPollDelay),
+      maxAttempts: 60,
+    );
+  }
+
+  /// Executes one `poll_download` cycle. Returns `true` when rescheduled.
+  Future<bool> handlePollDownload(JobRecord job) async {
+    final remoteRequestId = job.payload['remoteRequestId'];
+    final rawRequest = job.payload['request'];
+    if (remoteRequestId is! String || rawRequest is! Map) {
+      throw const TerminalJobError('Malformed poll_download job payload.');
+    }
+    if (isRequestInactive(remoteRequestId)) {
+      return false;
+    }
+    final request = FulfillmentRequestPayload.fromJson(
+      stringKeyMap(rawRequest),
+    );
+    final downloadId = job.payload['downloadId'] as String?;
+    final releaseTitle = job.payload['releaseTitle'] as String?;
+    final rawPollCount = job.payload['pollCount'];
+    final pollCount = rawPollCount is int && rawPollCount >= 0
+        ? rawPollCount
+        : 0;
+
+    final outcome = await downloadPoller.poll(
+      externalId: request.externalId,
+      downloadId: downloadId,
+      releaseTitle: releaseTitle,
+    );
+    switch (outcome) {
+      case DownloadCompleted(:final localPath):
+        await _importCompletedDownload(
+          remoteRequestId: remoteRequestId,
+          request: request,
+          localPath: localPath,
+        );
+        return false;
+      case DownloadFailed(:final errorMessage):
+        throw TerminalJobError(errorMessage);
+      case DownloadProgress(:final progressPercent, :final message):
+        final current = database.requests.findById(remoteRequestId);
+        if (ArrDownloadPoller.shouldEmitProgressUpdate(
+          previousProgressPercent: current?.progressPercent,
+          nextProgressPercent: progressPercent,
+        )) {
+          await updateAndNotify(
+            remoteRequestId: remoteRequestId,
+            status: 'downloading',
+            progressPercent: progressPercent,
+            stage: 'downloading',
+            message: message,
+          );
+        }
+      case DownloadPending():
+        break;
+    }
+
+    if (isRequestInactive(remoteRequestId)) {
+      return false;
+    }
+    final nextPollCount = pollCount + 1;
+    if (nextPollCount >= maxPollAttempts) {
+      throw TerminalJobError(
+        'Download polling exceeded maximum attempts ($maxPollAttempts).',
+      );
+    }
+    final nextPayload = Map<String, Object?>.from(job.payload)
+      ..['pollCount'] = nextPollCount;
+    database.jobs.rescheduleWithPayload(
+      job.id,
+      payload: nextPayload,
+      nextRunAt: clock().toUtc().add(downloadPollDelay),
+    );
+    return true;
+  }
+
+  /// Imports pages directly from a validated subdirectory under [dataDirectory].
+  Future<void> handleImportDirectory(JobRecord job) async {
+    final remoteRequestId = job.payload['remoteRequestId'];
+    final sourcePath = job.payload['sourcePath'];
+    final rawRequest = job.payload['request'];
+    if (remoteRequestId is! String ||
+        sourcePath is! String ||
+        rawRequest is! Map) {
+      throw const TerminalJobError('Malformed import_directory job payload.');
+    }
+    if (isRequestInactive(remoteRequestId)) {
+      return;
+    }
+    final request = FulfillmentRequestPayload.fromJson(
+      stringKeyMap(rawRequest),
+    );
+    final safePath = resolvePathWithinRoot(dataDirectory, sourcePath);
+    await _packageAndComplete(
+      remoteRequestId: remoteRequestId,
+      request: request,
+      sourceDirectory: Directory(safePath),
+      isOneshot: request.options['isOneshot'] != false,
+    );
+  }
+
+  Future<void> _importCompletedDownload({
+    required String remoteRequestId,
+    required FulfillmentRequestPayload request,
+    required String localPath,
+  }) async {
+    final entityType = await FileSystemEntity.type(
+      localPath,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.link) {
+      throw TerminalJobError(
+        'Refusing to import symlinked download path "$localPath".',
+      );
+    }
+    if (entityType == FileSystemEntityType.notFound) {
+      throw TerminalJobError(
+        'Completed download path "$localPath" does not exist.',
+      );
+    }
+
+    final extractDir = Directory(
+      resolvePathWithinRoot(
+        dataDirectory,
+        path.join('.downloads', '$remoteRequestId-extract'),
+      ),
+    );
+
+    if (entityType == FileSystemEntityType.file) {
+      if (!ArchiveExtractionSession.isSupportedArchivePath(localPath)) {
+        throw TerminalJobError(
+          'Completed download file "$localPath" is not a supported archive.',
+        );
+      }
+      await deleteDirectoryBestEffort(extractDir);
+      await extractDir.create(recursive: true);
+      try {
+        await archiveSession.extractAll(
+          <File>[File(localPath)],
+          extractDir,
+          deleteSourceArchives: false,
+          assertActive: () => _assertRequestActive(remoteRequestId),
+        );
+        await _packageAndComplete(
+          remoteRequestId: remoteRequestId,
+          request: request,
+          sourceDirectory: extractDir,
+          isOneshot: request.options['isOneshot'] != false,
+        );
+      } finally {
+        await deleteDirectoryBestEffort(extractDir);
+      }
+      return;
+    }
+
+    if (entityType != FileSystemEntityType.directory) {
+      throw TerminalJobError(
+        'Completed download path "$localPath" is not a file or directory.',
+      );
+    }
+
+    final sourceDirectory = Directory(localPath);
+    final archiveFiles = <File>[];
+    await for (final entity in sourceDirectory.list(
+      recursive: true,
+      followLinks: false,
+    )) {
+      final type = await FileSystemEntity.type(entity.path, followLinks: false);
+      if (type != FileSystemEntityType.file) {
+        continue;
+      }
+      if (ArchiveExtractionSession.isSupportedArchivePath(entity.path)) {
+        archiveFiles.add(File(entity.path));
+      }
+    }
+
+    if (archiveFiles.isNotEmpty) {
+      archiveFiles.sort((left, right) => left.path.compareTo(right.path));
+      await deleteDirectoryBestEffort(extractDir);
+      await extractDir.create(recursive: true);
+      try {
+        await archiveSession.extractAll(
+          archiveFiles,
+          extractDir,
+          deleteSourceArchives: false,
+          assertActive: () => _assertRequestActive(remoteRequestId),
+        );
+        await _packageAndComplete(
+          remoteRequestId: remoteRequestId,
+          request: request,
+          sourceDirectory: extractDir,
+          isOneshot: request.options['isOneshot'] != false,
+        );
+      } finally {
+        await deleteDirectoryBestEffort(extractDir);
+      }
+      return;
+    }
+
+    await _packageAndComplete(
+      remoteRequestId: remoteRequestId,
+      request: request,
+      sourceDirectory: sourceDirectory,
+      isOneshot: request.options['isOneshot'] != false,
+    );
+  }
+
+  Future<void> _packageAndComplete({
+    required String remoteRequestId,
+    required FulfillmentRequestPayload request,
+    required Directory sourceDirectory,
+    required bool isOneshot,
+  }) async {
+    if (isRequestInactive(remoteRequestId)) {
+      return;
+    }
+    await updateAndNotify(
+      remoteRequestId: remoteRequestId,
+      status: 'importing',
+      progressPercent: 80,
+      stage: 'importing',
+      message:
+          'Validating raster pages, building CBZ, and injecting ComicInfo.xml.',
+    );
+    final providerId = (request.providerId?.trim().isNotEmpty ?? false)
+        ? request.providerId!.trim()
+        : 'local';
+    final result = await packageGate.run<RecordedCbzPackage?>(() async {
+      if (isRequestInactive(remoteRequestId)) {
+        return null;
+      }
+      try {
+        return await libraryService.packageAndRecord(
+          CbzPackageRequest(
+            providerId: providerId,
+            externalId: request.externalId,
+            title: request.title,
+            series: request.title,
+            canonicalIds: <String, String>{providerId: request.externalId},
+            authors: request.creators,
+            tags: request.tags,
+            isAdult: request.options['isAdult'] == true,
+            isOneshot: isOneshot,
+            beforePublish: () => _assertRequestActive(remoteRequestId),
+            sourceDirectory: sourceDirectory,
+          ),
+        );
+      } on ValidationError catch (error) {
+        throw TerminalJobError(error.message);
+      } on ForbiddenError catch (error) {
+        throw TerminalJobError(error.message);
+      }
+    });
+    if (result == null || isRequestInactive(remoteRequestId)) {
+      return;
+    }
+    final warnings = List<String>.from(result.warnings);
+    await maybeAutoHydrateAniList(
+      providerId: result.workRecord.providerId,
+      externalId: result.workRecord.externalId,
+      warnings: warnings,
+    );
+    if (isRequestInactive(remoteRequestId)) {
+      return;
+    }
+    await updateAndNotify(
+      remoteRequestId: remoteRequestId,
+      status: 'completed',
+      progressPercent: 100,
+      stage: 'completed',
+      message: warnings.isEmpty
+          ? 'Packaged into CBZ library.'
+          : 'Packaged with warnings: ${warnings.join('; ')}',
+      libraryExternalId: result.workRecord.externalId,
+    );
+  }
+
+  void _assertRequestActive(String remoteRequestId) {
+    if (isRequestInactive(remoteRequestId)) {
+      throw const ConflictError('Request no longer active.');
+    }
+  }
+}

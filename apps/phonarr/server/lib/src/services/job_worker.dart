@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -10,10 +9,11 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/runner_rpc_client.dart';
 import '../domain/phonarr_models.dart';
-import '../pipeline/archive_classifier.dart';
 import '../storage/phonarr_database.dart';
+import 'completed_download_importer.dart';
 import 'extension_service.dart';
 import 'library_promotion_service.dart';
+import 'runner_download_executor.dart';
 
 /// Persistent SQLite-backed background worker executing fulfillment, download
 /// polling, and import jobs with separate download & transcode semaphores and
@@ -65,6 +65,18 @@ final class JobWorker {
       archiveQuotas: archiveQuotas,
       maxArchiveCount: maxArchiveCount,
     );
+    _completedImporter = CompletedDownloadImporter(
+      dataDirectory: dataDirectory,
+      archiveExtractor: archiveExtractor,
+      archiveQuotas: archiveQuotas,
+      maxArchiveCount: maxArchiveCount,
+    );
+    _downloadExecutor = RunnerDownloadExecutor(
+      runnerClient: runnerClient,
+      maxDownloadBytes: maxDownloadBytes,
+      maxPlanEntries: maxPlanEntries,
+      maxTotalDownloadBytes: maxTotalDownloadBytes,
+    );
     _downloadPoller = ArrDownloadPoller(
       dataDirectory: dataDirectory,
       category: 'asmr',
@@ -110,6 +122,8 @@ final class JobWorker {
   final Logger _logger;
 
   late final ArchiveExtractionSession _archiveSession;
+  late final CompletedDownloadImporter _completedImporter;
+  late final RunnerDownloadExecutor _downloadExecutor;
   late final ArrDownloadPoller _downloadPoller;
 
   Timer? _timer;
@@ -395,6 +409,9 @@ final class JobWorker {
         message: 'Release grabbed from Prowlarr.',
         downloadClient: 'prowlarr',
       );
+      if (_isRequestInactive(remoteRequestId)) {
+        return;
+      }
       database.jobs.enqueue(
         jobType: 'poll_download',
         payload: <String, Object?>{
@@ -402,7 +419,6 @@ final class JobWorker {
           'request': request.toJson(),
           'downloadClient': 'prowlarr',
           'releaseTitle': request.title,
-          'prowlarrGuid': request.releaseOverride!.guid,
           'pollCount': 0,
         },
         nextRunAt: DateTime.now().toUtc().add(downloadPollDelay),
@@ -412,7 +428,10 @@ final class JobWorker {
     }
 
     final workTempDir = Directory(
-      path.join(dataDirectory.path, '.downloads', remoteRequestId),
+      resolvePathWithinRoot(
+        dataDirectory,
+        path.join('.downloads', remoteRequestId),
+      ),
     );
     try {
       final downloaded = await _downloadGate.run(() async {
@@ -438,12 +457,21 @@ final class JobWorker {
             'Provider "$providerId" is not approved for execution.',
           );
         }
-        final files = await _executeRunnerExtension(
+        final plan = await extensionService.withStagedExtension(
+          extension.id,
+          (stagedId) => runnerClient.getDownloadPlan(
+            stagedId: stagedId,
+            externalId: request.externalId,
+            settings: extension.settings,
+          ),
+        );
+        final files = await _downloadExecutor.execute(
           remoteRequestId: remoteRequestId,
           extension: extension,
-          externalId: request.externalId,
+          plan: plan,
           destinationDirectory: workTempDir,
           preferLossless: preferLossless,
+          isRequestInactive: _isRequestInactive,
         );
         if (_isRequestInactive(remoteRequestId)) {
           return false;
@@ -498,10 +526,19 @@ final class JobWorker {
       case DownloadFailed(:final errorMessage):
         throw TerminalJobError(errorMessage);
       case DownloadCompleted(:final localPath):
-        await _importCompletedDownload(
+        await _completedImporter.withPreparedDirectory(
           remoteRequestId: remoteRequestId,
-          request: request,
           localPath: localPath,
+          assertActive: () {
+            if (_isRequestInactive(remoteRequestId)) {
+              throw const ConflictError('Request no longer active.');
+            }
+          },
+          onReady: (sourceDirectory) => _importAndComplete(
+            remoteRequestId: remoteRequestId,
+            request: request,
+            sourceDirectory: sourceDirectory,
+          ),
         );
         return false;
       case DownloadProgress(:final progressPercent, :final message):
@@ -539,127 +576,6 @@ final class JobWorker {
       nextRunAt: DateTime.now().toUtc().add(downloadPollDelay),
     );
     return true;
-  }
-
-  Future<void> _importCompletedDownload({
-    required String remoteRequestId,
-    required FulfillmentRequestPayload request,
-    required String localPath,
-  }) async {
-    final entityType = await FileSystemEntity.type(
-      localPath,
-      followLinks: false,
-    );
-    if (entityType == FileSystemEntityType.link) {
-      throw TerminalJobError(
-        'Refusing to import symlinked download path "$localPath".',
-      );
-    }
-    if (entityType == FileSystemEntityType.notFound) {
-      throw TerminalJobError(
-        'Completed download path "$localPath" does not exist.',
-      );
-    }
-
-    final extractDir = Directory(
-      resolvePathWithinRoot(
-        dataDirectory,
-        path.join('.downloads', '$remoteRequestId-extract'),
-      ),
-    );
-    void assertActive() {
-      if (_isRequestInactive(remoteRequestId)) {
-        throw const ConflictError('Request no longer active.');
-      }
-    }
-
-    if (entityType == FileSystemEntityType.file) {
-      if (!ArchiveExtractionSession.isSupportedArchivePath(localPath)) {
-        throw TerminalJobError(
-          'Completed download file "$localPath" is not a supported archive.',
-        );
-      }
-      await _deleteDirectoryBestEffort(extractDir);
-      await extractDir.create(recursive: true);
-      try {
-        await _archiveSession.extractAll(
-          <File>[File(localPath)],
-          extractDir,
-          deleteSourceArchives: false,
-          assertActive: assertActive,
-        );
-        await _importAndComplete(
-          remoteRequestId: remoteRequestId,
-          request: request,
-          sourceDirectory: extractDir,
-        );
-      } finally {
-        await _deleteDirectoryBestEffort(extractDir);
-      }
-      return;
-    }
-
-    if (entityType != FileSystemEntityType.directory) {
-      throw TerminalJobError(
-        'Completed download path "$localPath" is not a file or directory.',
-      );
-    }
-
-    final sourceDirectory = Directory(localPath);
-    final archiveFiles = <File>[];
-    final looseFiles = <File>[];
-    await for (final entity in sourceDirectory.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      final type = await FileSystemEntity.type(entity.path, followLinks: false);
-      if (type != FileSystemEntityType.file) {
-        continue;
-      }
-      if (ArchiveExtractionSession.isSupportedArchivePath(entity.path)) {
-        archiveFiles.add(File(entity.path));
-      } else {
-        looseFiles.add(File(entity.path));
-      }
-    }
-
-    if (archiveFiles.isNotEmpty) {
-      archiveFiles.sort((left, right) => left.path.compareTo(right.path));
-      await _deleteDirectoryBestEffort(extractDir);
-      await extractDir.create(recursive: true);
-      try {
-        for (final looseFile in looseFiles) {
-          assertActive();
-          final relative = path.relative(
-            looseFile.path,
-            from: sourceDirectory.path,
-          );
-          final destination = File(resolvePathWithinRoot(extractDir, relative));
-          await destination.parent.create(recursive: true);
-          await looseFile.copy(destination.path);
-        }
-        await _archiveSession.extractAll(
-          archiveFiles,
-          extractDir,
-          deleteSourceArchives: false,
-          assertActive: assertActive,
-        );
-        await _importAndComplete(
-          remoteRequestId: remoteRequestId,
-          request: request,
-          sourceDirectory: extractDir,
-        );
-      } finally {
-        await _deleteDirectoryBestEffort(extractDir);
-      }
-      return;
-    }
-
-    await _importAndComplete(
-      remoteRequestId: remoteRequestId,
-      request: request,
-      sourceDirectory: sourceDirectory,
-    );
   }
 
   Future<void> _handleImportDirectory(JobRecord job) async {
@@ -755,144 +671,6 @@ final class JobWorker {
           : 'Imported with warnings: ${result.warnings.join('; ')}',
       libraryExternalId: result.workRecord.externalId,
     );
-  }
-
-  Future<List<File>> _executeRunnerExtension({
-    required String remoteRequestId,
-    required InstalledExtension extension,
-    required String externalId,
-    required Directory destinationDirectory,
-    required bool preferLossless,
-  }) async {
-    final plan = await extensionService.withStagedExtension(
-      extension.id,
-      (stagedId) => runnerClient.getDownloadPlan(
-        stagedId: stagedId,
-        externalId: externalId,
-        settings: extension.settings,
-      ),
-    );
-    return _executeRunnerDownloadPlan(
-      remoteRequestId,
-      extension,
-      plan,
-      destinationDirectory,
-      preferLossless: preferLossless,
-    );
-  }
-
-  Future<List<File>> _executeRunnerDownloadPlan(
-    String remoteRequestId,
-    InstalledExtension extension,
-    DownloadPlan plan,
-    Directory destinationDirectory, {
-    required bool preferLossless,
-  }) async {
-    final downloaded = <File>[];
-    var totalDownloadedBytes = 0;
-    switch (plan) {
-      case ArchiveDownloadPlan(:final volumes):
-        if (volumes.length > maxPlanEntries) {
-          throw TerminalJobError(
-            'Download plan exceeded maximum entry count ($maxPlanEntries).',
-          );
-        }
-        final seenVolumeNames = <String>{};
-        for (var index = 0; index < volumes.length; index++) {
-          if (_isRequestInactive(remoteRequestId)) {
-            return downloaded;
-          }
-          final volume = volumes[index];
-          final remainingBytes = maxTotalDownloadBytes - totalDownloadedBytes;
-          if (remainingBytes <= 0) {
-            throw TerminalJobError(
-              'Download plan exceeded maximum total download size '
-              '($maxTotalDownloadBytes bytes).',
-            );
-          }
-          final perFileMaxBytes = min(maxDownloadBytes, remainingBytes);
-          final baseName = sanitizeFilename(
-            volume.filename,
-            fallback: 'part.zip',
-          );
-          final safeName = seenVolumeNames.add(baseName.toLowerCase())
-              ? baseName
-              : '${(index + 1).toString().padLeft(3, '0')}_$baseName';
-          seenVolumeNames.add(safeName.toLowerCase());
-          final response = await runnerClient.fetchMedia(
-            RunnerFetchMediaRequest(
-              url: volume.url,
-              headers: volume.headers,
-              allowedHosts: extension.allowedHosts,
-              maxBytes: perFileMaxBytes,
-              jpProxyPolicy: extension.jpProxyPolicy,
-            ),
-          );
-          final bytes = base64Decode(response.base64Bytes);
-          if (bytes.length > remainingBytes) {
-            throw TerminalJobError(
-              'Download plan exceeded maximum total download size '
-              '($maxTotalDownloadBytes bytes).',
-            );
-          }
-          totalDownloadedBytes += bytes.length;
-          final target = File(
-            resolvePathWithinRoot(destinationDirectory, safeName),
-          );
-          await atomicWriteFile(target, bytes);
-          downloaded.add(target);
-        }
-      case FileTreeDownloadPlan():
-        if (plan.files.length > maxPlanEntries) {
-          throw TerminalJobError(
-            'Download plan exceeded maximum entry count ($maxPlanEntries).',
-          );
-        }
-        // Pre-download lossless deduplication avoids wasting bandwidth on
-        // redundant MP3/AAC/M4A mirrors when FLAC/WAV tracks exist.
-        final prunedPlan = preferLossless
-            ? ArchiveClassifier.pruneRedundantLossyDownloadPlan(plan)
-            : plan;
-        for (final entry in prunedPlan.files) {
-          if (_isRequestInactive(remoteRequestId)) {
-            return downloaded;
-          }
-          final remainingBytes = maxTotalDownloadBytes - totalDownloadedBytes;
-          if (remainingBytes <= 0) {
-            throw TerminalJobError(
-              'Download plan exceeded maximum total download size '
-              '($maxTotalDownloadBytes bytes).',
-            );
-          }
-          final perFileMaxBytes = min(maxDownloadBytes, remainingBytes);
-          final validatedRelative = ArchiveExtractor.validateEntryPath(
-            entry.relativePath,
-          );
-          final response = await runnerClient.fetchMedia(
-            RunnerFetchMediaRequest(
-              url: entry.url,
-              headers: entry.headers,
-              allowedHosts: extension.allowedHosts,
-              maxBytes: perFileMaxBytes,
-              jpProxyPolicy: extension.jpProxyPolicy,
-            ),
-          );
-          final bytes = base64Decode(response.base64Bytes);
-          if (bytes.length > remainingBytes) {
-            throw TerminalJobError(
-              'Download plan exceeded maximum total download size '
-              '($maxTotalDownloadBytes bytes).',
-            );
-          }
-          totalDownloadedBytes += bytes.length;
-          final target = File(
-            resolvePathWithinRoot(destinationDirectory, validatedRelative),
-          );
-          await atomicWriteFile(target, bytes);
-          downloaded.add(target);
-        }
-    }
-    return downloaded;
   }
 
   Future<void> _extractIfArchives(

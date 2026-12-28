@@ -26,6 +26,7 @@ final class FulfillmentService {
     required this.metadataHydrator,
     required this.webhookDispatcher,
     this.anilistEnabled = true,
+    this.clock,
   });
 
   /// Standard Newznab Books/Comics categories for manga and doujinshi.
@@ -42,6 +43,9 @@ final class FulfillmentService {
   final MetadataHydrator metadataHydrator;
   final WebhookDispatcher webhookDispatcher;
   final bool anilistEnabled;
+  final DateTime Function()? clock;
+
+  DateTime _now() => (clock ?? DateTime.now)();
 
   /// Returns Inkarr's Fulfillment Protocol v1 system status, capabilities, and
   /// active providers.
@@ -91,7 +95,7 @@ final class FulfillmentService {
     String? mode,
     String? cursor,
     int page = 1,
-    int limit = 24,
+    int? limit,
   }) async {
     final effectiveProvider = (providerId?.trim().isNotEmpty ?? false)
         ? providerId!.trim()
@@ -109,14 +113,15 @@ final class FulfillmentService {
       if (searchText.isEmpty) {
         return const RunnerCatalogPage(items: <FulfillmentCatalogItem>[]);
       }
+      final effectiveLimit = (limit ?? 24).clamp(1, 50);
       final results = await aniListClient.searchManga(
         query: searchText,
         page: page,
-        limit: limit,
+        limit: effectiveLimit,
       );
       return RunnerCatalogPage(
         items: results.map(_mapAniListSummary).toList(growable: false),
-        hasMore: results.length >= limit,
+        hasMore: results.length >= effectiveLimit,
       );
     }
 
@@ -147,7 +152,7 @@ final class FulfillmentService {
     String? providerId,
     String? cursor,
     int page = 1,
-    int limit = 24,
+    int? limit,
   }) async {
     final trimmedQuery = query.trim();
     if (trimmedQuery.isEmpty) {
@@ -165,14 +170,15 @@ final class FulfillmentService {
 
     if (effectiveProvider == 'anilist') {
       _requireAniListEnabled();
+      final effectiveLimit = (limit ?? 24).clamp(1, 50);
       final results = await aniListClient.searchManga(
         query: trimmedQuery,
         page: page,
-        limit: limit,
+        limit: effectiveLimit,
       );
       return RunnerCatalogPage(
         items: results.map(_mapAniListSummary).toList(growable: false),
-        hasMore: results.length >= limit,
+        hasMore: results.length >= effectiveLimit,
       );
     }
 
@@ -258,7 +264,7 @@ final class FulfillmentService {
     final providerId = (payload.providerId?.trim().isNotEmpty ?? false)
         ? payload.providerId!.trim()
         : 'local';
-    final now = formatSqliteUtcTimestamp(DateTime.now());
+    final now = formatSqliteUtcTimestamp(_now());
     final remoteRequestId = _generateRequestId();
     final isAdult = payload.options['isAdult'] == true;
 

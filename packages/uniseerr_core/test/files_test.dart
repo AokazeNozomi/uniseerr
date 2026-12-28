@@ -11,18 +11,14 @@ import 'package:uniseerr_core/src/files/archive_preflight.dart';
 import 'package:uniseerr_core/src/files/image_magic.dart';
 import 'package:uniseerr_core/src/files/path_safety.dart';
 
+import 'test_support.dart';
+
 void main() {
   group('path_safety', () {
     late Directory tempDirectory;
 
     setUp(() {
-      tempDirectory = Directory.systemTemp.createTempSync('uniseerr_files_');
-    });
-
-    tearDown(() {
-      if (tempDirectory.existsSync()) {
-        tempDirectory.deleteSync(recursive: true);
-      }
+      tempDirectory = createPackageTestTempDir('uniseerr_files_');
     });
 
     test(
@@ -327,13 +323,7 @@ void main() {
     const extractor = ArchiveExtractor();
 
     setUp(() {
-      tempDirectory = Directory.systemTemp.createTempSync('uniseerr_archive_');
-    });
-
-    tearDown(() {
-      if (tempDirectory.existsSync()) {
-        tempDirectory.deleteSync(recursive: true);
-      }
+      tempDirectory = createPackageTestTempDir('uniseerr_archive_');
     });
 
     test('validateEntryPath rejects unsafe paths', () {
@@ -553,7 +543,7 @@ Folder = -
 Size = 512
 Attributes = A
 ''';
-      final entries = ArchiveExtractor.parseSevenZipSltOutput(validListing);
+      final entries = parseSevenZipSltListing(validListing);
       expect(entries, hasLength(2));
       expect(entries[0].isDirectory, isTrue);
       expect(entries[1].path, 'chapter1/001.png');
@@ -561,13 +551,13 @@ Attributes = A
 
       // Missing separator.
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('Path = a.png\nSize = 1'),
+        () => parseSevenZipSltListing('Path = a.png\nSize = 1'),
         throwsA(isA<UpstreamError>()),
       );
 
       // Duplicate Path.
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('''
+        () => parseSevenZipSltListing('''
 ----------
 Path = a.png
 Path = b.png
@@ -579,7 +569,7 @@ Size = 10
 
       // H3: Duplicate non-Path key.
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('''
+        () => parseSevenZipSltListing('''
 ----------
 Path = a.png
 Folder = -
@@ -592,7 +582,7 @@ Size = 999999
       // H3: Non-regular Mode prefixes (b, c, p, s, h, l).
       for (final prefix in <String>['b', 'c', 'p', 's', 'h', 'l']) {
         expect(
-          () => ArchiveExtractor.parseSevenZipSltOutput('''
+          () => parseSevenZipSltListing('''
 ----------
 Path = special_entry
 Folder = -
@@ -606,7 +596,7 @@ Mode = ${prefix}rw-r--r--
 
       // H3: Invalid Folder value and Folder = + with non-zero Size.
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('''
+        () => parseSevenZipSltListing('''
 ----------
 Path = odd_folder
 Folder = ?
@@ -615,7 +605,7 @@ Size = 0
         throwsA(isA<ForbiddenError>()),
       );
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('''
+        () => parseSevenZipSltListing('''
 ----------
 Path = spoofed_dir
 Folder = +
@@ -626,7 +616,7 @@ Size = 1024
 
       // Symlink via Symbolic Link field.
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('''
+        () => parseSevenZipSltListing('''
 ----------
 Path = evil_link
 Folder = -
@@ -638,7 +628,7 @@ Symbolic Link = /etc/passwd
 
       // Hardlink via Hard Link field.
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('''
+        () => parseSevenZipSltListing('''
 ----------
 Path = evil_hardlink
 Folder = -
@@ -650,7 +640,7 @@ Hard Link = other.bin
 
       // Newline-injection spoofing line without "Key = Value".
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('''
+        () => parseSevenZipSltListing('''
 ----------
 Path = safe.png
 spoofed line without equals
@@ -662,7 +652,7 @@ Size = 10
 
       // Missing Size on non-folder entry.
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput('''
+        () => parseSevenZipSltListing('''
 ----------
 Path = nosize.png
 Folder = -
@@ -672,7 +662,7 @@ Folder = -
 
       // Quota exceeded.
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput(
+        () => parseSevenZipSltListing(
           validListing,
           quotas: const ArchiveQuotas(maxUncompressedBytes: 100),
         ),
@@ -685,45 +675,45 @@ Folder = -
 drwxr-xr-x  0 user group          0 Jan 01 12:00 book/
 -rw-r--r--  0 user group       1024 Jan 01 12:00 book/page1.jpg
 ''';
-      final entries = ArchiveExtractor.parseBsdtarVerboseOutput(validOutput);
+      final entries = parseBsdtarVerboseListing(validOutput);
       expect(entries, hasLength(2));
       expect(entries[1].sizeBytes, 1024);
 
       expect(
-        () => ArchiveExtractor.parseBsdtarVerboseOutput(
+        () => parseBsdtarVerboseListing(
           'lrwxr-xr-x  0 user group          0 Jan 01 12:00 bad -> /etc/passwd',
         ),
         throwsA(isA<ForbiddenError>()),
       );
       expect(
-        () => ArchiveExtractor.parseBsdtarVerboseOutput(
+        () => parseBsdtarVerboseListing(
           'hrw-r--r--  0 user group       100 Jan 01 12:00 bad link to target',
         ),
         throwsA(isA<ForbiddenError>()),
       );
       // H3: AE_IFREG hardlinks/symlinks formatted with '-' prefix.
       expect(
-        () => ArchiveExtractor.parseBsdtarVerboseOutput(
+        () => parseBsdtarVerboseListing(
           '-rw-r--r--  0 user group       100 Jan 01 12:00 sneaky link to target',
         ),
         throwsA(isA<ForbiddenError>()),
       );
       expect(
-        () => ArchiveExtractor.parseBsdtarVerboseOutput(
+        () => parseBsdtarVerboseListing(
           '-rw-r--r--  0 user group       100 Jan 01 12:00 sneaky -> /etc/passwd',
         ),
         throwsA(isA<ForbiddenError>()),
       );
       for (final deviceType in <String>['b', 'c', 'p', 's']) {
         expect(
-          () => ArchiveExtractor.parseBsdtarVerboseOutput(
+          () => parseBsdtarVerboseListing(
             '${deviceType}rw-r--r--  0 user group         0 Jan 01 12:00 devnode',
           ),
           throwsA(isA<ForbiddenError>()),
         );
       }
       expect(
-        () => ArchiveExtractor.parseBsdtarVerboseOutput(
+        () => parseBsdtarVerboseListing(
           '-rw-r--r--  0 user group        10 Jan 01 12:00 ../escape.txt',
         ),
         throwsA(isA<ForbiddenError>()),
@@ -826,7 +816,7 @@ drwxr-xr-x  0 user group          0 Jan 01 12:00 book/
         final slowScript = File(path.join(scriptDir.path, 'slow.dart'))
           ..writeAsStringSync(
             "import 'dart:io';\n"
-            'Future<void> main() async { await Future<void>.delayed(const Duration(seconds: 10)); }\n',
+            'Future<void> main() async { await Future<void>.delayed(const Duration(seconds: 10)); }\n', // policy:allow-sleep
           );
         await expectLater(
           ArchiveExtractor.runCommandWithTimeoutForTesting(
@@ -955,7 +945,7 @@ Folder = -
 Size = 9223372036854775807
 ''';
       expect(
-        () => ArchiveExtractor.parseSevenZipSltOutput(overflowSevenZip),
+        () => parseSevenZipSltListing(overflowSevenZip),
         throwsA(isA<UpstreamError>()),
       );
 
@@ -964,7 +954,7 @@ Size = 9223372036854775807
 -rw-r--r--  0 user group 9223372036854775807 Jan 01 00:00 bomb.bin
 ''';
       expect(
-        () => ArchiveExtractor.parseBsdtarVerboseOutput(overflowBsdtar),
+        () => parseBsdtarVerboseListing(overflowBsdtar),
         throwsA(isA<UpstreamError>()),
       );
     });

@@ -325,6 +325,14 @@ class AdminService {
       throw ValidationError('Field "$clearKey" must be a boolean.');
     }
     if (payload[clearKey] == true) {
+      if (payload.containsKey(key) &&
+          payload[key] != null &&
+          (payload[key] is! String ||
+              (payload[key] as String).trim().isNotEmpty)) {
+        throw ValidationError(
+          'Cannot simultaneously supply "$key" and "$clearKey".',
+        );
+      }
       database.deleteSetting(key);
       return;
     }
@@ -332,15 +340,16 @@ class AdminService {
       return;
     }
     final rawValue = payload[key];
-    if (rawValue == null) {
-      return;
-    }
     if (rawValue is! String) {
-      throw ValidationError('Field "$key" must be a string.');
+      throw ValidationError(
+        'Field "$key" must be a non-empty string or use "$clearKey": true.',
+      );
     }
     final trimmed = rawValue.trim();
     if (trimmed.isEmpty) {
-      return;
+      throw ValidationError(
+        'Field "$key" must not be blank; use "$clearKey": true to clear it.',
+      );
     }
     if (validatePublicUrl && validateStrictPublicHttpUrl(trimmed) == null) {
       throw ValidationError(

@@ -10,6 +10,7 @@ import 'package:phonarr/phonarr.dart';
 import 'package:test/test.dart';
 
 import 'job_worker_fixture.dart';
+import 'test_support.dart';
 
 final class _CancellingArchiveExtractor extends ArchiveExtractor {
   _CancellingArchiveExtractor({required this.onExtract});
@@ -25,10 +26,11 @@ final class _CancellingArchiveExtractor extends ArchiveExtractor {
 }
 
 void main() {
+  final dueAt = DateTime.utc(2020, 1, 1);
   late Directory tempDir;
 
   setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('phonarr_archive_test_');
+    tempDir = await createPackageTestTempDir('phonarr_archive_test_');
   });
 
   tearDown(() async {
@@ -133,9 +135,7 @@ void main() {
             },
             'pollCount': 0,
           },
-          nextRunAt: DateTime.now().toUtc().subtract(
-            const Duration(seconds: 1),
-          ),
+          nextRunAt: dueAt,
         );
       }
 
@@ -229,9 +229,7 @@ void main() {
             },
             'pollCount': 0,
           },
-          nextRunAt: DateTime.now().toUtc().subtract(
-            const Duration(seconds: 1),
-          ),
+          nextRunAt: dueAt,
         );
         expect(await worker.processNextAvailable(), isTrue);
         final symlinkReq = harness.database.requests.findById('req_symlink')!;
@@ -384,7 +382,7 @@ void main() {
           },
           'pollCount': 0,
         },
-        nextRunAt: DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+        nextRunAt: dueAt,
       );
       expect(await worker.processNextAvailable(), isTrue);
       expect(db.requests.findById('req_md_qb')!.status, 'completed');
@@ -541,9 +539,7 @@ void main() {
             'pollCount': 0,
           },
           maxAttempts: 5,
-          nextRunAt: DateTime.now().toUtc().subtract(
-            const Duration(seconds: 1),
-          ),
+          nextRunAt: dueAt,
         );
       }
 
@@ -730,9 +726,7 @@ void main() {
             'pollCount': 0,
           },
           maxAttempts: 5,
-          nextRunAt: DateTime.now().toUtc().subtract(
-            const Duration(seconds: 1),
-          ),
+          nextRunAt: dueAt,
         );
       }
 
@@ -851,7 +845,7 @@ void main() {
           },
           'pollCount': 0,
         },
-        nextRunAt: DateTime.now().toUtc().subtract(const Duration(seconds: 1)),
+        nextRunAt: dueAt,
       );
       expect(await sessionWorker.processNextAvailable(), isTrue);
       // Only the first archive is extracted before cancellation aborts the second.
@@ -860,6 +854,335 @@ void main() {
       expect(
         db.jobs.listRecent().firstWhere((j) => j.id == job.id).status,
         'cancelled',
+      );
+    });
+
+    test('deduplicates ArchiveDownloadPlan prefix collisions and rejects duplicate FileTreeDownloadPlan paths', () async {
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+      final extDir = Directory(path.join(tempDir.path, 'plan_dedup_ext'));
+      await extDir.create(recursive: true);
+      final extFile = File(path.join(extDir.path, 'ext.px'));
+      final pxBytes = <int>[1, 2, 3];
+      await extFile.writeAsBytes(pxBytes);
+      final sha = sha256.convert(pxBytes).toString();
+      db.extensions.upsertDiscoveredExtension(
+        id: 'ext-plan',
+        repoId: 'repo-1',
+        name: 'Plan Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/ext.px',
+        sha256: sha,
+        allowedHosts: const <String>['audio.example.com'],
+        jpProxyPolicy: JpProxyPolicy.never,
+        contentRating: 'safe',
+        capabilities: const <String>['download'],
+      );
+      db.extensions.setArtifactPath('ext-plan', extFile.path);
+      db.extensions.approveExtension('ext-plan', sha);
+
+      final zipA = ZipEncoder().encode(
+        Archive()..addFile(ArchiveFile.bytes('01.flac', <int>[1, 1])),
+      );
+      final zipB = ZipEncoder().encode(
+        Archive()..addFile(ArchiveFile.bytes('02.flac', <int>[2, 2])),
+      );
+      final zipC = ZipEncoder().encode(
+        Archive()..addFile(ArchiveFile.bytes('03.flac', <int>[3, 3])),
+      );
+
+      var activePlan = <String, Object?>{
+        'kind': 'archive',
+        'volumes': <Map<String, Object?>>[
+          <String, Object?>{
+            'filename': '002_part.zip',
+            'url': 'https://audio.example.com/a.zip',
+          },
+          <String, Object?>{
+            'filename': 'part.zip',
+            'url': 'https://audio.example.com/b.zip',
+          },
+          <String, Object?>{
+            'filename': 'part.zip',
+            'url': 'https://audio.example.com/c.zip',
+          },
+        ],
+      };
+
+      final harness = JobWorkerHarness.create(
+        tempDir: tempDir,
+        name: 'plan_dedup',
+        database: db,
+        runnerHttpClient: MockClient((http.Request request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-dedup',
+                'sha256': sha,
+                'sizeBytes': pxBytes.length,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/download_plan') {
+            return http.Response(jsonEncode(activePlan), 200);
+          }
+          if (request.url.path == '/rpc/v1/media/fetch') {
+            final url =
+                (jsonDecode(request.body) as Map<String, Object?>)['url']
+                    as String;
+            final bytes = url.endsWith('/a.zip')
+                ? zipA
+                : (url.endsWith('/b.zip') ? zipB : zipC);
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'base64Bytes': base64Encode(bytes),
+                'contentType': 'application/zip',
+                'sizeBytes': bytes.length,
+              }),
+              200,
+            );
+          }
+          return http.Response('unexpected', 404);
+        }),
+        commandRunner: (_, _) async => ProcessResult(0, 0, '', ''),
+      );
+      final worker = harness.buildWorker();
+
+      harness.insertRequest(
+        remoteRequestId: 'req_prefix_collision',
+        providerId: 'ext-plan',
+        externalId: 'RJ950001',
+        title: 'Prefix Collision',
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_prefix_collision',
+          'request': <String, Object?>{
+            'providerId': 'ext-plan',
+            'externalId': 'RJ950001',
+            'title': 'Prefix Collision',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(
+        db.requests.findById('req_prefix_collision')!.status,
+        'completed',
+        reason: db.requests.findById('req_prefix_collision')!.error,
+      );
+      expect(db.works.findByExternalId('RJ950001')!.trackCount, 3);
+
+      activePlan = const <String, Object?>{
+        'kind': 'file_tree',
+        'files': <Map<String, Object?>>[
+          <String, Object?>{
+            'relativePath': 'tracks/01.flac',
+            'url': 'https://audio.example.com/01a.flac',
+          },
+          <String, Object?>{
+            'relativePath': 'tracks/01.FLAC',
+            'url': 'https://audio.example.com/01b.flac',
+          },
+        ],
+      };
+      harness.insertRequest(
+        remoteRequestId: 'req_dup_tree',
+        providerId: 'ext-plan',
+        externalId: 'RJ950002',
+        title: 'Duplicate Tree Path',
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 5,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_dup_tree',
+          'request': <String, Object?>{
+            'providerId': 'ext-plan',
+            'externalId': 'RJ950002',
+            'title': 'Duplicate Tree Path',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final dupReq = db.requests.findById('req_dup_tree')!;
+      expect(dupReq.status, 'failed');
+      expect(dupReq.error, contains('duplicate relativePath'));
+    });
+
+    test(
+      'enforces loose-file quotas in archive-containing download directories',
+      () async {
+        final harness = JobWorkerHarness.create(
+          tempDir: tempDir,
+          name: 'loose_quota',
+          commandRunner: (_, _) async => ProcessResult(0, 0, '', ''),
+        );
+        final releaseDir = Directory(
+          path.join(harness.dataDirectory.path, 'qb', 'mixed'),
+        );
+        await releaseDir.create(recursive: true);
+        await File(path.join(releaseDir.path, 'part1.zip')).writeAsBytes(
+          ZipEncoder().encode(
+            Archive()..addFile(ArchiveFile.bytes('01.mp3', <int>[1, 2])),
+          ),
+        );
+        await File(path.join(releaseDir.path, 'extra_1.txt'))
+            .writeAsBytes(<int>[1, 2, 3, 4, 5, 6]);
+        await File(path.join(releaseDir.path, 'extra_2.txt'))
+            .writeAsBytes(<int>[1, 2, 3, 4, 5, 6]);
+
+        final qbClient = QbittorrentClient(
+          baseUrl: 'http://qb.local:8080',
+          username: 'admin',
+          password: 'password',
+          httpClient: MockClient((http.Request request) async {
+            if (request.url.path == '/api/v2/auth/login') {
+              return http.Response(
+                'Ok.',
+                200,
+                headers: const <String, String>{
+                  'set-cookie': 'SID=fake-sid; Path=/',
+                },
+              );
+            }
+            return http.Response(
+              jsonEncode(<Map<String, Object?>>[
+                <String, Object?>{
+                  'hash': 'hash-mixed',
+                  'name': '[RJ960001] Mixed Dir',
+                  'state': 'uploading',
+                  'category': 'asmr',
+                  'progress': 1.0,
+                  'content_path': 'qb/mixed',
+                  'save_path': 'qb',
+                },
+              ]),
+              200,
+            );
+          }),
+        );
+        addTearDown(qbClient.close);
+
+        final worker = harness.buildWorker(
+          qbittorrentClient: qbClient,
+          archiveQuotas: const ArchiveQuotas(
+            maxFiles: 2,
+            maxUncompressedBytes: 1024,
+          ),
+        );
+        harness.insertRequest(
+          remoteRequestId: 'req_loose_count',
+          externalId: 'RJ960001',
+          status: 'downloading',
+          progressPercent: 50,
+          downloadId: 'hash-mixed',
+        );
+        harness.database.jobs.enqueue(
+          jobType: 'poll_download',
+          payload: const <String, Object?>{
+            'remoteRequestId': 'req_loose_count',
+            'downloadId': 'hash-mixed',
+            'request': <String, Object?>{
+              'externalId': 'RJ960001',
+              'title': 'Mixed Dir',
+              'requestedBy': 'tester',
+            },
+            'pollCount': 0,
+          },
+          maxAttempts: 5,
+          nextRunAt: dueAt,
+        );
+        expect(await worker.processNextAvailable(), isTrue);
+        final failed = harness.database.requests.findById('req_loose_count')!;
+        expect(failed.status, 'failed');
+        expect(failed.error, contains('quota'));
+      },
+    );
+
+    test('loose file named 000_<stem> does not collide with extracted archive directory', () async {
+      final harness = JobWorkerHarness.create(
+        tempDir: tempDir,
+        name: 'loose_000_collision',
+      );
+      final releaseDir = Directory(
+        path.join(harness.dataDirectory.path, 'qb', 'collision'),
+      );
+      await releaseDir.create(recursive: true);
+      await File(path.join(releaseDir.path, '000_part'))
+          .writeAsBytes(<int>[9, 9, 9]);
+      await File(path.join(releaseDir.path, 'part.zip')).writeAsBytes(
+        ZipEncoder().encode(
+          Archive()
+            ..addFile(ArchiveFile.bytes('01_track.mp3', <int>[1, 2, 3, 4])),
+        ),
+      );
+
+      final qbClient = QbittorrentClient(
+        baseUrl: 'http://qb.local:8080',
+        username: 'admin',
+        password: 'password',
+        httpClient: MockClient((http.Request request) async {
+          if (request.url.path == '/api/v2/auth/login') {
+            return http.Response(
+              'Ok.',
+              200,
+              headers: const <String, String>{
+                'set-cookie': 'SID=fake-sid; Path=/',
+              },
+            );
+          }
+          return http.Response(
+            jsonEncode(<Map<String, Object?>>[
+              <String, Object?>{
+                'hash': 'hash-000-collision',
+                'name': '[RJ970001] Loose Collision',
+                'state': 'uploading',
+                'category': 'asmr',
+                'progress': 1.0,
+                'content_path': 'qb/collision',
+                'save_path': 'qb',
+              },
+            ]),
+            200,
+          );
+        }),
+      );
+      addTearDown(qbClient.close);
+
+      final worker = harness.buildWorker(qbittorrentClient: qbClient);
+      harness.insertRequest(
+        remoteRequestId: 'req_000_collision',
+        externalId: 'RJ970001',
+        status: 'downloading',
+        progressPercent: 50,
+        downloadId: 'hash-000-collision',
+      );
+      harness.database.jobs.enqueue(
+        jobType: 'poll_download',
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_000_collision',
+          'downloadId': 'hash-000-collision',
+          'request': <String, Object?>{
+            'externalId': 'RJ970001',
+            'title': 'Loose Collision',
+            'requestedBy': 'tester',
+          },
+          'pollCount': 0,
+        },
+        nextRunAt: dueAt,
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final completed = harness.database.requests.findById(
+        'req_000_collision',
+      )!;
+      expect(completed.status, 'completed', reason: completed.error);
+      expect(
+        harness.database.works.findByExternalId('RJ970001')!.trackCount,
+        1,
       );
     });
   });

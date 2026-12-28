@@ -3,8 +3,8 @@ import 'dart:typed_data';
 
 import 'package:shelf/shelf.dart' as shelf;
 
-import '../errors/domain_errors.dart';
-import '../security/url_policy.dart';
+import '../../errors/domain_errors.dart';
+import '../../security/url_policy.dart';
 
 const int defaultMaxJsonRequestBytes = 1024 * 1024;
 

@@ -67,9 +67,13 @@ function normalizeLrcMode(raw: unknown): LrcMode {
   return 'none';
 }
 
-function normalizeKeigoSubStatus(raw: unknown): KeigoSubStatus {
+export function normalizeKeigoSubStatus(
+  raw: unknown,
+  unknownNonEmptyFallback: KeigoSubStatus = 'none',
+): KeigoSubStatus {
   if (typeof raw !== 'string') return 'none';
   const normalized = raw.trim().toLowerCase();
+  if (!normalized) return 'none';
   switch (normalized) {
     case 'queued':
     case 'processing':
@@ -79,7 +83,7 @@ function normalizeKeigoSubStatus(raw: unknown): KeigoSubStatus {
     case 'none':
       return normalized;
     default:
-      return 'none';
+      return unknownNonEmptyFallback;
   }
 }
 

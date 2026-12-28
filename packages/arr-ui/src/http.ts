@@ -10,11 +10,19 @@ export class ApiError extends Error {
   }
 }
 
+const ASCII_CONTROL_CHARACTER_REGEX = /[\u0000-\u001f\u007f]/;
+
 export function isSafeHttpOrRelativeUrl(raw: string | null | undefined): raw is string {
   if (!raw) return false;
+  if (ASCII_CONTROL_CHARACTER_REGEX.test(raw)) return false;
   const trimmed = raw.trim();
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    return true;
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.startsWith('/\\')) {
+    try {
+      return new URL(trimmed, 'https://relative.invalid').origin === 'https://relative.invalid';
+    } catch {
+      return false;
+    }
   }
   try {
     const parsed = new URL(trimmed);

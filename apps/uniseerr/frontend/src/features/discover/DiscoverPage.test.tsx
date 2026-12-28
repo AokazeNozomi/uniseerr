@@ -165,4 +165,57 @@ describe('DiscoverPage & AdultPolicy gating', () => {
     await waitFor(() => expect(screen.getByText('Requested "Updated Title One"')).toBeVisible());
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('shows QueryErrorBanner with Retry when discover or modal queries fail', async () => {
+    const user = userEvent.setup();
+    let failDiscover = true;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus());
+      }
+      if (url.startsWith('/api/v1/discover?')) {
+        if (failDiscover) {
+          failDiscover = false;
+          return Response.json(
+            { error: { code: 'upstream_error', message: 'Discover offline' } },
+            { status: 502 },
+          );
+        }
+        return Response.json({ rails: [], items: [] });
+      }
+      if (url.includes('/releases')) {
+        return Response.json(
+          { error: { code: 'upstream_error', message: 'Releases unavailable' } },
+          { status: 502 },
+        );
+      }
+      return Response.json(
+        { error: { code: 'upstream_error', message: 'Detail unavailable' } },
+        { status: 502 },
+      );
+    });
+
+    renderWithAuth(<DiscoverPage />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Discover offline');
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Nothing to discover yet')).toBeVisible();
+
+    renderWithProviders(
+      <MediaDetailModal
+        item={{
+          mediaType: 'manga',
+          providerId: 'sample',
+          externalId: 'item-err',
+          title: 'Error Item',
+          supportsReleasePicker: true,
+        }}
+        effectiveAllowAdult={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.some((el) => el.textContent?.includes('Detail unavailable'))).toBe(true);
+    expect(alerts.some((el) => el.textContent?.includes('Releases unavailable'))).toBe(true);
+  });
 });

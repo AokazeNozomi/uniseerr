@@ -205,33 +205,14 @@ void applyBatchContainerPermissions(
     return;
   }
   final mustFailOnError = failOnError || mode == privateFileMode;
-  final octalMode = mode.toRadixString(8).padLeft(4, '0');
-  for (var start = 0; start < targetPaths.length; start += _chmodBatchSize) {
-    final end = start + _chmodBatchSize < targetPaths.length
-        ? start + _chmodBatchSize
-        : targetPaths.length;
-    final chunk = targetPaths.sublist(start, end);
+  final octalMode = _formatOctalMode(mode);
+  for (final chunk in _chunkPaths(targetPaths)) {
     try {
-      final result = Process.runSync('chmod', <String>[
-        octalMode,
-        '--',
-        ...chunk,
-      ]);
-      if (result.exitCode != 0 && mustFailOnError) {
-        final details = '${result.stderr}'.trim();
-        throw FileSystemException(
-          details.isEmpty
-              ? 'chmod $octalMode failed with exit code ${result.exitCode}.'
-              : 'chmod $octalMode failed: $details',
-          chunk.length == 1 ? chunk.first : null,
-        );
-      }
+      final result = Process.runSync('chmod', _chmodArgs(octalMode, chunk));
+      _checkChmodResult(result, octalMode, chunk, mustFailOnError);
     } on ProcessException catch (error) {
       if (mustFailOnError) {
-        throw FileSystemException(
-          'Failed to execute chmod $octalMode: ${error.message}',
-          chunk.length == 1 ? chunk.first : null,
-        );
+        throw _chmodInvocationException(octalMode, chunk, error);
       }
     }
   }
@@ -272,37 +253,61 @@ Future<void> applyBatchContainerPermissionsAsync(
     return;
   }
   final mustFailOnError = failOnError || mode == privateFileMode;
-  final octalMode = mode.toRadixString(8).padLeft(4, '0');
-  for (var start = 0; start < targetPaths.length; start += _chmodBatchSize) {
-    final end = start + _chmodBatchSize < targetPaths.length
-        ? start + _chmodBatchSize
-        : targetPaths.length;
-    final chunk = targetPaths.sublist(start, end);
+  final octalMode = _formatOctalMode(mode);
+  for (final chunk in _chunkPaths(targetPaths)) {
     try {
-      final result = await Process.run('chmod', <String>[
-        octalMode,
-        '--',
-        ...chunk,
-      ]);
-      if (result.exitCode != 0 && mustFailOnError) {
-        final details = '${result.stderr}'.trim();
-        throw FileSystemException(
-          details.isEmpty
-              ? 'chmod $octalMode failed with exit code ${result.exitCode}.'
-              : 'chmod $octalMode failed: $details',
-          chunk.length == 1 ? chunk.first : null,
-        );
-      }
+      final result = await Process.run('chmod', _chmodArgs(octalMode, chunk));
+      _checkChmodResult(result, octalMode, chunk, mustFailOnError);
     } on ProcessException catch (error) {
       if (mustFailOnError) {
-        throw FileSystemException(
-          'Failed to execute chmod $octalMode: ${error.message}',
-          chunk.length == 1 ? chunk.first : null,
-        );
+        throw _chmodInvocationException(octalMode, chunk, error);
       }
     }
   }
 }
+
+String _formatOctalMode(int mode) => mode.toRadixString(8).padLeft(4, '0');
+
+Iterable<List<String>> _chunkPaths(List<String> targetPaths) sync* {
+  for (var start = 0; start < targetPaths.length; start += _chmodBatchSize) {
+    final end = start + _chmodBatchSize < targetPaths.length
+        ? start + _chmodBatchSize
+        : targetPaths.length;
+    yield targetPaths.sublist(start, end);
+  }
+}
+
+List<String> _chmodArgs(String octalMode, List<String> chunk) => <String>[
+  octalMode,
+  '--',
+  ...chunk,
+];
+
+void _checkChmodResult(
+  ProcessResult result,
+  String octalMode,
+  List<String> chunk,
+  bool mustFailOnError,
+) {
+  if (result.exitCode != 0 && mustFailOnError) {
+    final details = '${result.stderr}'.trim();
+    throw FileSystemException(
+      details.isEmpty
+          ? 'chmod $octalMode failed with exit code ${result.exitCode}.'
+          : 'chmod $octalMode failed: $details',
+      chunk.length == 1 ? chunk.first : null,
+    );
+  }
+}
+
+FileSystemException _chmodInvocationException(
+  String octalMode,
+  List<String> chunk,
+  ProcessException error,
+) => FileSystemException(
+  'Failed to execute chmod $octalMode: ${error.message}',
+  chunk.length == 1 ? chunk.first : null,
+);
 
 /// Writes [bytes] atomically to [destination] via an exclusively created
 /// sibling temporary file.

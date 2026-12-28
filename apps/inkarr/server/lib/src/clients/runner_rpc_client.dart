@@ -5,15 +5,6 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/inkarr_models.dart';
 
-/// Paginated catalog response returned by `inkarr-runner` browse and search.
-@immutable
-final class RunnerCatalogPage {
-  const RunnerCatalogPage({required this.items, this.hasMore = false});
-
-  final List<FulfillmentCatalogItem> items;
-  final bool hasMore;
-}
-
 /// Extension entry parsed from a multi-ecosystem repository index by
 /// `inkarr-runner`.
 @immutable
@@ -122,7 +113,7 @@ final class RunnerChapterEntry {
           : const <String>[],
       url: json['url'] is String ? json['url'] as String : null,
       context: rawContext is Map
-          ? Map<String, Object?>.unmodifiable(_stringKeyMap(rawContext))
+          ? Map<String, Object?>.unmodifiable(stringKeyMap(rawContext))
           : const <String, Object?>{},
     );
   }
@@ -149,14 +140,14 @@ final class RunnerMangaDetail {
 
   factory RunnerMangaDetail.fromJson(Map<String, Object?> json) {
     final rawDetail = json['detail'] is Map
-        ? _stringKeyMap(json['detail'] as Map)
+        ? stringKeyMap(json['detail'] as Map)
         : json;
     final rawChapters = json['chapters'] ?? json['units'];
     final chapters = <RunnerChapterEntry>[];
     if (rawChapters is List) {
       for (final rawChapter in rawChapters) {
         if (rawChapter is Map) {
-          chapters.add(RunnerChapterEntry.fromJson(_stringKeyMap(rawChapter)));
+          chapters.add(RunnerChapterEntry.fromJson(stringKeyMap(rawChapter)));
         }
       }
     }
@@ -165,7 +156,7 @@ final class RunnerMangaDetail {
       detail: FulfillmentCatalogDetail.fromJson(rawDetail),
       chapters: List<RunnerChapterEntry>.unmodifiable(chapters),
       context: rawContext is Map
-          ? Map<String, Object?>.unmodifiable(_stringKeyMap(rawContext))
+          ? Map<String, Object?>.unmodifiable(stringKeyMap(rawContext))
           : const <String, Object?>{},
     );
   }
@@ -227,7 +218,9 @@ final class RunnerRpcClient {
          redactor: redactor,
          timeout: timeout,
          maxResponseBytes: maxResponseBytes,
-       );
+       ) {
+    _catalogClient = ArrRunnerCatalogClient(_transport);
+  }
 
   /// Maximum raw page or media payload expected from `inkarr-runner` (`64 MiB`).
   static const int defaultMaxMediaBytes = 64 * 1024 * 1024;
@@ -237,6 +230,7 @@ final class RunnerRpcClient {
       ((defaultMaxMediaBytes + 2) ~/ 3) * 4 + 65536;
 
   final ArrRunnerRpcTransport _transport;
+  late final ArrRunnerCatalogClient _catalogClient;
 
   /// Returns `true` when both `RUNNER_URL` and `RUNNER_TOKEN` are configured.
   bool get isConfigured => _transport.isConfigured;
@@ -276,7 +270,7 @@ final class RunnerRpcClient {
       try {
         entries.add(
           RunnerCatalogEntry.fromJson(
-            _stringKeyMap(rawEntry),
+            stringKeyMap(rawEntry),
             defaultEcosystem: ecosystem,
           ),
         );
@@ -290,15 +284,30 @@ final class RunnerRpcClient {
   }
 
   /// Calls the runner's browse operation for a staged extension.
+  ///
+  /// Omits `limit` from the RPC payload when `null` so upstream page hits are
+  /// returned untruncated.
   Future<RunnerCatalogPage> browse({
     required String stagedId,
     String? mode,
     String? query,
     String? cursor,
     int page = 1,
-    int limit = 24,
+    int? limit,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
+    if (limit != null) {
+      return _catalogClient.browse(
+        stagedId: stagedId,
+        mode: mode,
+        query: query,
+        cursor: cursor,
+        page: page,
+        limit: limit,
+        settings: settings,
+      );
+    }
+    _catalogClient.registerSecretSettings(settings);
     final json = await _transport.postJson(
       const <String>['rpc', 'v1', 'sessions', 'browse'],
       <String, Object?>{
@@ -307,22 +316,35 @@ final class RunnerRpcClient {
         if (query != null && query.isNotEmpty) 'query': query,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
         'page': page,
-        'limit': limit,
         'settings': settings,
       },
     );
-    return _decodeCatalogPage(json);
+    return _catalogClient.decodeCatalogPage(json);
   }
 
   /// Calls the runner's search operation for a staged extension.
+  ///
+  /// Omits `limit` from the RPC payload when `null` so upstream page hits are
+  /// returned untruncated.
   Future<RunnerCatalogPage> search({
     required String stagedId,
     required String query,
     String? cursor,
     int page = 1,
-    int limit = 24,
+    int? limit,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
+    if (limit != null) {
+      return _catalogClient.search(
+        stagedId: stagedId,
+        query: query,
+        cursor: cursor,
+        page: page,
+        limit: limit,
+        settings: settings,
+      );
+    }
+    _catalogClient.registerSecretSettings(settings);
     final json = await _transport.postJson(
       const <String>['rpc', 'v1', 'sessions', 'search'],
       <String, Object?>{
@@ -330,11 +352,10 @@ final class RunnerRpcClient {
         'query': query,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
         'page': page,
-        'limit': limit,
         'settings': settings,
       },
     );
-    return _decodeCatalogPage(json);
+    return _catalogClient.decodeCatalogPage(json);
   }
 
   /// Fetches full manga metadata and chapter list from a staged extension.
@@ -343,6 +364,7 @@ final class RunnerRpcClient {
     required String externalId,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
+    _catalogClient.registerSecretSettings(settings);
     final json = await _transport.postJson(
       const <String>['rpc', 'v1', 'sessions', 'item'],
       <String, Object?>{
@@ -372,6 +394,7 @@ final class RunnerRpcClient {
     Map<String, Object?> chapterContext = const <String, Object?>{},
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
+    _catalogClient.registerSecretSettings(settings);
     final json = await _transport.postJson(
       const <String>['rpc', 'v1', 'sessions', 'pages'],
       <String, Object?>{
@@ -396,7 +419,7 @@ final class RunnerRpcClient {
       if (rawPage is! Map) {
         continue;
       }
-      pages.add(RunnerPageEntry.fromJson(_stringKeyMap(rawPage)));
+      pages.add(RunnerPageEntry.fromJson(stringKeyMap(rawPage)));
     }
     return pages;
   }
@@ -408,30 +431,4 @@ final class RunnerRpcClient {
   ) => _transport.fetchMedia(request);
 
   void close() => _transport.close();
-
-  RunnerCatalogPage _decodeCatalogPage(Map<String, Object?> json) {
-    final rawItems = json['items'];
-    if (rawItems is! List) {
-      throw const UpstreamError(
-        'Expected "items" array in inkarr-runner catalog response.',
-      );
-    }
-    final items = <FulfillmentCatalogItem>[];
-    for (final rawItem in rawItems) {
-      if (rawItem is! Map) {
-        continue;
-      }
-      items.add(FulfillmentCatalogItem.fromJson(_stringKeyMap(rawItem)));
-    }
-    return RunnerCatalogPage(
-      items: List<FulfillmentCatalogItem>.unmodifiable(items),
-      hasMore: json['hasMore'] == true,
-    );
-  }
 }
-
-Map<String, Object?> _stringKeyMap(Map<Object?, Object?> raw) =>
-    <String, Object?>{
-      for (final entry in raw.entries)
-        if (entry.key is String) entry.key as String: entry.value,
-    };

@@ -2,6 +2,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import '../domain/inkarr_models.dart';
 import '../services/fulfillment_service.dart';
 import '../services/library_service.dart';
 
@@ -24,7 +25,7 @@ void registerFulfillmentRoutes({
       mode: query['mode'] ?? query['sort'],
       cursor: query['cursor'],
       page: int.tryParse(query['page'] ?? '') ?? 1,
-      limit: int.tryParse(query['limit'] ?? '') ?? 24,
+      limit: int.tryParse(query['limit'] ?? ''),
     );
     return jsonResponse(200, <String, Object?>{
       'items': page.items.map((item) => item.toJson()).toList(growable: false),
@@ -41,7 +42,7 @@ void registerFulfillmentRoutes({
       providerId: query['providerId'],
       cursor: query['cursor'],
       page: int.tryParse(query['page'] ?? '') ?? 1,
-      limit: int.tryParse(query['limit'] ?? '') ?? 24,
+      limit: int.tryParse(query['limit'] ?? ''),
     );
     return jsonResponse(200, <String, Object?>{
       'items': page.items.map((item) => item.toJson()).toList(growable: false),
@@ -227,10 +228,7 @@ void registerFulfillmentRoutes({
     (shelf.Request request, String externalId, String action) async {
       final body = await readJsonObject(request, allowEmpty: true);
       final parameters = body['parameters'] is Map
-          ? <String, Object?>{
-              for (final entry in (body['parameters'] as Map).entries)
-                if (entry.key is String) entry.key as String: entry.value,
-            }
+          ? stringKeyMap(body['parameters'] as Map)
           : body;
       final result = await fulfillmentService.runLibraryAction(
         externalId: decodeRouteParam(externalId, 'externalId'),

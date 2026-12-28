@@ -2,10 +2,11 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
+import 'auth_repository.dart';
 import 'library_repository.dart';
 import 'request_repository.dart';
 import 'service_instance_repository.dart';
-import 'storage_helpers.dart';
+import 'settings_repository.dart';
 import 'uniseerr_models.dart';
 import 'user_repository.dart';
 import 'watch_rule_repository.dart';
@@ -15,9 +16,11 @@ class UniseerrDatabase {
   UniseerrDatabase._(this.manager);
 
   /// Maximum number of concurrent ephemeral OIDC flow states retained.
-  static const int maxOidcAuthStates = 1000;
+  static const int maxOidcAuthStates = AuthRepository.maxOidcAuthStates;
 
   final SqliteDatabaseManager manager;
+  late final AuthRepository auth = AuthRepository(manager);
+  late final SettingsRepository settings = SettingsRepository(manager);
   late final UserRepository users = UserRepository(manager);
   late final ServiceInstanceRepository instances = ServiceInstanceRepository(
     manager,
@@ -28,8 +31,6 @@ class UniseerrDatabase {
     hasAdultRequestForMedia: requests.hasAdultRequestForMedia,
   );
   late final WatchRuleRepository watchRules = WatchRuleRepository(manager);
-
-  Database get _database => manager.database;
 
   static final List<DatabaseMigration> _migrations = <DatabaseMigration>[
     DatabaseMigration(
@@ -385,62 +386,22 @@ class UniseerrDatabase {
     required int userId,
     required DateTime expiresAt,
     DateTime? now,
-  }) {
-    final createdAt = (now ?? DateTime.now()).toUtc();
-    _database.execute(
-      '''
-      INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
-      VALUES (?, ?, ?, ?);
-      ''',
-      <Object?>[
-        requireNonEmptyText(tokenHash, 'tokenHash'),
-        userId,
-        formatSqliteUtcTimestamp(expiresAt),
-        formatSqliteUtcTimestamp(createdAt),
-      ],
-    );
-    return SessionRecord(
-      tokenHash: tokenHash,
-      userId: userId,
-      expiresAt: expiresAt.toUtc(),
-      createdAt: createdAt,
-    );
-  }
+  }) => auth.createSession(
+    tokenHash: tokenHash,
+    userId: userId,
+    expiresAt: expiresAt,
+    now: now,
+  );
 
-  SessionRecord? getSession(String tokenHash, {DateTime? now}) {
-    final rows = _database.select(
-      'SELECT * FROM sessions WHERE token_hash = ? LIMIT 1;',
-      <Object?>[tokenHash],
-    );
-    if (rows.isEmpty) {
-      return null;
-    }
-    final record = SessionRecord.fromRow(rows.first);
-    if (record.isExpired(now)) {
-      deleteSession(tokenHash);
-      return null;
-    }
-    return record;
-  }
+  SessionRecord? getSession(String tokenHash, {DateTime? now}) =>
+      auth.getSession(tokenHash, now: now);
 
-  void deleteSession(String tokenHash) {
-    _database.execute('DELETE FROM sessions WHERE token_hash = ?;', <Object?>[
-      tokenHash,
-    ]);
-  }
+  void deleteSession(String tokenHash) => auth.deleteSession(tokenHash);
 
-  void deleteSessionsForUser(int userId) {
-    _database.execute('DELETE FROM sessions WHERE user_id = ?;', <Object?>[
-      userId,
-    ]);
-  }
+  void deleteSessionsForUser(int userId) => auth.deleteSessionsForUser(userId);
 
-  int deleteExpiredSessions({DateTime? now}) {
-    _database.execute('DELETE FROM sessions WHERE expires_at <= ?;', <Object?>[
-      sqliteUtcNow(now),
-    ]);
-    return _database.updatedRows;
-  }
+  int deleteExpiredSessions({DateTime? now}) =>
+      auth.deleteExpiredSessions(now: now);
 
   // ---------------------------------------------------------------------------
   // API Keys
@@ -452,74 +413,25 @@ class UniseerrDatabase {
     required String keyPrefix,
     required String keyHash,
     DateTime? now,
-  }) {
-    final createdAt = (now ?? DateTime.now()).toUtc();
-    try {
-      _database.execute(
-        '''
-        INSERT INTO api_keys (user_id, name, key_prefix, key_hash, last_used_at, created_at)
-        VALUES (?, ?, ?, ?, NULL, ?);
-        ''',
-        <Object?>[
-          userId,
-          requireNonEmptyText(name, 'name'),
-          requireNonEmptyText(keyPrefix, 'keyPrefix'),
-          requireNonEmptyText(keyHash, 'keyHash'),
-          formatSqliteUtcTimestamp(createdAt),
-        ],
-      );
-    } on SqliteException catch (error) {
-      if (error.extendedResultCode == 2067 || error.resultCode == 19) {
-        throw const ConflictError('API key hash collision.');
-      }
-      rethrow;
-    }
-    return ApiKeyRecord(
-      id: _database.lastInsertRowId,
-      userId: userId,
-      name: name.trim(),
-      keyPrefix: keyPrefix.trim(),
-      keyHash: keyHash.trim(),
-      createdAt: createdAt,
-    );
-  }
+  }) => auth.createApiKey(
+    userId: userId,
+    name: name,
+    keyPrefix: keyPrefix,
+    keyHash: keyHash,
+    now: now,
+  );
 
-  ApiKeyRecord? getApiKeyByHash(String keyHash) {
-    final rows = _database.select(
-      'SELECT * FROM api_keys WHERE key_hash = ? LIMIT 1;',
-      <Object?>[keyHash],
-    );
-    return rows.isEmpty ? null : ApiKeyRecord.fromRow(rows.first);
-  }
+  ApiKeyRecord? getApiKeyByHash(String keyHash) =>
+      auth.getApiKeyByHash(keyHash);
 
-  List<ApiKeyRecord> listApiKeysForUser(int userId) {
-    final rows = _database.select(
-      'SELECT * FROM api_keys WHERE user_id = ? ORDER BY id ASC;',
-      <Object?>[userId],
-    );
-    return rows.map(ApiKeyRecord.fromRow).toList(growable: false);
-  }
+  List<ApiKeyRecord> listApiKeysForUser(int userId) =>
+      auth.listApiKeysForUser(userId);
 
-  void touchApiKeyLastUsed(int apiKeyId, {DateTime? now}) {
-    _database.execute(
-      'UPDATE api_keys SET last_used_at = ? WHERE id = ?;',
-      <Object?>[sqliteUtcNow(now), apiKeyId],
-    );
-  }
+  void touchApiKeyLastUsed(int apiKeyId, {DateTime? now}) =>
+      auth.touchApiKeyLastUsed(apiKeyId, now: now);
 
-  bool deleteApiKey(int apiKeyId, {int? userId}) {
-    if (userId != null) {
-      _database.execute(
-        'DELETE FROM api_keys WHERE id = ? AND user_id = ?;',
-        <Object?>[apiKeyId, userId],
-      );
-    } else {
-      _database.execute('DELETE FROM api_keys WHERE id = ?;', <Object?>[
-        apiKeyId,
-      ]);
-    }
-    return _database.updatedRows > 0;
-  }
+  bool deleteApiKey(int apiKeyId, {int? userId}) =>
+      auth.deleteApiKey(apiKeyId, userId: userId);
 
   // ---------------------------------------------------------------------------
   // OIDC Auth States (capped at 1,000 rows)
@@ -535,120 +447,36 @@ class UniseerrDatabase {
     required String redirectPath,
     required DateTime expiresAt,
     DateTime? now,
-  }) {
-    final createdAt = (now ?? DateTime.now()).toUtc();
-    final nowIso = formatSqliteUtcTimestamp(createdAt);
-    return manager.runInImmediateTransaction((database) {
-      database.execute(
-        'DELETE FROM oidc_auth_states WHERE expires_at <= ?;',
-        <Object?>[nowIso],
-      );
-      database.execute(
-        '''
-        INSERT INTO oidc_auth_states (
-          state_hash, nonce, code_verifier, browser_binding_hash,
-          redirect_path, expires_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?);
-        ''',
-        <Object?>[
-          requireNonEmptyText(stateHash, 'stateHash'),
-          requireNonEmptyText(nonce, 'nonce'),
-          requireNonEmptyText(codeVerifier, 'codeVerifier'),
-          requireNonEmptyText(browserBindingHash, 'browserBindingHash'),
-          requireNonEmptyText(redirectPath, 'redirectPath'),
-          formatSqliteUtcTimestamp(expiresAt),
-          nowIso,
-        ],
-      );
-      final countRow = database.select(
-        'SELECT COUNT(*) AS count FROM oidc_auth_states;',
-      );
-      final count = countRow.first['count'] as int;
-      final overflow = count - maxOidcAuthStates;
-      if (overflow > 0) {
-        database.execute(
-          '''
-          DELETE FROM oidc_auth_states
-          WHERE state_hash IN (
-            SELECT state_hash FROM oidc_auth_states
-            ORDER BY created_at ASC, rowid ASC
-            LIMIT ?
-          );
-          ''',
-          <Object?>[overflow],
-        );
-      }
-      return OidcAuthStateRecord(
-        stateHash: stateHash.trim(),
-        nonce: nonce.trim(),
-        codeVerifier: codeVerifier.trim(),
-        browserBindingHash: browserBindingHash.trim(),
-        redirectPath: redirectPath.trim(),
-        expiresAt: expiresAt.toUtc(),
-        createdAt: createdAt,
-      );
-    });
-  }
+  }) => auth.insertOidcAuthState(
+    stateHash: stateHash,
+    nonce: nonce,
+    codeVerifier: codeVerifier,
+    browserBindingHash: browserBindingHash,
+    redirectPath: redirectPath,
+    expiresAt: expiresAt,
+    now: now,
+  );
 
   /// Atomically consumes and removes an OIDC flow state, returning `null` if
   /// missing or expired.
-  OidcAuthStateRecord? consumeOidcAuthState(String stateHash, {DateTime? now}) {
-    final reference = (now ?? DateTime.now()).toUtc();
-    return manager.runInImmediateTransaction((database) {
-      final rows = database.select(
-        'SELECT * FROM oidc_auth_states WHERE state_hash = ? LIMIT 1;',
-        <Object?>[stateHash],
-      );
-      if (rows.isEmpty) {
-        return null;
-      }
-      database.execute(
-        'DELETE FROM oidc_auth_states WHERE state_hash = ?;',
-        <Object?>[stateHash],
-      );
-      final record = OidcAuthStateRecord.fromRow(rows.first);
-      return record.isExpired(reference) ? null : record;
-    });
-  }
+  OidcAuthStateRecord? consumeOidcAuthState(
+    String stateHash, {
+    DateTime? now,
+  }) => auth.consumeOidcAuthState(stateHash, now: now);
 
   /// Returns the current number of stored OIDC auth states.
-  int countOidcAuthStates() {
-    final rows = _database.select(
-      'SELECT COUNT(*) AS count FROM oidc_auth_states;',
-    );
-    return rows.first['count'] as int;
-  }
+  int countOidcAuthStates() => auth.countOidcAuthStates();
 
   // ---------------------------------------------------------------------------
   // Application Settings
   // ---------------------------------------------------------------------------
 
-  String? getSetting(String key) {
-    final rows = _database.select(
-      'SELECT value FROM app_settings WHERE key = ? LIMIT 1;',
-      <Object?>[key],
-    );
-    return rows.isEmpty ? null : rows.first['value'] as String;
-  }
+  String? getSetting(String key) => settings.getSetting(key);
 
-  void setSetting(String key, String value, {DateTime? now}) {
-    _database.execute(
-      '''
-      INSERT INTO app_settings (key, value, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET
-        value = excluded.value,
-        updated_at = excluded.updated_at;
-      ''',
-      <Object?>[requireNonEmptyText(key, 'key'), value, sqliteUtcNow(now)],
-    );
-  }
+  void setSetting(String key, String value, {DateTime? now}) =>
+      settings.setSetting(key, value, now: now);
 
-  void deleteSetting(String key) {
-    _database.execute('DELETE FROM app_settings WHERE key = ?;', <Object?>[
-      key,
-    ]);
-  }
+  void deleteSetting(String key) => settings.deleteSetting(key);
 
   // ---------------------------------------------------------------------------
   // Service Instances (with Origin-Change Secret Guard)

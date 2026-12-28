@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -7,14 +8,18 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:phonarr/phonarr.dart';
+import 'package:phonarr/src/services/extension_repository_manifest.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+
+import 'test_support.dart';
 
 Uint8List _buildPxArchive({
   required String id,
   required List<String> allowedHosts,
   String jpProxyPolicy = 'never',
+  String contentRating = 'safe',
   String script = 'console.log("ok");',
   String? extraEntryName,
   int? extraEntryMode,
@@ -27,7 +32,7 @@ Uint8List _buildPxArchive({
     'baseUrl': 'https://audio.example.com',
     'allowedHosts': allowedHosts,
     'jpProxyPolicy': jpProxyPolicy,
-    'contentRating': 'safe',
+    'contentRating': contentRating,
   });
   archive
     ..addFile(ArchiveFile.bytes('Payload/source.json', utf8.encode(manifest)))
@@ -46,7 +51,7 @@ void main() {
   late Directory tempDir;
 
   setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('phonarr_trust_test_');
+    tempDir = await createPackageTestTempDir('phonarr_trust_test_');
   });
 
   tearDown(() async {
@@ -291,6 +296,7 @@ void main() {
                   'sha256': repo1Sha,
                   'allowedHosts': repo1Hosts,
                   'jpProxyPolicy': repo1Policy,
+                  'contentRating': 'safe',
                 },
               ],
             }),
@@ -308,6 +314,7 @@ void main() {
                   'sha256': goodSha,
                   'allowedHosts': const <String>['audio.example.com'],
                   'jpProxyPolicy': 'never',
+                  'contentRating': 'safe',
                 },
               ],
             }),
@@ -592,6 +599,7 @@ void main() {
                   'sha256': currentSha,
                   'allowedHosts': const <String>['audio.example.com'],
                   'jpProxyPolicy': 'never',
+                  'contentRating': 'safe',
                 },
               ],
             }),
@@ -679,6 +687,7 @@ void main() {
                   'sha256': encryptedSha,
                   'allowedHosts': const <String>['audio.example.com'],
                   'jpProxyPolicy': 'never',
+                  'contentRating': 'safe',
                 },
               ],
             }),
@@ -731,6 +740,7 @@ void main() {
                   'sha256': sha,
                   'allowedHosts': const <String>['audio.example.com'],
                   'jpProxyPolicy': 'never',
+                  'contentRating': 'safe',
                 },
               ],
             }),
@@ -862,7 +872,7 @@ void main() {
 
   test(
     'ExtensionService redacts, merges, and registers nested secret settings',
-    () {
+    () async {
       final db = PhonarrDatabase.inMemory();
       addTearDown(db.close);
       db.extensions.upsertDiscoveredExtension(
@@ -911,7 +921,7 @@ void main() {
       );
 
       // Partial update using [REDACTED] preserves existing nested secrets.
-      final updated = service.updateSettings(
+      final updated = await service.updateSettings(
         'nested-ext',
         const <String, Object?>{
           'cookies': <String>['[REDACTED]', 'sid=newcookie456'],
@@ -1039,6 +1049,530 @@ void main() {
     expect(stageCount, 2);
     expect(usedStagedIds, <String>['staged-1', 'staged-2']);
     expect(page.items.single.title, 'Recovered Work');
+  });
+
+  test('syncRepository rolls back atomically on later entry failure and verifies contentRating match', () async {
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+    final goodBundle = _buildPxArchive(
+      id: 'ext-atomic-a',
+      allowedHosts: const <String>['audio.example.com'],
+    );
+    final goodSha = sha256.convert(goodBundle).toString();
+    final mismatchedRatingBundle = _buildPxArchive(
+      id: 'ext-rating',
+      allowedHosts: const <String>['audio.example.com'],
+    );
+    final ratingSha = sha256.convert(mismatchedRatingBundle).toString();
+
+    var includeInvalidSecond = true;
+    final deletedStaged = <String>[];
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8091',
+      token: 'runner-secret',
+      httpClient: MockClient((http.Request request) async {
+        if (request.method == 'DELETE') {
+          deletedStaged.add(request.url.path);
+          return http.Response('', 204);
+        }
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'stagedId': deriveStagedArtifactId(
+              'phonarr-px',
+              'ext-cold',
+              goodSha,
+            ),
+            'sha256': goodSha,
+            'sizeBytes': goodBundle.length,
+          }),
+          200,
+        );
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: Directory('${tempDir.path}/atomic_ext'),
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/atomic.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'ext-atomic-a',
+                  'name': 'Atomic A',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/a.px',
+                  'sha256': goodSha,
+                  'allowedHosts': const <String>['audio.example.com'],
+                  'jpProxyPolicy': 'never',
+                  'contentRating': 'safe',
+                },
+                if (includeInvalidSecond)
+                  <String, Object?>{
+                    'id': 'ext-atomic-b',
+                    'name': 'Atomic B',
+                    'version': '1.0.0',
+                    'downloadUrl': 'https://repo.example.com/b.px',
+                    'sha256': 'not-a-valid-sha',
+                    'allowedHosts': const <String>['audio.example.com'],
+                    'jpProxyPolicy': 'never',
+                    'contentRating': 'safe',
+                  },
+                <String, Object?>{
+                  'id': 'ext-rating',
+                  'name': 'Rating Mismatch',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/rating.px',
+                  'sha256': ratingSha,
+                  'allowedHosts': const <String>['audio.example.com'],
+                  'jpProxyPolicy': 'never',
+                  'contentRating': 'adult',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/rating.px') {
+          return http.Response.bytes(mismatchedRatingBundle, 200);
+        }
+        return http.Response('not found', 404);
+      }),
+    );
+    addTearDown(service.close);
+
+    final repo = service.addRepository(
+      name: 'Atomic Repo',
+      indexUrl: 'https://repo.example.com/atomic.json',
+    );
+    await expectLater(
+      service.syncRepository(repo.id),
+      throwsA(isA<ValidationError>()),
+    );
+    // Entry 0 must NOT be committed and repo must NOT be marked synced.
+    expect(db.extensions.getExtension('ext-atomic-a'), isNull);
+    expect(db.extensions.getRepository(repo.id)!.lastSyncedAt, isNull);
+
+    // Syncing valid entries succeeds; contentRating mismatch fails install.
+    includeInvalidSecond = false;
+    await service.syncRepository(repo.id);
+    expect(db.extensions.getExtension('ext-atomic-a'), isNotNull);
+    expect(db.extensions.getRepository(repo.id)!.lastSyncedAt, isNotNull);
+    await expectLater(
+      service.installExtension('ext-rating'),
+      throwsA(isA<ConflictError>()),
+    );
+
+    // Cold-restart disableExtension unstages deterministically without prior cache.
+    db.extensions.upsertDiscoveredExtension(
+      id: 'ext-cold',
+      repoId: repo.id,
+      name: 'Cold Ext',
+      version: '1.0.0',
+      downloadUrl: 'https://repo.example.com/cold.px',
+      sha256: goodSha,
+      allowedHosts: const <String>['audio.example.com'],
+      jpProxyPolicy: JpProxyPolicy.never,
+      contentRating: 'safe',
+      capabilities: const <String>['browse'],
+    );
+    db.extensions.approveExtension('ext-cold', goodSha);
+    final coldService = ExtensionService(
+      database: db,
+      extensionsDirectory: Directory('${tempDir.path}/atomic_ext'),
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient((_) async => http.Response('{}', 200)),
+    );
+    addTearDown(coldService.close);
+    await coldService.disableExtension('ext-cold');
+    final expectedStagedId = deriveStagedArtifactId(
+      'phonarr-px',
+      'ext-cold',
+      goodSha,
+    );
+    expect(deletedStaged, contains('/rpc/v1/artifacts/$expectedStagedId'));
+  });
+
+  test('unregisters superseded secrets, keeps shared secrets, unstages on secret change, and rejects >16-depth settings with 400', () async {
+    final db = PhonarrDatabase.inMemory();
+    final redactor = SecretRedactor();
+    final deletedStaged = <String>[];
+    final extSha = 'a' * 64;
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8091',
+      token: 'runner-secret',
+      redactor: redactor,
+      httpClient: MockClient((http.Request request) async {
+        if (request.method == 'DELETE') {
+          deletedStaged.add(request.url.path);
+          return http.Response('', 204);
+        }
+        return http.Response('{}', 200);
+      }),
+    );
+
+    db.extensions.upsertDiscoveredExtension(
+      id: 'ext-one',
+      repoId: 'repo-s',
+      name: 'Ext One',
+      version: '1.0.0',
+      downloadUrl: 'https://repo.example.com/one.px',
+      sha256: extSha,
+      allowedHosts: const <String>['audio.example.com'],
+      jpProxyPolicy: JpProxyPolicy.never,
+      contentRating: 'safe',
+      capabilities: const <String>['browse'],
+    );
+    db.extensions.upsertDiscoveredExtension(
+      id: 'ext-two',
+      repoId: 'repo-s',
+      name: 'Ext Two',
+      version: '1.0.0',
+      downloadUrl: 'https://repo.example.com/two.px',
+      sha256: extSha,
+      allowedHosts: const <String>['audio.example.com'],
+      jpProxyPolicy: JpProxyPolicy.never,
+      contentRating: 'safe',
+      capabilities: const <String>['browse'],
+    );
+    db.extensions.updateSettings('ext-one', const <String, Object?>{
+      'apiToken': 'unique-old-secret-1234',
+      'sharedToken': 'shared-secret-value-99',
+    });
+    db.extensions.updateSettings('ext-two', const <String, Object?>{
+      'sharedToken': 'shared-secret-value-99',
+    });
+
+    final app = PhonarrApp.create(
+      config: PhonarrConfig(
+        configDir: '${tempDir.path}/depth_config',
+        dataDir: '${tempDir.path}/depth_data',
+        asmrDir: '${tempDir.path}/depth_data/media/asmr',
+        doujinshiDir: '${tempDir.path}/depth_data/doujinshi',
+        apiKey: 'test-api-key',
+        runnerUrl: 'http://runner.internal:8091',
+        runnerToken: 'runner-secret',
+      ),
+      database: db,
+      redactor: redactor,
+      runnerHttpClient: MockClient((http.Request request) async {
+        if (request.method == 'DELETE') {
+          deletedStaged.add(request.url.path);
+          return http.Response('', 204);
+        }
+        return http.Response('{}', 200);
+      }),
+    );
+    addTearDown(app.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: Directory('${tempDir.path}/secret_ext'),
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient((_) async => http.Response('{}', 200)),
+      secretRedactor: redactor,
+    );
+    addTearDown(service.close);
+
+    await service.updateSettings('ext-one', const <String, Object?>{
+      'apiToken': 'replacement-secret-5678',
+      'sharedToken': 'other-secret-value-42',
+    });
+    // Unique old secret is unregistered; shared secret held by ext-two stays redacted.
+    expect(
+      redactor.redactString('unique-old-secret-1234'),
+      'unique-old-secret-1234',
+    );
+    expect(redactor.redactString('shared-secret-value-99'), '[REDACTED]');
+    expect(redactor.redactString('replacement-secret-5678'), '[REDACTED]');
+    final expectedOneStagedId = deriveStagedArtifactId(
+      'phonarr-px',
+      'ext-one',
+      extSha,
+    );
+    expect(deletedStaged, contains('/rpc/v1/artifacts/$expectedOneStagedId'));
+
+    // HTTP PUT /api/v1/extensions/{id}/settings rejects nesting depth > 16 with 400.
+    Map<String, Object?> deep = <String, Object?>{'leaf': 'ok'};
+    for (var depth = 0; depth < 18; depth++) {
+      deep = <String, Object?>{'child': deep};
+    }
+    final deepResponse = await app.handler(
+      shelf.Request(
+        'PUT',
+        Uri.parse('http://localhost:8090/api/v1/extensions/ext-one/settings'),
+        headers: const <String, String>{
+          'x-api-key': 'test-api-key',
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(deep),
+      ),
+    );
+    expect(deepResponse.statusCode, 400);
+  });
+
+  test(
+    'validates extension identifier format and rejects duplicate manifest ids',
+    () {
+      for (final invalidId in const <String>[
+        '',
+        '.leading-dot',
+        '-leading-dash',
+        '_leading-underscore',
+        'a..b',
+        '..hidden',
+        'has space',
+      ]) {
+        expect(
+          () => validateExtensionIdentifier(invalidId, 'extension id'),
+          throwsA(isA<ValidationError>()),
+          reason: 'should reject "$invalidId"',
+        );
+      }
+      expect(
+        () => validateExtensionIdentifier('valid.ext_1-a', 'extension id'),
+        returnsNormally,
+      );
+
+      final sha = 'b' * 64;
+      expect(
+        () => parseRepositoryEntries(
+          jsonEncode(<String, Object?>{
+            'extensions': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'dup-ext',
+                'name': 'First',
+                'version': '1.0.0',
+                'downloadUrl': './first.px',
+                'sha256': sha,
+                'allowedHosts': const <String>['audio.example.com'],
+              },
+              <String, Object?>{
+                'id': 'dup-ext',
+                'name': 'Second',
+                'version': '2.0.0',
+                'downloadUrl': './second.px',
+                'sha256': sha,
+                'allowedHosts': const <String>['audio.example.com'],
+              },
+            ],
+          }),
+          baseUri: Uri.parse('https://repo.example.com/index.json'),
+          httpsOnly: true,
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+    },
+  );
+
+  test(
+    'transitions approved extension to digest_changed when contentRating flips',
+    () async {
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+      final adultBundle = _buildPxArchive(
+        id: 'rating-flip',
+        allowedHosts: const <String>['audio.example.com'],
+        contentRating: 'adult',
+      );
+      final sha = sha256.convert(adultBundle).toString();
+      var manifestRating = 'adult';
+
+      final service = ExtensionService(
+        database: db,
+        extensionsDirectory: Directory('${tempDir.path}/rating_flip_ext'),
+        runnerClient: RunnerRpcClient(
+          baseUrl: 'http://runner.internal:8091',
+          token: 'runner-secret',
+          httpClient: MockClient((_) async => http.Response('', 204)),
+        ),
+        publicHttpClient: MockClient((http.Request request) async {
+          if (request.url.path == '/index.json') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'extensions': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'id': 'rating-flip',
+                    'name': 'Rating Flip',
+                    'version': '1.0.0',
+                    'downloadUrl': 'https://repo.example.com/rating-flip.px',
+                    'sha256': sha,
+                    'allowedHosts': const <String>['audio.example.com'],
+                    'jpProxyPolicy': 'never',
+                    'contentRating': manifestRating,
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response.bytes(adultBundle, 200);
+        }),
+      );
+      addTearDown(service.close);
+
+      final repo = service.addRepository(
+        name: 'Rating Repo',
+        indexUrl: 'https://repo.example.com/index.json',
+      );
+      await service.syncRepository(repo.id);
+      await service.installExtension('rating-flip');
+      await service.approveExtension('rating-flip', expectedSha256: sha);
+
+      // Flipping contentRating (adult -> safe) with identical SHA-256 invalidates trust.
+      manifestRating = 'safe';
+      final resynced = await service.syncRepository(repo.id);
+      expect(resynced.single.status, ExtensionStatus.digestChanged);
+      expect(resynced.single.artifactPath, isNull);
+      await expectLater(
+        service.ensureApprovedAndStage('rating-flip'),
+        throwsA(isA<ForbiddenError>()),
+      );
+    },
+  );
+
+  test('deleteRepository deletes DB rows before cleanup and installExtension rejects racing sync or delete without orphan files', () async {
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+    final bundleV1 = _buildPxArchive(
+      id: 'race-ext',
+      allowedHosts: const <String>['audio.example.com'],
+      script: 'console.log("v1");',
+    );
+    final shaV1 = sha256.convert(bundleV1).toString();
+    final bundleV2 = _buildPxArchive(
+      id: 'race-ext',
+      allowedHosts: const <String>['audio.example.com'],
+      script: 'console.log("v2");',
+    );
+    final shaV2 = sha256.convert(bundleV2).toString();
+
+    final extDir = Directory('${tempDir.path}/race_ext');
+    await extDir.create(recursive: true);
+
+    var currentSha = shaV1;
+    var currentVersion = '1.0.0';
+    Completer<void>? downloadGate;
+    Completer<void>? downloadStarted;
+    void Function()? onRunnerDelete;
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8091',
+        token: 'runner-secret',
+        httpClient: MockClient((http.Request request) async {
+          if (request.method == 'DELETE') {
+            onRunnerDelete?.call();
+            return http.Response('', 204);
+          }
+          return http.Response('{}', 200);
+        }),
+      ),
+      publicHttpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'race-ext',
+                  'name': 'Race Ext',
+                  'version': currentVersion,
+                  'downloadUrl': 'https://repo.example.com/race.px',
+                  'sha256': currentSha,
+                  'allowedHosts': const <String>['audio.example.com'],
+                  'jpProxyPolicy': 'never',
+                  'contentRating': 'safe',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        downloadStarted?.complete();
+        if (downloadGate != null) {
+          await downloadGate.future;
+        }
+        return http.Response.bytes(bundleV1, 200);
+      }),
+    );
+    addTearDown(service.close);
+
+    final repo = service.addRepository(
+      name: 'Race Repo',
+      indexUrl: 'https://repo.example.com/index.json',
+    );
+    await service.syncRepository(repo.id);
+
+    // 1) installExtension racing syncRepository (V1 -> V2) fails with 409 and leaves no orphan file.
+    downloadGate = Completer<void>();
+    downloadStarted = Completer<void>();
+    final installFuture = service.installExtension('race-ext');
+    await downloadStarted.future;
+    currentSha = shaV2;
+    currentVersion = '2.0.0';
+    await service.syncRepository(repo.id);
+    downloadGate.complete();
+    await expectLater(installFuture, throwsA(isA<ConflictError>()));
+    expect(extDir.listSync(), isEmpty);
+
+    // 2) syncRepository does not delete an artifact file matching the current DB row's artifactPath.
+    currentSha = shaV1;
+    currentVersion = '1.0.0';
+    downloadGate = null;
+    downloadStarted = null;
+    await service.syncRepository(repo.id);
+    final installed = await service.installExtension('race-ext');
+    final installedPath = installed.artifactPath!;
+    expect(await File(installedPath).exists(), isTrue);
+    onRunnerDelete = () {
+      // Simulate a concurrent restore/reinstall pointing DB back to installedPath.
+      db.extensions.setArtifactPath('race-ext', installedPath);
+    };
+    currentSha = shaV2;
+    currentVersion = '2.0.0';
+    await service.syncRepository(repo.id);
+    expect(await File(installedPath).exists(), isTrue);
+
+    // 3) deleteRepository deletes DB rows before runner cleanup runs.
+    var sawRowsDeletedDuringCleanup = false;
+    onRunnerDelete = () {
+      sawRowsDeletedDuringCleanup =
+          db.extensions.getRepository(repo.id) == null &&
+          db.extensions.getExtension('race-ext') == null;
+    };
+    await service.deleteRepository(repo.id);
+    expect(sawRowsDeletedDuringCleanup, isTrue);
+
+    // 4) installExtension racing deleteRepository fails with NotFoundError and leaves no orphan file.
+    currentSha = shaV1;
+    currentVersion = '1.0.0';
+    final repo2 = service.addRepository(
+      name: 'Race Repo 2',
+      indexUrl: 'https://repo.example.com/index.json',
+    );
+    await service.syncRepository(repo2.id);
+    onRunnerDelete = null;
+    downloadGate = Completer<void>();
+    downloadStarted = Completer<void>();
+    final installDuringDelete = service.installExtension('race-ext');
+    await downloadStarted.future;
+    final deleteFuture = service.deleteRepository(repo2.id);
+    expect(db.extensions.getRepository(repo2.id), isNull);
+    expect(db.extensions.getExtension('race-ext'), isNull);
+    downloadGate.complete();
+    await expectLater(installDuringDelete, throwsA(isA<NotFoundError>()));
+    await deleteFuture;
+    final remainingFiles = extDir
+        .listSync()
+        .whereType<File>()
+        .where((file) => file.path != installedPath)
+        .toList();
+    expect(remainingFiles, isEmpty);
   });
 }
 

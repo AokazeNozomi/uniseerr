@@ -6,18 +6,14 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/src/storage/sqlite_helpers.dart';
 import 'package:uniseerr_core/src/storage/ttl_cache.dart';
 
+import 'test_support.dart';
+
 void main() {
   group('SqliteDatabaseManager', () {
     late Directory tempDirectory;
 
     setUp(() {
-      tempDirectory = Directory.systemTemp.createTempSync('uniseerr_sqlite_');
-    });
-
-    tearDown(() {
-      if (tempDirectory.existsSync()) {
-        tempDirectory.deleteSync(recursive: true);
-      }
+      tempDirectory = createPackageTestTempDir('uniseerr_sqlite_');
     });
 
     test('opens file database with WAL, foreign keys, busy timeout, and migrations', () {
@@ -160,6 +156,19 @@ void main() {
           DatabaseMigration(version: 1, description: 'b', up: (_) {}),
         ]),
         throwsArgumentError,
+      );
+      expect(
+        () => manager.runInImmediateTransaction((database) {
+          database.execute('CREATE TABLE should_rollback (id INTEGER);');
+          return Future<void>.value();
+        }),
+        throwsA(isA<StateError>()),
+      );
+      expect(
+        manager.database.select(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'should_rollback';",
+        ),
+        isEmpty,
       );
     });
   });

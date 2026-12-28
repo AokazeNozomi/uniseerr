@@ -20,7 +20,7 @@ void registerAuthRoutes(
     final issued = await authService.setupInitialAdmin(
       request: authRequestContextFromShelf(request),
       username: PortalSerializers.requireString(body, 'username'),
-      password: PortalSerializers.requireString(body, 'password'),
+      password: PortalSerializers.requireRawString(body, 'password'),
       displayName: PortalSerializers.optionalString(body, 'displayName'),
       email: PortalSerializers.optionalString(body, 'email'),
     );
@@ -36,7 +36,7 @@ void registerAuthRoutes(
     final issued = await authService.loginLocal(
       request: authRequestContextFromShelf(request),
       username: PortalSerializers.requireString(body, 'username'),
-      password: PortalSerializers.requireString(body, 'password'),
+      password: PortalSerializers.requireRawString(body, 'password'),
     );
     return jsonResponse(
       authService.buildSessionPayload(issued),

@@ -137,20 +137,25 @@ String validateSafeIdentifier(String rawId, {required String fieldName}) {
 
 /// Validates an optional outbound HTTP(S) proxy URI configured via
 /// `JP_PROXY_URL`. Rejects non-HTTP(S) schemes, control characters,
-/// single-label/reserved internal hostnames, and non-public IP literals.
+/// whitespace, backslashes, single-label/reserved internal hostnames, and
+/// non-public IP literals.
 Uri validateProxyUri(String rawProxyUrl) {
-  final parsed = Uri.tryParse(rawProxyUrl.trim());
+  final trimmed = rawProxyUrl.trim();
+  if (trimmed.isEmpty ||
+      containsControlCharacters(rawProxyUrl) ||
+      rawProxyUrl.contains(r'\') ||
+      _whitespacePattern.hasMatch(trimmed)) {
+    throw const ValidationError(
+      'JP_PROXY_URL must be a valid HTTP(S) URL without control characters, whitespace, or backslashes.',
+    );
+  }
+  final parsed = Uri.tryParse(trimmed);
   if (parsed == null || !parsed.hasScheme || parsed.host.isEmpty) {
     throw const ValidationError('JP_PROXY_URL must be a valid HTTP(S) URL.');
   }
   final scheme = parsed.scheme.toLowerCase();
   if (scheme != 'http' && scheme != 'https') {
     throw const ValidationError('JP_PROXY_URL must use http or https scheme.');
-  }
-  if (containsControlCharacters(rawProxyUrl)) {
-    throw const ValidationError(
-      'JP_PROXY_URL must not contain control characters.',
-    );
   }
   var host = parsed.host.toLowerCase();
   final hadTrailingDot = host.endsWith('.') && !host.contains(':');
@@ -263,9 +268,6 @@ Map<String, String> sanitizeHttpHeaders(
   }
   return result;
 }
-
-/// Returns the canonical lowercase origin or `null` when invalid.
-String? canonicalOrigin(Uri uri) => normalizeOrigin(uri.toString());
 
 /// Returns whether [statusCode] is an HTTP redirect status.
 bool isHttpRedirectStatus(int statusCode) =>

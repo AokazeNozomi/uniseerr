@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -11,6 +12,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import '../clients/runner_rpc_client.dart';
 import '../domain/phonarr_models.dart';
 import '../storage/phonarr_database.dart';
+import 'extension_repository_manifest.dart';
 
 /// Manages external `.px` extension repositories, artifact downloads, the
 /// SQLite SHA-256 TrustGate, and staging into `phonarr-runner`.
@@ -37,11 +39,8 @@ final class ExtensionService {
 
   static const int defaultMaxPxEntries = 64;
   static const int defaultMaxPxUncompressedBytes = 10 * 1024 * 1024;
-  static const int _maxManifestBytes = 1024 * 1024;
-  static const String _manifestEntryPath = 'Payload/source.json';
-
-  static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
-  static final RegExp _safeIdPattern = RegExp(r'^[A-Za-z0-9._-]{1,80}$');
+  static const int maxSettingsNestingDepth = 16;
+  static const String runnerEcosystem = 'phonarr-px';
 
   final PhonarrDatabase database;
   final Directory extensionsDirectory;
@@ -55,6 +54,8 @@ final class ExtensionService {
 
   /// Cached mapping from `extensionId@sha256` to staged runner artifact ID.
   final Map<String, String> _stagedIds = <String, String>{};
+  final Map<String, Future<void>> _extensionMutationTails =
+      <String, Future<void>>{};
 
   /// Registers all existing non-empty secret-like per-extension setting values
   /// with the injected [SecretRedactor].
@@ -92,7 +93,7 @@ final class ExtensionService {
     final repoId =
         (id != null && id.trim().isNotEmpty ? id.trim() : null) ??
         sha256Hex(normalizedUrl).substring(0, 16);
-    _validateIdentifier(repoId, 'repository id');
+    validateExtensionIdentifier(repoId, 'repository id');
 
     final existingByUrl = database.extensions.getRepositoryByIndexUrl(
       normalizedUrl,
@@ -116,25 +117,35 @@ final class ExtensionService {
   }
 
   Future<void> deleteRepository(String repoId) async {
-    final existing = database.extensions.getRepository(repoId);
-    if (existing == null) {
-      throw NotFoundError('Extension repository "$repoId" was not found.');
+    final deletedExtensions = database.extensions.deleteRepository(repoId);
+    final removedSecrets = <String>{
+      for (final extension in deletedExtensions)
+        ...collectSecretSettingValues(
+          extension.settings,
+          maxDepth: maxSettingsNestingDepth,
+        ),
+    };
+    _unregisterSupersededSecrets(removedSecrets);
+    for (final extension in deletedExtensions) {
+      await _runSerialized(extension.id, () async {
+        await _unstageExtensionArtifacts(extension);
+        final artifactPath = extension.artifactPath;
+        if (artifactPath != null && artifactPath.isNotEmpty) {
+          final current = database.extensions.getExtension(extension.id);
+          if (current == null ||
+              current.artifactPath == null ||
+              path.normalize(current.artifactPath!) !=
+                  path.normalize(artifactPath)) {
+            await _deleteArtifactFileQuietly(artifactPath);
+          }
+        }
+      });
     }
-    final extensions = database.extensions
-        .listExtensions()
-        .where((extension) => extension.repoId == repoId)
-        .toList(growable: false);
-    for (final extension in extensions) {
-      await _unstageExtensionArtifacts(extension);
-      await _deleteArtifactFileQuietly(extension.artifactPath);
-    }
-    database.extensions.deleteRepository(repoId);
   }
 
-  /// Fetches `index.json` for [repoId] and updates extension metadata through
-  /// the TrustGate (new extensions start `pending_approval`; digest or policy
-  /// changes transition approved extensions to `digest_changed` and purge stale
-  /// staged/on-disk artifacts).
+  /// Fetches `index.json` for [repoId], validates every entry up front,
+  /// commits all entries and `last_synced_at` in one transaction, and cleans up
+  /// stale runner/on-disk artifacts only after commit.
   Future<List<InstalledExtension>> syncRepository(String repoId) async {
     final repository = database.extensions.getRepository(repoId);
     if (repository == null) {
@@ -161,106 +172,39 @@ final class ExtensionService {
       );
     }
 
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(response.body);
-    } on FormatException {
-      throw const UpstreamError('Extension repository returned invalid JSON.');
-    }
-    final List<Object?> rawEntries;
-    if (decoded is Map && decoded['extensions'] is List) {
-      rawEntries = decoded['extensions'] as List<Object?>;
-    } else if (decoded is List) {
-      rawEntries = decoded;
-    } else {
-      throw const UpstreamError(
-        'Extension repository index must contain an "extensions" array.',
-      );
-    }
+    final entries = parseRepositoryEntries(
+      response.body,
+      baseUri: validatedUri,
+      httpsOnly: httpsOnly,
+    );
+    final changes = database.extensions.commitRepositorySync(
+      repoId: repoId,
+      entries: entries,
+    );
 
-    final updated = <InstalledExtension>[];
-    for (final rawEntry in rawEntries) {
-      if (rawEntry is! Map) {
-        continue;
-      }
-      final entry = <String, Object?>{
-        for (final item in rawEntry.entries)
-          if (item.key is String) item.key as String: item.value,
-      };
-      final id = entry['id'];
-      final name = entry['name'];
-      final version = entry['version'];
-      final downloadUrl = entry['downloadUrl'] ?? entry['download_url'];
-      final sha = entry['sha256'];
-      if (id is! String ||
-          name is! String ||
-          version is! String ||
-          downloadUrl is! String ||
-          sha is! String) {
-        continue;
-      }
-      _validateIdentifier(id, 'extension id');
-      final normalizedSha = sha.trim().toLowerCase();
-      if (!_sha256HexPattern.hasMatch(normalizedSha)) {
-        throw ValidationError(
-          'Extension "$id" declares an invalid SHA-256 digest.',
-        );
-      }
-      final resolvedDownloadUrl = _resolveAndValidateDownloadUrl(
-        baseUri: validatedUri,
-        rawDownloadUrl: downloadUrl,
-        extensionId: id,
-      );
-      final allowedHosts = _validateAllowedHostsList(
-        entry['allowedHosts'] ?? entry['allowed_hosts'],
-        fieldLabel: 'Extension "$id" allowedHosts',
-      );
-      final rawProxyPolicy =
-          entry['jpProxyPolicy'] ?? entry['jp_proxy_policy'] ?? 'never';
-      final JpProxyPolicy jpProxyPolicy;
-      if (rawProxyPolicy is! String) {
-        throw ValidationError(
-          'Extension "$id" declares an invalid jpProxyPolicy.',
-        );
-      }
-      try {
-        jpProxyPolicy = JpProxyPolicy.fromWireValue(rawProxyPolicy);
-      } on FormatException catch (error) {
-        throw ValidationError(
-          'Extension "$id" declares an invalid jpProxyPolicy: ${error.message}',
-        );
-      }
-      final contentRating = entry['contentRating'] is String
-          ? entry['contentRating'] as String
-          : (entry['content_rating'] is String
-                ? entry['content_rating'] as String
-                : 'unknown');
-      final capabilities = _readStringList(entry['capabilities']);
-
-      final prior = database.extensions.getExtension(id);
-      final saved = database.extensions.upsertDiscoveredExtension(
-        id: id,
-        repoId: repoId,
-        name: name.trim(),
-        version: version.trim(),
-        downloadUrl: resolvedDownloadUrl.toString(),
-        sha256: normalizedSha,
-        allowedHosts: allowedHosts,
-        jpProxyPolicy: jpProxyPolicy,
-        contentRating: contentRating,
-        capabilities: capabilities,
-      );
+    for (final change in changes) {
+      final prior = change.prior;
       if (prior != null &&
-          (saved.status == ExtensionStatus.digestChanged ||
-              (prior.artifactPath != null && saved.artifactPath == null))) {
-        await _unstageExtensionArtifacts(prior);
-        await _deleteArtifactFileQuietly(prior.artifactPath);
+          (change.saved.status == ExtensionStatus.digestChanged ||
+              (prior.artifactPath != null &&
+                  change.saved.artifactPath == null))) {
+        await _runSerialized(prior.id, () async {
+          await _unstageExtensionArtifacts(prior);
+          final priorArtifactPath = prior.artifactPath;
+          if (priorArtifactPath != null && priorArtifactPath.isNotEmpty) {
+            final current = database.extensions.getExtension(prior.id);
+            if (current == null ||
+                current.artifactPath == null ||
+                path.normalize(current.artifactPath!) !=
+                    path.normalize(priorArtifactPath)) {
+              await _deleteArtifactFileQuietly(priorArtifactPath);
+            }
+          }
+        });
       }
-      updated.add(saved);
     }
 
-    database.extensions.markRepositorySynced(repoId);
-    return updated;
+    return changes.map((change) => change.saved).toList(growable: false);
   }
 
   List<InstalledExtension> listExtensions({ExtensionStatus? status}) {
@@ -274,7 +218,9 @@ final class ExtensionService {
   /// Downloads and verifies the `.px` artifact (both SHA-256 and embedded
   /// `Payload/source.json` policy fields) into `<CONFIG_DIR>/extensions/`,
   /// keeping it unapproved until explicit admin approval.
-  Future<InstalledExtension> installExtension(String extensionId) async {
+  Future<InstalledExtension> installExtension(
+    String extensionId,
+  ) => _runSerialized(extensionId, () async {
     final extension = _requireExtension(extensionId);
     final validatedDownload = validateStrictPublicHttpUrl(
       extension.downloadUrl,
@@ -295,26 +241,48 @@ final class ExtensionService {
         'Failed to download extension "$extensionId" (HTTP ${response.statusCode}).',
       );
     }
+    final latestBeforeWrite = _requireExtension(extensionId);
     final bytes = response.bodyBytes;
     final actualSha = sha256.convert(bytes).toString().toLowerCase();
-    if (!constantTimeEqualsString(actualSha, extension.sha256)) {
+    if (!constantTimeEqualsString(actualSha, latestBeforeWrite.sha256)) {
       throw ConflictError(
         'Downloaded extension "$extensionId" SHA-256 mismatch; refusing install.',
       );
     }
-    _verifyPxManifestMatches(extension, bytes);
+    verifyPxManifestMatches(
+      latestBeforeWrite,
+      bytes,
+      maxPxEntries: maxPxEntries,
+      maxPxUncompressedBytes: maxPxUncompressedBytes,
+    );
 
     await extensionsDirectory.create(recursive: true);
     final safeFileName = sanitizeFilename(
-      '${extension.id}-${actualSha.substring(0, 12)}.px',
+      '${latestBeforeWrite.id}-${actualSha.substring(0, 12)}.px',
       fallback: 'extension.px',
     );
     final targetFile = File(
       resolvePathWithinRoot(extensionsDirectory, safeFileName),
     );
     await atomicWriteFile(targetFile, bytes, posixMode: privateFileMode);
-    final previousArtifactPath = extension.artifactPath;
-    database.extensions.setArtifactPath(extensionId, targetFile.path);
+    final String? previousArtifactPath;
+    try {
+      previousArtifactPath = database.extensions.setArtifactPathIfDigestMatches(
+        extensionId,
+        expectedSha256: actualSha,
+        artifactPath: targetFile.path,
+      );
+    } on DomainError {
+      final currentAfterConflict = database.extensions.getExtension(
+        extensionId,
+      );
+      if (currentAfterConflict?.artifactPath == null ||
+          path.normalize(currentAfterConflict!.artifactPath!) !=
+              path.normalize(targetFile.path)) {
+        await _deleteArtifactFileQuietly(targetFile.path);
+      }
+      rethrow;
+    }
     if (previousArtifactPath != null &&
         previousArtifactPath.isNotEmpty &&
         path.normalize(previousArtifactPath) !=
@@ -322,7 +290,7 @@ final class ExtensionService {
       await _deleteArtifactFileQuietly(previousArtifactPath);
     }
     return _requireExtension(extensionId);
-  }
+  });
 
   /// Explicitly approves an installed extension after verifying
   /// [expectedSha256], the on-disk `.px` SHA-256 digest, and the embedded
@@ -330,9 +298,9 @@ final class ExtensionService {
   Future<InstalledExtension> approveExtension(
     String extensionId, {
     required String expectedSha256,
-  }) async {
+  }) => _runSerialized(extensionId, () async {
     final normalizedExpected = expectedSha256.trim().toLowerCase();
-    if (!_sha256HexPattern.hasMatch(normalizedExpected)) {
+    if (!sha256HexPattern.hasMatch(normalizedExpected)) {
       throw const ValidationError(
         'expectedSha256 must be a 64-character hex SHA-256 digest.',
       );
@@ -354,35 +322,64 @@ final class ExtensionService {
         'Extension "$extensionId" artifact digest changed on disk; cannot approve.',
       );
     }
-    _verifyPxManifestMatches(extension, bytes);
+    verifyPxManifestMatches(
+      extension,
+      bytes,
+      maxPxEntries: maxPxEntries,
+      maxPxUncompressedBytes: maxPxUncompressedBytes,
+    );
     database.extensions.approveExtension(extensionId, actualSha);
     return _requireExtension(extensionId);
-  }
+  });
 
   /// Disables an extension and removes any staged artifact from the runner.
-  Future<InstalledExtension> disableExtension(String extensionId) async {
-    final extension = _requireExtension(extensionId);
-    database.extensions.setStatus(extensionId, ExtensionStatus.disabled);
-    await _unstageExtensionArtifacts(extension);
-    return _requireExtension(extensionId);
-  }
+  Future<InstalledExtension> disableExtension(String extensionId) =>
+      _runSerialized(extensionId, () async {
+        final extension = _requireExtension(extensionId);
+        database.extensions.setStatus(extensionId, ExtensionStatus.disabled);
+        await _unstageExtensionArtifacts(extension);
+        return _requireExtension(extensionId);
+      });
 
-  InstalledExtension updateSettings(
+  /// Merges [rawUpdates] into [extensionId]'s settings, enforces nesting depth,
+  /// rotates redactor registrations, and unstages/resets runner cookies when
+  /// any secret-like setting value changes.
+  Future<InstalledExtension> updateSettings(
     String extensionId,
     Map<String, Object?> rawUpdates,
-  ) {
+  ) => _runSerialized(extensionId, () async {
+    _assertSettingsNestingDepth(rawUpdates, 0);
     final existing = _requireExtension(extensionId);
-    final merged = mergeExtensionSettings(existing.settings, rawUpdates);
-    for (final secretValue in collectSecretSettingValues(merged)) {
+    final previousSecrets = collectSecretSettingValues(
+      existing.settings,
+      maxDepth: maxSettingsNestingDepth,
+    ).toSet();
+    final merged = mergeExtensionSettings(
+      existing.settings,
+      rawUpdates,
+      maxDepth: maxSettingsNestingDepth,
+    );
+    _assertSettingsNestingDepth(merged, 0);
+    final secretChanged = _didSecretSettingChange(existing.settings, merged);
+    database.extensions.updateSettings(extensionId, merged);
+    for (final secretValue in collectSecretSettingValues(
+      merged,
+      maxDepth: maxSettingsNestingDepth,
+    )) {
       _secretRedactor.register(secretValue);
     }
-    database.extensions.updateSettings(extensionId, merged);
+    _unregisterSupersededSecrets(previousSecrets);
+    if (secretChanged) {
+      await _unstageExtensionArtifacts(existing);
+    }
     return _requireExtension(extensionId);
-  }
+  });
 
   /// Enforces the SHA-256 TrustGate and ensures the approved artifact is staged
   /// in `phonarr-runner`, returning the staged artifact ID.
-  Future<String> ensureApprovedAndStage(String extensionId) async {
+  Future<String> ensureApprovedAndStage(
+    String extensionId,
+  ) => _runSerialized(extensionId, () async {
     final extension = _requireExtension(extensionId);
     if (extension.status == ExtensionStatus.pendingApproval) {
       throw ForbiddenError(
@@ -427,15 +424,30 @@ final class ExtensionService {
 
     final staged = await runnerClient.stageArtifact(
       StageArtifactRequest(
-        ecosystem: 'phonarr-px',
+        ecosystem: runnerEcosystem,
         artifactId: extensionId,
         expectedSha256: approvedSha,
         base64Bytes: base64Encode(bytes),
       ),
     );
+
+    final current = database.extensions.getExtension(extensionId);
+    final stillApproved =
+        current != null &&
+        current.status == ExtensionStatus.approved &&
+        current.approvedSha256 != null &&
+        constantTimeEqualsString(current.approvedSha256!, approvedSha) &&
+        constantTimeEqualsString(current.sha256, approvedSha);
+    if (!stillApproved) {
+      await _deleteStagedArtifactBestEffort(staged.stagedId);
+      throw ForbiddenError(
+        'Extension "$extensionId" was revoked or modified while staging.',
+      );
+    }
+
     _stagedIds[cacheKey] = staged.stagedId;
     return staged.stagedId;
-  }
+  });
 
   /// Evicts any cached staged runner artifact ID for [extensionId].
   void invalidateStagedExtension(String extensionId) {
@@ -469,6 +481,30 @@ final class ExtensionService {
     }
   }
 
+  Future<T> _runSerialized<T>(String extensionId, Future<T> Function() action) {
+    final previous =
+        _extensionMutationTails[extensionId] ?? Future<void>.value();
+    final completer = Completer<T>();
+    final done = Completer<void>();
+    _extensionMutationTails[extensionId] = done.future;
+
+    unawaited(() async {
+      await previous;
+      try {
+        completer.complete(await action());
+      } on Object catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      } finally {
+        if (identical(_extensionMutationTails[extensionId], done.future)) {
+          unawaited(_extensionMutationTails.remove(extensionId));
+        }
+        done.complete();
+      }
+    }());
+
+    return completer.future;
+  }
+
   Future<http.Response> _httpGet(
     Uri uri, {
     Map<String, String>? headers,
@@ -495,8 +531,29 @@ final class ExtensionService {
   }
 
   void _registerExtensionSecrets(InstalledExtension extension) {
-    for (final secretValue in collectSecretSettingValues(extension.settings)) {
+    for (final secretValue in collectSecretSettingValues(
+      extension.settings,
+      maxDepth: maxSettingsNestingDepth,
+    )) {
       _secretRedactor.register(secretValue);
+    }
+  }
+
+  void _unregisterSupersededSecrets(Set<String> candidateSecrets) {
+    if (candidateSecrets.isEmpty) {
+      return;
+    }
+    final activeSecrets = <String>{
+      for (final extension in database.extensions.listExtensions())
+        ...collectSecretSettingValues(
+          extension.settings,
+          maxDepth: maxSettingsNestingDepth,
+        ),
+    };
+    for (final secret in candidateSecrets) {
+      if (!activeSecrets.contains(secret)) {
+        _secretRedactor.unregister(secret);
+      }
     }
   }
 
@@ -540,149 +597,6 @@ final class ExtensionService {
     return File(resolvedPath).readAsBytes();
   }
 
-  void _verifyPxManifestMatches(
-    InstalledExtension extension,
-    Uint8List archiveBytes,
-  ) {
-    final manifestJson = _readPxManifestJson(archiveBytes);
-    final manifestId = manifestJson['id'];
-    if (manifestId is! String || manifestId.trim() != extension.id) {
-      throw ConflictError(
-        'Extension "${extension.id}" package source.json id does not match repository record.',
-      );
-    }
-    final manifestHosts = _validateAllowedHostsList(
-      manifestJson['allowedHosts'],
-      fieldLabel: 'Package source.json allowedHosts',
-    );
-    final expectedHosts = canonicalizeAllowedHosts(extension.allowedHosts);
-    if (!_sameStringList(manifestHosts, expectedHosts)) {
-      throw ConflictError(
-        'Extension "${extension.id}" package source.json allowedHosts do not match repository record.',
-      );
-    }
-    final rawProxyPolicy = manifestJson['jpProxyPolicy'];
-    final JpProxyPolicy manifestProxyPolicy;
-    if (rawProxyPolicy == null) {
-      manifestProxyPolicy = JpProxyPolicy.never;
-    } else if (rawProxyPolicy is String) {
-      try {
-        manifestProxyPolicy = JpProxyPolicy.fromWireValue(rawProxyPolicy);
-      } on FormatException catch (error) {
-        throw ValidationError(
-          'Package source.json has invalid jpProxyPolicy: ${error.message}',
-        );
-      }
-    } else {
-      throw const ValidationError(
-        'Package source.json field "jpProxyPolicy" must be a string.',
-      );
-    }
-    if (manifestProxyPolicy != extension.jpProxyPolicy) {
-      throw ConflictError(
-        'Extension "${extension.id}" package source.json jpProxyPolicy does not match repository record.',
-      );
-    }
-  }
-
-  Map<String, Object?> _readPxManifestJson(Uint8List archiveBytes) {
-    if (archiveBytes.isEmpty) {
-      throw const ValidationError('Extension package is empty.');
-    }
-    if (archiveBytes.length > maxPxUncompressedBytes) {
-      throw ValidationError(
-        'Extension package exceeds maximum size of $maxPxUncompressedBytes bytes.',
-      );
-    }
-    final entries = extractZipEntriesBounded(
-      archiveBytes,
-      maxEntries: maxPxEntries,
-      maxUncompressedBytes: maxPxUncompressedBytes,
-      label: '.px',
-    );
-    final manifestBytes = entries[_manifestEntryPath];
-    if (manifestBytes == null) {
-      throw const ValidationError(
-        'Extension package is missing required Payload/source.json.',
-      );
-    }
-    if (manifestBytes.length > _maxManifestBytes) {
-      throw ValidationError(
-        'Entry "$_manifestEntryPath" exceeds maximum allowed size of '
-        '$_maxManifestBytes bytes.',
-      );
-    }
-    final String manifestText;
-    try {
-      manifestText = utf8.decode(manifestBytes);
-    } on FormatException {
-      throw const ValidationError(
-        'Entry "Payload/source.json" must be valid UTF-8 text.',
-      );
-    }
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(manifestText);
-    } on FormatException {
-      throw const ValidationError(
-        'Entry "Payload/source.json" is not valid JSON.',
-      );
-    }
-    if (decoded is! Map) {
-      throw const ValidationError(
-        'Entry "Payload/source.json" must be a JSON object.',
-      );
-    }
-    final result = <String, Object?>{};
-    for (final item in decoded.entries) {
-      if (item.key is! String) {
-        throw const ValidationError(
-          'Entry "Payload/source.json" must contain only string keys.',
-        );
-      }
-      result[item.key as String] = item.value;
-    }
-    return result;
-  }
-
-  Uri _resolveAndValidateDownloadUrl({
-    required Uri baseUri,
-    required String rawDownloadUrl,
-    required String extensionId,
-  }) {
-    if (rawDownloadUrl.isEmpty ||
-        containsControlCharacters(rawDownloadUrl) ||
-        rawDownloadUrl.contains(r'\')) {
-      throw ValidationError(
-        'Extension "$extensionId" declares a disallowed downloadUrl.',
-      );
-    }
-    final trimmed = rawDownloadUrl.trim();
-    if (trimmed.isEmpty) {
-      throw ValidationError(
-        'Extension "$extensionId" declares a disallowed downloadUrl.',
-      );
-    }
-    final Uri resolved;
-    try {
-      resolved = baseUri.resolve(trimmed);
-    } on FormatException {
-      throw ValidationError(
-        'Extension "$extensionId" declares a malformed downloadUrl.',
-      );
-    }
-    final validated = validateStrictPublicHttpUrl(
-      resolved.toString(),
-      httpsOnly: httpsOnly,
-    );
-    if (validated == null) {
-      throw ValidationError(
-        'Extension "$extensionId" declares a disallowed downloadUrl.',
-      );
-    }
-    return validated;
-  }
-
   static Future<Directory> _pathNormalizeRoot(Directory directory) async {
     if (await directory.exists()) {
       return Directory(await directory.resolveSymbolicLinks());
@@ -700,13 +614,33 @@ final class ExtensionService {
 
   Future<void> _unstageQuietly(String extensionId, String sha256Hex) async {
     final cacheKey = '$extensionId@$sha256Hex';
-    final stagedId = _stagedIds.remove(cacheKey);
-    if (stagedId != null && runnerClient.isConfigured) {
+    final cachedStagedId = _stagedIds.remove(cacheKey);
+    String? stagedId = cachedStagedId;
+    if (stagedId == null &&
+        sha256HexPattern.hasMatch(sha256Hex.toLowerCase())) {
       try {
-        await runnerClient.deleteArtifact(stagedId);
-      } on DomainError {
-        // Best-effort cleanup of stale runner artifact.
+        stagedId = deriveStagedArtifactId(
+          runnerEcosystem,
+          extensionId,
+          sha256Hex.toLowerCase(),
+        );
+      } on ValidationError {
+        stagedId = null;
       }
+    }
+    if (stagedId != null) {
+      await _deleteStagedArtifactBestEffort(stagedId);
+    }
+  }
+
+  Future<void> _deleteStagedArtifactBestEffort(String stagedId) async {
+    if (!runnerClient.isConfigured) {
+      return;
+    }
+    try {
+      await runnerClient.deleteArtifact(stagedId);
+    } on DomainError {
+      // Best-effort cleanup of stale runner artifact.
     }
   }
 
@@ -740,45 +674,65 @@ final class ExtensionService {
     }
   }
 
-  static List<String> _validateAllowedHostsList(
-    Object? raw, {
-    required String fieldLabel,
+  static void _assertSettingsNestingDepth(Object? value, int depth) {
+    if (depth > maxSettingsNestingDepth) {
+      throw const ValidationError(
+        'Extension settings exceed maximum nesting depth of '
+        '$maxSettingsNestingDepth.',
+      );
+    }
+    if (value is Map) {
+      for (final entry in value.values) {
+        _assertSettingsNestingDepth(entry, depth + 1);
+      }
+    } else if (value is List) {
+      for (final item in value) {
+        _assertSettingsNestingDepth(item, depth + 1);
+      }
+    }
+  }
+
+  static bool _didSecretSettingChange(
+    Map<String, Object?> previous,
+    Map<String, Object?> next,
+  ) =>
+      jsonEncode(_extractSecretProjection(previous, insideSecret: false)) !=
+      jsonEncode(_extractSecretProjection(next, insideSecret: false));
+
+  static Object? _extractSecretProjection(
+    Object? value, {
+    required bool insideSecret,
   }) {
-    if (raw is! List || raw.isEmpty) {
-      throw ValidationError('$fieldLabel must be a non-empty list of strings.');
-    }
-    final entries = <String>[];
-    for (final item in raw) {
-      if (item is! String) {
-        throw ValidationError('$fieldLabel must contain only strings.');
+    if (value is Map) {
+      final keys = value.keys.whereType<String>().toList()..sort();
+      final result = <String, Object?>{};
+      for (final key in keys) {
+        final childSecret = insideSecret || isSecretLikeSettingKey(key);
+        final projected = _extractSecretProjection(
+          value[key],
+          insideSecret: childSecret,
+        );
+        if (childSecret || projected != null) {
+          result[key] = projected;
+        }
       }
-      entries.add(item);
+      return result.isEmpty ? null : result;
     }
-    return canonicalizeAllowedHosts(normalizeAllowedHosts(entries));
-  }
-
-  static bool _sameStringList(List<String> left, List<String> right) {
-    if (left.length != right.length) {
-      return false;
-    }
-    for (var index = 0; index < left.length; index++) {
-      if (left[index] != right[index]) {
-        return false;
+    if (value is List) {
+      if (!insideSecret) {
+        final projectedItems = <Object?>[];
+        var hasSecretChild = false;
+        for (final item in value) {
+          final projected = _extractSecretProjection(item, insideSecret: false);
+          if (projected != null) {
+            hasSecretChild = true;
+          }
+          projectedItems.add(projected);
+        }
+        return hasSecretChild ? projectedItems : null;
       }
+      return value;
     }
-    return true;
-  }
-
-  static void _validateIdentifier(String value, String label) {
-    if (!_safeIdPattern.hasMatch(value)) {
-      throw ValidationError('Invalid $label "$value".');
-    }
-  }
-
-  static List<String> _readStringList(Object? raw) {
-    if (raw is! List) {
-      return const <String>[];
-    }
-    return raw.whereType<String>().toList(growable: false);
+    return insideSecret ? value : null;
   }
 }

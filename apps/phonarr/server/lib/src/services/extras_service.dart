@@ -7,6 +7,7 @@ import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
 import 'package:uniseerr_core/uniseerr_core.dart';
 
+import '../pipeline/asmr_work_scanner.dart';
 import '../storage/phonarr_database.dart';
 
 /// Metadata entry describing a single file inside a work's `_extras/` directory.
@@ -97,9 +98,6 @@ final class ExtrasService {
         entity.path,
         followLinks: false,
       );
-      if (entityType == FileSystemEntityType.link) {
-        continue;
-      }
       if (entityType != FileSystemEntityType.file) {
         continue;
       }
@@ -159,6 +157,11 @@ final class ExtrasService {
       );
     }
     final bytes = await file.readAsBytes();
+    if (bytes.length > maxSingleExtraBytes) {
+      throw ValidationError(
+        'Extra file exceeds maximum allowed size of $maxSingleExtraBytes bytes.',
+      );
+    }
     final detected = detectRasterImage(bytes);
     if (detected != null) {
       return ServedExtraFile(
@@ -181,71 +184,87 @@ final class ExtrasService {
   }
 
   /// Builds a `.cbz` archive containing only magic-byte-verified raster images
-  /// from `<workDir>/_extras/`.
+  /// from `<workDir>/_extras/`, reading and encoding files directly inside a
+  /// background isolate.
   Future<Uint8List> buildExtrasCbzBytes(String externalId) async {
     final extrasDir = await _resolveExtrasDirectory(externalId);
     if (!await extrasDir.exists()) {
       throw const NotFoundError('No extras directory exists for this work.');
     }
     final entries = await listExtras(externalId);
-    final imageEntries = entries
-        .where((entry) => entry.isRasterImage)
-        .toList(growable: false);
-    if (imageEntries.isEmpty) {
+    final candidates = <({String relativePath, String absolutePath})>[];
+    for (final entry in entries) {
+      if (!entry.isRasterImage) {
+        continue;
+      }
+      final resolved = resolvePathWithinRoot(extrasDir, entry.relativePath);
+      candidates.add((
+        relativePath: entry.relativePath,
+        absolutePath: resolved,
+      ));
+    }
+    if (candidates.isEmpty) {
       throw const NotFoundError(
         'No raster image extras are available to export as CBZ.',
       );
     }
 
-    final archiveEntries = <({String relativePath, Uint8List bytes})>[];
-    var totalBytes = 0;
-    for (final entry in imageEntries) {
-      final resolved = resolvePathWithinRoot(extrasDir, entry.relativePath);
-      if (await FileSystemEntity.type(resolved, followLinks: false) !=
-          FileSystemEntityType.file) {
-        continue;
-      }
-      final file = File(resolved);
-      final stat = await file.stat();
-      if (stat.size > maxSingleExtraBytes) {
-        throw ValidationError(
-          'Extra file exceeds maximum allowed size of $maxSingleExtraBytes bytes.',
-        );
-      }
-      if (stat.size > maxCbzTotalBytes - totalBytes) {
-        throw ValidationError(
-          'Extras CBZ export exceeds maximum total size of $maxCbzTotalBytes bytes.',
-        );
-      }
-      final bytes = await file.readAsBytes();
-      if (bytes.length > maxSingleExtraBytes ||
-          bytes.length > maxCbzTotalBytes - totalBytes) {
-        throw ValidationError(
-          'Extras CBZ export exceeds maximum total size of $maxCbzTotalBytes bytes.',
-        );
-      }
-      if (detectRasterImage(bytes) == null) {
-        continue;
-      }
-      totalBytes += bytes.length;
-      archiveEntries.add((relativePath: entry.relativePath, bytes: bytes));
-    }
-    if (archiveEntries.isEmpty) {
-      throw const NotFoundError(
-        'No raster image extras are available to export as CBZ.',
-      );
-    }
-    return Isolate.run(() {
+    final singleLimit = maxSingleExtraBytes;
+    final totalLimit = maxCbzTotalBytes;
+    return Isolate.run(() async {
       final archive = Archive();
-      for (final item in archiveEntries) {
-        archive.addFile(ArchiveFile.bytes(item.relativePath, item.bytes));
+      var totalBytes = 0;
+      var addedCount = 0;
+      for (final candidate in candidates) {
+        if (await FileSystemEntity.type(
+              candidate.absolutePath,
+              followLinks: false,
+            ) !=
+            FileSystemEntityType.file) {
+          continue;
+        }
+        final file = File(candidate.absolutePath);
+        final stat = await file.stat();
+        if (stat.size > singleLimit) {
+          throw ValidationError(
+            'Extra file exceeds maximum allowed size of $singleLimit bytes.',
+          );
+        }
+        if (stat.size > totalLimit - totalBytes) {
+          throw ValidationError(
+            'Extras CBZ export exceeds maximum total size of $totalLimit bytes.',
+          );
+        }
+        final bytes = await file.readAsBytes();
+        if (bytes.length > singleLimit) {
+          throw ValidationError(
+            'Extra file exceeds maximum allowed size of $singleLimit bytes.',
+          );
+        }
+        if (bytes.length > totalLimit - totalBytes) {
+          throw ValidationError(
+            'Extras CBZ export exceeds maximum total size of $totalLimit bytes.',
+          );
+        }
+        if (detectRasterImage(bytes) == null) {
+          continue;
+        }
+        totalBytes += bytes.length;
+        addedCount += 1;
+        archive.addFile(ArchiveFile.bytes(candidate.relativePath, bytes));
+      }
+      if (addedCount == 0) {
+        throw const NotFoundError(
+          'No raster image extras are available to export as CBZ.',
+        );
       }
       return ZipEncoder().encodeBytes(archive);
     });
   }
 
   /// Atomically writes the exported `.cbz` archive with `0664` permissions into
-  /// [doujinshiDirectory].
+  /// [doujinshiDirectory], disambiguating colliding filenames with a
+  /// deterministic `(providerId, externalId)` suffix.
   Future<File> exportExtrasCbzToDoujinshiDir(String externalId) async {
     final work = database.works.findByExternalId(externalId);
     if (work == null) {
@@ -258,13 +277,36 @@ final class ExtrasService {
       isDirectory: true,
     );
 
-    final prefix = work.workCode != null && work.workCode!.isNotEmpty
-        ? '[${work.workCode!}] '
-        : '';
-    final fileName = sanitizeFilename(
-      '$prefix${work.title} - Extras.cbz',
-      fallback: '${sanitizePathSegment(externalId)} - Extras.cbz',
+    final baseFileName = buildExtrasCbzFileName(
+      providerId: work.providerId,
+      externalId: work.externalId,
+      workCode: work.workCode,
+      title: work.title,
     );
+    final hasCollision = database.works
+        .listOtherIdentities(
+          excludeProviderId: work.providerId,
+          excludeExternalId: work.externalId,
+        )
+        .any(
+          (other) =>
+              buildExtrasCbzFileName(
+                providerId: other.providerId,
+                externalId: other.externalId,
+                workCode: other.workCode,
+                title: other.title,
+              ).toLowerCase() ==
+              baseFileName.toLowerCase(),
+        );
+    final fileName = hasCollision
+        ? buildExtrasCbzFileName(
+            providerId: work.providerId,
+            externalId: work.externalId,
+            workCode: work.workCode,
+            title: work.title,
+            disambiguate: true,
+          )
+        : baseFileName;
     final destination = File(
       resolvePathWithinRoot(doujinshiDirectory, fileName),
     );

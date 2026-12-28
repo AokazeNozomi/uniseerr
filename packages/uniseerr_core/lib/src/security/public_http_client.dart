@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:meta/meta.dart';
 
 import '../errors/domain_errors.dart';
 import 'url_policy.dart';
@@ -18,6 +19,9 @@ typedef SocketConnector = Future<Socket> Function(
   int port, {
   Duration? timeout,
 });
+
+/// Default upper bound for buffered outbound request bodies (32 MiB).
+const int maxBufferedRequestBodyBytes = 32 * 1024 * 1024;
 
 const Set<int> _redirectStatusCodes = <int>{301, 302, 303, 307, 308};
 
@@ -35,15 +39,342 @@ const Set<String> _hopByHopManagedHeaders = <String>{
   'connection',
 };
 
-bool _containsUnsafeRedirectCharacters(String value) {
-  if (value.isEmpty || value.contains(r'\')) {
-    return true;
-  }
-  for (var index = 0; index < value.length; index++) {
-    final codeUnit = value.codeUnitAt(index);
-    if (codeUnit < 0x20 || codeUnit == 0x7f) {
-      return true;
+/// `http.StreamedResponse` subtype preserving raw multi-value response headers
+/// (for example multiple `Set-Cookie` headers with comma-formatted `Expires`
+/// attributes).
+final class MultiHeaderStreamedResponse extends http.StreamedResponse {
+  MultiHeaderStreamedResponse(
+    super.stream,
+    super.statusCode, {
+    required this.rawHeaders,
+    super.contentLength,
+    super.request,
+    super.headers,
+    super.isRedirect,
+    super.persistentConnection,
+    super.reasonPhrase,
+  });
+
+  /// Raw multi-value headers keyed by lowercase header name.
+  final Map<String, List<String>> rawHeaders;
+}
+
+/// Resolved hop transition emitted by [resolveHttpRedirect].
+@immutable
+final class ResolvedHttpRedirect {
+  const ResolvedHttpRedirect({
+    required this.nextUri,
+    required this.nextMethod,
+    required this.stripBody,
+    required this.crossedOrigin,
+  });
+
+  final Uri nextUri;
+  final String nextMethod;
+  final bool stripBody;
+  final bool crossedOrigin;
+}
+
+/// Extracts lowercase single-value and raw multi-value header maps from
+/// [ioHeaders].
+({Map<String, String> headers, Map<String, List<String>> rawHeaders})
+extractHttpHeaders(HttpHeaders ioHeaders) {
+  final headers = <String, String>{};
+  final rawHeaders = <String, List<String>>{};
+  ioHeaders.forEach((name, values) {
+    final lowerName = name.toLowerCase();
+    headers[lowerName] = values.join(', ');
+    rawHeaders[lowerName] = List<String>.unmodifiable(values);
+  });
+  return (headers: headers, rawHeaders: rawHeaders);
+}
+
+/// Aborts [ioRequest] while suppressing secondary completion errors.
+void abortHttpClientRequest(HttpClientRequest ioRequest) {
+  ioRequest.done.ignore();
+  ioRequest.abort();
+}
+
+/// Clears auto-populated headers on [ioRequest], preserves any existing
+/// `Proxy-Authorization` header unless overridden in [headers], applies `Host`
+/// (bracketing IPv6 literals) and port, copies non-hop-by-hop [headers], and
+/// reapplies [persistentConnection].
+void applyManagedRequestHeaders(
+  HttpClientRequest ioRequest,
+  Uri uri,
+  Map<String, String> headers, {
+  required bool persistentConnection,
+}) {
+  final existingProxyAuthorization =
+      ioRequest.headers[HttpHeaders.proxyAuthorizationHeader];
+  final preservedProxyAuthorization = existingProxyAuthorization == null
+      ? null
+      : List<String>.of(existingProxyAuthorization);
+  final callerProvidesProxyAuthorization = headers.keys.any(
+    (key) => key.toLowerCase() == HttpHeaders.proxyAuthorizationHeader,
+  );
+
+  ioRequest.headers.clear();
+  ioRequest.headers.host = uri.host.contains(':') && !uri.host.startsWith('[')
+      ? '[${uri.host}]'
+      : uri.host;
+  ioRequest.headers.port = uri.port;
+  for (final entry in headers.entries) {
+    if (_hopByHopManagedHeaders.contains(entry.key.toLowerCase())) {
+      continue;
     }
+    ioRequest.headers.set(entry.key, entry.value);
+  }
+  if (!callerProvidesProxyAuthorization &&
+      preservedProxyAuthorization != null) {
+    for (final value in preservedProxyAuthorization) {
+      ioRequest.headers.add(HttpHeaders.proxyAuthorizationHeader, value);
+    }
+  }
+  ioRequest.persistentConnection = persistentConnection;
+}
+
+/// Cancels and drains [stream] best-effort without throwing.
+Future<void> discardResponseStream(Stream<List<int>> stream) async {
+  try {
+    await stream
+        .listen((_) {}, onError: (Object _) {}, cancelOnError: true)
+        .cancel();
+  } on Object {
+    // Ignore cancellation errors on discarded responses.
+  }
+}
+
+/// Buffers [request]'s body up to [maxBytes] before [deadline].
+Future<Uint8List> readBoundedRequestBody(
+  http.BaseRequest request, {
+  required DateTime deadline,
+  int maxBytes = maxBufferedRequestBodyBytes,
+  String timeoutMessage = 'Outbound request timed out.',
+  String sizeLimitMessage = 'Outbound request body exceeds size limit.',
+}) async {
+  final declaredLength = request.contentLength;
+  if (declaredLength != null && declaredLength > maxBytes) {
+    throw ValidationError(sizeLimitMessage);
+  }
+  final builder = BytesBuilder(copy: false);
+  final iterator = StreamIterator<List<int>>(request.finalize());
+  try {
+    while (true) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        throw UpstreamError(timeoutMessage);
+      }
+      final bool hasNext;
+      try {
+        hasNext = await iterator.moveNext().timeout(remaining);
+      } on TimeoutException {
+        throw UpstreamError(timeoutMessage);
+      }
+      if (!hasNext) {
+        break;
+      }
+      if (DateTime.now().isAfter(deadline)) {
+        throw UpstreamError(timeoutMessage);
+      }
+      final chunk = iterator.current;
+      if (builder.length + chunk.length > maxBytes) {
+        throw ValidationError(sizeLimitMessage);
+      }
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  } finally {
+    try {
+      await iterator.cancel();
+    } on Object {
+      // Ignore cancellation errors on aborted request streams.
+    }
+  }
+}
+
+/// Reads [stream] into memory while enforcing [maxBytes] and [deadline].
+Future<Uint8List> readBoundedResponseBytes(
+  Stream<List<int>> stream, {
+  required int maxBytes,
+  required DateTime deadline,
+  String timeoutMessage = 'Upstream response timed out.',
+}) async {
+  final builder = BytesBuilder(copy: false);
+  var totalBytes = 0;
+  final iterator = StreamIterator<List<int>>(stream);
+  try {
+    while (true) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        throw UpstreamError(timeoutMessage);
+      }
+      final bool hasNext;
+      try {
+        hasNext = await iterator.moveNext().timeout(remaining);
+      } on TimeoutException {
+        throw UpstreamError(timeoutMessage);
+      }
+      if (!hasNext) {
+        break;
+      }
+      if (DateTime.now().isAfter(deadline)) {
+        throw UpstreamError(timeoutMessage);
+      }
+      final chunk = iterator.current;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        throw UpstreamError(
+          'Response exceeded maximum allowed size of $maxBytes bytes.',
+        );
+      }
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  } finally {
+    try {
+      await iterator.cancel();
+    } on Object {
+      // Ignore cancellation errors so timeout/size-limit errors propagate.
+    }
+  }
+}
+
+/// Creates a cancellable [ConnectionTask] pinned to already-validated IP
+/// [candidates], wrapping with TLS when [useTls] is `true`.
+ConnectionTask<Socket> createPinnedSocketConnection({
+  required List<InternetAddress> candidates,
+  required int port,
+  required bool useTls,
+  required String tlsHost,
+  required Duration Function() remainingTimeout,
+  SocketConnector? socketConnector,
+  String cancelMessage = 'Connection cancelled.',
+  String exhaustedMessage = 'Unable to connect to any resolved address.',
+}) {
+  final connector = socketConnector ?? _defaultSocketConnector;
+  var cancelled = false;
+  Socket? activeSocket;
+
+  Future<Socket> connect() async {
+    Object? lastError;
+    for (final address in candidates) {
+      if (cancelled) {
+        throw SocketException(cancelMessage);
+      }
+      final connectTimeout = remainingTimeout();
+      final Socket rawSocket;
+      try {
+        rawSocket = await connector(address, port, timeout: connectTimeout);
+      } on SocketException catch (error) {
+        lastError = error;
+        continue;
+      } on TimeoutException catch (error) {
+        lastError = error;
+        continue;
+      }
+      if (cancelled) {
+        rawSocket.destroy();
+        throw SocketException(cancelMessage);
+      }
+      activeSocket = rawSocket;
+      if (useTls) {
+        final SecureSocket secureSocket;
+        try {
+          secureSocket = await SecureSocket.secure(
+            rawSocket,
+            host: tlsHost,
+          ).timeout(remainingTimeout());
+        } catch (_) {
+          rawSocket.destroy();
+          rethrow;
+        }
+        if (cancelled) {
+          secureSocket.destroy();
+          throw SocketException(cancelMessage);
+        }
+        activeSocket = secureSocket;
+        return secureSocket;
+      }
+      return rawSocket;
+    }
+    if (lastError != null) {
+      throw lastError;
+    }
+    throw SocketException(exhaustedMessage);
+  }
+
+  return ConnectionTask.fromSocket(connect(), () {
+    cancelled = true;
+    activeSocket?.destroy();
+  });
+}
+
+/// Validates a redirect [location] relative to [currentUri], strips sensitive
+/// headers on cross-origin hops, and rewrites method/body for `301`/`302`/
+/// `303` transitions.
+ResolvedHttpRedirect resolveHttpRedirect({
+  required int statusCode,
+  required Uri currentUri,
+  required String location,
+  required String currentMethod,
+  required Map<String, String> headers,
+  required Uri Function(String resolvedUrl) validateTarget,
+}) {
+  if (_containsUnsafeRedirectCharacters(location)) {
+    throw const ForbiddenError('Redirect location is malformed.');
+  }
+
+  final Uri resolvedTarget;
+  try {
+    resolvedTarget = currentUri.resolve(location);
+  } on FormatException {
+    throw const ForbiddenError('Redirect location is malformed.');
+  }
+
+  final nextUri = validateTarget(resolvedTarget.toString());
+  final currentOrigin = normalizeOrigin(currentUri.toString());
+  final nextOrigin = normalizeOrigin(nextUri.toString());
+  final crossedOrigin =
+      currentOrigin == null ||
+      nextOrigin == null ||
+      currentOrigin != nextOrigin;
+  if (crossedOrigin) {
+    headers.removeWhere(
+      (key, _) => _crossOriginSensitiveHeaders.contains(key.toLowerCase()),
+    );
+  }
+
+  var nextMethod = currentMethod;
+  var stripBody = false;
+  if ((statusCode == HttpStatus.movedPermanently ||
+          statusCode == HttpStatus.found ||
+          statusCode == HttpStatus.seeOther) &&
+      currentMethod != 'GET' &&
+      currentMethod != 'HEAD') {
+    nextMethod = 'GET';
+    stripBody = true;
+    headers.removeWhere((key, _) {
+      final lower = key.toLowerCase();
+      return lower == 'content-type' ||
+          lower == 'content-length' ||
+          lower == 'content-encoding';
+    });
+  }
+
+  return ResolvedHttpRedirect(
+    nextUri: nextUri,
+    nextMethod: nextMethod,
+    stripBody: stripBody,
+    crossedOrigin: crossedOrigin,
+  );
+}
+
+bool _containsUnsafeRedirectCharacters(String value) {
+  if (value.isEmpty ||
+      value.contains(r'\') ||
+      containsControlCharacters(value)) {
+    return true;
   }
   return false;
 }
@@ -56,16 +387,6 @@ Future<Socket> _defaultSocketConnector(
   return Socket.connect(address, port, timeout: timeout);
 }
 
-Future<void> _discardResponse(HttpClientResponse response) async {
-  try {
-    await response
-        .listen((_) {}, onError: (Object _) {}, cancelOnError: true)
-        .cancel();
-  } on Object {
-    // Ignore cancellation errors on discarded responses.
-  }
-}
-
 Stream<List<int>> _enforceResponseLimits(
   HttpClientResponse response, {
   required int maxResponseBytes,
@@ -74,7 +395,7 @@ Stream<List<int>> _enforceResponseLimits(
 }) {
   if (declaredContentLength != null &&
       declaredContentLength > maxResponseBytes) {
-    unawaited(_discardResponse(response));
+    unawaited(discardResponseStream(response));
     throw UpstreamError(
       'Response exceeded maximum allowed size of $maxResponseBytes bytes.',
     );
@@ -127,36 +448,6 @@ Stream<List<int>> _readCappedChunks(
     } on Object {
       // Ignore cancellation errors on aborted response streams.
     }
-  }
-}
-
-Map<String, String> _responseHeaders(HttpHeaders headers) {
-  final result = <String, String>{};
-  headers.forEach((name, values) {
-    result[name] = values.join(', ');
-  });
-  return result;
-}
-
-void _abortRequest(HttpClientRequest ioRequest) {
-  ioRequest.done.ignore();
-  ioRequest.abort();
-}
-
-void _applyRequestHeaders(
-  HttpClientRequest ioRequest,
-  Uri uri,
-  Map<String, String> headers,
-) {
-  ioRequest.headers.clear();
-  ioRequest.headers.host = uri.host;
-  ioRequest.headers.port = uri.port;
-  for (final entry in headers.entries) {
-    final lowerName = entry.key.toLowerCase();
-    if (_hopByHopManagedHeaders.contains(lowerName)) {
-      continue;
-    }
-    ioRequest.headers.set(entry.key, entry.value);
   }
 }
 
@@ -272,66 +563,14 @@ class PublicHttpClient extends http.BaseClient {
   ) async {
     final candidates = await resolvePublicAddresses(url);
     final port = url.hasPort ? url.port : (url.scheme == 'https' ? 443 : 80);
-
-    var cancelled = false;
-    Socket? activeSocket;
-
-    Future<Socket> connect() async {
-      Object? lastError;
-      for (final address in candidates) {
-        if (cancelled) {
-          throw const SocketException('Connection cancelled.');
-        }
-        final connectTimeout = _remainingTimeout();
-        final Socket rawSocket;
-        try {
-          rawSocket = await _socketConnector(
-            address,
-            port,
-            timeout: connectTimeout,
-          );
-        } on SocketException catch (error) {
-          lastError = error;
-          continue;
-        } on TimeoutException catch (error) {
-          lastError = error;
-          continue;
-        }
-        if (cancelled) {
-          rawSocket.destroy();
-          throw const SocketException('Connection cancelled.');
-        }
-        activeSocket = rawSocket;
-        if (url.scheme.toLowerCase() == 'https') {
-          final SecureSocket secureSocket;
-          try {
-            secureSocket = await SecureSocket.secure(
-              rawSocket,
-              host: url.host,
-            ).timeout(_remainingTimeout());
-          } catch (_) {
-            rawSocket.destroy();
-            rethrow;
-          }
-          if (cancelled) {
-            secureSocket.destroy();
-            throw const SocketException('Connection cancelled.');
-          }
-          activeSocket = secureSocket;
-          return secureSocket;
-        }
-        return rawSocket;
-      }
-      if (lastError != null) {
-        throw lastError;
-      }
-      throw const SocketException('Unable to connect to any resolved address.');
-    }
-
-    return ConnectionTask.fromSocket(connect(), () {
-      cancelled = true;
-      activeSocket?.destroy();
-    });
+    return createPinnedSocketConnection(
+      candidates: candidates,
+      port: port,
+      useTls: url.scheme.toLowerCase() == 'https',
+      tlsHost: url.host,
+      remainingTimeout: _remainingTimeout,
+      socketConnector: _socketConnector,
+    );
   }
 
   @override
@@ -371,7 +610,12 @@ class PublicHttpClient extends http.BaseClient {
     var currentUri = initialUri;
     var currentMethod = request.method.toUpperCase();
     final currentHeaders = Map<String, String>.from(request.headers);
-    List<int>? bodyBytes = await _readRequestBody(request, deadline);
+    final initialBody = await readBoundedRequestBody(
+      request,
+      deadline: deadline,
+      maxBytes: maxBufferedRequestBodyBytes,
+    );
+    List<int>? bodyBytes = initialBody.isEmpty ? null : initialBody;
     var redirectCount = 0;
 
     while (true) {
@@ -385,15 +629,21 @@ class PublicHttpClient extends http.BaseClient {
       try {
         ioRequest = await openFuture.timeout(remaining);
       } on TimeoutException {
-        unawaited(openFuture.then(_abortRequest, onError: (Object _) {}));
+        unawaited(
+          openFuture.then(abortHttpClientRequest, onError: (Object _) {}),
+        );
         throw const UpstreamError('Outbound request timed out.');
       }
       try {
         ioRequest.followRedirects = false;
-        ioRequest.persistentConnection = false;
 
         final dropBody = bodyBytes == null || bodyBytes.isEmpty;
-        _applyRequestHeaders(ioRequest, currentUri, currentHeaders);
+        applyManagedRequestHeaders(
+          ioRequest,
+          currentUri,
+          currentHeaders,
+          persistentConnection: false,
+        );
         if (!dropBody) {
           ioRequest.contentLength = bodyBytes.length;
           ioRequest.add(bodyBytes);
@@ -401,20 +651,20 @@ class PublicHttpClient extends http.BaseClient {
           ioRequest.contentLength = 0;
         }
       } catch (_) {
-        _abortRequest(ioRequest);
+        abortHttpClientRequest(ioRequest);
         rethrow;
       }
 
       final closeRemaining = deadline.difference(DateTime.now());
       if (closeRemaining <= Duration.zero) {
-        _abortRequest(ioRequest);
+        abortHttpClientRequest(ioRequest);
         throw const UpstreamError('Outbound request timed out.');
       }
       final HttpClientResponse ioResponse;
       try {
         ioResponse = await ioRequest.close().timeout(closeRemaining);
       } on TimeoutException {
-        _abortRequest(ioRequest);
+        abortHttpClientRequest(ioRequest);
         throw const UpstreamError('Outbound request timed out.');
       }
 
@@ -423,61 +673,37 @@ class PublicHttpClient extends http.BaseClient {
           _redirectStatusCodes.contains(ioResponse.statusCode) &&
           location != null &&
           location.isNotEmpty) {
-        await _discardResponse(ioResponse);
+        await discardResponseStream(ioResponse);
         redirectCount += 1;
         if (redirectCount > effectiveMaxRedirects) {
           throw const UpstreamError('Too many redirects.');
         }
-        if (_containsUnsafeRedirectCharacters(location)) {
-          throw const ForbiddenError('Redirect location is malformed.');
-        }
-
-        final Uri resolvedTarget;
-        try {
-          resolvedTarget = currentUri.resolve(location);
-        } on FormatException {
-          throw const ForbiddenError('Redirect location is malformed.');
-        }
-
-        final nextUri = validatePublicHttpUrl(
-          resolvedTarget.toString(),
-          httpsOnly: httpsOnly,
-          allowedHosts: allowedHosts,
-          exactHostOnly: exactHostOnly,
+        final redirect = resolveHttpRedirect(
+          statusCode: ioResponse.statusCode,
+          currentUri: currentUri,
+          location: location,
+          currentMethod: currentMethod,
+          headers: currentHeaders,
+          validateTarget: (resolvedUrl) {
+            final validated = validatePublicHttpUrl(
+              resolvedUrl,
+              httpsOnly: httpsOnly,
+              allowedHosts: allowedHosts,
+              exactHostOnly: exactHostOnly,
+            );
+            if (validated == null) {
+              throw const ForbiddenError(
+                'Redirect target is blocked by outbound HTTP policy.',
+              );
+            }
+            return validated;
+          },
         );
-        if (nextUri == null) {
-          throw const ForbiddenError(
-            'Redirect target is blocked by outbound HTTP policy.',
-          );
+        currentUri = redirect.nextUri;
+        currentMethod = redirect.nextMethod;
+        if (redirect.stripBody) {
+          bodyBytes = null;
         }
-
-        final currentOrigin = normalizeOrigin(currentUri.toString());
-        final nextOrigin = normalizeOrigin(nextUri.toString());
-        if (currentOrigin == null ||
-            nextOrigin == null ||
-            currentOrigin != nextOrigin) {
-          currentHeaders.removeWhere(
-            (key, _) =>
-                _crossOriginSensitiveHeaders.contains(key.toLowerCase()),
-          );
-        }
-
-        if (ioResponse.statusCode == 301 ||
-            ioResponse.statusCode == 302 ||
-            ioResponse.statusCode == 303) {
-          if (currentMethod != 'GET' && currentMethod != 'HEAD') {
-            currentMethod = 'GET';
-            bodyBytes = null;
-            currentHeaders.removeWhere((key, _) {
-              final lower = key.toLowerCase();
-              return lower == 'content-type' ||
-                  lower == 'content-length' ||
-                  lower == 'content-encoding';
-            });
-          }
-        }
-
-        currentUri = nextUri;
         continue;
       }
 
@@ -490,65 +716,19 @@ class PublicHttpClient extends http.BaseClient {
         deadline: deadline,
         declaredContentLength: declaredLength,
       );
+      final extracted = extractHttpHeaders(ioResponse.headers);
 
-      return http.StreamedResponse(
+      return MultiHeaderStreamedResponse(
         cappedStream,
         ioResponse.statusCode,
+        rawHeaders: extracted.rawHeaders,
         contentLength: declaredLength,
         request: request,
-        headers: _responseHeaders(ioResponse.headers),
+        headers: extracted.headers,
         isRedirect: ioResponse.isRedirect,
         persistentConnection: false,
         reasonPhrase: ioResponse.reasonPhrase,
       );
-    }
-  }
-
-  Future<List<int>?> _readRequestBody(
-    http.BaseRequest request,
-    DateTime deadline,
-  ) async {
-    final declaredLength = request.contentLength;
-    if (declaredLength != null &&
-        declaredLength > maxBufferedRequestBodyBytes) {
-      throw const ValidationError('Outbound request body exceeds size limit.');
-    }
-    final builder = BytesBuilder(copy: false);
-    final iterator = StreamIterator<List<int>>(request.finalize());
-    try {
-      while (true) {
-        final remaining = deadline.difference(DateTime.now());
-        if (remaining <= Duration.zero) {
-          throw const UpstreamError('Outbound request timed out.');
-        }
-        final bool hasNext;
-        try {
-          hasNext = await iterator.moveNext().timeout(remaining);
-        } on TimeoutException {
-          throw const UpstreamError('Outbound request timed out.');
-        }
-        if (!hasNext) {
-          break;
-        }
-        if (DateTime.now().isAfter(deadline)) {
-          throw const UpstreamError('Outbound request timed out.');
-        }
-        final chunk = iterator.current;
-        if (builder.length + chunk.length > maxBufferedRequestBodyBytes) {
-          throw const ValidationError(
-            'Outbound request body exceeds size limit.',
-          );
-        }
-        builder.add(chunk);
-      }
-      final bytes = builder.takeBytes();
-      return bytes.isEmpty ? null : bytes;
-    } finally {
-      try {
-        await iterator.cancel();
-      } on Object {
-        // Ignore cancellation errors on aborted request streams.
-      }
     }
   }
 
@@ -613,14 +793,20 @@ class NoRedirectHttpClient extends http.BaseClient {
     try {
       ioRequest = await openFuture.timeout(remaining);
     } on TimeoutException {
-      unawaited(openFuture.then(_abortRequest, onError: (Object _) {}));
+      unawaited(
+        openFuture.then(abortHttpClientRequest, onError: (Object _) {}),
+      );
       throw const UpstreamError('Upstream request timed out.');
     }
     try {
       ioRequest.followRedirects = false;
-      ioRequest.persistentConnection = request.persistentConnection;
 
-      _applyRequestHeaders(ioRequest, request.url, request.headers);
+      applyManagedRequestHeaders(
+        ioRequest,
+        request.url,
+        request.headers,
+        persistentConnection: request.persistentConnection,
+      );
       final requestContentLength = request.contentLength;
       if (requestContentLength != null && requestContentLength >= 0) {
         ioRequest.contentLength = requestContentLength;
@@ -640,20 +826,20 @@ class NoRedirectHttpClient extends http.BaseClient {
         throw const UpstreamError('Upstream request timed out.');
       }
     } catch (_) {
-      _abortRequest(ioRequest);
+      abortHttpClientRequest(ioRequest);
       rethrow;
     }
 
     final closeRemaining = deadline.difference(DateTime.now());
     if (closeRemaining <= Duration.zero) {
-      _abortRequest(ioRequest);
+      abortHttpClientRequest(ioRequest);
       throw const UpstreamError('Upstream request timed out.');
     }
     final HttpClientResponse ioResponse;
     try {
       ioResponse = await ioRequest.close().timeout(closeRemaining);
     } on TimeoutException {
-      _abortRequest(ioRequest);
+      abortHttpClientRequest(ioRequest);
       throw const UpstreamError('Upstream request timed out.');
     }
 
@@ -666,13 +852,15 @@ class NoRedirectHttpClient extends http.BaseClient {
       deadline: deadline,
       declaredContentLength: declaredLength,
     );
+    final extracted = extractHttpHeaders(ioResponse.headers);
 
-    return http.StreamedResponse(
+    return MultiHeaderStreamedResponse(
       cappedStream,
       ioResponse.statusCode,
+      rawHeaders: extracted.rawHeaders,
       contentLength: declaredLength,
       request: request,
-      headers: _responseHeaders(ioResponse.headers),
+      headers: extracted.headers,
       isRedirect: ioResponse.isRedirect,
       persistentConnection: ioResponse.persistentConnection,
       reasonPhrase: ioResponse.reasonPhrase,
