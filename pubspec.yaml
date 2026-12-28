@@ -7,6 +7,7 @@ environment:
 
 workspace:
   - packages/uniseerr_core
+  - packages/uniseerr_providers
   - apps/uniseerr
   - apps/inkarr/server
   - apps/inkarr/runner

@@ -24,17 +24,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY pubspec.yaml pubspec.lock analysis_options.yaml ./
 COPY packages/uniseerr_core/pubspec.yaml packages/uniseerr_core/pubspec.yaml
+COPY packages/uniseerr_providers/pubspec.yaml packages/uniseerr_providers/pubspec.yaml
 COPY apps/uniseerr/pubspec.yaml apps/uniseerr/pubspec.yaml
 COPY apps/inkarr/server/pubspec.yaml apps/inkarr/server/pubspec.yaml
 COPY apps/inkarr/runner/pubspec.yaml apps/inkarr/runner/pubspec.yaml
 COPY apps/phonarr/server/pubspec.yaml apps/phonarr/server/pubspec.yaml
 COPY apps/phonarr/runner/pubspec.yaml apps/phonarr/runner/pubspec.yaml
 RUN dart pub get
-COPY packages/uniseerr_core/bin/ packages/uniseerr_core/bin/
 COPY packages/uniseerr_core/lib/ packages/uniseerr_core/lib/
+COPY packages/uniseerr_providers/bin/ packages/uniseerr_providers/bin/
+COPY packages/uniseerr_providers/lib/ packages/uniseerr_providers/lib/
 COPY apps/inkarr/server/bin/ apps/inkarr/server/bin/
 COPY apps/inkarr/server/lib/ apps/inkarr/server/lib/
-RUN dart run uniseerr_core:copy_providers /providers inkarr
+RUN dart run uniseerr_providers:copy_providers /providers inkarr
 RUN dart build cli --target=apps/inkarr/server/bin/inkarr.dart --output=/out
 
 FROM debian:trixie-slim AS runtime

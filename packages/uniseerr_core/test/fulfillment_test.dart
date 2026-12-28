@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:test/test.dart';
+import 'package:uniseerr_core/src/arr_server/storage/arr_records.dart';
 import 'package:uniseerr_core/src/errors/domain_errors.dart';
 import 'package:uniseerr_core/src/fulfillment/fulfillment_client.dart';
 import 'package:uniseerr_core/src/fulfillment/fulfillment_models.dart';
@@ -92,6 +93,50 @@ void main() {
         FulfillmentWebhookEvent.fromJson(webhook.toJson()).progressPercent,
         100,
       );
+
+      const statusWithTitle = FulfillmentJobStatus(
+        remoteRequestId: 'req-title-1',
+        title: 'Readable Work Title',
+        status: 'running',
+        progressPercent: 50,
+        stage: 'downloading',
+      );
+      final statusWithTitleJson = statusWithTitle.toJson();
+      expect(statusWithTitleJson['title'], 'Readable Work Title');
+      expect(
+        FulfillmentJobStatus.fromJson(statusWithTitleJson).title,
+        'Readable Work Title',
+      );
+
+      const statusWithoutTitle = FulfillmentJobStatus(
+        remoteRequestId: 'req-title-2',
+        status: 'queued',
+        progressPercent: 0,
+        stage: 'accepted',
+      );
+      final statusWithoutTitleJson = statusWithoutTitle.toJson();
+      expect(statusWithoutTitleJson.containsKey('title'), isFalse);
+      expect(
+        FulfillmentJobStatus.fromJson(statusWithoutTitleJson).title,
+        isNull,
+      );
+
+      const record = FulfillmentRequestRecord(
+        remoteRequestId: 'req-record-1',
+        providerId: 'retail',
+        externalId: 'RJ010000',
+        title: 'Persisted Title',
+        requestedBy: 'alice',
+        status: 'running',
+        progressPercent: 25,
+        stage: 'downloading',
+        isAdult: false,
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:01:00Z',
+      );
+      final recordJobStatus = record.toJobStatus();
+      expect(recordJobStatus.title, 'Persisted Title');
+      expect(recordJobStatus.toJson()['title'], 'Persisted Title');
     });
   });
 
@@ -352,6 +397,65 @@ void main() {
         for (final seenPath in seenPaths) {
           expect(seenPath, isNot(contains('%253A')));
         }
+      },
+    );
+
+    test(
+      'emits providerId query param on library calls only when non-blank',
+      () async {
+        final seenUris = <Uri>[];
+        final mockClient = MockClient((request) async {
+          seenUris.add(request.url);
+          if (request.url.pathSegments.last == 'actions') {
+            return http.Response(
+              jsonEncode(<String, Object?>{'ok': true, 'message': 'done'}),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'externalId': 'lib-1',
+              'providerId': 'retail',
+              'canonicalIds': <String, String>{},
+              'title': 'Sample Work',
+              'isAdult': false,
+              'capabilitiesState': <String, Object?>{},
+              'updatedAt': '2026-01-02T00:00:00Z',
+            }),
+            200,
+          );
+        });
+
+        final client = FulfillmentClient(
+          baseUrl: 'http://inkarr.local:8080',
+          apiKey: 'secret-api-key',
+          httpClient: mockClient,
+        );
+        addTearDown(client.close);
+
+        await client.getLibraryItem('lib-1', providerId: '  retail  ');
+        await client.getLibraryItem('lib-1', providerId: '   ');
+        await client.getLibraryItem('lib-1');
+        await client.runLibraryAction(
+          'lib-1',
+          'rescan',
+          const <String, Object?>{},
+          providerId: ' source-a ',
+        );
+        await client.runLibraryAction(
+          'lib-1',
+          'rescan',
+          const <String, Object?>{},
+          providerId: '',
+        );
+
+        expect(
+          seenUris.map((uri) => uri.queryParameters['providerId']),
+          <String?>['retail', null, null, 'source-a', null],
+        );
+        expect(seenUris[1].hasQuery, isFalse);
+        expect(seenUris[2].hasQuery, isFalse);
+        expect(seenUris[4].hasQuery, isFalse);
       },
     );
 

@@ -31,8 +31,85 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      SCARF_ANALYTICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native test dependencies
+        env:
+          APP: ${{ inputs.app }}
+        run: |
+          sudo apt-get update
+          PACKAGES=(build-essential clang cmake pkg-config libsqlite3-0 libargon2-1 7zip libarchive-tools)
+          if [[ "$APP" == "inkarr" ]]; then
+            PACKAGES+=(rustc cargo libwebkit2gtk-4.1-dev xvfb)
+          elif [[ "$APP" == "phonarr" ]]; then
+            PACKAGES+=(ffmpeg flac)
+          fi
+          sudo apt-get install -y --no-install-recommends "${PACKAGES[@]}"
+
+      - uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
+        with:
+          sdk: "3.14.0"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Resolve workspace dependencies
+        run: dart pub get
+
+      - name: Format check
+        run: dart format --output=none --set-exit-if-changed packages apps
+
+      - name: Analyze workspace
+        run: dart analyze --fatal-infos
+
+      - name: Run uniseerr_core tests
+        working-directory: packages/uniseerr_core
+        run: dart test -r expanded
+
+      - name: Run uniseerr_providers tests
+        if: inputs.app == 'inkarr'
+        working-directory: packages/uniseerr_providers
+        run: dart test -r expanded
+
+      - name: Check JavaScript providers
+        if: inputs.app == 'inkarr'
+        run: npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_providers/tsconfig.json
+
+      - name: Run ${{ inputs.display_name }} server tests
+        working-directory: apps/${{ inputs.app }}/server
+        run: dart test
+
+      - name: Run ${{ inputs.display_name }} runner tests
+        working-directory: apps/${{ inputs.app }}/runner
+        run: dart test
+
+      - name: Test and build frontend
+        env:
+          APP: ${{ inputs.app }}
+        run: |
+          npm ci
+          npm run typecheck --workspace=@uniseerr/arr-ui
+          npm test --workspace=@uniseerr/arr-ui
+          npm run typecheck --workspace="apps/${APP}/frontend"
+          npm test --workspace="apps/${APP}/frontend"
+          npm run build --workspace="apps/${APP}/frontend"
+
   build-push:
     name: Build & Push (${{ matrix.arch }})
+    needs: verify
     strategy:
       fail-fast: false
       matrix:

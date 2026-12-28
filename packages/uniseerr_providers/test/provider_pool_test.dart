@@ -1,8 +1,8 @@
 import 'dart:async';
 
 import 'package:test/test.dart';
-import 'package:uniseerr_core/src/extensions/provider_pool.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 void main() {
   const source = '''

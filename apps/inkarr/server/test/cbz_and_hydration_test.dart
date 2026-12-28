@@ -765,5 +765,284 @@ void main() {
       final refreshed = db.works.findByKey('reader-ext', 'real-42')!;
       expect(refreshed.canonicalIds['reader-ext'], 'real-42');
     });
+
+    test('packages new series with -ID suffix, isolates identical titles, preserves legacy folder, and rejects unsafe existingSeriesFolder', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'series_id_data'));
+      final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
+      final ch1Dir = Directory(path.join(tempDir.path, 'series_id_ch1'));
+      final ch2Dir = Directory(path.join(tempDir.path, 'series_id_ch2'));
+      await ch1Dir.create(recursive: true);
+      await ch2Dir.create(recursive: true);
+      await File(path.join(ch1Dir.path, '0001.jpg')).writeAsBytes(jpegBytes);
+      await File(path.join(ch2Dir.path, '0001.png')).writeAsBytes(pngBytes);
+
+      final service = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+
+      final firstSeries = await service.packageAndRecord(
+        CbzPackageRequest(
+          providerId: 'reader-ext',
+          externalId: 'ext-101',
+          title: 'Same Title',
+          series: 'Same Title',
+          chapterLabel: 'Chapter 1',
+          isAdult: false,
+          isOneshot: false,
+          sourceDirectory: ch1Dir,
+        ),
+      );
+      final secondSeries = await service.packageAndRecord(
+        CbzPackageRequest(
+          providerId: 'reader-ext',
+          externalId: 'ext-202',
+          title: 'Same Title',
+          series: 'Same Title',
+          chapterLabel: 'Chapter 1',
+          isAdult: false,
+          isOneshot: false,
+          sourceDirectory: ch2Dir,
+        ),
+      );
+
+      expect(
+        firstSeries.workRecord.relativePath,
+        'manga/Same Title -ID ext-101',
+      );
+      expect(
+        secondSeries.workRecord.relativePath,
+        'manga/Same Title -ID ext-202',
+      );
+      expect(
+        path.normalize(firstSeries.cbzFile.path),
+        isNot(equals(path.normalize(secondSeries.cbzFile.path))),
+      );
+      expect(
+        path.basename(firstSeries.cbzFile.parent.path),
+        'Same Title -ID ext-101',
+      );
+      expect(
+        path.basename(secondSeries.cbzFile.parent.path),
+        'Same Title -ID ext-202',
+      );
+      expect(await firstSeries.cbzFile.exists(), isTrue);
+      expect(await secondSeries.cbzFile.exists(), isTrue);
+
+      // Existing legacy DB row keeps writing into its original folder in place.
+      db.works.upsert(
+        MangaWorkRecord(
+          externalId: 'legacy-42',
+          providerId: 'reader-ext',
+          canonicalIds: const <String, String>{'reader-ext': 'legacy-42'},
+          title: 'Legacy Series',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/Legacy Series',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ),
+      );
+      final legacyUpdated = await service.packageAndRecord(
+        CbzPackageRequest(
+          providerId: 'reader-ext',
+          externalId: 'legacy-42',
+          title: 'Legacy Series',
+          series: 'Legacy Series',
+          chapterLabel: 'Chapter 2',
+          isAdult: false,
+          isOneshot: false,
+          sourceDirectory: ch2Dir,
+        ),
+      );
+      expect(legacyUpdated.workRecord.relativePath, 'manga/Legacy Series');
+      expect(path.basename(legacyUpdated.cbzFile.parent.path), 'Legacy Series');
+      expect(
+        Directory(path.join(mangaDir.path, 'Legacy Series -ID legacy-42'))
+            .existsSync(),
+        isFalse,
+      );
+
+      // Reject unsafe existingSeriesFolder values.
+      for (final unsafeFolder in <String>[
+        '../evil',
+        'nested/dir',
+        r'nested\dir',
+        '.',
+        '..',
+      ]) {
+        await expectLater(
+          service.cbzPackager.packageDirectory(
+            CbzPackageRequest(
+              providerId: 'reader-ext',
+              externalId: 'safe-id',
+              title: 'Unsafe',
+              isAdult: false,
+              isOneshot: false,
+              existingSeriesFolder: unsafeFolder,
+              sourceDirectory: ch1Dir,
+            ),
+          ),
+          throwsA(isA<ForbiddenError>()),
+        );
+      }
+
+      // Existing manga/ row pointing to a regular .cbz file or '.' / '..'
+      // falls back cleanly to manga/<safeSeries> -ID <safeId>/<chapter>.cbz.
+      await mangaDir.create(recursive: true);
+      final existingCbzFile = File(
+        path.join(mangaDir.path, 'MyManga -ID ext-cbz-fallback.cbz'),
+      );
+      await existingCbzFile.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+        ),
+      );
+      db.works.upsert(
+        MangaWorkRecord(
+          externalId: 'ext-cbz-fallback',
+          providerId: 'reader-ext',
+          canonicalIds: const <String, String>{
+            'reader-ext': 'ext-cbz-fallback',
+          },
+          title: 'MyManga',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/MyManga -ID ext-cbz-fallback.cbz',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ),
+      );
+      final cbzFallback = await service.packageAndRecord(
+        CbzPackageRequest(
+          providerId: 'reader-ext',
+          externalId: 'ext-cbz-fallback',
+          title: 'MyManga',
+          series: 'MyManga',
+          chapterLabel: 'Chapter 1',
+          isAdult: false,
+          isOneshot: false,
+          sourceDirectory: ch1Dir,
+        ),
+      );
+      expect(
+        cbzFallback.workRecord.relativePath,
+        'manga/MyManga -ID ext-cbz-fallback',
+      );
+      expect(
+        path.basename(cbzFallback.cbzFile.parent.path),
+        'MyManga -ID ext-cbz-fallback',
+      );
+      expect(path.basename(cbzFallback.cbzFile.path), 'Chapter 1.cbz');
+      expect(await cbzFallback.cbzFile.exists(), isTrue);
+
+      for (final dotSegment in <String>['.', '..']) {
+        final extId = dotSegment == '.' ? 'ext-dot-cur' : 'ext-dot-parent';
+        db.works.upsert(
+          MangaWorkRecord(
+            externalId: extId,
+            providerId: 'reader-ext',
+            canonicalIds: <String, String>{'reader-ext': extId},
+            title: 'DotFallback',
+            authors: const <String>[],
+            artists: const <String>[],
+            tags: const <String>[],
+            isAdult: false,
+            relativePath: 'manga/$dotSegment',
+            pageCount: 1,
+            chapterCount: 1,
+            updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
+          ),
+        );
+        final dotFallback = await service.packageAndRecord(
+          CbzPackageRequest(
+            providerId: 'reader-ext',
+            externalId: extId,
+            title: 'DotFallback',
+            series: 'DotFallback',
+            chapterLabel: 'Chapter 1',
+            isAdult: false,
+            isOneshot: false,
+            sourceDirectory: ch1Dir,
+          ),
+        );
+        expect(
+          dotFallback.workRecord.relativePath,
+          'manga/DotFallback -ID $extId',
+        );
+        expect(
+          path.basename(dotFallback.cbzFile.parent.path),
+          'DotFallback -ID $extId',
+        );
+        expect(await dotFallback.cbzFile.exists(), isTrue);
+      }
+    });
+
+    test('LibraryScanner recovers matching canonical providerId from -ID folder and falls back to local on unrelated provider', () async {
+      final dataDir = Directory(path.join(tempDir.path, 'scan_id_data'));
+      final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
+      final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+      final matchedDir = Directory(
+        path.join(mangaDir.path, 'Matched Series -ID ext-77'),
+      );
+      final unrelatedDir = Directory(
+        path.join(mangaDir.path, 'Unrelated Series -ID folder-99'),
+      );
+      await matchedDir.create(recursive: true);
+      await unrelatedDir.create(recursive: true);
+      await doujinshiDir.create(recursive: true);
+
+      await File(path.join(matchedDir.path, 'Ch01.cbz')).writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()
+            ..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes))
+            ..addFile(
+              ArchiveFile.string(
+                'ComicInfo.xml',
+                '<ComicInfo><Title>Ch01</Title><Series>Matched Series</Series>'
+                    '<Notes>mangadex:ext-77; anilist:555</Notes></ComicInfo>',
+              ),
+            ),
+        ),
+      );
+      await File(path.join(unrelatedDir.path, 'Ch01.cbz')).writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()
+            ..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes))
+            ..addFile(
+              ArchiveFile.string(
+                'ComicInfo.xml',
+                '<ComicInfo><Title>Ch01</Title><Series>Unrelated Series</Series>'
+                    '<Notes>anilist:12345</Notes></ComicInfo>',
+              ),
+            ),
+        ),
+      );
+
+      final scanner = LibraryScanner(
+        mangaDirectory: mangaDir,
+        doujinshiDirectory: doujinshiDir,
+      );
+      final works = await scanner.scan();
+      expect(works, hasLength(2));
+
+      final matched = works.firstWhere((work) => work.externalId == 'ext-77');
+      expect(matched.providerId, 'mangadex');
+      expect(matched.canonicalIds['anilist'], '555');
+
+      final unrelated = works.firstWhere(
+        (work) => work.externalId == 'folder-99',
+      );
+      expect(unrelated.providerId, 'local');
+      expect(unrelated.canonicalIds['anilist'], '12345');
+    });
   });
 }

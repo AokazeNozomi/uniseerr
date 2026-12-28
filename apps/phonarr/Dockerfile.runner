@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY pubspec.yaml pubspec.lock analysis_options.yaml ./
 COPY packages/uniseerr_core/pubspec.yaml packages/uniseerr_core/pubspec.yaml
+COPY packages/uniseerr_providers/pubspec.yaml packages/uniseerr_providers/pubspec.yaml
 COPY apps/uniseerr/pubspec.yaml apps/uniseerr/pubspec.yaml
 COPY apps/inkarr/server/pubspec.yaml apps/inkarr/server/pubspec.yaml
 COPY apps/inkarr/runner/pubspec.yaml apps/inkarr/runner/pubspec.yaml

@@ -15,6 +15,7 @@ final class ScannedWorkFolder {
     required this.relativePath,
     this.workCode,
     required this.trackCount,
+    this.audioFormat,
     required this.hasScripts,
     required this.hasExtras,
     required this.extrasCount,
@@ -23,9 +24,33 @@ final class ScannedWorkFolder {
   final String relativePath;
   final String? workCode;
   final int trackCount;
+  final String? audioFormat;
   final bool hasScripts;
   final bool hasExtras;
   final int extrasCount;
+}
+
+/// Returns an uppercase audio format label (such as `'FLAC'` or `'MP3'`) for
+/// [audioPaths], `'MIXED'` when multiple distinct extensions exist, or `null`
+/// when [audioPaths] has no recognized extension.
+String? detectAudioFormatLabel(Iterable<String> audioPaths) {
+  final extensions = <String>{};
+  for (final filePath in audioPaths) {
+    final extension = path.extension(filePath).trim().toLowerCase();
+    if (extension.isEmpty) {
+      continue;
+    }
+    final label = extension.startsWith('.')
+        ? extension.substring(1)
+        : extension;
+    if (label.isNotEmpty) {
+      extensions.add(label.toUpperCase());
+    }
+  }
+  if (extensions.isEmpty) {
+    return null;
+  }
+  return extensions.length == 1 ? extensions.single : 'MIXED';
 }
 
 final RegExp _numberChunkPattern = RegExp(r'(\d+|\D+)');
@@ -199,7 +224,7 @@ Future<List<ScannedWorkFolder>> scanAsmrWorkFolders(
       continue;
     }
     final workDir = Directory(entity.path);
-    var trackCount = 0;
+    final audioPaths = <String>[];
     await for (final child in workDir.list(
       recursive: false,
       followLinks: false,
@@ -210,7 +235,7 @@ Future<List<ScannedWorkFolder>> scanAsmrWorkFolders(
       }
       final extension = path.extension(child.path).toLowerCase();
       if (ArchiveClassifier.allAudioExtensions.contains(extension)) {
-        trackCount += 1;
+        audioPaths.add(child.path);
       }
     }
     final scriptsDir = Directory(path.join(workDir.path, '_scripts'));
@@ -235,7 +260,8 @@ Future<List<ScannedWorkFolder>> scanAsmrWorkFolders(
       ScannedWorkFolder(
         relativePath: name,
         workCode: extractWorkCode(name),
-        trackCount: trackCount,
+        trackCount: audioPaths.length,
+        audioFormat: detectAudioFormatLabel(audioPaths),
         hasScripts: hasScripts,
         hasExtras: extrasCount > 0,
         extrasCount: extrasCount,

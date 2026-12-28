@@ -35,6 +35,7 @@ final class CbzPackageRequest {
     this.year,
     required this.isAdult,
     required this.isOneshot,
+    this.existingSeriesFolder,
     this.beforePublish,
     required this.sourceDirectory,
   });
@@ -57,6 +58,7 @@ final class CbzPackageRequest {
   final int? year;
   final bool isAdult;
   final bool isOneshot;
+  final String? existingSeriesFolder;
   final void Function()? beforePublish;
   final Directory sourceDirectory;
 }
@@ -442,18 +444,30 @@ final class CbzPackager {
       );
       return File(resolvePathWithinRoot(doujinshiDirectory, fileName));
     }
-    final safeSeries = sanitizePathSegment(
-      request.series ?? request.title,
-      maxBytes: 110,
-      fallback: safeId,
-    );
+    final existingSeriesFolder = request.existingSeriesFolder?.trim();
+    final String seriesFolder;
+    if (existingSeriesFolder != null && existingSeriesFolder.isNotEmpty) {
+      seriesFolder = validateStrictFilename(existingSeriesFolder);
+      resolvePathWithinRoot(mangaDirectory, seriesFolder);
+    } else {
+      final safeSeries = sanitizePathSegment(
+        request.series ?? request.title,
+        maxBytes: 110,
+        fallback: safeId,
+      );
+      seriesFolder = sanitizePathSegment(
+        '$safeSeries -ID $safeId',
+        maxBytes: 180,
+        fallback: safeId,
+      );
+    }
     final chapterName = sanitizeFilename(
       '${request.chapterLabel ?? request.title}.cbz',
       fallback: 'chapter.cbz',
     );
     final resolvedPath = resolvePathWithinRoot(
       mangaDirectory,
-      path.posix.join(safeSeries, chapterName),
+      path.posix.join(seriesFolder, chapterName),
     );
     return File(resolvedPath);
   }

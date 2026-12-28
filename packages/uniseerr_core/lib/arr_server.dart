@@ -27,6 +27,7 @@ export 'src/arr_server/storage/settings_repository.dart';
 export 'src/files/archive_extractor.dart';
 export 'src/files/archive_preflight.dart';
 export 'src/files/zip_preflight.dart';
+export 'src/fulfillment/media_stream_framing.dart';
 export 'src/fulfillment/runner_rpc_models.dart';
 export 'src/indexers/prowlarr_client.dart';
 export 'src/indexers/qbittorrent_client.dart';

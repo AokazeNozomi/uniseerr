@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -145,31 +144,51 @@ final class RunnerDownloadExecutor {
         );
       }
       final perFileMaxBytes = min(maxDownloadBytes, remainingBytes);
-      final response = await runnerClient.fetchMedia(
-        RunnerFetchMediaRequest(
-          url: entry.url,
-          headers: entry.headers,
-          allowedHosts: extension.allowedHosts,
-          maxBytes: perFileMaxBytes,
-          jpProxyPolicy: extension.jpProxyPolicy,
-        ),
-      );
-      final bytes = base64Decode(response.base64Bytes);
-      if (bytes.length > remainingBytes) {
-        throw TerminalJobError(
-          'Download plan exceeded maximum total download size '
-          '($maxTotalDownloadBytes bytes).',
-        );
-      }
-      totalDownloadedBytes += bytes.length;
       final target = File(
         resolvePathWithinRoot(
           destinationDirectory,
           entry.destinationRelativePath,
         ),
       );
-      await atomicWriteFile(target, bytes);
-      downloaded.add(target);
+      final StreamedMediaFileResult result;
+      try {
+        result = await runnerClient.streamMediaToFile(
+          RunnerFetchMediaRequest(
+            url: entry.url,
+            headers: entry.headers,
+            allowedHosts: extension.allowedHosts,
+            maxBytes: perFileMaxBytes,
+            jpProxyPolicy: extension.jpProxyPolicy,
+          ),
+          target,
+          maxBytes: perFileMaxBytes,
+        );
+      } on UpstreamError catch (error) {
+        if (error.code == 'response_size_exceeded') {
+          if (remainingBytes < maxDownloadBytes) {
+            throw TerminalJobError(
+              'Download plan exceeded maximum total download size '
+              '($maxTotalDownloadBytes bytes).',
+            );
+          }
+          throw TerminalJobError(
+            'Download entry exceeded maximum file size '
+            '($maxDownloadBytes bytes).',
+          );
+        }
+        rethrow;
+      }
+      if (result.sizeBytes > remainingBytes) {
+        if (await target.exists()) {
+          await target.delete();
+        }
+        throw TerminalJobError(
+          'Download plan exceeded maximum total download size '
+          '($maxTotalDownloadBytes bytes).',
+        );
+      }
+      totalDownloadedBytes += result.sizeBytes;
+      downloaded.add(result.file);
     }
     return downloaded;
   }

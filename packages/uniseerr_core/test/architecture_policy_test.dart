@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
+import 'package:yaml/yaml.dart';
 
 final RegExp _dartDirectivePattern = RegExp(
   r'''^\s*(?:import|export)\s+['"]([^'"]+)['"]''',
@@ -160,6 +161,7 @@ void main() {
           'unisource',
           'js_source_runtime',
           'arr_runner',
+          'uniseerr_providers',
         ],
       ),
     ];
@@ -176,6 +178,38 @@ void main() {
             if (uri.contains(forbidden)) {
               violations.add('${_relativeTo(repoRoot, file)} -> $uri');
             }
+          }
+        }
+      }
+    }
+    expect(violations, isEmpty);
+  });
+
+  test('uniseerr_core and phonarr server pubspecs never declare quickjs or uniseerr_providers', () {
+    const forbiddenDeps = <String>['quickjs', 'uniseerr_providers'];
+    const pubspecs = <String>[
+      'packages/uniseerr_core/pubspec.yaml',
+      'apps/phonarr/server/pubspec.yaml',
+    ];
+    final violations = <String>[];
+    for (final relativePath in pubspecs) {
+      final file = File(path.join(repoRoot.path, relativePath));
+      final parsed = loadYaml(file.readAsStringSync());
+      if (parsed is! YamlMap) {
+        violations.add('$relativePath -> invalid YAML map');
+        continue;
+      }
+      for (final section in const <String>[
+        'dependencies',
+        'dev_dependencies',
+      ]) {
+        final entries = parsed[section];
+        if (entries is! YamlMap) {
+          continue;
+        }
+        for (final dep in forbiddenDeps) {
+          if (entries.containsKey(dep)) {
+            violations.add('$relativePath ($section) -> $dep');
           }
         }
       }

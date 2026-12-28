@@ -5,7 +5,6 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
 import '../../errors/domain_errors.dart';
-import '../../extensions/provider.dart';
 import '../../files/image_magic.dart';
 import '../../files/path_safety.dart';
 import '../../fulfillment/runner_rpc_models.dart';
@@ -52,6 +51,7 @@ final class CoverCacheService {
   CoverCacheService({
     required this.coversDirectory,
     required this.fetchRunnerMedia,
+    this.directCoverHostsResolver,
     http.Client? publicHttpClient,
     this.maxCoverBytes = 10 * 1024 * 1024,
   }) : _publicHttpClient =
@@ -74,6 +74,7 @@ final class CoverCacheService {
 
   final Directory coversDirectory;
   final RunnerMediaFetchCallback fetchRunnerMedia;
+  final Future<Set<String>> Function()? directCoverHostsResolver;
   final http.Client _publicHttpClient;
   final bool _ownsHttpClient;
   final int maxCoverBytes;
@@ -136,10 +137,13 @@ final class CoverCacheService {
         ),
       );
     } else {
+      final allowedHosts = directCoverHostsResolver == null
+          ? const <String>{}
+          : await directCoverHostsResolver!();
       final validatedUri = validatePublicHttpUrl(
         descriptor.url,
         httpsOnly: true,
-        allowedHosts: await ProviderExtension.coverHosts(),
+        allowedHosts: allowedHosts,
         exactHostOnly: true,
       );
       if (validatedUri == null) {

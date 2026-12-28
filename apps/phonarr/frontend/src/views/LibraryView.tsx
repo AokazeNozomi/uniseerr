@@ -41,6 +41,10 @@ function keigoSubBadge(status: KeigoSubStatus): { label: string; tone: BadgeTone
   }
 }
 
+function workKey(work: Pick<LibraryWork, 'providerId' | 'id'>): string {
+  return `${work.providerId}:${work.id}`;
+}
+
 export function LibraryView() {
   const [works, setWorks] = useState<LibraryWork[]>([]);
   const [query, setQuery] = useState('');
@@ -81,38 +85,42 @@ export function LibraryView() {
   }, [loadLibrary]);
 
   async function handleGenerateSubtitles(work: LibraryWork) {
-    workActionsBusy.addBusyId(work.id);
+    const key = workKey(work);
+    workActionsBusy.addBusyId(key);
     setError(null);
     setNotice(null);
     try {
-      const result = await api.generateSubtitles(work.id);
+      const result = await api.generateSubtitles(work.id, work.providerId);
       const nextStatus: KeigoSubStatus =
         result.status && result.status.trim().length > 0
           ? normalizeKeigoSubStatus(result.status, 'queued')
           : 'queued';
       setWorks((current) =>
         current.map((item) =>
-          item.id === work.id ? { ...item, keigoSubStatus: nextStatus } : item,
+          workKey(item) === key
+            ? { ...item, keigoSubStatus: nextStatus, keigoSubError: null }
+            : item,
         ),
       );
       setNotice(result.message ?? `Queued KeigoSub generation for "${work.title}".`);
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to queue subtitle generation.');
     } finally {
-      workActionsBusy.removeBusyId(work.id);
+      workActionsBusy.removeBusyId(key);
     }
   }
 
   async function handleToggleLrcMode(work: LibraryWork) {
+    const key = workKey(work);
     const nextMode: 'en-only' | 'bilingual' = work.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
-    workActionsBusy.addBusyId(work.id);
+    workActionsBusy.addBusyId(key);
     setError(null);
     setNotice(null);
     try {
-      const result = await api.setLrcMode(work.id, nextMode);
+      const result = await api.setLrcMode(work.id, nextMode, work.providerId);
       setWorks((current) =>
         current.map((item) =>
-          item.id === work.id ? { ...item, lrcMode: result.lrcMode ?? nextMode } : item,
+          workKey(item) === key ? { ...item, lrcMode: result.lrcMode ?? nextMode } : item,
         ),
       );
       setNotice(
@@ -122,7 +130,7 @@ export function LibraryView() {
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Failed to switch LRC mode.');
     } finally {
-      workActionsBusy.removeBusyId(work.id);
+      workActionsBusy.removeBusyId(key);
     }
   }
 
@@ -134,7 +142,7 @@ export function LibraryView() {
     setExtrasNotice(null);
     setExtrasLoading(true);
     try {
-      const data = await api.getWorkExtras(work.id);
+      const data = await api.getWorkExtras(work.id, work.providerId);
       if (handle.isCurrent()) {
         setExtras(data);
       }
@@ -159,15 +167,16 @@ export function LibraryView() {
   }
 
   async function handleSaveCbzToDoujinshi(work: LibraryWork) {
-    if (cbzExportBusy.isBusy(work.id)) {
+    const key = workKey(work);
+    if (cbzExportBusy.isBusy(key)) {
       return;
     }
     const modalGeneration = extrasModalRequest.begin().id;
-    cbzExportBusy.addBusyId(work.id);
+    cbzExportBusy.addBusyId(key);
     setExtrasError(null);
     setExtrasNotice(null);
     try {
-      const result = await api.exportExtrasCbz(work.id);
+      const result = await api.exportExtrasCbz(work.id, work.providerId);
       if (extrasModalRequest.isCurrent(modalGeneration)) {
         setExtrasNotice(
           result.message ?? `Saved CBZ for "${work.title}" to Doujinshi library.`,
@@ -180,7 +189,7 @@ export function LibraryView() {
         );
       }
     } finally {
-      cbzExportBusy.removeBusyId(work.id);
+      cbzExportBusy.removeBusyId(key);
     }
   }
 
@@ -247,13 +256,14 @@ export function LibraryView() {
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {filteredWorks.map((work) => {
+            const key = workKey(work);
             const subtitleBadgeInfo = keigoSubBadge(work.keigoSubStatus);
-            const busy = workActionsBusy.isBusy(work.id);
+            const busy = workActionsBusy.isBusy(key);
             const nextLrcLabel = work.lrcMode === 'bilingual' ? 'Switch to EN LRC' : 'Switch to Bilingual LRC';
 
             return (
               <article
-                key={work.id}
+                key={key}
                 className="flex flex-col justify-between gap-4 rounded-xl border border-[#1F2638] bg-[#111520] p-5 transition hover:border-[#2C3754]"
               >
                 <div className="flex gap-4">
@@ -343,7 +353,7 @@ export function LibraryView() {
           loading={extrasLoading}
           error={extrasError}
           notice={extrasNotice}
-          savingCbz={cbzExportBusy.isBusy(selectedWork.id)}
+          savingCbz={cbzExportBusy.isBusy(workKey(selectedWork))}
           onClose={closeExtrasModal}
           onSaveCbz={(work) => void handleSaveCbzToDoujinshi(work)}
         />

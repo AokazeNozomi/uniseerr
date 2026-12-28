@@ -80,8 +80,14 @@ final class ExtrasService {
   final int maxCbzTotalBytes;
 
   /// Lists all non-symlink files inside `<workDir>/_extras/`.
-  Future<List<ExtraFileEntry>> listExtras(String externalId) async {
-    final extrasDir = await _resolveExtrasDirectory(externalId);
+  Future<List<ExtraFileEntry>> listExtras(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final extrasDir = await _resolveExtrasDirectory(
+      externalId,
+      providerId: providerId,
+    );
     if (!await extrasDir.exists()) {
       return const <ExtraFileEntry>[];
     }
@@ -132,9 +138,13 @@ final class ExtrasService {
   /// and strict sandbox headers.
   Future<ServedExtraFile> readExtraFile(
     String externalId,
-    String relativeExtraPath,
-  ) async {
-    final extrasDir = await _resolveExtrasDirectory(externalId);
+    String relativeExtraPath, {
+    String? providerId,
+  }) async {
+    final extrasDir = await _resolveExtrasDirectory(
+      externalId,
+      providerId: providerId,
+    );
     if (!await extrasDir.exists()) {
       throw const NotFoundError('No extras directory exists for this work.');
     }
@@ -186,12 +196,18 @@ final class ExtrasService {
   /// Builds a `.cbz` archive containing only magic-byte-verified raster images
   /// from `<workDir>/_extras/`, reading and encoding files directly inside a
   /// background isolate.
-  Future<Uint8List> buildExtrasCbzBytes(String externalId) async {
-    final extrasDir = await _resolveExtrasDirectory(externalId);
+  Future<Uint8List> buildExtrasCbzBytes(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final extrasDir = await _resolveExtrasDirectory(
+      externalId,
+      providerId: providerId,
+    );
     if (!await extrasDir.exists()) {
       throw const NotFoundError('No extras directory exists for this work.');
     }
-    final entries = await listExtras(externalId);
+    final entries = await listExtras(externalId, providerId: providerId);
     final candidates = <({String relativePath, String absolutePath})>[];
     for (final entry in entries) {
       if (!entry.isRasterImage) {
@@ -265,12 +281,18 @@ final class ExtrasService {
   /// Atomically writes the exported `.cbz` archive with `0664` permissions into
   /// [doujinshiDirectory], disambiguating colliding filenames with a
   /// deterministic `(providerId, externalId)` suffix.
-  Future<File> exportExtrasCbzToDoujinshiDir(String externalId) async {
-    final work = database.works.findByExternalId(externalId);
+  Future<File> exportExtrasCbzToDoujinshiDir(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final work = database.works.resolveWork(externalId, providerId: providerId);
     if (work == null) {
       throw NotFoundError('Library work "$externalId" was not found.');
     }
-    final cbzBytes = await buildExtrasCbzBytes(externalId);
+    final cbzBytes = await buildExtrasCbzBytes(
+      externalId,
+      providerId: providerId,
+    );
     await doujinshiDirectory.create(recursive: true);
     await applyContainerPermissionsAsync(
       doujinshiDirectory.path,
@@ -313,8 +335,11 @@ final class ExtrasService {
     return atomicWriteFile(destination, cbzBytes, posixMode: containerFileMode);
   }
 
-  Future<Directory> _resolveExtrasDirectory(String externalId) async {
-    final work = database.works.findByExternalId(externalId);
+  Future<Directory> _resolveExtrasDirectory(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final work = database.works.resolveWork(externalId, providerId: providerId);
     if (work == null) {
       throw NotFoundError('Library work "$externalId" was not found.');
     }

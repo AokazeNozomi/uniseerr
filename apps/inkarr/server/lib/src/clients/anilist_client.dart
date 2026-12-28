@@ -1,6 +1,7 @@
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 /// Read-only manga metadata returned by the public AniList GraphQL API.
 @immutable

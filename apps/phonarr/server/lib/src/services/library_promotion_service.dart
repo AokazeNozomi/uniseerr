@@ -152,6 +152,7 @@ final class LibraryPromotionService {
         hasScripts: staged.hasScripts,
         hasExtras: staged.hasExtras,
         extrasCount: staged.extrasCount,
+        audioFormat: staged.audioFormat,
         updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
       );
       database.works.upsert(workRecord);
@@ -182,8 +183,21 @@ final class LibraryPromotionService {
           targetLanguage: request.targetLanguage,
           lrcMode: effectiveLrcMode,
         );
+        database.works.updateSubtitleState(
+          providerId: request.providerId,
+          externalId: request.externalId,
+          lrcMode: effectiveLrcMode,
+          subtitlesStatus: 'queued',
+          clearSubtitlesError: true,
+        );
         keigosubSubmitted = true;
       } on DomainError catch (error) {
+        database.works.updateSubtitleState(
+          providerId: request.providerId,
+          externalId: request.externalId,
+          subtitlesStatus: 'error',
+          subtitlesError: error.message,
+        );
         _logger.warning(
           'KeigoSub job submission failed for ${request.externalId}: '
           '${error.message}',
@@ -192,8 +206,11 @@ final class LibraryPromotionService {
       }
     }
 
+    final persistedWork =
+        database.works.findByKey(request.providerId, request.externalId) ??
+        workRecord;
     return AsmrImportResult(
-      workRecord: workRecord,
+      workRecord: persistedWork,
       targetDirectory: staged.targetDirectory,
       keigosubJobSubmitted: keigosubSubmitted,
       warnings: warnings,
@@ -238,6 +255,7 @@ final class LibraryPromotionService {
           hasScripts: folder.hasScripts,
           hasExtras: folder.hasExtras,
           extrasCount: folder.extrasCount,
+          audioFormat: folder.audioFormat,
           jellyfinItemId: existing?.jellyfinItemId,
           updatedAt: now,
         ),

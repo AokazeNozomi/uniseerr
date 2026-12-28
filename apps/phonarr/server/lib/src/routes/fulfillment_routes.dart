@@ -173,6 +173,7 @@ void registerFulfillmentRoutes({
   ) async {
     final item = await fulfillmentService.getLibraryItem(
       decodeRouteParam(externalId, 'externalId'),
+      providerId: request.requestedUri.queryParameters['providerId'],
     );
     return jsonResponse(200, item.toJson());
   });
@@ -190,6 +191,7 @@ void registerFulfillmentRoutes({
     }
     final result = await fulfillmentService.runLibraryAction(
       externalId: decodeRouteParam(externalId, 'externalId'),
+      providerId: request.requestedUri.queryParameters['providerId'],
       action: actionRequest.action,
       parameters: actionRequest.parameters,
     );
@@ -209,6 +211,7 @@ void registerFulfillmentRoutes({
           : body;
       final result = await fulfillmentService.runLibraryAction(
         externalId: decodeRouteParam(externalId, 'externalId'),
+        providerId: request.requestedUri.queryParameters['providerId'],
         action: decodeRouteParam(action, 'action'),
         parameters: parameters,
       );
@@ -222,6 +225,7 @@ void registerFulfillmentRoutes({
   ) async {
     final entries = await extrasService.listExtras(
       decodeRouteParam(externalId, 'externalId'),
+      providerId: request.requestedUri.queryParameters['providerId'],
     );
     return jsonResponse(200, <String, Object?>{
       'items': entries.map((entry) => entry.toJson()).toList(growable: false),
@@ -233,7 +237,10 @@ void registerFulfillmentRoutes({
     '/api/v1/library/<externalId>/extras/export.cbz',
     (shelf.Request request, String externalId) async {
       final decodedId = decodeRouteParam(externalId, 'externalId');
-      final bytes = await extrasService.buildExtrasCbzBytes(decodedId);
+      final bytes = await extrasService.buildExtrasCbzBytes(
+        decodedId,
+        providerId: request.requestedUri.queryParameters['providerId'],
+      );
       final safeName = sanitizeFilename('$decodedId-extras.cbz');
       return shelf.Response.ok(
         bytes,
@@ -255,6 +262,7 @@ void registerFulfillmentRoutes({
       final served = await extrasService.readExtraFile(
         decodeRouteParam(externalId, 'externalId'),
         decodeRouteParam(filePath, 'filePath'),
+        providerId: request.requestedUri.queryParameters['providerId'],
       );
       return shelf.Response.ok(served.bytes, headers: served.toHeaders());
     },

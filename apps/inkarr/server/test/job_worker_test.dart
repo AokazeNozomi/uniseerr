@@ -2289,5 +2289,183 @@ void main() {
       expect(names.any((name) => name.endsWith(' (2).cbz')), isTrue);
       expect(names.any((name) => name.endsWith(' (4).cbz')), isTrue);
     });
+
+    test('imports multi-archive directories as naturally ordered volume CBZs by default and merges when isOneshot is true', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'multi_vol_data'));
+      final releaseDir = Directory(
+        path.join(dataDir.path, 'downloads', 'multi-vol-release'),
+      );
+      await releaseDir.create(recursive: true);
+
+      // Write Vol 10 before Vol 2 to verify natural ordering regardless of FS order.
+      final vol10 = File(path.join(releaseDir.path, 'Series Vol 10.zip'));
+      final vol2 = File(path.join(releaseDir.path, 'Series Vol 2.zip'));
+      final vol1 = File(path.join(releaseDir.path, 'Series Vol 1.zip'));
+      await vol10.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()..addFile(ArchiveFile.bytes('01.jpg', jpegBytes)),
+        ),
+      );
+      await vol2.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()
+            ..addFile(ArchiveFile.bytes('01.png', pngBytes))
+            ..addFile(ArchiveFile.bytes('02.png', pngBytes)),
+        ),
+      );
+      await vol1.writeAsBytes(
+        ZipEncoder().encodeBytes(
+          Archive()..addFile(ArchiveFile.bytes('01.jpg', jpegBytes)),
+        ),
+      );
+
+      final sabClient = SabnzbdClient(
+        baseUrl: 'http://sabnzbd.local:8080',
+        apiKey: 'sab-key',
+        httpClient: MockClient((_) async {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'history': <String, Object?>{
+                'slots': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'nzo_id': 'nzo-multi-vol',
+                    'name': 'Multi Volume Series',
+                    'category': 'manga',
+                    'status': 'Completed',
+                    'storage': 'downloads/multi-vol-release',
+                  },
+                ],
+              },
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(sabClient.close);
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ext_mv')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        sabnzbdClient: sabClient,
+        clock: () => fixedTestUtcNow,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_multi_vol',
+          providerId: 'local',
+          externalId: 'MV-1',
+          title: 'Multi Volume Series',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'poll_download',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_multi_vol',
+          'downloadId': 'nzo-multi-vol',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'MV-1',
+            'title': 'Multi Volume Series',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_multi_vol')!.status, 'completed');
+      final seriesWork = db.works.findByKey('local', 'MV-1')!;
+      expect(seriesWork.relativePath, 'manga/Multi Volume Series -ID MV-1');
+      expect(seriesWork.chapterCount, 3);
+      expect(seriesWork.pageCount, 4);
+      final seriesCbzs = await libraryService.cbzPackager.resolveWorkCbzFiles(
+        seriesWork,
+      );
+      expect(
+        seriesCbzs.map((file) => path.basename(file.path)).toList(),
+        <String>['Series Vol 1.cbz', 'Series Vol 2.cbz', 'Series Vol 10.cbz'],
+      );
+      final inspected = <CbzInspectionSummary>[
+        for (final file in seriesCbzs) await inspectCbzFile(file),
+      ];
+      expect(
+        inspected.map((summary) => summary.comicInfo?.volume).toList(),
+        <int?>[1, 2, 3],
+      );
+
+      // Same multi-archive directory with explicit isOneshot: true merges into one CBZ under doujinshi/.
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_multi_oneshot',
+          providerId: 'local',
+          externalId: 'MV-ONESHOT',
+          title: 'Merged Oneshot',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: true,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'poll_download',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_multi_oneshot',
+          'downloadId': 'nzo-multi-vol',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'MV-ONESHOT',
+            'title': 'Merged Oneshot',
+            'requestedBy': 'tester',
+            'options': <String, Object?>{'isOneshot': true, 'isAdult': true},
+          },
+        },
+      );
+
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_multi_oneshot')!.status, 'completed');
+      final oneshotWork = db.works.findByKey('local', 'MV-ONESHOT')!;
+      expect(oneshotWork.relativePath, startsWith('doujinshi/'));
+      expect(oneshotWork.chapterCount, 1);
+      expect(oneshotWork.pageCount, 4);
+      final oneshotCbzs = await libraryService.cbzPackager.resolveWorkCbzFiles(
+        oneshotWork,
+      );
+      expect(oneshotCbzs, hasLength(1));
+    });
   });
 }

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Phonarr API
-  version: 0.3.0
+  version: 0.4.0
   description: >-
     Self-hosted audio, voicework, and ASMR acquisition and post-processing
     service implementing Fulfillment Protocol v1, isolated `.px` extension
@@ -557,6 +557,7 @@ paths:
       summary: Fetch a single promoted library work
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
       responses:
         '200':
           description: Library work record with optional KeigoSub status.
@@ -574,6 +575,7 @@ paths:
       summary: Execute a post-promotion library action (Fulfillment Protocol v1)
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
       requestBody:
         required: true
         content:
@@ -601,6 +603,7 @@ paths:
       summary: Execute a named post-promotion library action
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
         - name: action
           in: path
           required: true
@@ -635,6 +638,7 @@ paths:
       summary: List `_extras/` files for a library work
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
       responses:
         '200':
           description: Extra file entries.
@@ -658,6 +662,7 @@ paths:
       summary: Download raster extras packaged as a CBZ archive
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
       responses:
         '200':
           description: CBZ archive stream.
@@ -681,6 +686,7 @@ paths:
         `X-Content-Type-Options: nosniff` and a strict sandboxed CSP.
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
         - name: filePath
           in: path
           required: true
@@ -1276,6 +1282,8 @@ components:
       required: [remoteRequestId, status, progressPercent, stage]
       properties:
         remoteRequestId:
+          type: string
+        title:
           type: string
         status:
           type: string

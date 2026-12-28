@@ -598,6 +598,16 @@ class UniseerrDatabase {
   LibraryItemRecord? getLibraryItem(CanonicalMediaId id) =>
       library.getLibraryItem(id);
 
+  int countLibraryItems({
+    required bool allowAdult,
+    MediaType? mediaType,
+    String? instanceId,
+  }) => library.countLibraryItems(
+    allowAdult: allowAdult,
+    mediaType: mediaType,
+    instanceId: instanceId,
+  );
+
   List<LibraryItemRecord> listLibraryItems({
     required bool allowAdult,
     MediaType? mediaType,
@@ -620,6 +630,7 @@ class UniseerrDatabase {
     required CanonicalMediaId mediaId,
     required String title,
     required bool isAdult,
+    required bool allowAdult,
     required int requestedByUserId,
     required bool enforceQuota,
     required int quotaLimit,
@@ -638,6 +649,7 @@ class UniseerrDatabase {
     mediaId: mediaId,
     title: title,
     isAdult: isAdult,
+    allowAdult: allowAdult,
     requestedByUserId: requestedByUserId,
     enforceQuota: enforceQuota,
     quotaLimit: quotaLimit,

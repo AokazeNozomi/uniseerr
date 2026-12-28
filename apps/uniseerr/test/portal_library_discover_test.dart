@@ -1480,4 +1480,381 @@ void main() {
       );
     });
   });
+
+  group('Library pagination and providerId forwarding', () {
+    test('GET /api/v1/library paginates with limit/offset, enforces bounds, and counts only visible items', () async {
+      final portal = _buildPortal(configDir: tempDir);
+      final baseTime = DateTime.utc(2026, 12, 24, 12, 0);
+      for (var index = 0; index < 3; index++) {
+        portal.database.upsertLibraryItem(
+          id: CanonicalMediaId(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: 'page-$index',
+          ),
+          title: 'SFW Movie $index',
+          isAdult: false,
+          updatedAt: baseTime.add(Duration(minutes: index)),
+        );
+      }
+      portal.database.upsertLibraryItem(
+        id: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'page-adult',
+        ),
+        title: 'Adult Movie',
+        isAdult: true,
+        updatedAt: baseTime.add(const Duration(minutes: 10)),
+      );
+
+      final firstPage = await portal.send(
+        'GET',
+        '/api/v1/library?limit=2&offset=0',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(firstPage.statusCode, 200);
+      final firstJson =
+          jsonDecode(await firstPage.readAsString()) as Map<String, Object?>;
+      expect(firstJson['total'], 3);
+      expect(firstJson['limit'], 2);
+      expect(firstJson['offset'], 0);
+      expect(firstJson['hasMore'], isTrue);
+      expect(firstJson['items'] as List, hasLength(2));
+
+      final secondPage = await portal.send(
+        'GET',
+        '/api/v1/library?limit=2&offset=2',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(secondPage.statusCode, 200);
+      final secondJson =
+          jsonDecode(await secondPage.readAsString()) as Map<String, Object?>;
+      expect(secondJson['total'], 3);
+      expect(secondJson['limit'], 2);
+      expect(secondJson['offset'], 2);
+      expect(secondJson['hasMore'], isFalse);
+      expect(secondJson['items'] as List, hasLength(1));
+
+      final adultView = await portal.send(
+        'GET',
+        '/api/v1/library?limit=10&offset=0',
+        apiKey: portal.memberAdultKey,
+      );
+      expect(adultView.statusCode, 200);
+      final adultJson =
+          jsonDecode(await adultView.readAsString()) as Map<String, Object?>;
+      expect(adultJson['total'], 4);
+      expect(adultJson['hasMore'], isFalse);
+
+      for (final badQuery in const <String>[
+        'limit=0',
+        'limit=201',
+        'limit=-1',
+        'limit=abc',
+        'limit=+2',
+        'offset=-1',
+        'offset=1.5',
+        'offset=abc',
+      ]) {
+        final badResp = await portal.send(
+          'GET',
+          '/api/v1/library?$badQuery',
+          apiKey: portal.memberSfwKey,
+        );
+        expect(badResp.statusCode, 400, reason: 'Expected 400 for $badQuery');
+      }
+    });
+
+    test('excludes unratcheted adult-request and adult-cover items from total and hasMore on first read', () async {
+      final portal = _buildPortal(configDir: tempDir);
+      final baseTime = DateTime.utc(2026, 12, 24, 14, 0);
+      final sfwKept = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: 'adult-check-kept',
+      );
+      final sfwWithDirectAdultRequest = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: 'adult-check-req-direct',
+      );
+      final sfwWithServiceAdultRequest = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: 'adult-check-req-svc',
+      );
+      final sfwWithAdultCoverAfter = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: 'adult-check-cover-after',
+      );
+      final sfwWithAdultCoverBefore = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: 'adult-check-cover-before',
+      );
+
+      for (final (offsetMinutes, id) in <(int, CanonicalMediaId)>[
+        (0, sfwKept),
+        (1, sfwWithDirectAdultRequest),
+        (2, sfwWithServiceAdultRequest),
+        (3, sfwWithAdultCoverAfter),
+      ]) {
+        portal.database.upsertLibraryItem(
+          id: id,
+          title: 'Item ${id.externalId}',
+          isAdult: false,
+          updatedAt: baseTime.add(Duration(minutes: offsetMinutes)),
+        );
+      }
+
+      // Direct DB insert leaves library_items.is_adult = 0; NOT EXISTS must hide it immediately.
+      portal.database.createMediaRequest(
+        mediaId: sfwWithDirectAdultRequest,
+        title: 'Direct Adult Request',
+        isAdult: true,
+        status: RequestStatus.pending,
+      );
+      expect(
+        portal.database.getLibraryItem(sfwWithDirectAdultRequest)!.isAdult,
+        isFalse,
+      );
+
+      // RequestService.createRequest eagerly ratchets library_items.is_adult.
+      await portal.app.requestService.createRequest(
+        requester: portal.memberAdult,
+        serverAllowAdult: true,
+        payload: <String, Object?>{
+          'mediaType': 'movie',
+          'providerId': 'tmdb',
+          'externalId': sfwWithServiceAdultRequest.externalId,
+          'title': 'Service Adult Request',
+          'isAdult': true,
+        },
+      );
+      expect(
+        portal.database.getLibraryItem(sfwWithServiceAdultRequest)!.isAdult,
+        isTrue,
+      );
+
+      // CoverStore.registerCover eagerly ratchets existing library_items rows.
+      portal.app.coverStore.registerCover(
+        mediaId: sfwWithAdultCoverAfter,
+        isAdult: true,
+        remoteUrl: 'https://$testCoverHost/adult-after.jpg',
+      );
+      expect(
+        portal.database.getLibraryItem(sfwWithAdultCoverAfter)!.isAdult,
+        isTrue,
+      );
+
+      // Adult cover registered before direct library upsert must still not leak in total/hasMore.
+      portal.app.coverStore.registerCover(
+        mediaId: sfwWithAdultCoverBefore,
+        isAdult: true,
+        remoteUrl: 'https://$testCoverHost/adult-before.jpg',
+      );
+      portal.database.upsertLibraryItem(
+        id: sfwWithAdultCoverBefore,
+        title: 'Item adult-check-cover-before',
+        isAdult: false,
+        updatedAt: baseTime.add(const Duration(minutes: 4)),
+      );
+
+      final firstResp = await portal.send(
+        'GET',
+        '/api/v1/library?limit=1&offset=0',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(firstResp.statusCode, 200);
+      final firstJson =
+          jsonDecode(await firstResp.readAsString()) as Map<String, Object?>;
+      expect(firstJson['total'], 1);
+      expect(firstJson['hasMore'], isFalse);
+      final firstItems = (firstJson['items'] as List)
+          .cast<Map<String, Object?>>();
+      expect(firstItems.map((item) => item['externalId']), <String>[
+        sfwKept.externalId,
+      ]);
+
+      final secondResp = await portal.send(
+        'GET',
+        '/api/v1/library?limit=1&offset=0',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(secondResp.statusCode, 200);
+      final secondJson =
+          jsonDecode(await secondResp.readAsString()) as Map<String, Object?>;
+      expect(secondJson['total'], firstJson['total']);
+      expect(secondJson['hasMore'], firstJson['hasMore']);
+      expect(
+        ((secondJson['items'] as List).cast<Map<String, Object?>>()).map(
+          (item) => item['externalId'],
+        ),
+        <String>[sfwKept.externalId],
+      );
+    });
+
+    test('paginates deterministically with zero duplicates or skips when updatedAt ties', () async {
+      final portal = _buildPortal(configDir: tempDir);
+      final sharedTime = DateTime.utc(2026, 12, 24, 15, 0);
+      final ids = <CanonicalMediaId>[
+        CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'b',
+        ),
+        CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'a',
+        ),
+        CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'anilist',
+          externalId: 'c',
+        ),
+        CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: 'z',
+        ),
+        CanonicalMediaId(
+          mediaType: MediaType.tv,
+          providerId: 'tvdb',
+          externalId: '2',
+        ),
+        CanonicalMediaId(
+          mediaType: MediaType.tv,
+          providerId: 'tvdb',
+          externalId: '1',
+        ),
+      ];
+      for (final id in ids) {
+        portal.database.upsertLibraryItem(
+          id: id,
+          title: 'Tie ${id.key}',
+          isAdult: false,
+          updatedAt: sharedTime,
+        );
+      }
+
+      final seenKeys = <String>[];
+      final expectedHasMore = <bool>[true, true, false];
+      for (var page = 0; page < 3; page++) {
+        final resp = await portal.send(
+          'GET',
+          '/api/v1/library?limit=2&offset=${page * 2}',
+          apiKey: portal.memberSfwKey,
+        );
+        expect(resp.statusCode, 200);
+        final json =
+            jsonDecode(await resp.readAsString()) as Map<String, Object?>;
+        expect(json['total'], 6);
+        expect(json['hasMore'], expectedHasMore[page]);
+        final pageItems = (json['items'] as List).cast<Map<String, Object?>>();
+        expect(pageItems, hasLength(2));
+        seenKeys.addAll(pageItems.map((item) => item['id'] as String));
+      }
+
+      expect(seenKeys, const <String>[
+        'anime:anilist:z',
+        'movie:anilist:c',
+        'movie:tmdb:a',
+        'movie:tmdb:b',
+        'tv:tvdb:1',
+        'tv:tvdb:2',
+      ]);
+      expect(seenKeys.toSet(), hasLength(6));
+    });
+
+    test('forwards providerId query parameter on runAction, listExtras, and fetchExtraFile', () async {
+      final recordedUris = <Uri>[];
+      final portal = _buildPortal(
+        configDir: tempDir,
+        internalHttpClient: MockClient((request) async {
+          recordedUris.add(request.url);
+          if (request.url.path == '/api/v1/library/ITEM-1/actions') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'ok': true,
+                'action': 'hydrate',
+                'message': 'queued',
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/api/v1/library/ITEM-1/extras') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'id': 'cover.png',
+                    'title': 'Cover',
+                    'kind': 'image',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/api/v1/library/ITEM-1/extras/file') {
+            return http.Response.bytes(Uint8List.fromList(<int>[1, 2, 3]), 200);
+          }
+          return http.Response('not found', 404);
+        }),
+      );
+      portal.database
+        ..createInstance(
+          id: 'inkarr-fwd',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Inkarr Forward',
+          baseUrl: 'http://inkarr-fwd:8080',
+          apiKey: 'fwd-key',
+          mediaTypes: const <MediaType>[MediaType.manga],
+        )
+        ..upsertLibraryItem(
+          id: CanonicalMediaId(
+            mediaType: MediaType.manga,
+            providerId: 'custom-store',
+            externalId: 'ITEM-1',
+          ),
+          title: 'Forwarded Manga',
+          isAdult: false,
+          instanceId: 'inkarr-fwd',
+        );
+
+      final actionResp = await portal.send(
+        'POST',
+        '/api/v1/library/manga/custom-store/ITEM-1/actions/hydrate',
+        apiKey: portal.memberSfwKey,
+        body: const <String, Object?>{},
+      );
+      expect(actionResp.statusCode, 200);
+
+      final extrasResp = await portal.send(
+        'GET',
+        '/api/v1/library/manga/custom-store/ITEM-1/extras',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(extrasResp.statusCode, 200);
+
+      final fileResp = await portal.send(
+        'GET',
+        '/api/v1/library/manga/custom-store/ITEM-1/extras/file?id=cover.png',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(fileResp.statusCode, 200);
+
+      expect(recordedUris, hasLength(3));
+      expect(recordedUris[0].path, '/api/v1/library/ITEM-1/actions');
+      expect(recordedUris[0].queryParameters['providerId'], 'custom-store');
+      expect(recordedUris[1].path, '/api/v1/library/ITEM-1/extras');
+      expect(recordedUris[1].queryParameters['providerId'], 'custom-store');
+      expect(recordedUris[2].path, '/api/v1/library/ITEM-1/extras/file');
+      expect(recordedUris[2].queryParameters['providerId'], 'custom-store');
+      expect(recordedUris[2].queryParameters['id'], 'cover.png');
+    });
+  });
 }

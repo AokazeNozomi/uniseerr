@@ -129,9 +129,12 @@ void main() {
         );
 
         expect(result.workRecord.trackCount, 1);
+        expect(result.workRecord.audioFormat, 'FLAC');
         expect(result.workRecord.hasScripts, isTrue);
         expect(result.workRecord.hasExtras, isTrue);
         expect(result.workRecord.extrasCount, 3);
+        expect(result.workRecord.subtitlesStatus, 'error');
+        expect(result.workRecord.subtitlesError, isNotNull);
         expect(result.keigosubJobSubmitted, isFalse);
         expect(result.warnings, isNotEmpty);
         expect(jellyfinNotifier.hasPendingRefresh, isTrue);
@@ -285,6 +288,9 @@ void main() {
           ),
         );
         expect(result.workRecord.trackCount, 2);
+        expect(result.workRecord.audioFormat, 'MIXED');
+        expect(result.workRecord.subtitlesStatus, 'queued');
+        expect(result.workRecord.lrcMode, 'en-only');
         expect(
           await File(path.join(result.targetDirectory.path, '01_track.wav'))
               .exists(),

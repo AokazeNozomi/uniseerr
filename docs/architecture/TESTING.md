@@ -27,7 +27,7 @@ The goal is high-signal tests that catch real regressions at subsystem seams wit
 | --- | --- | --- |
 | **Multi-subsystem vertical slices (default)** | `apps/uniseerr/test/`<br>`apps/inkarr/server/test/`, `apps/inkarr/runner/test/`<br>`apps/phonarr/server/test/`, `apps/phonarr/runner/test/`<br>`apps/*/frontend/src/**/*.test.{ts,tsx}` | End-to-end backend flows (`shelf` route -> auth/RBAC/policy -> service -> SQLite -> artifact/packaging -> fake external HTTP boundary, plus runner RPC/trust-gate flows) and frontend feature flows (real views + hooks/React Query over fake `fetch`). |
 | **Targeted narrow unit tests (exceptions only)** | `packages/uniseerr_core/test/`<br>`apps/*/server/test/`, `apps/*/runner/test/` | Reserved strictly for: (a) adversarial SSRF, DNS-pinning, redirect-credential, archive-bomb, path-traversal, JVM bytecode deny-list, and magic-header fuzzing, (b) tricky binary, archive, timestamp, or media-key parsing, and (c) OpenAPI route coverage (`verifyOpenApiRouteCoverage`) and wire/schema contract round-trips. |
-| **Static architecture & policy gates** | `packages/uniseerr_core/test/architecture_policy_test.dart`<br>`dart analyze --fatal-infos`<br>`tsc -p packages/uniseerr_core/tsconfig.json`<br>`mkdocs build --strict` | Layer-boundary enforcement (e.g., `arr_server.dart`/`arr_runner.dart` isolation from `apps/uniseerr`), temp-directory containment (`.dart_tool/test_tmp/`), sleep/clock hygiene checks, OpenAPI route parity, provider TypeScript checking, and strict docs builds. |
+| **Static architecture & policy gates** | `packages/uniseerr_core/test/architecture_policy_test.dart`<br>`dart analyze --fatal-infos`<br>`tsc -p packages/uniseerr_providers/tsconfig.json`<br>`mkdocs build --strict` | Layer-boundary enforcement (e.g., `arr_server.dart`/`arr_runner.dart` isolation from `apps/uniseerr`), temp-directory containment (`.dart_tool/test_tmp/`), sleep/clock hygiene checks, OpenAPI route parity, provider TypeScript checking, and strict docs builds. |
 | **Shared UI kit primitives** | `packages/arr-ui/src/*.test.tsx` | Behavior tests strictly for stable `@uniseerr/arr-ui` primitives and shared shells/modals — never duplicating full app feature journeys. |
 
 ## Guardrails against friction
@@ -38,8 +38,8 @@ The goal is high-signal tests that catch real regressions at subsystem seams wit
 - **Two-speed verification loop:** run only the touched package or workspace tests during active iteration, then run the full repository check suite before committing:
   - `dart format --output=none --set-exit-if-changed packages apps`
   - `dart analyze --fatal-infos`
-  - `dart test` in `packages/uniseerr_core`, `apps/uniseerr`, `apps/inkarr/{server,runner}`, and `apps/phonarr/{server,runner}`
-  - `npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_core/tsconfig.json`
+  - `dart test` in `packages/uniseerr_core`, `packages/uniseerr_providers`, `apps/uniseerr`, `apps/inkarr/{server,runner}`, and `apps/phonarr/{server,runner}`
+  - `npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_providers/tsconfig.json`
   - `npm run typecheck --workspaces --if-present && npm test --workspaces --if-present && npm run build --workspaces --if-present`
   - `mkdocs build --strict -f apps/<app>/mkdocs.yml` for all three apps
 

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:http/http.dart' as http;
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -121,6 +123,20 @@ final class RunnerRpcClient {
   Future<RunnerFetchMediaResponse> fetchMedia(
     RunnerFetchMediaRequest request,
   ) => _transport.fetchMedia(request);
+
+  /// Streams remote media bytes from the runner directly into [destinationFile]
+  /// without base64 decoding or buffering the full payload in memory.
+  Future<StreamedMediaFileResult> streamMediaToFile(
+    RunnerFetchMediaRequest request,
+    File destinationFile, {
+    int? maxBytes,
+    Duration? timeout,
+  }) => _transport.streamMediaToFile(
+    request,
+    destinationFile,
+    maxBytes: maxBytes,
+    timeout: timeout,
+  );
 
   void close() => _transport.close();
 }

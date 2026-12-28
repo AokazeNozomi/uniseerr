@@ -552,7 +552,10 @@ class AuthService {
       accessToken: tokens.accessToken,
     );
 
-    final userGroups = claims.groups.toSet();
+    final userGroups = claims.groups
+        .map((group) => group.trim().toLowerCase())
+        .where((group) => group.isNotEmpty)
+        .toSet();
     if (config.oidcAllowedGroups.isNotEmpty &&
         userGroups.intersection(config.oidcAllowedGroups).isEmpty) {
       throw const ForbiddenError(
@@ -1056,7 +1059,7 @@ class AuthService {
       if (_containsControlCharacters(line)) {
         return const <String>{};
       }
-      for (final token in line.split(RegExp(r'[,\s]+'))) {
+      for (final token in line.split(',')) {
         final normalized = token.trim().toLowerCase();
         if (normalized.isNotEmpty) {
           groups.add(normalized);

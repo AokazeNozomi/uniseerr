@@ -48,6 +48,7 @@ final class FulfillmentRequestRecord {
 
   FulfillmentJobStatus toJobStatus() => FulfillmentJobStatus(
     remoteRequestId: remoteRequestId,
+    title: title,
     status: status,
     progressPercent: progressPercent,
     stage: stage,

@@ -174,14 +174,29 @@ class ServiceHttpClient {
         .toString();
   }
 
-  /// Sends [request] and maps transport failures into redacted [UpstreamError]
-  /// exceptions while rethrowing typed [DomainError] instances unchanged.
-  Future<http.Response> send(http.BaseRequest request) async {
+  /// Sends [request] without buffering the response body and maps transport
+  /// failures into redacted [UpstreamError] exceptions while rethrowing typed
+  /// [DomainError] instances unchanged.
+  Future<http.StreamedResponse> sendStreamed(http.BaseRequest request) async {
     try {
       if (_shouldPaceRequestHost(request.url)) {
         await HostPacer.shared.wait(request.url);
       }
-      final streamed = await httpClient.send(request);
+      return await httpClient.send(request);
+    } on DomainError {
+      rethrow;
+    } catch (error) {
+      throw UpstreamError(
+        '$serviceName request failed: ${redactor.redactString(error.toString())}',
+      );
+    }
+  }
+
+  /// Sends [request] and maps transport failures into redacted [UpstreamError]
+  /// exceptions while rethrowing typed [DomainError] instances unchanged.
+  Future<http.Response> send(http.BaseRequest request) async {
+    try {
+      final streamed = await sendStreamed(request);
       return await http.Response.fromStream(streamed);
     } on DomainError {
       rethrow;

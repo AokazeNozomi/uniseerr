@@ -146,6 +146,7 @@ class RequestService {
 
     final isAdult =
         rawIsAdult ||
+        database.hasAdultRequestForMedia(mediaId) ||
         coverStore.isCanonicalMediaAdult(mediaId) ||
         coverStore.isCoverUrlAdult(coverUrl) ||
         (targetInstance?.isAdult ?? false);
@@ -205,6 +206,10 @@ class RequestService {
       mediaId: mediaId,
       title: title,
       isAdult: isAdult,
+      allowAdult: AdultPolicy.effectiveAllowAdult(
+        serverAllowAdult: serverAllowAdult,
+        userAllowAdult: requester.allowAdult,
+      ),
       requestedByUserId: requester.id,
       enforceQuota: requester.role != UserRole.admin,
       quotaLimit: effectiveQuota,
@@ -216,6 +221,9 @@ class RequestService {
       options: options,
       now: now,
     );
+    if (record.isAdult) {
+      database.ratchetLibraryItemAdult(mediaId, now: now);
+    }
 
     if (shouldAutoApprove) {
       record = await _dispatchRequest(

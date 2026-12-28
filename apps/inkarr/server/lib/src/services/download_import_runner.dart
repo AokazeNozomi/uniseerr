@@ -6,6 +6,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/inkarr_models.dart';
 import '../pipeline/cbz_packager.dart';
+import '../pipeline/library_scanner.dart';
 import '../storage/inkarr_database.dart';
 import 'extension_fulfillment_runner.dart';
 import 'library_service.dart';
@@ -282,7 +283,9 @@ final class DownloadImportRunner {
     }
 
     if (archiveFiles.isNotEmpty) {
-      archiveFiles.sort((left, right) => left.path.compareTo(right.path));
+      archiveFiles.sort(
+        (left, right) => compareNaturalNames(left.path, right.path),
+      );
       await deleteDirectoryBestEffort(extractDir);
       await extractDir.create(recursive: true);
       try {
@@ -292,12 +295,21 @@ final class DownloadImportRunner {
           deleteSourceArchives: false,
           assertActive: () => _assertRequestActive(remoteRequestId),
         );
-        await _packageAndComplete(
-          remoteRequestId: remoteRequestId,
-          request: request,
-          sourceDirectory: extractDir,
-          isOneshot: request.options['isOneshot'] != false,
-        );
+        if (archiveFiles.length >= 2 && request.options['isOneshot'] != true) {
+          await _packageMultiVolumeAndComplete(
+            remoteRequestId: remoteRequestId,
+            request: request,
+            archiveFiles: archiveFiles,
+            extractDir: extractDir,
+          );
+        } else {
+          await _packageAndComplete(
+            remoteRequestId: remoteRequestId,
+            request: request,
+            sourceDirectory: extractDir,
+            isOneshot: request.options['isOneshot'] != false,
+          );
+        }
       } finally {
         await deleteDirectoryBestEffort(extractDir);
       }
@@ -309,6 +321,123 @@ final class DownloadImportRunner {
       request: request,
       sourceDirectory: sourceDirectory,
       isOneshot: request.options['isOneshot'] != false,
+    );
+  }
+
+  Future<void> _packageMultiVolumeAndComplete({
+    required String remoteRequestId,
+    required FulfillmentRequestPayload request,
+    required List<File> archiveFiles,
+    required Directory extractDir,
+  }) async {
+    final volumeDirs = <Directory>[];
+    await for (final entity in extractDir.list(
+      recursive: false,
+      followLinks: false,
+    )) {
+      final type = await FileSystemEntity.type(entity.path, followLinks: false);
+      if (type == FileSystemEntityType.directory) {
+        volumeDirs.add(Directory(entity.path));
+      }
+    }
+    volumeDirs.sort(
+      (left, right) => compareNaturalNames(left.path, right.path),
+    );
+    if (volumeDirs.length != archiveFiles.length) {
+      throw TerminalJobError(
+        'Expected ${archiveFiles.length} extracted volume directories, '
+        'found ${volumeDirs.length}.',
+      );
+    }
+
+    final providerId = (request.providerId?.trim().isNotEmpty ?? false)
+        ? request.providerId!.trim()
+        : 'local';
+    final usedLabels = <String>{};
+    final warnings = <String>[];
+    RecordedCbzPackage? lastResult;
+
+    for (var i = 0; i < volumeDirs.length; i++) {
+      if (isRequestInactive(remoteRequestId)) {
+        return;
+      }
+      final baseLabel = sanitizePathSegment(
+        ArchiveExtractionSession.archiveStem(archiveFiles[i].path),
+        maxBytes: 140,
+        fallback: 'Volume ${i + 1}',
+      );
+      var label = baseLabel;
+      var suffix = 2;
+      while (!usedLabels.add(label.toLowerCase())) {
+        label = '$baseLabel ($suffix)';
+        suffix += 1;
+      }
+      final progress = 70 + ((i / volumeDirs.length) * 20);
+      await updateAndNotify(
+        remoteRequestId: remoteRequestId,
+        status: 'importing',
+        progressPercent: progress,
+        stage: 'importing',
+        message: 'Packaging volume ${i + 1} of ${volumeDirs.length}: $label.',
+      );
+      if (isRequestInactive(remoteRequestId)) {
+        return;
+      }
+      final result = await packageGate.run<RecordedCbzPackage?>(() async {
+        if (isRequestInactive(remoteRequestId)) {
+          return null;
+        }
+        try {
+          return await libraryService.packageAndRecord(
+            CbzPackageRequest(
+              providerId: providerId,
+              externalId: request.externalId,
+              title: request.title,
+              series: request.title,
+              chapterLabel: label,
+              volumeNumber: i + 1,
+              canonicalIds: <String, String>{providerId: request.externalId},
+              authors: request.creators,
+              tags: request.tags,
+              isAdult: request.options['isAdult'] == true,
+              isOneshot: false,
+              beforePublish: () => _assertRequestActive(remoteRequestId),
+              sourceDirectory: volumeDirs[i],
+            ),
+          );
+        } on ValidationError catch (error) {
+          throw TerminalJobError(error.message);
+        } on ForbiddenError catch (error) {
+          throw TerminalJobError(error.message);
+        }
+      });
+      if (result == null || isRequestInactive(remoteRequestId)) {
+        return;
+      }
+      warnings.addAll(result.warnings);
+      lastResult = result;
+    }
+
+    if (lastResult == null || isRequestInactive(remoteRequestId)) {
+      return;
+    }
+    await maybeAutoHydrateAniList(
+      providerId: lastResult.workRecord.providerId,
+      externalId: lastResult.workRecord.externalId,
+      warnings: warnings,
+    );
+    if (isRequestInactive(remoteRequestId)) {
+      return;
+    }
+    await updateAndNotify(
+      remoteRequestId: remoteRequestId,
+      status: 'completed',
+      progressPercent: 100,
+      stage: 'completed',
+      message: warnings.isEmpty
+          ? 'Packaged into CBZ library.'
+          : 'Packaged with warnings: ${warnings.join('; ')}',
+      libraryExternalId: lastResult.workRecord.externalId,
     );
   }
 

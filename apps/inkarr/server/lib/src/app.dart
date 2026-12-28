@@ -7,6 +7,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_router/shelf_router.dart';
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 import 'clients/anilist_client.dart';
 import 'clients/komga_notifier.dart';
@@ -178,6 +179,7 @@ final class InkarrApp {
       coversDirectory: coversDirectory,
       fetchRunnerMedia: (request) async =>
           base64Decode((await runnerClient.fetchMedia(request)).base64Bytes),
+      directCoverHostsResolver: ProviderExtension.coverHosts,
       publicHttpClient: coverHttpClient,
     );
 

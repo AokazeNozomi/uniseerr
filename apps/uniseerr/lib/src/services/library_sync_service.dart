@@ -68,52 +68,84 @@ class LibrarySyncService {
   final int maxExtraFileBytes;
   Future<Map<String, Object?>>? _inFlightSync;
 
-  /// Lists synced library items filtered strictly by [AdultPolicy].
-  List<Map<String, Object?>> listLibrary({
+  static const int defaultLibraryPageLimit = 100;
+  static const int maxLibraryPageLimit = 200;
+
+  /// Lists a paginated slice of synced library items filtered strictly by
+  /// [AdultPolicy].
+  Map<String, Object?> listLibrary({
     required bool serverAllowAdult,
     required bool userAllowAdult,
     MediaType? mediaType,
     String? instanceId,
-    int limit = 200,
+    int limit = defaultLibraryPageLimit,
     int offset = 0,
   }) {
+    if (limit < 1 || limit > maxLibraryPageLimit) {
+      throw const ValidationError(
+        'Query parameter "limit" must be an integer between 1 and $maxLibraryPageLimit.',
+      );
+    }
+    if (offset < 0) {
+      throw const ValidationError(
+        'Query parameter "offset" must be a non-negative integer.',
+      );
+    }
     final allowAdult = AdultPolicy.effectiveAllowAdult(
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: userAllowAdult,
     );
-    final items = database.listLibraryItems(
-      allowAdult: allowAdult,
-      mediaType: mediaType,
-      instanceId: instanceId,
-      limit: limit,
-      offset: offset,
-    );
-    final visible = <Map<String, Object?>>[];
-    for (final item in items) {
-      final effectiveIsAdult =
-          item.isAdult || coverStore.isCanonicalMediaAdult(item.id);
-      if (effectiveIsAdult && !item.isAdult) {
-        database.ratchetLibraryItemAdult(item.id, now: _clock());
-        coverStore.ratchetCanonicalMediaAdult(item.id);
+    while (true) {
+      final total = database.countLibraryItems(
+        allowAdult: allowAdult,
+        mediaType: mediaType,
+        instanceId: instanceId,
+      );
+      final items = database.listLibraryItems(
+        allowAdult: allowAdult,
+        mediaType: mediaType,
+        instanceId: instanceId,
+        limit: limit,
+        offset: offset,
+      );
+      final visible = <Map<String, Object?>>[];
+      var ratchetedAny = false;
+      for (final item in items) {
+        final effectiveIsAdult =
+            item.isAdult || coverStore.isCanonicalMediaAdult(item.id);
+        if (effectiveIsAdult && !item.isAdult) {
+          database.ratchetLibraryItemAdult(item.id, now: _clock());
+          coverStore.ratchetCanonicalMediaAdult(item.id);
+          ratchetedAny = true;
+        }
+        if (!AdultPolicy.canView(
+          isAdult: effectiveIsAdult,
+          serverAllowAdult: serverAllowAdult,
+          userAllowAdult: userAllowAdult,
+        )) {
+          continue;
+        }
+        final instance = item.instanceId != null
+            ? database.getInstanceById(item.instanceId!)
+            : null;
+        final serialized = PortalSerializers.libraryItem(
+          item,
+          sourceInstanceName: instance?.name,
+        );
+        serialized['isAdult'] = effectiveIsAdult;
+        visible.add(serialized);
       }
-      if (!AdultPolicy.canView(
-        isAdult: effectiveIsAdult,
-        serverAllowAdult: serverAllowAdult,
-        userAllowAdult: userAllowAdult,
-      )) {
+      if (!allowAdult && ratchetedAny) {
         continue;
       }
-      final instance = item.instanceId != null
-          ? database.getInstanceById(item.instanceId!)
-          : null;
-      final serialized = PortalSerializers.libraryItem(
-        item,
-        sourceInstanceName: instance?.name,
-      );
-      serialized['isAdult'] = effectiveIsAdult;
-      visible.add(serialized);
+      return <String, Object?>{
+        'items': visible,
+        'total': total,
+        'limit': limit,
+        'offset': offset,
+        'hasMore': (offset + items.length) < total,
+      };
     }
-    return visible;
   }
 
   /// Synchronizes ownership records over APIs from all enabled `jellyfin`,
@@ -189,6 +221,7 @@ class LibrarySyncService {
         mediaId.externalId,
         action,
         parameters,
+        providerId: mediaId.providerId,
       );
       if (action == 'lrc' && parameters['mode'] is String) {
         final latest = database.getLibraryItem(item.id) ?? item;
@@ -236,6 +269,7 @@ class LibrarySyncService {
       final decoded = await client.sendJson(
         'GET',
         '/api/v1/library/${Uri.encodeComponent(mediaId.externalId)}/extras',
+        queryParameters: <String, Object?>{'providerId': mediaId.providerId},
         headers: <String, String>{'x-api-key': instance.apiKey ?? ''},
       );
       final rawList = decoded is List
@@ -304,7 +338,10 @@ class LibrarySyncService {
     try {
       final uri = client.buildUri(
         '/api/v1/library/${Uri.encodeComponent(mediaId.externalId)}/extras/file',
-        queryParameters: <String, Object?>{'id': trimmedAssetId},
+        queryParameters: <String, Object?>{
+          'id': trimmedAssetId,
+          'providerId': mediaId.providerId,
+        },
       );
       final request = http.Request('GET', uri)
         ..headers['x-api-key'] = instance.apiKey ?? '';

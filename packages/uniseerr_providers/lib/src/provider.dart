@@ -3,8 +3,8 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:meta/meta.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../errors/domain_errors.dart';
 import 'provider_pool.dart';
 
 /// Read-only built-in JavaScript metadata extensions (TMDB, AniList).
@@ -43,7 +43,7 @@ final class ProviderExtension {
     final Uri? uri;
     try {
       uri = await Isolate.resolvePackageUri(
-        Uri.parse('package:uniseerr_core/providers/'),
+        Uri.parse('package:uniseerr_providers/providers/'),
       );
     } on UnsupportedError {
       return null;

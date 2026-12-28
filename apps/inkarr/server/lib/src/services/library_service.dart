@@ -47,11 +47,68 @@ final class LibraryService {
   /// Packages [request] via [cbzPackager], upserts the merged
   /// [MangaWorkRecord] into SQLite, and schedules a debounced Komga scan.
   Future<RecordedCbzPackage> packageAndRecord(CbzPackageRequest request) async {
-    final packed = await cbzPackager.packageDirectory(request);
     final existing = database.works.findByKey(
       request.providerId,
       request.externalId,
     );
+    var effectiveRequest = request;
+    if (!request.isOneshot &&
+        request.existingSeriesFolder == null &&
+        existing != null &&
+        existing.relativePath.startsWith('manga/')) {
+      final existingFolder = existing.relativePath.substring('manga/'.length);
+      if (existingFolder.isNotEmpty &&
+          existingFolder != '.' &&
+          existingFolder != '..' &&
+          !existingFolder.contains('/') &&
+          !existingFolder.contains(r'\')) {
+        String? candidatePath;
+        try {
+          candidatePath = resolvePathWithinRoot(
+            cbzPackager.mangaDirectory,
+            existingFolder,
+          );
+        } on ForbiddenError {
+          candidatePath = null;
+        }
+        if (candidatePath != null) {
+          final existingType = await FileSystemEntity.type(
+            candidatePath,
+            followLinks: false,
+          );
+          final canReuse =
+              existingType == FileSystemEntityType.directory ||
+              (existingType == FileSystemEntityType.notFound &&
+                  !existingFolder.toLowerCase().endsWith('.cbz'));
+          if (canReuse) {
+            effectiveRequest = CbzPackageRequest(
+              providerId: request.providerId,
+              externalId: request.externalId,
+              title: request.title,
+              subtitle: request.subtitle,
+              series: request.series,
+              chapterLabel: request.chapterLabel,
+              chapterNumber: request.chapterNumber,
+              volumeNumber: request.volumeNumber,
+              canonicalIds: request.canonicalIds,
+              authors: request.authors,
+              artists: request.artists,
+              tags: request.tags,
+              language: request.language,
+              summary: request.summary,
+              webUrl: request.webUrl,
+              year: request.year,
+              isAdult: request.isAdult,
+              isOneshot: request.isOneshot,
+              existingSeriesFolder: existingFolder,
+              beforePublish: request.beforePublish,
+              sourceDirectory: request.sourceDirectory,
+            );
+          }
+        }
+      }
+    }
+    final packed = await cbzPackager.packageDirectory(effectiveRequest);
     final record = MangaWorkRecord(
       externalId: request.externalId,
       providerId: request.providerId,

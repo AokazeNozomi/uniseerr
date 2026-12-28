@@ -205,13 +205,18 @@ class FulfillmentClient {
   }
 
   /// Fetches a single promoted library item.
-  Future<FulfillmentLibraryItem> getLibraryItem(String externalId) async {
-    final json = await _sendJson('GET', <String>[
-      'api',
-      'v1',
-      'library',
-      externalId,
-    ]);
+  Future<FulfillmentLibraryItem> getLibraryItem(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final trimmedProviderId = providerId?.trim();
+    final json = await _sendJson(
+      'GET',
+      <String>['api', 'v1', 'library', externalId],
+      queryParameters: trimmedProviderId != null && trimmedProviderId.isNotEmpty
+          ? <String, Object?>{'providerId': trimmedProviderId}
+          : null,
+    );
     return FulfillmentLibraryItem.fromJson(json);
   }
 
@@ -219,19 +224,22 @@ class FulfillmentClient {
   Future<FulfillmentActionResult> runLibraryAction(
     String externalId,
     String action,
-    Map<String, Object?> parameters,
-  ) async {
+    Map<String, Object?> parameters, {
+    String? providerId,
+  }) async {
+    final trimmedProviderId = providerId?.trim();
     final requestPayload = FulfillmentActionRequest(
       action: action,
       parameters: parameters,
     );
-    final json = await _sendJson('POST', <String>[
-      'api',
-      'v1',
-      'library',
-      externalId,
-      'actions',
-    ], body: requestPayload.toJson());
+    final json = await _sendJson(
+      'POST',
+      <String>['api', 'v1', 'library', externalId, 'actions'],
+      queryParameters: trimmedProviderId != null && trimmedProviderId.isNotEmpty
+          ? <String, Object?>{'providerId': trimmedProviderId}
+          : null,
+      body: requestPayload.toJson(),
+    );
     return FulfillmentActionResult.fromJson(json);
   }
 

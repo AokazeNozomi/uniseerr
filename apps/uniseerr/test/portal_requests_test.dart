@@ -1050,4 +1050,216 @@ Future<void> main() async {
         jsonDecode(await adultCoverReq.readAsString()) as Map<String, Object?>;
     expect(adultCoverReqJson['isAdult'], isTrue);
   });
+
+  group('Duplicate active request protection', () {
+    test('rejects active duplicates with 409 without consuming quota and permits re-request after terminal statuses', () async {
+      final database = UniseerrDatabase.inMemory()
+        ..setSetting('allowAdultContent', 'true');
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(
+          configDir: tempDir.path,
+          allowAdultContent: true,
+        ),
+        database: database,
+      );
+      addTearDown(app.close);
+
+      final admin = database.createInitialAdmin(
+        username: 'admin',
+        displayName: 'Admin',
+        allowAdult: true,
+      );
+      final member = database.createUser(
+        username: 'member',
+        displayName: 'Member',
+        role: UserRole.user,
+        allowAdult: false,
+        quotaLimit: 10,
+      );
+      final adminKey =
+          app.authService.createPersonalApiKey(user: admin, name: 'a')['key']
+              as String;
+      final memberKey =
+          app.authService.createPersonalApiKey(user: member, name: 'm')['key']
+              as String;
+
+      for (final activeStatus in const <RequestStatus>[
+        RequestStatus.pending,
+        RequestStatus.approved,
+        RequestStatus.submitted,
+        RequestStatus.downloading,
+        RequestStatus.processing,
+      ]) {
+        final extId = 'dup-active-${activeStatus.wireValue}';
+        database.createMediaRequest(
+          mediaId: CanonicalMediaId(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: extId,
+          ),
+          title: 'Active ${activeStatus.wireValue}',
+          isAdult: false,
+          requestedByUserId: member.id,
+          status: activeStatus,
+        );
+        final quotaBefore = app.authService.countUserQuotaUsed(member);
+        final dupResp = await app.handler(
+          shelf.Request(
+            'POST',
+            Uri.parse('http://localhost:8080/api/v1/requests'),
+            headers: <String, String>{
+              'x-api-key': memberKey,
+              'content-type': 'application/json',
+            },
+            body: jsonEncode(<String, Object?>{
+              'mediaType': 'movie',
+              'providerId': 'tmdb',
+              'externalId': extId,
+              'title': 'Active Duplicate',
+              'isAdult': false,
+            }),
+          ),
+        );
+        expect(
+          dupResp.statusCode,
+          409,
+          reason: 'Expected 409 for active status ${activeStatus.wireValue}',
+        );
+        final err =
+            (jsonDecode(await dupResp.readAsString())
+                    as Map<String, Object?>)['error']
+                as Map<String, Object?>;
+        expect(err['code'], 'duplicate_active_request');
+        expect(app.authService.countUserQuotaUsed(member), quotaBefore);
+      }
+
+      for (final terminalStatus in const <RequestStatus>[
+        RequestStatus.available,
+        RequestStatus.failed,
+        RequestStatus.cancelled,
+        RequestStatus.denied,
+      ]) {
+        final extId = 'dup-terminal-${terminalStatus.wireValue}';
+        database.createMediaRequest(
+          mediaId: CanonicalMediaId(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: extId,
+          ),
+          title: 'Terminal ${terminalStatus.wireValue}',
+          isAdult: false,
+          requestedByUserId: member.id,
+          status: terminalStatus,
+        );
+        final retryResp = await app.handler(
+          shelf.Request(
+            'POST',
+            Uri.parse('http://localhost:8080/api/v1/requests'),
+            headers: <String, String>{
+              'x-api-key': memberKey,
+              'content-type': 'application/json',
+            },
+            body: jsonEncode(<String, Object?>{
+              'mediaType': 'movie',
+              'providerId': 'tmdb',
+              'externalId': extId,
+              'title': 'Re-requested Movie',
+              'isAdult': false,
+            }),
+          ),
+        );
+        expect(
+          retryResp.statusCode,
+          201,
+          reason:
+              'Expected 201 after terminal status ${terminalStatus.wireValue}',
+        );
+      }
+
+      // Non-adult user hitting an active adult request receives 403 adult_policy_denied (never 409).
+      final adultMediaId = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: 'custom',
+        externalId: 'ADULT-DUP-1',
+      );
+      database.createMediaRequest(
+        mediaId: adultMediaId,
+        title: 'Secret Adult Request',
+        isAdult: true,
+        requestedByUserId: admin.id,
+        status: RequestStatus.downloading,
+      );
+      final sfwAttempt = await app.handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('http://localhost:8080/api/v1/requests'),
+          headers: <String, String>{
+            'x-api-key': memberKey,
+            'content-type': 'application/json',
+          },
+          body: jsonEncode(<String, Object?>{
+            'mediaType': 'manga',
+            'providerId': 'custom',
+            'externalId': 'ADULT-DUP-1',
+            'title': 'Probed Title',
+            'isAdult': false,
+          }),
+        ),
+      );
+      expect(sfwAttempt.statusCode, 403);
+      expect(
+        ((jsonDecode(await sfwAttempt.readAsString())
+                as Map<String, Object?>)['error']
+            as Map<String, Object?>)['code'],
+        'adult_policy_denied',
+      );
+
+      // Direct repository call also fails closed with adult_policy_denied (race protection).
+      expect(
+        () => database.createMediaRequestWithQuota(
+          mediaId: adultMediaId,
+          title: 'Race Probe',
+          isAdult: false,
+          allowAdult: false,
+          requestedByUserId: member.id,
+          enforceQuota: true,
+          quotaLimit: 10,
+          quotaWindowStartUtc: DateTime.utc(2026, 1, 1),
+        ),
+        throwsA(
+          isA<ForbiddenError>().having(
+            (error) => error.code,
+            'code',
+            'adult_policy_denied',
+          ),
+        ),
+      );
+
+      // Adult admin receives 409 duplicate_active_request on the same active adult item.
+      final adminAttempt = await app.handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('http://localhost:8080/api/v1/requests'),
+          headers: <String, String>{
+            'x-api-key': adminKey,
+            'content-type': 'application/json',
+          },
+          body: jsonEncode(<String, Object?>{
+            'mediaType': 'manga',
+            'providerId': 'custom',
+            'externalId': 'ADULT-DUP-1',
+            'title': 'Admin Dup',
+            'isAdult': true,
+          }),
+        ),
+      );
+      expect(adminAttempt.statusCode, 409);
+      expect(
+        ((jsonDecode(await adminAttempt.readAsString())
+                as Map<String, Object?>)['error']
+            as Map<String, Object?>)['code'],
+        'duplicate_active_request',
+      );
+    });
+  });
 }

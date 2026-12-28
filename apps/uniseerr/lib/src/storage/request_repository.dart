@@ -14,13 +14,16 @@ final class RequestRepository {
 
   Database get _database => _manager.database;
 
-  /// Atomically enforces [quotaLimit] (when [enforceQuota] is `true`),
-  /// inserts a new media request, and records its quota usage event inside one
+  /// Atomically rejects duplicate active requests (failing closed with
+  /// `adult_policy_denied` when the active match is adult and [allowAdult] is
+  /// `false`), enforces [quotaLimit] (when [enforceQuota] is `true`), inserts a
+  /// new media request, and records its quota usage event inside one
   /// `IMMEDIATE` transaction.
   MediaRequestRecord createMediaRequestWithQuota({
     required CanonicalMediaId mediaId,
     required String title,
     required bool isAdult,
+    required bool allowAdult,
     required int requestedByUserId,
     required bool enforceQuota,
     required int quotaLimit,
@@ -39,6 +42,38 @@ final class RequestRepository {
     final createdAt = (now ?? DateTime.now()).toUtc();
     final timestamp = formatSqliteUtcTimestamp(createdAt);
     return _manager.runInImmediateTransaction((database) {
+      final activeRows = database.select(
+        '''
+        SELECT is_adult FROM media_requests
+        WHERE media_type = ? AND provider_id = ? AND external_id = ?
+          AND status IN (?, ?, ?, ?, ?)
+        ORDER BY is_adult DESC
+        LIMIT 1;
+        ''',
+        <Object?>[
+          mediaId.mediaType.wireValue,
+          mediaId.providerId,
+          mediaId.externalId,
+          RequestStatus.pending.wireValue,
+          RequestStatus.approved.wireValue,
+          RequestStatus.submitted.wireValue,
+          RequestStatus.downloading.wireValue,
+          RequestStatus.processing.wireValue,
+        ],
+      );
+      if (activeRows.isNotEmpty) {
+        final existingIsAdult = (activeRows.first['is_adult'] as int) != 0;
+        if (existingIsAdult && !allowAdult) {
+          throw const ForbiddenError(
+            'Adult content is disabled for this account.',
+            code: 'adult_policy_denied',
+          );
+        }
+        throw const ConflictError(
+          'An active request for this media item already exists.',
+          code: 'duplicate_active_request',
+        );
+      }
       if (enforceQuota) {
         final countRows = database.select(
           '''

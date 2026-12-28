@@ -9,6 +9,7 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
 
 import '../errors/domain_errors.dart';
+import '../fulfillment/media_stream_framing.dart';
 import '../fulfillment/runner_rpc_models.dart';
 import '../security/constant_time.dart';
 import '../security/secret_redactor.dart';
@@ -23,7 +24,8 @@ import 'runner_media_fetcher.dart';
 /// `X-Runner-Token` authentication on all routes except `GET /healthz`, applies
 /// security headers and redacted domain error handling, and registers
 /// `/healthz`, `POST /rpc/v1/artifacts/stage`,
-/// `DELETE /rpc/v1/artifacts/<stagedId>`, and `POST /rpc/v1/media/fetch`.
+/// `DELETE /rpc/v1/artifacts/<stagedId>`, `POST /rpc/v1/media/fetch`, and
+/// `POST /rpc/v1/media/stream`.
 final class ArrRunnerRpcServer {
   ArrRunnerRpcServer({
     required String runnerToken,
@@ -102,7 +104,8 @@ final class ArrRunnerRpcServer {
       ..get('/healthz', _handleHealth)
       ..post('/rpc/v1/artifacts/stage', _handleStageArtifact)
       ..delete('/rpc/v1/artifacts/<stagedId>', _handleDeleteArtifact)
-      ..post('/rpc/v1/media/fetch', _handleFetchMedia);
+      ..post('/rpc/v1/media/fetch', _handleFetchMedia)
+      ..post('/rpc/v1/media/stream', _handleStreamMedia);
     registerRoutes?.call(router);
 
     return const shelf.Pipeline()
@@ -174,19 +177,75 @@ final class ArrRunnerRpcServer {
     });
   }
 
-  Future<shelf.Response> _handleFetchMedia(shelf.Request request) async {
+  Future<RunnerFetchMediaRequest> _readFetchMediaRequest(
+    shelf.Request request,
+  ) async {
     final json = await readJsonBody(
       request,
       maxBytes: maxDefaultRequestBodyBytes,
     );
-    final RunnerFetchMediaRequest fetchRequest;
     try {
-      fetchRequest = RunnerFetchMediaRequest.fromJson(json);
+      return RunnerFetchMediaRequest.fromJson(json);
     } on FormatException catch (error) {
       throw ValidationError(error.message);
     }
+  }
+
+  Future<shelf.Response> _handleFetchMedia(shelf.Request request) async {
+    final fetchRequest = await _readFetchMediaRequest(request);
     final response = await mediaFetcher.fetch(fetchRequest);
     return jsonResponse(response.toJson());
+  }
+
+  Future<shelf.Response> _handleStreamMedia(shelf.Request request) async {
+    final fetchRequest = await _readFetchMediaRequest(request);
+    final streamed = await mediaFetcher.fetchStream(fetchRequest);
+    return shelf.Response.ok(
+      _encodeFramedMediaStream(streamed.stream),
+      headers: <String, String>{
+        'content-type': 'application/octet-stream',
+        'x-media-content-type': streamed.contentType,
+        mediaStreamFramingHeader: mediaStreamFramingVersion,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        if (streamed.contentLength != null)
+          mediaStreamContentLengthHeader: '${streamed.contentLength}',
+      },
+    );
+  }
+
+  Stream<List<int>> _encodeFramedMediaStream(Stream<List<int>> source) async* {
+    var totalBytes = 0;
+    try {
+      await for (final chunk in source) {
+        if (chunk.isEmpty) {
+          continue;
+        }
+        totalBytes += chunk.length;
+        for (final frame in encodeMediaStreamDataFrames(chunk)) {
+          yield frame;
+        }
+      }
+      yield encodeMediaStreamEndFrame(totalBytes);
+    } on DomainError catch (error) {
+      yield encodeMediaStreamErrorFrame(
+        statusCode: error.statusCode,
+        code: error.code,
+        message: _redactor.redactString(error.message),
+      );
+    } catch (error, stackTrace) {
+      _logger?.warning(
+        'Unexpected error while streaming media: '
+        '${_redactor.redactString(error.toString())}',
+        null,
+        stackTrace,
+      );
+      yield encodeMediaStreamErrorFrame(
+        statusCode: HttpStatus.badGateway,
+        code: 'upstream_error',
+        message: 'Media stream failed.',
+      );
+    }
   }
 
   /// Reads a bounded `application/json` request body and validates that it

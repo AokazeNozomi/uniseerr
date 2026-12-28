@@ -7,6 +7,7 @@ import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:phonarr/phonarr.dart';
 import 'package:shelf/shelf.dart' as shelf;
+import 'package:sqlite3/sqlite3.dart' as sqlite;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
@@ -881,4 +882,542 @@ Future<void> main() async {
       expect(saved['transcodeWavToFlac'], 'false');
     },
   );
+
+  test('migrates v1 SQLite database through v2 and v3 preserving rows and adding index', () async {
+    final dbPath = path.join(tempDir.path, 'legacy_v1.db');
+    final raw = sqlite.sqlite3.open(dbPath);
+    try {
+      final v1Manager = SqliteDatabaseManager.open(dbPath);
+      try {
+        v1Manager.migrate(<DatabaseMigration>[phonarrMigrations.first]);
+      } finally {
+        v1Manager.close();
+      }
+      raw.execute(
+        'INSERT INTO asmr_works ('
+        '  external_id, provider_id, rj_code, title, circle, '
+        '  voice_actors_json, tags_json, is_adult, relative_path, '
+        '  track_count, has_scripts, has_extras, extras_count, '
+        '  jellyfin_item_id, updated_at'
+        ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
+        <Object?>[
+          'legacy-1',
+          'retail',
+          'RJ00001111',
+          'Legacy Work',
+          'Legacy Circle',
+          '["Actor A"]',
+          '["calm"]',
+          1,
+          '[RJ00001111] Legacy Work',
+          4,
+          1,
+          0,
+          0,
+          'jf-99',
+          fixedTimestamp,
+        ],
+      );
+    } finally {
+      raw.dispose();
+    }
+
+    final migrated = PhonarrDatabase.open(dbPath);
+    addTearDown(migrated.close);
+
+    final preserved = migrated.works.findByKey('retail', 'legacy-1');
+    expect(preserved, isNotNull);
+    expect(preserved!.workCode, 'RJ00001111');
+    expect(preserved.title, 'Legacy Work');
+    expect(preserved.circle, 'Legacy Circle');
+    expect(preserved.voiceActors, const <String>['Actor A']);
+    expect(preserved.tags, const <String>['calm']);
+    expect(preserved.isAdult, isTrue);
+    expect(preserved.trackCount, 4);
+    expect(preserved.hasScripts, isTrue);
+    expect(preserved.jellyfinItemId, 'jf-99');
+    expect(preserved.lrcMode, isNull);
+    expect(preserved.subtitlesStatus, isNull);
+    expect(preserved.subtitlesError, isNull);
+    expect(preserved.audioFormat, isNull);
+
+    final columns = migrated.manager.database
+        .select('PRAGMA table_info(asmr_works);')
+        .map((row) => row['name'] as String)
+        .toSet();
+    expect(
+      columns,
+      containsAll(<String>[
+        'work_code',
+        'lrc_mode',
+        'subtitles_status',
+        'subtitles_error',
+        'audio_format',
+      ]),
+    );
+
+    final indexes = migrated.manager.database
+        .select(
+          "SELECT name FROM sqlite_master WHERE type = 'index' "
+          "AND tbl_name = 'asmr_works';",
+        )
+        .map((row) => row['name'] as String)
+        .toSet();
+    expect(indexes, contains('idx_asmr_works_relative_path'));
+
+    // updateSubtitleState sets fields, upsert COALESCE preserves them.
+    migrated.works.updateSubtitleState(
+      providerId: 'retail',
+      externalId: 'legacy-1',
+      lrcMode: 'bilingual',
+      subtitlesStatus: 'error',
+      subtitlesError: 'Temporary failure',
+      now: DateTime.utc(2026, 12, 2),
+    );
+    migrated.works.upsert(
+      AsmrWorkRecord(
+        externalId: 'legacy-1',
+        providerId: 'retail',
+        workCode: 'RJ00001111',
+        title: 'Legacy Work',
+        circle: 'Legacy Circle',
+        voiceActors: const <String>['Actor A'],
+        tags: const <String>['calm'],
+        isAdult: true,
+        relativePath: '[RJ00001111] Legacy Work',
+        trackCount: 4,
+        hasScripts: true,
+        hasExtras: false,
+        extrasCount: 0,
+        audioFormat: 'FLAC',
+        updatedAt: fixedTimestamp,
+      ),
+    );
+    final afterScan = migrated.works.findByKey('retail', 'legacy-1')!;
+    expect(afterScan.audioFormat, 'FLAC');
+    expect(afterScan.lrcMode, 'bilingual');
+    expect(afterScan.subtitlesStatus, 'error');
+    expect(afterScan.subtitlesError, 'Temporary failure');
+
+    migrated.works.updateSubtitleState(
+      providerId: 'retail',
+      externalId: 'legacy-1',
+      subtitlesStatus: 'ready',
+      clearSubtitlesError: true,
+      now: DateTime.utc(2026, 12, 3),
+    );
+    final afterClear = migrated.works.findByKey('retail', 'legacy-1')!;
+    expect(afterClear.subtitlesStatus, 'ready');
+    expect(afterClear.subtitlesError, isNull);
+  });
+
+  test('GET /api/v1/library serves persisted state with zero KeigoSub calls and actions persist state', () async {
+    final db = PhonarrDatabase.inMemory();
+    db.works.upsert(
+      AsmrWorkRecord(
+        externalId: 'persisted-1',
+        providerId: 'retail',
+        workCode: 'RJ05555555',
+        title: 'Persisted Work',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'persisted-1',
+        trackCount: 2,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        audioFormat: 'FLAC',
+        lrcMode: 'bilingual',
+        subtitlesStatus: 'ready',
+        subtitlesError: 'old note',
+        updatedAt: fixedTimestamp,
+      ),
+    );
+
+    var keigoHits = 0;
+    var failNextSubmit = true;
+    var statusMode = 'error';
+    var failStatus = false;
+
+    final app = PhonarrApp.create(
+      config: PhonarrConfig(
+        configDir: path.join(tempDir.path, 'config'),
+        dataDir: path.join(tempDir.path, 'data'),
+        asmrDir: path.join(tempDir.path, 'data', 'media', 'asmr'),
+        doujinshiDir: path.join(tempDir.path, 'data', 'doujinshi'),
+        apiKey: 'phonarr-api-key-test',
+        keigosubUrl: 'http://keigosub.local:8080',
+        keigosubApiKey: 'ks-key',
+      ),
+      database: db,
+      keigoSubHttpClient: MockClient((http.Request request) async {
+        keigoHits += 1;
+        if (request.url.path == '/api/v1/jobs') {
+          if (failNextSubmit) {
+            failNextSubmit = false;
+            return http.Response(
+              jsonEncode(const <String, Object?>{'message': 'GPU busy'}),
+              503,
+            );
+          }
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'job_id': 'job-9',
+              'status': 'queued',
+            }),
+            202,
+          );
+        }
+        if (request.url.path == '/api/v1/render-lrc') {
+          return http.Response(
+            jsonEncode(const <String, Object?>{'ok': true}),
+            200,
+          );
+        }
+        if (request.url.path == '/api/v1/status') {
+          if (failStatus) {
+            return http.Response('offline', 503);
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'status': statusMode,
+              if (statusMode == 'error') 'error': 'Model crashed',
+            }),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      }),
+    );
+    addTearDown(app.close);
+
+    const authHeaders = <String, String>{
+      'x-api-key': 'phonarr-api-key-test',
+      'content-type': 'application/json',
+    };
+
+    // Listing library reads persisted columns with zero KeigoSub calls.
+    final listResponse = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8090/api/v1/library'),
+        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+      ),
+    );
+    expect(listResponse.statusCode, 200);
+    expect(keigoHits, 0);
+    final listItems =
+        (jsonDecode(await listResponse.readAsString())
+                as Map<String, Object?>)['items']
+            as List<Object?>;
+    final capState =
+        (listItems.single as Map<String, Object?>)['capabilitiesState']
+            as Map<String, Object?>;
+    expect(capState['format'], 'FLAC');
+    expect(capState['lrcMode'], 'bilingual');
+    expect(capState['subtitlesStatus'], 'ready');
+    expect(capState['subtitlesError'], 'old note');
+
+    // Failed generate_subtitles persists error state.
+    final failGen = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/persisted-1/actions/generate_subtitles?providerId=retail',
+        ),
+        headers: authHeaders,
+        body: '{}',
+      ),
+    );
+    expect(failGen.statusCode, 503);
+    var row = db.works.findByKey('retail', 'persisted-1')!;
+    expect(row.subtitlesStatus, 'error');
+    expect(row.subtitlesError, contains('GPU busy'));
+
+    // Successful generate_subtitles persists queued state and clears error.
+    final okGen = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/persisted-1/actions/generate_subtitles?providerId=retail',
+        ),
+        headers: authHeaders,
+        body: jsonEncode(const <String, Object?>{'lrcMode': 'en-only'}),
+      ),
+    );
+    expect(okGen.statusCode, 200);
+    row = db.works.findByKey('retail', 'persisted-1')!;
+    expect(row.lrcMode, 'en-only');
+    expect(row.subtitlesStatus, 'queued');
+    expect(row.subtitlesError, isNull);
+
+    // set_lrc_mode persists new mode.
+    final setMode = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/persisted-1/actions/set_lrc_mode?providerId=retail',
+        ),
+        headers: authHeaders,
+        body: jsonEncode(const <String, Object?>{'lrcMode': 'bilingual'}),
+      ),
+    );
+    expect(setMode.statusCode, 200);
+    expect(db.works.findByKey('retail', 'persisted-1')!.lrcMode, 'bilingual');
+
+    // getLibraryItem persists live error status and message.
+    final errStatus = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/persisted-1?providerId=retail',
+        ),
+        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+      ),
+    );
+    expect(errStatus.statusCode, 200);
+    row = db.works.findByKey('retail', 'persisted-1')!;
+    expect(row.subtitlesStatus, 'error');
+    expect(row.subtitlesError, 'Model crashed');
+
+    // getLibraryItem clears error when status != error.
+    statusMode = 'ready';
+    final readyStatus = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/persisted-1?providerId=retail',
+        ),
+        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+      ),
+    );
+    expect(readyStatus.statusCode, 200);
+    row = db.works.findByKey('retail', 'persisted-1')!;
+    expect(row.subtitlesStatus, 'ready');
+    expect(row.subtitlesError, isNull);
+
+    // Transient KeigoSub failure returns 'unavailable' without overwriting DB.
+    failStatus = true;
+    final offlineStatus = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/persisted-1?providerId=retail',
+        ),
+        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+      ),
+    );
+    expect(offlineStatus.statusCode, 200);
+    final offlineCap =
+        (jsonDecode(await offlineStatus.readAsString())
+                as Map<String, Object?>)['capabilitiesState']
+            as Map<String, Object?>;
+    expect(offlineCap['subtitlesStatus'], 'unavailable');
+    expect(
+      db.works.findByKey('retail', 'persisted-1')!.subtitlesStatus,
+      'ready',
+    );
+  });
+
+  test('colliding externalId disambiguates cleanly with ?providerId= across all 6 library routes', () async {
+    final asmrDir = Directory(path.join(tempDir.path, 'data', 'media', 'asmr'));
+    final doujinshiDir = Directory(
+      path.join(tempDir.path, 'data', 'doujinshi'),
+    );
+    final db = PhonarrDatabase.inMemory();
+
+    for (final provider in const <String>['prov-a', 'prov-b']) {
+      final extrasDir = Directory(
+        path.join(asmrDir.path, 'work-$provider', '_extras'),
+      );
+      await extrasDir.create(recursive: true);
+      await File(path.join(extrasDir.path, 'card.jpg'))
+          .writeAsBytes(_jpegBytes);
+      await File(path.join(extrasDir.path, 'note.txt'))
+          .writeAsString('from $provider');
+      db.works.upsert(
+        AsmrWorkRecord(
+          externalId: 'shared-work',
+          providerId: provider,
+          title: 'Title $provider',
+          voiceActors: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'work-$provider',
+          trackCount: 1,
+          hasScripts: false,
+          hasExtras: true,
+          extrasCount: 2,
+          audioFormat: provider == 'prov-a' ? 'FLAC' : 'MP3',
+          updatedAt: fixedTimestamp,
+        ),
+      );
+    }
+
+    final app = PhonarrApp.create(
+      config: PhonarrConfig(
+        configDir: path.join(tempDir.path, 'config'),
+        dataDir: path.join(tempDir.path, 'data'),
+        asmrDir: asmrDir.path,
+        doujinshiDir: doujinshiDir.path,
+        apiKey: 'phonarr-api-key-test',
+      ),
+      database: db,
+    );
+    addTearDown(app.close);
+
+    const authHeaders = <String, String>{
+      'x-api-key': 'phonarr-api-key-test',
+      'content-type': 'application/json',
+    };
+
+    // Without ?providerId=, all 6 routes return 409 Conflict.
+    for (final request in <shelf.Request>[
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8090/api/v1/library/shared-work'),
+        headers: authHeaders,
+      ),
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8090/api/v1/library/shared-work/actions'),
+        headers: authHeaders,
+        body: jsonEncode(const <String, Object?>{
+          'action': 'export_extras_cbz',
+        }),
+      ),
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work/actions/export_extras_cbz',
+        ),
+        headers: authHeaders,
+        body: '{}',
+      ),
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8090/api/v1/library/shared-work/extras'),
+        headers: authHeaders,
+      ),
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work/extras/export.cbz',
+        ),
+        headers: authHeaders,
+      ),
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work/extras/note.txt',
+        ),
+        headers: authHeaders,
+      ),
+    ]) {
+      final response = await app.handler(request);
+      expect(
+        response.statusCode,
+        409,
+        reason:
+            'Expected 409 without providerId for ${request.method} ${request.url.path}',
+      );
+    }
+
+    // With ?providerId=prov-b, all 6 routes resolve prov-b cleanly.
+    final itemResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work?providerId=prov-b',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(itemResp.statusCode, 200);
+    expect(
+      (jsonDecode(await itemResp.readAsString())
+          as Map<String, Object?>)['title'],
+      'Title prov-b',
+    );
+
+    final actionResp = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work/actions?providerId=prov-b',
+        ),
+        headers: authHeaders,
+        body: jsonEncode(const <String, Object?>{
+          'action': 'export_extras_cbz',
+        }),
+      ),
+    );
+    expect(actionResp.statusCode, 200);
+    final exportedName =
+        ((jsonDecode(await actionResp.readAsString())
+                    as Map<String, Object?>)['data']
+                as Map<String, Object?>)['fileName']
+            as String;
+    expect(exportedName, contains('Title prov-b'));
+
+    final namedActionResp = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work/actions/export_extras_cbz?providerId=prov-a',
+        ),
+        headers: authHeaders,
+        body: '{}',
+      ),
+    );
+    expect(namedActionResp.statusCode, 200);
+    final exportedNameA =
+        ((jsonDecode(await namedActionResp.readAsString())
+                    as Map<String, Object?>)['data']
+                as Map<String, Object?>)['fileName']
+            as String;
+    expect(exportedNameA, contains('Title prov-a'));
+
+    final extrasResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work/extras?providerId=prov-b',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(extrasResp.statusCode, 200);
+    expect(
+      (jsonDecode(await extrasResp.readAsString())
+              as Map<String, Object?>)['items']
+          as List<Object?>,
+      hasLength(2),
+    );
+
+    final cbzResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work/extras/export.cbz?providerId=prov-b',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(cbzResp.statusCode, 200);
+    expect(cbzResp.headers['content-type'], 'application/vnd.comicbook+zip');
+
+    final fileResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/shared-work/extras/note.txt?providerId=prov-b',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(fileResp.statusCode, 200);
+    expect(await fileResp.readAsString(), 'from prov-b');
+  });
 }

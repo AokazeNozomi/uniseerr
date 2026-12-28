@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:phonarr/phonarr.dart';
+import 'package:phonarr/src/services/runner_download_executor.dart';
 import 'package:test/test.dart';
 
 import 'job_worker_fixture.dart';
@@ -95,15 +96,21 @@ void main() {
               }
               return http.Response(jsonEncode(activePlan), 200);
             }
-            if (request.url.path == '/rpc/v1/media/fetch') {
+            if (request.url.path == '/rpc/v1/media/stream') {
               fetchCalls += 1;
-              return http.Response(
-                jsonEncode(<String, Object?>{
-                  'base64Bytes': base64Encode(List<int>.filled(6, 7)),
-                  'contentType': 'audio/mpeg',
-                  'sizeBytes': 6,
-                }),
+              final payload = List<int>.filled(6, 7);
+              return http.Response.bytes(
+                <int>[
+                  ...encodeMediaStreamDataFrame(payload),
+                  ...encodeMediaStreamEndFrame(payload.length),
+                ],
                 200,
+                headers: <String, String>{
+                  'content-type': 'application/octet-stream',
+                  'x-media-content-type': 'audio/mpeg',
+                  mediaStreamFramingHeader: mediaStreamFramingVersion,
+                  mediaStreamContentLengthHeader: '${payload.length}',
+                },
               );
             }
             return http.Response('unexpected', 404);
@@ -240,7 +247,7 @@ void main() {
                 200,
               );
             }
-            if (request.url.path == '/rpc/v1/media/fetch') {
+            if (request.url.path == '/rpc/v1/media/stream') {
               fetchCount += 1;
               db.requests.updateProgress(
                 remoteRequestId: 'req_midplan_cancel',
@@ -248,13 +255,18 @@ void main() {
                 progressPercent: 15,
                 stage: 'cancelled',
               );
-              return http.Response(
-                jsonEncode(<String, Object?>{
-                  'base64Bytes': base64Encode(<int>[1, 2, 3]),
-                  'contentType': 'audio/mpeg',
-                  'sizeBytes': 3,
-                }),
+              return http.Response.bytes(
+                <int>[
+                  ...encodeMediaStreamDataFrame(const <int>[1, 2, 3]),
+                  ...encodeMediaStreamEndFrame(3),
+                ],
                 200,
+                headers: const <String, String>{
+                  'content-type': 'application/octet-stream',
+                  'x-media-content-type': 'audio/mpeg',
+                  mediaStreamFramingHeader: mediaStreamFramingVersion,
+                  mediaStreamContentLengthHeader: '3',
+                },
               );
             }
             return http.Response('unexpected', 404);
@@ -761,6 +773,291 @@ void main() {
       expect(badRequest.status, 'failed');
       expect(badRequest.error, contains('lrcMode'));
       expect(db.works.findByExternalId('RJ600003'), isNull);
+    });
+
+    test('RunnerDownloadExecutor streams multi-chunk binary payloads via /rpc/v1/media/stream and enforces cumulative byte quota', () async {
+      final requestedPaths = <String>[];
+      final chunkA = <int>[0, 1, 2, 3];
+      final chunkB = <int>[4, 5, 6, 7];
+      final chunkC = <int>[8, 9, 10, 11];
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8091',
+        token: 'runner-token',
+        httpClient: MockClient.streaming((request, _) async {
+          requestedPaths.add(request.url.path);
+          if (request.url.path != '/rpc/v1/media/stream') {
+            return http.StreamedResponse(
+              Stream<List<int>>.value(utf8.encode('unexpected')),
+              404,
+            );
+          }
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[
+              encodeMediaStreamDataFrame(chunkA),
+              encodeMediaStreamDataFrame(chunkB),
+              encodeMediaStreamDataFrame(chunkC),
+              encodeMediaStreamEndFrame(
+                chunkA.length + chunkB.length + chunkC.length,
+              ),
+            ]),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/octet-stream',
+              'x-media-content-type': 'audio/flac',
+              mediaStreamFramingHeader: mediaStreamFramingVersion,
+            },
+          );
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final extension = InstalledExtension(
+        id: 'ext-stream',
+        repoId: 'repo-1',
+        name: 'Stream Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/ext.px',
+        sha256: 'abc',
+        status: ExtensionStatus.approved,
+        allowedHosts: const <String>['audio.example.com'],
+        jpProxyPolicy: JpProxyPolicy.never,
+        contentRating: 'safe',
+        capabilities: const <String>['download'],
+        settings: const <String, Object?>{},
+        updatedAt: DateTime.utc(2026, 1, 1).toIso8601String(),
+      );
+
+      final destDir = Directory(path.join(tempDir.path, 'stream_downloads'));
+      final executor = RunnerDownloadExecutor(
+        runnerClient: runnerClient,
+        maxDownloadBytes: 100,
+        maxPlanEntries: 4,
+        maxTotalDownloadBytes: 16,
+      );
+
+      final downloaded = await executor.execute(
+        remoteRequestId: 'req_stream_ok',
+        extension: extension,
+        plan: const FileTreeDownloadPlan(
+          files: <DownloadTreeFile>[
+            DownloadTreeFile(
+              relativePath: '01.flac',
+              url: 'https://audio.example.com/01.flac',
+            ),
+          ],
+        ),
+        destinationDirectory: destDir,
+        preferLossless: false,
+        isRequestInactive: (_) => false,
+      );
+      expect(requestedPaths, <String>['/rpc/v1/media/stream']);
+      expect(downloaded, hasLength(1));
+      expect(await downloaded.single.readAsBytes(), <int>[
+        ...chunkA,
+        ...chunkB,
+        ...chunkC,
+      ]);
+
+      // Second file would push cumulative size to 24 bytes (> 16).
+      await expectLater(
+        executor.execute(
+          remoteRequestId: 'req_stream_quota',
+          extension: extension,
+          plan: const FileTreeDownloadPlan(
+            files: <DownloadTreeFile>[
+              DownloadTreeFile(
+                relativePath: 'first.flac',
+                url: 'https://audio.example.com/first.flac',
+              ),
+              DownloadTreeFile(
+                relativePath: 'second.flac',
+                url: 'https://audio.example.com/second.flac',
+              ),
+            ],
+          ),
+          destinationDirectory: Directory(
+            path.join(tempDir.path, 'stream_quota_downloads'),
+          ),
+          preferLossless: false,
+          isRequestInactive: (_) => false,
+        ),
+        throwsA(
+          isA<TerminalJobError>().having(
+            (error) => error.message,
+            'message',
+            contains('maximum total download size'),
+          ),
+        ),
+      );
+    });
+
+    test('RunnerDownloadExecutor maps runner HTTP 502 response_size_exceeded to TerminalJobError', () async {
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8091',
+        token: 'runner-token',
+        httpClient: MockClient.streaming((request, _) async {
+          if (request.url.path == '/rpc/v1/media/stream') {
+            return http.StreamedResponse(
+              Stream<List<int>>.value(
+                utf8.encode(
+                  jsonEncode(const <String, Object?>{
+                    'error': <String, Object?>{
+                      'code': 'response_size_exceeded',
+                      'message': 'Response exceeded maximum allowed size of 100 bytes.',
+                    },
+                  }),
+                ),
+              ),
+              502,
+              headers: const <String, String>{
+                'content-type': 'application/json',
+              },
+            );
+          }
+          return http.StreamedResponse(
+            Stream<List<int>>.value(utf8.encode('unexpected')),
+            404,
+          );
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final extension = InstalledExtension(
+        id: 'ext-overflow',
+        repoId: 'repo-1',
+        name: 'Overflow Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/ext.px',
+        sha256: 'abc',
+        status: ExtensionStatus.approved,
+        allowedHosts: const <String>['audio.example.com'],
+        jpProxyPolicy: JpProxyPolicy.never,
+        contentRating: 'safe',
+        capabilities: const <String>['download'],
+        settings: const <String, Object?>{},
+        updatedAt: DateTime.utc(2026, 1, 1).toIso8601String(),
+      );
+
+      final executor = RunnerDownloadExecutor(
+        runnerClient: runnerClient,
+        maxDownloadBytes: 100,
+        maxPlanEntries: 4,
+        maxTotalDownloadBytes: 200,
+      );
+
+      await expectLater(
+        executor.execute(
+          remoteRequestId: 'req_runner_502_overflow',
+          extension: extension,
+          plan: const FileTreeDownloadPlan(
+            files: <DownloadTreeFile>[
+              DownloadTreeFile(
+                relativePath: 'big.flac',
+                url: 'https://audio.example.com/big.flac',
+              ),
+            ],
+          ),
+          destinationDirectory: Directory(
+            path.join(tempDir.path, 'runner_502_overflow'),
+          ),
+          preferLossless: false,
+          isRequestInactive: (_) => false,
+        ),
+        throwsA(
+          isA<TerminalJobError>().having(
+            (error) => error.message,
+            'message',
+            contains('maximum file size'),
+          ),
+        ),
+      );
+    });
+
+    test('RunnerDownloadExecutor maps mid-stream 0x01 response_size_exceeded error frame to TerminalJobError without partial files', () async {
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8091',
+        token: 'runner-token',
+        httpClient: MockClient.streaming((request, _) async {
+          if (request.url.path == '/rpc/v1/media/stream') {
+            return http.StreamedResponse(
+              Stream<List<int>>.fromIterable(<List<int>>[
+                encodeMediaStreamDataFrame(List<int>.filled(16, 0x41)),
+                encodeMediaStreamErrorFrame(
+                  statusCode: 502,
+                  code: 'response_size_exceeded',
+                  message:
+                      'Response exceeded maximum allowed size of 100 bytes.',
+                ),
+              ]),
+              200,
+              headers: const <String, String>{
+                'content-type': 'application/octet-stream',
+                'x-media-content-type': 'audio/flac',
+                mediaStreamFramingHeader: mediaStreamFramingVersion,
+              },
+            );
+          }
+          return http.StreamedResponse(
+            Stream<List<int>>.value(utf8.encode('unexpected')),
+            404,
+          );
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final extension = InstalledExtension(
+        id: 'ext-midstream-overflow',
+        repoId: 'repo-1',
+        name: 'Midstream Overflow Ext',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/ext.px',
+        sha256: 'abc',
+        status: ExtensionStatus.approved,
+        allowedHosts: const <String>['audio.example.com'],
+        jpProxyPolicy: JpProxyPolicy.never,
+        contentRating: 'safe',
+        capabilities: const <String>['download'],
+        settings: const <String, Object?>{},
+        updatedAt: DateTime.utc(2026, 1, 1).toIso8601String(),
+      );
+
+      final destDir = Directory(path.join(tempDir.path, 'midstream_overflow'));
+      final executor = RunnerDownloadExecutor(
+        runnerClient: runnerClient,
+        maxDownloadBytes: 100,
+        maxPlanEntries: 4,
+        maxTotalDownloadBytes: 200,
+      );
+
+      await expectLater(
+        executor.execute(
+          remoteRequestId: 'req_midstream_overflow',
+          extension: extension,
+          plan: const FileTreeDownloadPlan(
+            files: <DownloadTreeFile>[
+              DownloadTreeFile(
+                relativePath: 'big.flac',
+                url: 'https://audio.example.com/big.flac',
+              ),
+            ],
+          ),
+          destinationDirectory: destDir,
+          preferLossless: false,
+          isRequestInactive: (_) => false,
+        ),
+        throwsA(
+          isA<TerminalJobError>().having(
+            (error) => error.message,
+            'message',
+            contains('maximum file size'),
+          ),
+        ),
+      );
+      expect(await File(path.join(destDir.path, 'big.flac')).exists(), isFalse);
+      expect(
+        destDir.listSync().where((entry) => entry.path.endsWith('.tmp')),
+        isEmpty,
+      );
     });
   });
 }

@@ -26,18 +26,35 @@ import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
 import { ExtrasModal } from './ExtrasModal';
 
+const PAGE_SIZE = 100;
+
+interface LibraryResponse {
+  items: LibraryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
 export function LibraryPage() {
   const auth = useAuth();
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
   const [filter, setFilter] = useState<DiscoverFilter>('all');
+  const [offset, setOffset] = useState(0);
   const [extrasItem, setExtrasItem] = useState<LibraryItem | null>(null);
 
   const libraryQuery = useQuery({
-    queryKey: ['library', filter],
+    queryKey: ['library', filter, offset],
     queryFn: () => {
-      const query = filter === 'all' ? '' : `?mediaType=${encodeURIComponent(filter)}`;
-      return apiFetch<{ items: LibraryItem[] }>(`/api/v1/library${query}`);
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        offset: String(offset),
+      });
+      if (filter !== 'all') {
+        params.set('mediaType', filter);
+      }
+      return apiFetch<LibraryResponse>(`/api/v1/library?${params.toString()}`);
     },
   });
 
@@ -77,6 +94,35 @@ export function LibraryPage() {
 
   const isAdmin = auth.user?.role === 'admin';
   const items = libraryQuery.data?.items ?? [];
+  const total = libraryQuery.data?.total ?? items.length;
+  const hasMore = libraryQuery.data?.hasMore ?? false;
+  const rangeStart = total === 0 || items.length === 0 ? 0 : offset + 1;
+  const rangeEnd = items.length === 0 ? 0 : offset + items.length;
+  const paginationControls = (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/90 bg-[#141c2f] px-4 py-3 text-sm text-slate-300">
+      <span>
+        Showing {rangeStart}–{rangeEnd} of {total}
+      </span>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={offset === 0 || libraryQuery.isFetching}
+          onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_SIZE))}
+          className="rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          disabled={!hasMore || libraryQuery.isFetching}
+          onClick={() => setOffset((prev) => prev + PAGE_SIZE)}
+          className="rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Next
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="space-y-6">
@@ -106,7 +152,10 @@ export function LibraryPage() {
           <button
             key={entry.value}
             type="button"
-            onClick={() => setFilter(entry.value)}
+            onClick={() => {
+              setFilter(entry.value);
+              setOffset(0);
+            }}
             className={`shrink-0 rounded-full px-4 py-1.5 text-sm font-medium transition ${
               filter === entry.value
                 ? 'bg-indigo-600 text-white'
@@ -126,7 +175,7 @@ export function LibraryPage() {
           fallbackMessage="Unable to load library."
           onRetry={() => void libraryQuery.refetch()}
         />
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && offset === 0 ? (
         <EmptyState
           icon={Library}
           title="No synced library items"
@@ -136,8 +185,18 @@ export function LibraryPage() {
               : 'Ask an administrator to connect media servers and sync the library.'
           }
         />
+      ) : items.length === 0 ? (
+        <>
+          <EmptyState
+            icon={Library}
+            title="No items on this page"
+            description="The library may have changed. Return to the previous page to continue browsing."
+          />
+          {paginationControls}
+        </>
       ) : (
-        <div className="grid gap-4 md:grid-cols-2">
+        <>
+          <div className="grid gap-4 md:grid-cols-2">
           {items.map((item) => {
             const capabilities = item.capabilities ?? {};
             const showAdultBadge = auth.effectiveAllowAdult && item.isAdult === true;
@@ -239,7 +298,10 @@ export function LibraryPage() {
               </div>
             );
           })}
-        </div>
+          </div>
+
+          {paginationControls}
+        </>
       )}
 
       <ExtrasModal item={extrasItem} onClose={() => setExtrasItem(null)} />

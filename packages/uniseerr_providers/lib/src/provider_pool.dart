@@ -3,8 +3,7 @@ import 'dart:convert';
 import 'dart:isolate';
 
 import 'package:quickjs/quickjs.dart';
-
-import '../errors/domain_errors.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Hashing an ID keeps every QuickJS handle on the isolate that created it.
 /// Only synchronous generator steps enter the queue. HTTP stays on the caller.

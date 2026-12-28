@@ -175,6 +175,7 @@ interface RawJobRecord {
 
 interface RawRequestStatus {
   remoteRequestId: string;
+  title?: string;
   status: string;
   progressPercent?: number;
   stage?: string;
@@ -262,7 +263,7 @@ function mapJobRecord(raw: RawJobRecord): ArrBaseQueueJob {
 function mapRequestStatus(raw: RawRequestStatus): ArrBaseMediaRequest {
   return {
     id: raw.remoteRequestId,
-    title: raw.libraryExternalId ?? raw.remoteRequestId,
+    title: raw.title?.trim() || raw.libraryExternalId || raw.remoteRequestId,
     source: raw.stage ?? null,
     workCode: raw.libraryExternalId ?? null,
     status: raw.status,

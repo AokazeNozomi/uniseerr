@@ -87,6 +87,13 @@ export function normalizeKeigoSubStatus(
   }
 }
 
+function withProviderIdQuery(url: string, providerId?: string): string {
+  const trimmed = providerId?.trim();
+  if (!trimmed) return url;
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}providerId=${encodeURIComponent(trimmed)}`;
+}
+
 function mapLibraryItem(raw: RawLibraryItem): LibraryWork {
   const cap = raw.capabilitiesState ?? {};
   const tags = Array.isArray(cap.tags)
@@ -94,6 +101,7 @@ function mapLibraryItem(raw: RawLibraryItem): LibraryWork {
     : [];
   return {
     id: raw.externalId,
+    providerId: raw.providerId,
     title: raw.title,
     circle: raw.subtitle ?? null,
     workCode: raw.canonicalIds?.workCode ?? null,
@@ -129,8 +137,15 @@ function detectExtraKind(entry: RawExtraFileEntry): ExtraKind {
   return 'other';
 }
 
-function mapExtraEntry(workId: string, entry: RawExtraFileEntry): ExtraItem {
-  const fileUrl = `/api/v1/library/${encodeURIComponent(workId)}/extras/${encodeRelativePath(entry.relativePath)}`;
+function mapExtraEntry(
+  workId: string,
+  entry: RawExtraFileEntry,
+  providerId?: string,
+): ExtraItem {
+  const fileUrl = withProviderIdQuery(
+    `/api/v1/library/${encodeURIComponent(workId)}/extras/${encodeRelativePath(entry.relativePath)}`,
+    providerId,
+  );
   return {
     id: entry.relativePath,
     name: entry.name,
@@ -216,9 +231,12 @@ export const api = {
     return (payload.items ?? []).map(mapLibraryItem);
   },
 
-  async generateSubtitles(workId: string): Promise<ActionResult> {
+  async generateSubtitles(workId: string, providerId?: string): Promise<ActionResult> {
     const raw = await requestJson<RawActionResult>(
-      `/api/v1/library/${encodeURIComponent(workId)}/actions/generate_subtitles`,
+      withProviderIdQuery(
+        `/api/v1/library/${encodeURIComponent(workId)}/actions/generate_subtitles`,
+        providerId,
+      ),
       { method: 'POST' },
     );
     return {
@@ -229,9 +247,16 @@ export const api = {
     };
   },
 
-  async setLrcMode(workId: string, lrcMode: 'en-only' | 'bilingual'): Promise<ActionResult> {
+  async setLrcMode(
+    workId: string,
+    lrcMode: 'en-only' | 'bilingual',
+    providerId?: string,
+  ): Promise<ActionResult> {
     const raw = await requestJson<RawActionResult>(
-      `/api/v1/library/${encodeURIComponent(workId)}/actions/set_lrc_mode`,
+      withProviderIdQuery(
+        `/api/v1/library/${encodeURIComponent(workId)}/actions/set_lrc_mode`,
+        providerId,
+      ),
       {
         method: 'POST',
         body: JSON.stringify({ lrcMode }),
@@ -246,22 +271,31 @@ export const api = {
     };
   },
 
-  async getWorkExtras(workId: string): Promise<WorkExtrasResponse> {
+  async getWorkExtras(workId: string, providerId?: string): Promise<WorkExtrasResponse> {
     const payload = await requestJson<{ items?: RawExtraFileEntry[] }>(
-      `/api/v1/library/${encodeURIComponent(workId)}/extras`,
+      withProviderIdQuery(
+        `/api/v1/library/${encodeURIComponent(workId)}/extras`,
+        providerId,
+      ),
     );
-    const items = (payload.items ?? []).map((entry) => mapExtraEntry(workId, entry));
+    const items = (payload.items ?? []).map((entry) => mapExtraEntry(workId, entry, providerId));
     return {
       workId,
       items,
-      cbzDownloadUrl: `/api/v1/library/${encodeURIComponent(workId)}/extras/export.cbz`,
+      cbzDownloadUrl: withProviderIdQuery(
+        `/api/v1/library/${encodeURIComponent(workId)}/extras/export.cbz`,
+        providerId,
+      ),
       canSaveToDoujinshi: true,
     };
   },
 
-  async exportExtrasCbz(workId: string): Promise<ActionResult> {
+  async exportExtrasCbz(workId: string, providerId?: string): Promise<ActionResult> {
     const raw = await requestJson<RawActionResult>(
-      `/api/v1/library/${encodeURIComponent(workId)}/actions/export_extras_cbz`,
+      withProviderIdQuery(
+        `/api/v1/library/${encodeURIComponent(workId)}/actions/export_extras_cbz`,
+        providerId,
+      ),
       { method: 'POST' },
     );
     return {

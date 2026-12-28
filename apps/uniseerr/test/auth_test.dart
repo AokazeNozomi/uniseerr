@@ -523,7 +523,7 @@ Future<void> main() async {
           authMode: AuthMode.external,
           trustedProxies: TrustedProxyPolicy.parse('10.0.0.0/8'),
           externalAdminUsers: const <String>{'boss'},
-          externalAdminGroups: const <String>{'homelab-admins'},
+          externalAdminGroups: const <String>{'Home Admins', 'homelab-admins'},
         ),
         database: UniseerrDatabase.inMemory(),
         directHostResolver: (request) => request.headers['x-test-direct-ip'],
@@ -564,6 +564,44 @@ Future<void> main() async {
         'admin',
       );
 
+      // Space-only separation does NOT grant admin privileges.
+      final spaceOnly = await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8080/api/v1/auth/status'),
+          headers: const <String, String>{
+            'x-test-direct-ip': '10.0.0.5',
+            'remote-user': 'carol',
+            'remote-groups': 'users HOMELAB-ADMINS extra',
+          },
+        ),
+      );
+      expect(
+        ((jsonDecode(await spaceOnly.readAsString())
+                as Map<String, Object?>)['user']
+            as Map<String, Object?>)['role'],
+        'user',
+      );
+
+      // Comma-separated group name containing spaces grants admin.
+      final spacedGroupAdmin = await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8080/api/v1/auth/status'),
+          headers: const <String, String>{
+            'x-test-direct-ip': '10.0.0.5',
+            'remote-user': 'dave',
+            'remote-groups': 'Home Admins, Media Users',
+          },
+        ),
+      );
+      expect(
+        ((jsonDecode(await spacedGroupAdmin.readAsString())
+                as Map<String, Object?>)['user']
+            as Map<String, Object?>)['role'],
+        'admin',
+      );
+
       // User in Remote-Groups matching EXTERNAL_ADMIN_GROUPS becomes 'admin', then demotes when removed.
       final groupAdmin = await app.handler(
         shelf.Request(
@@ -572,7 +610,7 @@ Future<void> main() async {
           headers: const <String, String>{
             'x-test-direct-ip': '10.0.0.5',
             'remote-user': 'bob',
-            'remote-groups': 'users, HOMELAB-ADMINS  extra',
+            'remote-groups': 'users, HOMELAB-ADMINS, extra',
           },
         ),
       );
@@ -921,5 +959,83 @@ Future<void> main() async {
       expect(matches, hasLength(1));
       expect((matches.single as Map)['externalId'], '10');
     });
+
+    test(
+      'OIDC group allowlist, admin, and adult matching is case-insensitive',
+      () async {
+        final now = DateTime.utc(2026, 12, 23, 22, 0);
+        final fixture = SignedOidcFixture(
+          issuerUrl: 'https://auth.example.com',
+          clientId: 'uniseerr-client',
+          clock: () => now,
+        );
+        final oidcClient = OidcClient(
+          issuerUrl: fixture.issuerUrl,
+          clientId: fixture.clientId,
+          httpClient: fixture.createMockClient(),
+          clock: () => now,
+        );
+        final config = UniseerrConfig.fromEnvironment(<String, String>{
+          'CONFIG_DIR': tempDir.path,
+          'AUTH_MODE': 'oidc',
+          'PUBLIC_BASE_URL': 'https://uniseerr.example.com',
+          'OIDC_ISSUER_URL': fixture.issuerUrl,
+          'OIDC_CLIENT_ID': fixture.clientId,
+          'OIDC_ALLOWED_GROUPS': '  Media Users , Home Admins  ',
+          'OIDC_ADMIN_GROUPS': 'Home Admins',
+          'OIDC_ADULT_GROUPS': 'Adult Members',
+        });
+        expect(config.oidcAllowedGroups, <String>{
+          'media users',
+          'home admins',
+        });
+        expect(config.oidcAdminGroups, <String>{'home admins'});
+        expect(config.oidcAdultGroups, <String>{'adult members'});
+
+        final app = UniseerrApp.create(
+          config: config,
+          database: UniseerrDatabase.inMemory(),
+          oidcClient: oidcClient,
+          clock: () => now,
+        );
+        addTearDown(() {
+          app.close();
+          oidcClient.close();
+        });
+
+        fixture.groups = const <String>['  HOME admins ', 'ADULT MEMBERS'];
+        final startResp = await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse('https://uniseerr.example.com/api/v1/auth/oidc/login'),
+          ),
+        );
+        final authUri = Uri.parse(startResp.headers['location']!);
+        fixture.lastNonce = authUri.queryParameters['nonce']!;
+        final binding = extractCookieValue(
+          startResp.headers['set-cookie']!,
+          AuthService.oidcBindingCookieName,
+        );
+        final callback = await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse(
+              'https://uniseerr.example.com/api/v1/auth/oidc/callback'
+              '?code=abc&state=${authUri.queryParameters['state']}',
+            ),
+            headers: <String, String>{
+              'cookie': '${AuthService.oidcBindingCookieName}=$binding',
+            },
+          ),
+        );
+        expect(callback.statusCode, 302);
+        final user = app.database.getUserByOidcIdentity(
+          issuer: fixture.issuerUrl,
+          subject: fixture.subject,
+        )!;
+        expect(user.role, UserRole.admin);
+        expect(user.allowAdult, isTrue);
+      },
+    );
   });
 }

@@ -302,17 +302,22 @@ void main() {
               200,
             );
           }
-          if (request.url.path == '/rpc/v1/media/fetch') {
+          if (request.url.path == '/rpc/v1/media/stream') {
             final body = jsonDecode(request.body) as Map<String, Object?>;
             final url = body['url'] as String;
             final bytes = url.endsWith('Disc1.zip') ? disc1Bytes : disc2Bytes;
-            return http.Response(
-              jsonEncode(<String, Object?>{
-                'base64Bytes': base64Encode(bytes),
-                'contentType': 'application/zip',
-                'sizeBytes': bytes.length,
-              }),
+            return http.Response.bytes(
+              <int>[
+                ...encodeMediaStreamDataFrame(bytes),
+                ...encodeMediaStreamEndFrame(bytes.length),
+              ],
               200,
+              headers: <String, String>{
+                'content-type': 'application/octet-stream',
+                'x-media-content-type': 'application/zip',
+                mediaStreamFramingHeader: mediaStreamFramingVersion,
+                mediaStreamContentLengthHeader: '${bytes.length}',
+              },
             );
           }
           return http.Response('unexpected', 404);
@@ -927,20 +932,25 @@ void main() {
           if (request.url.path == '/rpc/v1/sessions/download_plan') {
             return http.Response(jsonEncode(activePlan), 200);
           }
-          if (request.url.path == '/rpc/v1/media/fetch') {
+          if (request.url.path == '/rpc/v1/media/stream') {
             final url =
                 (jsonDecode(request.body) as Map<String, Object?>)['url']
                     as String;
             final bytes = url.endsWith('/a.zip')
                 ? zipA
                 : (url.endsWith('/b.zip') ? zipB : zipC);
-            return http.Response(
-              jsonEncode(<String, Object?>{
-                'base64Bytes': base64Encode(bytes),
-                'contentType': 'application/zip',
-                'sizeBytes': bytes.length,
-              }),
+            return http.Response.bytes(
+              <int>[
+                ...encodeMediaStreamDataFrame(bytes),
+                ...encodeMediaStreamEndFrame(bytes.length),
+              ],
               200,
+              headers: <String, String>{
+                'content-type': 'application/octet-stream',
+                'x-media-content-type': 'application/zip',
+                mediaStreamFramingHeader: mediaStreamFramingVersion,
+                mediaStreamContentLengthHeader: '${bytes.length}',
+              },
             );
           }
           return http.Response('unexpected', 404);

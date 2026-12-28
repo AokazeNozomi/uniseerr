@@ -29,6 +29,24 @@ final class OutboundHttpResult {
   final Uint8List bodyBytes;
 }
 
+/// Streaming result returned by [OutboundHttpExecutor.executeStream].
+@immutable
+final class OutboundHttpStreamResult {
+  const OutboundHttpStreamResult({
+    required this.statusCode,
+    required this.finalUrl,
+    required this.headers,
+    required this.contentLength,
+    required this.bodyStream,
+  });
+
+  final int statusCode;
+  final String finalUrl;
+  final Map<String, String> headers;
+  final int? contentLength;
+  final Stream<List<int>> bodyStream;
+}
+
 @immutable
 final class _StoredCookie {
   const _StoredCookie({
@@ -308,7 +326,8 @@ final class OutboundHttpExecutor {
     );
   }
 
-  /// Executes an outbound request under [allowedHosts] and [jpProxyPolicy].
+  /// Executes an outbound request under [allowedHosts] and [jpProxyPolicy],
+  /// buffering the response body up to [maxBytes].
   Future<OutboundHttpResult> execute({
     required String url,
     String method = 'GET',
@@ -319,6 +338,85 @@ final class OutboundHttpExecutor {
     required int maxBytes,
     ExtensionCookieJar? cookieJar,
     bool followRedirects = true,
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    final finalHop = await _openFinalHop(
+      url: url,
+      method: method,
+      headers: headers,
+      bodyBytes: bodyBytes,
+      allowedHosts: allowedHosts,
+      jpProxyPolicy: jpProxyPolicy,
+      maxBytes: maxBytes,
+      deadline: deadline,
+      cookieJar: cookieJar,
+      followRedirects: followRedirects,
+    );
+    final body = await readBoundedResponseBytes(
+      finalHop.hop.stream,
+      maxBytes: maxBytes,
+      deadline: deadline,
+      timeoutMessage: 'Outbound response timed out.',
+    );
+    return OutboundHttpResult(
+      statusCode: finalHop.hop.statusCode,
+      finalUrl: finalHop.finalUrl,
+      headers: finalHop.hop.headers,
+      bodyBytes: body,
+    );
+  }
+
+  /// Executes an outbound request under [allowedHosts] and [jpProxyPolicy],
+  /// returning a lazy bounded response stream instead of buffering the full
+  /// body in memory.
+  Future<OutboundHttpStreamResult> executeStream({
+    required String url,
+    String method = 'GET',
+    Map<String, String> headers = const <String, String>{},
+    Uint8List? bodyBytes,
+    required List<String> allowedHosts,
+    required JpProxyPolicy jpProxyPolicy,
+    required int maxBytes,
+    ExtensionCookieJar? cookieJar,
+    bool followRedirects = true,
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    final finalHop = await _openFinalHop(
+      url: url,
+      method: method,
+      headers: headers,
+      bodyBytes: bodyBytes,
+      allowedHosts: allowedHosts,
+      jpProxyPolicy: jpProxyPolicy,
+      maxBytes: maxBytes,
+      deadline: deadline,
+      cookieJar: cookieJar,
+      followRedirects: followRedirects,
+    );
+    return OutboundHttpStreamResult(
+      statusCode: finalHop.hop.statusCode,
+      finalUrl: finalHop.finalUrl,
+      headers: finalHop.hop.headers,
+      contentLength: finalHop.hop.contentLength,
+      bodyStream: _wrapBoundedStream(
+        finalHop.hop.stream,
+        maxBytes: maxBytes,
+        deadline: deadline,
+      ),
+    );
+  }
+
+  Future<({_OpenedHop hop, String finalUrl})> _openFinalHop({
+    required String url,
+    required String method,
+    required Map<String, String> headers,
+    required Uint8List? bodyBytes,
+    required List<String> allowedHosts,
+    required JpProxyPolicy jpProxyPolicy,
+    required int maxBytes,
+    required DateTime deadline,
+    required ExtensionCookieJar? cookieJar,
+    required bool followRedirects,
   }) async {
     if (_closed) {
       throw StateError('OutboundHttpExecutor has already been closed.');
@@ -340,7 +438,6 @@ final class OutboundHttpExecutor {
     }
     var currentBody = bodyBytes;
     final currentHeaders = _copyAllowedRequestHeaders(headers);
-    final deadline = DateTime.now().add(timeout);
 
     var redirectCount = 0;
     var crossedOrigin = false;
@@ -364,7 +461,7 @@ final class OutboundHttpExecutor {
         }
       }
 
-      final hopResult = await _sendHopWithPolicy(
+      final hop = await _openHopWithPolicy(
         uri: currentUri,
         method: currentMethod,
         headers: requestHeaders,
@@ -374,21 +471,22 @@ final class OutboundHttpExecutor {
         deadline: deadline,
       );
 
-      if (cookieJar != null && hopResult.setCookieHeaders.isNotEmpty) {
-        cookieJar.recordSetCookies(currentUri.host, hopResult.setCookieHeaders);
+      if (cookieJar != null && hop.setCookieHeaders.isNotEmpty) {
+        cookieJar.recordSetCookies(currentUri.host, hop.setCookieHeaders);
       }
 
-      final location = hopResult.headers['location'];
+      final location = hop.headers['location'];
       if (followRedirects &&
-          isHttpRedirectStatus(hopResult.statusCode) &&
+          isHttpRedirectStatus(hop.statusCode) &&
           location != null &&
           location.isNotEmpty) {
+        await discardResponseStream(hop.stream);
         redirectCount += 1;
         if (redirectCount > maxRedirects) {
           throw const UpstreamError('Too many redirects.');
         }
         final redirect = resolveHttpRedirect(
-          statusCode: hopResult.statusCode,
+          statusCode: hop.statusCode,
           currentUri: currentUri,
           location: location,
           currentMethod: currentMethod,
@@ -409,16 +507,11 @@ final class OutboundHttpExecutor {
         continue;
       }
 
-      return OutboundHttpResult(
-        statusCode: hopResult.statusCode,
-        finalUrl: currentUri.toString(),
-        headers: hopResult.headers,
-        bodyBytes: hopResult.bodyBytes,
-      );
+      return (hop: hop, finalUrl: currentUri.toString());
     }
   }
 
-  Future<_HopResponse> _sendHopWithPolicy({
+  Future<_OpenedHop> _openHopWithPolicy({
     required Uri uri,
     required String method,
     required Map<String, String> headers,
@@ -437,7 +530,7 @@ final class OutboundHttpExecutor {
 
     switch (jpProxyPolicy) {
       case JpProxyPolicy.never:
-        return _sendSingleHop(
+        return _openSingleHop(
           client: _directClient,
           uri: uri,
           method: method,
@@ -454,7 +547,7 @@ final class OutboundHttpExecutor {
           );
         }
         await _assertPublicProxyHops(uri, remainingBudget);
-        return _sendSingleHop(
+        return _openSingleHop(
           client: proxyClient,
           uri: uri,
           method: method,
@@ -464,7 +557,7 @@ final class OutboundHttpExecutor {
           deadline: deadline,
         );
       case JpProxyPolicy.fallback403451:
-        final directResult = await _sendSingleHop(
+        final directHop = await _openSingleHop(
           client: _directClient,
           uri: uri,
           method: method,
@@ -473,12 +566,13 @@ final class OutboundHttpExecutor {
           maxBytes: maxBytes,
           deadline: deadline,
         );
-        if ((directResult.statusCode == HttpStatus.forbidden ||
-                directResult.statusCode ==
+        if ((directHop.statusCode == HttpStatus.forbidden ||
+                directHop.statusCode ==
                     HttpStatus.unavailableForLegalReasons) &&
             _proxyClient != null) {
+          await discardResponseStream(directHop.stream);
           await _assertPublicProxyHops(uri, remainingBudget);
-          return _sendSingleHop(
+          return _openSingleHop(
             client: _proxyClient,
             uri: uri,
             method: method,
@@ -488,7 +582,7 @@ final class OutboundHttpExecutor {
             deadline: deadline,
           );
         }
-        return directResult;
+        return directHop;
     }
   }
 
@@ -513,7 +607,7 @@ final class OutboundHttpExecutor {
     );
   }
 
-  Future<_HopResponse> _sendSingleHop({
+  Future<_OpenedHop> _openSingleHop({
     required http.Client client,
     required Uri uri,
     required String method,
@@ -555,27 +649,67 @@ final class OutboundHttpExecutor {
       await discardResponseStream(response.stream);
       throw UpstreamError(
         'Response exceeded maximum allowed size of $maxBytes bytes.',
+        code: 'response_size_exceeded',
       );
     }
 
-    final body = await readBoundedResponseBytes(
-      response.stream,
-      maxBytes: maxBytes,
-      deadline: deadline,
-      timeoutMessage: 'Outbound response timed out.',
-    );
     final normalizedHeaders = <String, String>{};
     for (final entry in response.headers.entries) {
       normalizedHeaders[entry.key.toLowerCase()] = entry.value;
     }
 
     final setCookieValues = _extractSetCookieHeaders(response);
-    return _HopResponse(
+    return _OpenedHop(
       statusCode: response.statusCode,
       headers: normalizedHeaders,
       setCookieHeaders: setCookieValues,
-      bodyBytes: body,
+      contentLength: declaredLength,
+      stream: response.stream,
     );
+  }
+
+  static Stream<List<int>> _wrapBoundedStream(
+    Stream<List<int>> source, {
+    required int maxBytes,
+    required DateTime deadline,
+  }) async* {
+    var totalBytes = 0;
+    final iterator = StreamIterator<List<int>>(source);
+    try {
+      while (true) {
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) {
+          throw const UpstreamError('Outbound response timed out.');
+        }
+        final bool hasNext;
+        try {
+          hasNext = await iterator.moveNext().timeout(remaining);
+        } on TimeoutException {
+          throw const UpstreamError('Outbound response timed out.');
+        }
+        if (!hasNext) {
+          break;
+        }
+        if (DateTime.now().isAfter(deadline)) {
+          throw const UpstreamError('Outbound response timed out.');
+        }
+        final chunk = iterator.current;
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          throw UpstreamError(
+            'Response exceeded maximum allowed size of $maxBytes bytes.',
+            code: 'response_size_exceeded',
+          );
+        }
+        yield chunk;
+      }
+    } finally {
+      try {
+        await iterator.cancel();
+      } on Object {
+        // Ignore cancellation errors so timeout/size-limit errors propagate.
+      }
+    }
   }
 
   static const Set<String> _managedRequestHeaders = <String>{
@@ -636,18 +770,20 @@ final class OutboundHttpExecutor {
   }
 }
 
-final class _HopResponse {
-  const _HopResponse({
+final class _OpenedHop {
+  const _OpenedHop({
     required this.statusCode,
     required this.headers,
     required this.setCookieHeaders,
-    required this.bodyBytes,
+    required this.contentLength,
+    required this.stream,
   });
 
   final int statusCode;
   final Map<String, String> headers;
   final List<String> setCookieHeaders;
-  final Uint8List bodyBytes;
+  final int? contentLength;
+  final Stream<List<int>> stream;
 }
 
 /// Non-redirecting HTTP client routing traffic through an operator-configured

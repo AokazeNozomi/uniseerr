@@ -51,8 +51,12 @@ jobs:
         working-directory: packages/uniseerr_core
         run: dart test -r expanded
 
+      - name: Run uniseerr_providers tests
+        working-directory: packages/uniseerr_providers
+        run: dart test -r expanded
+
       - name: Check JavaScript providers
-        run: npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_core/tsconfig.json
+        run: npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_providers/tsconfig.json
 
   uniseerr:
     name: UniSeerr (Dart)

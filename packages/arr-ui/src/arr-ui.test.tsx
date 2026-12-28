@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { BookOpen } from 'lucide-react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createArrBaseApi } from './api';
 import { ArrAppShell } from './AppShell';
 import { ArrSettingsShell } from './ArrSettingsShell';
 import { ArrAuthView } from './AuthView';
@@ -1064,6 +1065,62 @@ describe('ArrQueueView', () => {
       call.some((arg) => typeof arg === 'string' && arg.includes('same key')),
     );
     expect(keyWarnings).toHaveLength(0);
+  });
+
+  it('displays raw request title when present and falls back to libraryExternalId or remoteRequestId', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                remoteRequestId: 'req-1',
+                title: '  My Request Title  ',
+                libraryExternalId: 'lib-1',
+                status: 'running',
+              },
+              {
+                remoteRequestId: 'req-2',
+                title: '   ',
+                libraryExternalId: 'lib-2',
+                status: 'queued',
+              },
+              {
+                remoteRequestId: 'req-3',
+                status: 'completed',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+
+    const api = createArrBaseApi();
+    const mapped = await api.getRequests();
+    expect(mapped.map((item) => item.title)).toEqual([
+      'My Request Title',
+      'lib-2',
+      'req-3',
+    ]);
+
+    render(
+      <ArrQueueView
+        username="admin"
+        subtitle="Manage jobs"
+        searchDescription="Search"
+        searchPlaceholder="Query"
+        grabLabel="Grab"
+        getQueue={vi.fn().mockResolvedValue([])}
+        getRequests={api.getRequests}
+        cancelRequest={vi.fn()}
+        searchReleases={vi.fn()}
+        createRequest={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('My Request Title', { selector: 'p' })).toBeInTheDocument();
+    expect(screen.getByText('lib-2', { selector: 'p' })).toBeInTheDocument();
+    expect(screen.getByText('req-3', { selector: 'p' })).toBeInTheDocument();
   });
 });
 

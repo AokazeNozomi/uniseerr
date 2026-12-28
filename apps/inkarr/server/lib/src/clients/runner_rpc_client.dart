@@ -295,32 +295,15 @@ final class RunnerRpcClient {
     int page = 1,
     int? limit,
     Map<String, Object?> settings = const <String, Object?>{},
-  }) async {
-    if (limit != null) {
-      return _catalogClient.browse(
-        stagedId: stagedId,
-        mode: mode,
-        query: query,
-        cursor: cursor,
-        page: page,
-        limit: limit,
-        settings: settings,
-      );
-    }
-    _catalogClient.registerSecretSettings(settings);
-    final json = await _transport.postJson(
-      const <String>['rpc', 'v1', 'sessions', 'browse'],
-      <String, Object?>{
-        'stagedId': stagedId,
-        if (mode != null && mode.isNotEmpty) 'mode': mode,
-        if (query != null && query.isNotEmpty) 'query': query,
-        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
-        'page': page,
-        'settings': settings,
-      },
-    );
-    return _catalogClient.decodeCatalogPage(json);
-  }
+  }) => _catalogClient.browse(
+    stagedId: stagedId,
+    mode: mode,
+    query: query,
+    cursor: cursor,
+    page: page,
+    limit: limit,
+    settings: settings,
+  );
 
   /// Calls the runner's search operation for a staged extension.
   ///
@@ -333,30 +316,14 @@ final class RunnerRpcClient {
     int page = 1,
     int? limit,
     Map<String, Object?> settings = const <String, Object?>{},
-  }) async {
-    if (limit != null) {
-      return _catalogClient.search(
-        stagedId: stagedId,
-        query: query,
-        cursor: cursor,
-        page: page,
-        limit: limit,
-        settings: settings,
-      );
-    }
-    _catalogClient.registerSecretSettings(settings);
-    final json = await _transport.postJson(
-      const <String>['rpc', 'v1', 'sessions', 'search'],
-      <String, Object?>{
-        'stagedId': stagedId,
-        'query': query,
-        if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
-        'page': page,
-        'settings': settings,
-      },
-    );
-    return _catalogClient.decodeCatalogPage(json);
-  }
+  }) => _catalogClient.search(
+    stagedId: stagedId,
+    query: query,
+    cursor: cursor,
+    page: page,
+    limit: limit,
+    settings: settings,
+  );
 
   /// Fetches full manga metadata and chapter list from a staged extension.
   Future<RunnerMangaDetail> getItem({

@@ -122,6 +122,23 @@ final class LibraryRepository {
     return rows.isEmpty ? null : LibraryItemRecord.fromRow(rows.first);
   }
 
+  int countLibraryItems({
+    required bool allowAdult,
+    MediaType? mediaType,
+    String? instanceId,
+  }) {
+    final (where, arguments) = _buildLibraryWhereClause(
+      allowAdult: allowAdult,
+      mediaType: mediaType,
+      instanceId: instanceId,
+    );
+    final rows = _database.select(
+      'SELECT COUNT(*) AS count FROM library_items $where;',
+      arguments,
+    );
+    return rows.first['count'] as int;
+  }
+
   List<LibraryItemRecord> listLibraryItems({
     required bool allowAdult,
     MediaType? mediaType,
@@ -129,10 +146,38 @@ final class LibraryRepository {
     int limit = 100,
     int offset = 0,
   }) {
+    final (where, arguments) = _buildLibraryWhereClause(
+      allowAdult: allowAdult,
+      mediaType: mediaType,
+      instanceId: instanceId,
+    );
+    arguments
+      ..add(limit)
+      ..add(offset);
+    final rows = _database.select(
+      'SELECT * FROM library_items $where ORDER BY updated_at DESC, media_type ASC, provider_id ASC, external_id ASC LIMIT ? OFFSET ?;',
+      arguments,
+    );
+    return rows.map(LibraryItemRecord.fromRow).toList(growable: false);
+  }
+
+  static (String, List<Object?>) _buildLibraryWhereClause({
+    required bool allowAdult,
+    MediaType? mediaType,
+    String? instanceId,
+  }) {
     final clauses = <String>[];
     final arguments = <Object?>[];
     if (!allowAdult) {
-      clauses.add('is_adult = 0');
+      clauses.add(
+        'is_adult = 0 AND NOT EXISTS ('
+        'SELECT 1 FROM media_requests mr '
+        'WHERE mr.media_type = library_items.media_type '
+        'AND mr.provider_id = library_items.provider_id '
+        'AND mr.external_id = library_items.external_id '
+        'AND mr.is_adult = 1'
+        ')',
+      );
     }
     if (mediaType != null) {
       clauses.add('media_type = ?');
@@ -143,13 +188,6 @@ final class LibraryRepository {
       arguments.add(instanceId);
     }
     final where = clauses.isEmpty ? '' : 'WHERE ${clauses.join(' AND ')}';
-    arguments
-      ..add(limit)
-      ..add(offset);
-    final rows = _database.select(
-      'SELECT * FROM library_items $where ORDER BY updated_at DESC LIMIT ? OFFSET ?;',
-      arguments,
-    );
-    return rows.map(LibraryItemRecord.fromRow).toList(growable: false);
+    return (where, arguments);
   }
 }

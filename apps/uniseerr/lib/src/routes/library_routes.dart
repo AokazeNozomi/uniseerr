@@ -21,13 +21,28 @@ void registerLibraryRoutes(
     final mediaType = rawMediaType != null && rawMediaType.isNotEmpty
         ? PortalSerializers.parseMediaType(rawMediaType)
         : null;
-    final items = librarySyncService.listLibrary(
+    final limit = _parseBoundedIntQueryParam(
+      query,
+      'limit',
+      defaultValue: LibrarySyncService.defaultLibraryPageLimit,
+      min: 1,
+      max: LibrarySyncService.maxLibraryPageLimit,
+    );
+    final offset = _parseBoundedIntQueryParam(
+      query,
+      'offset',
+      defaultValue: 0,
+      min: 0,
+    );
+    final page = librarySyncService.listLibrary(
       serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
       mediaType: mediaType,
       instanceId: query['instanceId'],
+      limit: limit,
+      offset: offset,
     );
-    return jsonResponse(<String, Object?>{'items': items});
+    return jsonResponse(page);
   });
 
   routes.post('/api/v1/library/sync', (shelf.Request request) async {
@@ -151,6 +166,29 @@ void registerLibraryRoutes(
       librarySyncService: librarySyncService,
     ),
   );
+}
+
+final RegExp _strictNonNegativeIntPattern = RegExp(r'^\d+$');
+
+int _parseBoundedIntQueryParam(
+  Map<String, String> query,
+  String name, {
+  required int defaultValue,
+  required int min,
+  int? max,
+}) {
+  final raw = query[name];
+  if (raw == null || raw.isEmpty) {
+    return defaultValue;
+  }
+  final parsed = _strictNonNegativeIntPattern.hasMatch(raw)
+      ? int.tryParse(raw)
+      : null;
+  if (parsed == null || parsed < min || (max != null && parsed > max)) {
+    final range = max != null ? 'between $min and $max' : '>= $min';
+    throw ValidationError('Query parameter "$name" must be an integer $range.');
+  }
+  return parsed;
 }
 
 CanonicalMediaId _parseMediaIdParams(

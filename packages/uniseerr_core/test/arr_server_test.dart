@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -616,6 +617,7 @@ void main() {
         final service = CoverCacheService(
           coversDirectory: Directory(path.join(tempDirectory.path, 'covers')),
           fetchRunnerMedia: (_) async => throw UnimplementedError(),
+          directCoverHostsResolver: () async => const <String>{'s4.anilist.co'},
           publicHttpClient: MockClient((_) async {
             throw const SocketException('connection reset');
           }),
@@ -639,6 +641,7 @@ void main() {
         final service = CoverCacheService(
           coversDirectory: Directory(path.join(tempDirectory.path, 'covers')),
           fetchRunnerMedia: (_) async => throw UnimplementedError(),
+          directCoverHostsResolver: () async => const <String>{'s4.anilist.co'},
           publicHttpClient: MockClient((_) async {
             return http.Response('unexpected', 200);
           }),
@@ -648,6 +651,29 @@ void main() {
         final token = service.registerCover(
           providerId: 'anilist',
           url: 'https://evil.s4.anilist.co/cover.jpg',
+        );
+        await expectLater(
+          service.fetchCover(token),
+          throwsA(isA<ForbiddenError>()),
+        );
+      },
+    );
+
+    test(
+      'CoverCacheService fails closed when directCoverHostsResolver is omitted',
+      () async {
+        final service = CoverCacheService(
+          coversDirectory: Directory(path.join(tempDirectory.path, 'covers')),
+          fetchRunnerMedia: (_) async => throw UnimplementedError(),
+          publicHttpClient: MockClient((_) async {
+            return http.Response('unexpected', 200);
+          }),
+        );
+        addTearDown(service.close);
+
+        final token = service.registerCover(
+          providerId: 'anilist',
+          url: 'https://s4.anilist.co/cover.jpg',
         );
         await expectLater(
           service.fetchCover(token),
@@ -886,6 +912,278 @@ void main() {
     expect(
       redactor.redactString('leak ephemeral-extension-secret Bearer'),
       'leak [REDACTED] Bearer',
+    );
+  });
+
+  group('ArrRunnerRpcTransport.streamMediaToFile & nullable catalog limit', () {
+    late Directory tempDirectory;
+
+    setUp(() {
+      tempDirectory = createPackageTestTempDir('arr_stream_');
+    });
+
+    test('streams multi-chunk binary payload, overwrites destination atomically, and cleans up temp files on overflow/truncation', () async {
+      final chunk1 = <int>[0, 1, 2, 3, 4];
+      final chunk2 = <int>[5, 6, 7, 8, 9];
+      final expectedBytes = <int>[...chunk1, ...chunk2];
+      final destination = File(path.join(tempDirectory.path, 'media.bin'));
+      await destination.writeAsBytes(const <int>[99, 98, 97]);
+
+      final transport = ArrRunnerRpcTransport(
+        baseUrl: 'http://runner.local:8099',
+        token: 'secret-tok',
+        serviceName: 'test-runner',
+        maxResponseBytes: 1024,
+        httpClient: MockClient.streaming((request, _) async {
+          expect(request.url.path, '/rpc/v1/media/stream');
+          expect(request.headers['x-runner-token'], 'secret-tok');
+          expect(
+            request.headers['accept'],
+            contains('application/octet-stream'),
+          );
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[
+              encodeMediaStreamDataFrame(chunk1),
+              encodeMediaStreamDataFrame(chunk2),
+              encodeMediaStreamEndFrame(expectedBytes.length),
+            ]),
+            200,
+            headers: <String, String>{
+              'content-type': 'application/octet-stream',
+              'x-media-content-type': 'audio/flac',
+              mediaStreamFramingHeader: mediaStreamFramingVersion,
+              mediaStreamContentLengthHeader: '${expectedBytes.length}',
+            },
+          );
+        }),
+      );
+      addTearDown(transport.close);
+
+      final result = await transport.streamMediaToFile(
+        const RunnerFetchMediaRequest(
+          url: 'https://cdn.example.com/media.flac',
+          allowedHosts: <String>['cdn.example.com'],
+          maxBytes: 64,
+        ),
+        destination,
+      );
+      expect(result.contentType, 'audio/flac');
+      expect(result.sizeBytes, expectedBytes.length);
+      expect(await destination.readAsBytes(), expectedBytes);
+      expect(
+        tempDirectory.listSync().where((e) => e.path.endsWith('.tmp')),
+        isEmpty,
+      );
+
+      // Oversize stream aborts, deletes temp file, and preserves existing destination.
+      final oversizeTransport = ArrRunnerRpcTransport(
+        baseUrl: 'http://runner.local:8099',
+        token: 'secret-tok',
+        serviceName: 'test-runner',
+        maxResponseBytes: 1024,
+        httpClient: MockClient.streaming((_, _) async {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[
+              encodeMediaStreamDataFrame(List<int>.filled(6, 1)),
+              encodeMediaStreamDataFrame(List<int>.filled(6, 2)),
+              encodeMediaStreamEndFrame(12),
+            ]),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/octet-stream',
+              mediaStreamFramingHeader: mediaStreamFramingVersion,
+            },
+          );
+        }),
+      );
+      addTearDown(oversizeTransport.close);
+      await expectLater(
+        oversizeTransport.streamMediaToFile(
+          const RunnerFetchMediaRequest(
+            url: 'https://cdn.example.com/big.bin',
+            allowedHosts: <String>['cdn.example.com'],
+            maxBytes: 10,
+          ),
+          destination,
+        ),
+        throwsA(
+          isA<UpstreamError>().having(
+            (e) => e.code,
+            'code',
+            'response_size_exceeded',
+          ),
+        ),
+      );
+      expect(await destination.readAsBytes(), expectedBytes);
+      expect(
+        tempDirectory.listSync().where((e) => e.path.endsWith('.tmp')),
+        isEmpty,
+      );
+
+      // Truncated content-length stream fails and deletes temp file.
+      final truncatedDestination = File(
+        path.join(tempDirectory.path, 'truncated.bin'),
+      );
+      final truncatedTransport = ArrRunnerRpcTransport(
+        baseUrl: 'http://runner.local:8099',
+        token: 'secret-tok',
+        serviceName: 'test-runner',
+        maxResponseBytes: 1024,
+        httpClient: MockClient.streaming((_, _) async {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[
+              encodeMediaStreamDataFrame(const <int>[1, 2, 3]),
+              encodeMediaStreamEndFrame(3),
+            ]),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/octet-stream',
+              mediaStreamFramingHeader: mediaStreamFramingVersion,
+              mediaStreamContentLengthHeader: '10',
+            },
+          );
+        }),
+      );
+      addTearDown(truncatedTransport.close);
+      await expectLater(
+        truncatedTransport.streamMediaToFile(
+          const RunnerFetchMediaRequest(
+            url: 'https://cdn.example.com/short.bin',
+            allowedHosts: <String>['cdn.example.com'],
+            maxBytes: 64,
+          ),
+          truncatedDestination,
+        ),
+        throwsA(isA<UpstreamError>()),
+      );
+      expect(await truncatedDestination.exists(), isFalse);
+      expect(
+        tempDirectory.listSync().where((e) => e.path.endsWith('.tmp')),
+        isEmpty,
+      );
+
+      // Non-2xx structured error body maps through mapError and redacts token.
+      final errorTransport = ArrRunnerRpcTransport(
+        baseUrl: 'http://runner.local:8099',
+        token: 'secret-tok-redacted',
+        serviceName: 'test-runner',
+        maxResponseBytes: 1024,
+        httpClient: MockClient.streaming((_, _) async {
+          return http.StreamedResponse(
+            Stream<List<int>>.value(
+              utf8.encode(
+                jsonEncode(<String, Object?>{
+                  'error': <String, Object?>{
+                    'code': 'unsupported_media_type',
+                    'message': 'bad image secret-tok-redacted',
+                  },
+                }),
+              ),
+            ),
+            415,
+          );
+        }),
+      );
+      addTearDown(errorTransport.close);
+      await expectLater(
+        errorTransport.streamMediaToFile(
+          const RunnerFetchMediaRequest(
+            url: 'https://cdn.example.com/bad.png',
+            allowedHosts: <String>['cdn.example.com'],
+            maxBytes: 64,
+            requireRasterImage: true,
+          ),
+          truncatedDestination,
+        ),
+        throwsA(
+          isA<UnsupportedMediaTypeError>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains('[REDACTED]'),
+              isNot(contains('secret-tok-redacted')),
+            ),
+          ),
+        ),
+      );
+      // If filesystem setup throws before reading the stream, response.stream is still cancelled.
+      final blockingFile = File(path.join(tempDirectory.path, 'not-a-dir'));
+      await blockingFile.writeAsString('blocker');
+      final cancelled = Completer<void>();
+      final controller = StreamController<List<int>>(
+        onCancel: () {
+          if (!cancelled.isCompleted) {
+            cancelled.complete();
+          }
+        },
+      );
+      addTearDown(() => controller.close().catchError((Object _) {}));
+      final fsFailTransport = ArrRunnerRpcTransport(
+        baseUrl: 'http://runner.local:8099',
+        token: 'secret-tok',
+        serviceName: 'test-runner',
+        maxResponseBytes: 1024,
+        httpClient: MockClient.streaming((_, _) async {
+          return http.StreamedResponse(
+            controller.stream,
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/octet-stream',
+              mediaStreamFramingHeader: mediaStreamFramingVersion,
+              mediaStreamContentLengthHeader: '4',
+            },
+          );
+        }),
+      );
+      addTearDown(fsFailTransport.close);
+      await expectLater(
+        fsFailTransport.streamMediaToFile(
+          const RunnerFetchMediaRequest(
+            url: 'https://cdn.example.com/ok.bin',
+            allowedHosts: <String>['cdn.example.com'],
+            maxBytes: 64,
+          ),
+          File(path.join(blockingFile.path, 'child.bin')),
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+      await cancelled.future.timeout(const Duration(seconds: 5));
+    });
+
+    test(
+      'ArrRunnerCatalogClient omits limit when null and defaults to 24',
+      () async {
+        final recordedBodies = <String, Map<String, Object?>>{};
+        final transport = ArrRunnerRpcTransport(
+          baseUrl: 'http://runner.local:8099',
+          token: 'tok',
+          serviceName: 'test-runner',
+          maxResponseBytes: 4096,
+          httpClient: MockClient((request) async {
+            recordedBodies[request.url.path] =
+                jsonDecode(request.body) as Map<String, Object?>;
+            return http.Response('{"items":[],"hasMore":false}', 200);
+          }),
+        );
+        addTearDown(transport.close);
+        final catalog = ArrRunnerCatalogClient(transport);
+
+        await catalog.browse(stagedId: 'st-1', limit: null);
+        expect(
+          recordedBodies['/rpc/v1/sessions/browse']!.containsKey('limit'),
+          isFalse,
+        );
+        await catalog.browse(stagedId: 'st-1');
+        expect(recordedBodies['/rpc/v1/sessions/browse']!['limit'], 24);
+
+        await catalog.search(stagedId: 'st-1', query: 'q', limit: null);
+        expect(
+          recordedBodies['/rpc/v1/sessions/search']!.containsKey('limit'),
+          isFalse,
+        );
+        await catalog.search(stagedId: 'st-1', query: 'q');
+        expect(recordedBodies['/rpc/v1/sessions/search']!['limit'], 24);
+      },
     );
   });
 }

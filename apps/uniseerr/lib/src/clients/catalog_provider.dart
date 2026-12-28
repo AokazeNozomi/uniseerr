@@ -1,4 +1,5 @@
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';

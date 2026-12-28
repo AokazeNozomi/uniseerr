@@ -1,6 +1,6 @@
 # AGENTS.md — UniSeerr Monorepo Engineering & Documentation Guidelines
 
-Monorepo housing **UniSeerr** (`apps/uniseerr`), **Inkarr** (`apps/inkarr/{server,runner,frontend}`), **Phonarr** (`apps/phonarr/{server,runner,frontend}`), shared Dart core, runner, receiver, and external providers (`packages/uniseerr_core`), and shared `*arr` frontend shell/queue/HTTP/UI primitives (`packages/arr-ui`).
+Monorepo housing **UniSeerr** (`apps/uniseerr`), **Inkarr** (`apps/inkarr/{server,runner,frontend}`), **Phonarr** (`apps/phonarr/{server,runner,frontend}`), shared Dart core, runner, and receiver (`packages/uniseerr_core`), removable built-in QuickJS metadata extensions (`packages/uniseerr_providers`), and shared `*arr` frontend shell/queue/HTTP/UI primitives (`packages/arr-ui`).
 
 ## 1. Global Architecture, Security & Legal Invariants
 - **Standalone apps from the user's perspective:** Sharing internal code across `packages/uniseerr_core` and `packages/arr-ui` is encouraged, but **UniSeerr**, **Inkarr**, and **Phonarr** must each operate as a standalone product from the user's perspective. No app may require another app to configure, authenticate, push credentials/sessions to, or unlock features in it. UniSeerr integrates with Inkarr and Phonarr strictly as external `*arr` fulfillment services (catalog, requests, webhooks), the same way it integrates with Radarr, Sonarr, and Scryer.
@@ -15,7 +15,7 @@ Monorepo housing **UniSeerr** (`apps/uniseerr`), **Inkarr** (`apps/inkarr/{serve
 - Strict one-way layering: `errors/` & `security/` -> `storage/` & `files/` -> `fulfillment/`, `indexers/`, `openapi/`.
 - `arr_server.dart` holds shared Inkarr/Phonarr receiver server boilerplate and `arr_runner.dart` holds shared runner host/HTTP/stage/preflight primitives; neither may ever be exported from `uniseerr_core.dart` or imported by `apps/uniseerr/`.
 - Self-hosted `*arr` and media-server integrations (`radarr`, `sonarr`/`whisparr`, `scryer`, `jellyfin`, `komga`, `shoko`, `prowlarr`, `sabnzbd`, `qbittorrent`, Fulfillment v1) use direct Dart `ServiceHttpClient` clients with zero internal JS shims.
-- Bundled JavaScript providers are strictly removable metadata extensions (`tmdb.js` and `anilist.js`), packaged via `dart run uniseerr_core:copy_providers <dest> <app>`. Zero Python runtime or bundled store adapters live in `packages/uniseerr_core`.
+- Bundled JavaScript providers live in `packages/uniseerr_providers` (with the QuickJS runtime isolated from `packages/uniseerr_core`) as strictly removable metadata extensions (`tmdb.js` and `anilist.js`), packaged via `dart run uniseerr_providers:copy_providers <dest> <app>`. Zero Python runtime or bundled store adapters live in `packages/uniseerr_core` or `packages/uniseerr_providers`.
 
 ### `apps/uniseerr` (Pure-API Portal Boundary — Non-Negotiable)
 - **UniSeerr mounts `/config` ONLY.** Zero `/data` mounts, zero downloaders, zero archive extractors, zero `ffmpeg`/`7zip`/`bsdtar`/`unisource`/WebKitGTK/Rust/JVM, zero gray-area site scrapers, zero Prowlarr/SABnzbd/qBittorrent logic.
@@ -57,10 +57,11 @@ dart pub get
 dart format --output=none --set-exit-if-changed packages apps
 dart analyze --fatal-infos
 (cd packages/uniseerr_core && dart test)
+(cd packages/uniseerr_providers && dart test)
 (cd apps/uniseerr && dart test)
 (cd apps/inkarr/server && dart test) && (cd apps/inkarr/runner && dart test)
 (cd apps/phonarr/server && dart test) && (cd apps/phonarr/runner && dart test)
-npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_core/tsconfig.json
+npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_providers/tsconfig.json
 npm run typecheck --workspaces --if-present && npm test --workspaces --if-present && npm run build --workspaces --if-present
 mkdocs build --strict -f apps/uniseerr/mkdocs.yml
 mkdocs build --strict -f apps/inkarr/mkdocs.yml

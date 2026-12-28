@@ -3,8 +3,6 @@
 library;
 
 export 'src/errors/domain_errors.dart';
-export 'src/extensions/catalog.dart';
-export 'src/extensions/provider.dart';
 export 'src/files/image_magic.dart';
 export 'src/files/path_safety.dart';
 export 'src/fulfillment/fulfillment_client.dart';

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: UniSeerr API
-  version: 1.2.0
+  version: 1.3.0
   description: >
     Pure-API unified multi-media discovery, request, library ownership, watch
     rule, and instance-bound fulfillment portal for Movies, TV, Anime,
@@ -504,6 +504,7 @@ paths:
       responses:
         '201': { description: Request created }
         '403': { description: Restricted by adult policy or disabled domain }
+        '409': { description: Active request already exists for this media item }
         '429': { description: Rolling request quota exceeded }
   /api/v1/requests/{id}/approve:
     post:
@@ -551,8 +552,25 @@ paths:
       parameters:
         - { name: mediaType, in: query, schema: { type: string } }
         - { name: instanceId, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
       responses:
-        '200': { description: Library items }
+        '200':
+          description: Paginated library items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items: { type: object }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+                  hasMore: { type: boolean }
+        '400': { description: Invalid query parameter }
   /api/v1/library/sync:
     post:
       tags: [Library]

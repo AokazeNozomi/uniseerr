@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 /// Packages built-in JavaScript metadata extensions for [app] into [output].
 Future<void> copyProviders(Directory output, String app) async {

@@ -145,6 +145,10 @@ final class AsmrWorkRecord {
     required this.hasScripts,
     required this.hasExtras,
     required this.extrasCount,
+    this.lrcMode,
+    this.subtitlesStatus,
+    this.subtitlesError,
+    this.audioFormat,
     this.jellyfinItemId,
     required this.updatedAt,
   });
@@ -162,6 +166,10 @@ final class AsmrWorkRecord {
   final bool hasScripts;
   final bool hasExtras;
   final int extrasCount;
+  final String? lrcMode;
+  final String? subtitlesStatus;
+  final String? subtitlesError;
+  final String? audioFormat;
   final String? jellyfinItemId;
   final String updatedAt;
 
@@ -191,6 +199,10 @@ final class AsmrWorkRecord {
         'voiceActors': voiceActors,
         'tags': tags,
         'relativePath': relativePath,
+        if (audioFormat != null) 'format': audioFormat,
+        if (lrcMode != null) 'lrcMode': lrcMode,
+        if (subtitlesStatus != null) 'subtitlesStatus': subtitlesStatus,
+        if (subtitlesError != null) 'subtitlesError': subtitlesError,
         if (jellyfinItemId != null) 'jellyfinItemId': jellyfinItemId,
         ...extraCapabilitiesState,
       },
@@ -212,6 +224,10 @@ final class AsmrWorkRecord {
     'hasScripts': hasScripts,
     'hasExtras': hasExtras,
     'extrasCount': extrasCount,
+    if (audioFormat != null) 'format': audioFormat,
+    if (lrcMode != null) 'lrcMode': lrcMode,
+    if (subtitlesStatus != null) 'subtitlesStatus': subtitlesStatus,
+    if (subtitlesError != null) 'subtitlesError': subtitlesError,
     if (jellyfinItemId != null) 'jellyfinItemId': jellyfinItemId,
     'updatedAt': updatedAt,
   };

@@ -61,6 +61,7 @@ final class AsmrStageResult {
     required this.relativePath,
     required this.targetDirectory,
     required this.trackCount,
+    this.audioFormat,
     required this.scriptNames,
     required this.hasScripts,
     required this.hasExtras,
@@ -71,6 +72,7 @@ final class AsmrStageResult {
   final String relativePath;
   final Directory targetDirectory;
   final int trackCount;
+  final String? audioFormat;
   final List<String> scriptNames;
   final bool hasScripts;
   final bool hasExtras;
@@ -153,7 +155,7 @@ final class AsmrImporter {
         );
       }
 
-      await _stageAudioTracks(
+      final stagedAudioNames = await _stageAudioTracks(
         request: request,
         audioPaths: audioPaths,
         stagingDir: stagingDir,
@@ -197,7 +199,8 @@ final class AsmrImporter {
       return AsmrStageResult(
         relativePath: folderName,
         targetDirectory: targetDirectory,
-        trackCount: audioPaths.length,
+        trackCount: stagedAudioNames.length,
+        audioFormat: detectAudioFormatLabel(stagedAudioNames),
         scriptNames: List<String>.unmodifiable(promotedScriptNames),
         hasScripts: scriptPaths.isNotEmpty,
         hasExtras: extraPaths.isNotEmpty,
@@ -225,12 +228,13 @@ final class AsmrImporter {
   Future<List<ScannedWorkFolder>> scanWorkFolders() =>
       scanAsmrWorkFolders(asmrDirectory);
 
-  Future<void> _stageAudioTracks({
+  Future<List<String>> _stageAudioTracks({
     required AsmrStageRequest request,
     required List<String> audioPaths,
     required Directory stagingDir,
     required List<String> warnings,
   }) async {
+    final stagedNames = <String>[];
     final artistLabel = request.voiceActors.isNotEmpty
         ? request.voiceActors.join(', ')
         : request.circle;
@@ -260,6 +264,7 @@ final class AsmrImporter {
       } else {
         await sourceFile.copy(targetFile.path);
       }
+      stagedNames.add(targetName);
 
       if (targetExtension == '.flac' ||
           targetExtension == '.mp3' ||
@@ -282,6 +287,7 @@ final class AsmrImporter {
         }
       }
     }
+    return stagedNames;
   }
 
   Future<List<String>> _copyClassifiedFiles({

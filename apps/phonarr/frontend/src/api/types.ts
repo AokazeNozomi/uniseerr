@@ -22,6 +22,7 @@ export type LrcMode = 'en-only' | 'bilingual' | 'ja' | 'none';
 
 export interface LibraryWork {
   id: string;
+  providerId: string;
   title: string;
   circle?: string | null;
   workCode?: string | null;

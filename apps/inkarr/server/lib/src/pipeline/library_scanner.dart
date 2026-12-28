@@ -288,12 +288,27 @@ final class LibraryScanner {
         identity.providerId: identity.externalId,
     };
     // Never pair an unrelated ComicInfo canonical provider with an explicit
-    // filename -ID suffix.
-    final providerId = extracted.identity != null
-        ? extracted.identity!.providerId
-        : (extracted.explicitId != null
-              ? 'local'
-              : (canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local'));
+    // filename -ID suffix; only adopt a provider whose canonical ID matches
+    // the explicit ID (preferring non-'local' if multiple entries match).
+    final String providerId;
+    if (extracted.identity != null) {
+      providerId = extracted.identity!.providerId;
+    } else if (extracted.explicitId != null) {
+      String? matchedProvider;
+      for (final entry in canonicalIds.entries) {
+        if (entry.value != extracted.explicitId) {
+          continue;
+        }
+        if (entry.key != 'local') {
+          matchedProvider = entry.key;
+          break;
+        }
+        matchedProvider ??= entry.key;
+      }
+      providerId = matchedProvider ?? 'local';
+    } else {
+      providerId = canonicalIds.isNotEmpty ? canonicalIds.keys.first : 'local';
+    }
     final externalId =
         extracted.explicitId ??
         extracted.identity?.externalId ??

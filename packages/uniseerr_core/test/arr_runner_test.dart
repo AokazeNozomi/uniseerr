@@ -698,6 +698,386 @@ void main() {
       },
     );
   });
+
+  group(
+    'OutboundHttpExecutor.executeStream & RunnerMediaFetcher.fetchStream',
+    () {
+      test('discards 403 direct stream before retrying via JP proxy and streams final chunks lazily', () async {
+        final directCancelled = Completer<void>();
+        final directController = StreamController<List<int>>(
+          onCancel: () {
+            if (!directCancelled.isCompleted) {
+              directCancelled.complete();
+            }
+          },
+        );
+        directController.add(utf8.encode('blocked'));
+        addTearDown(() => directController.close().catchError((Object _) {}));
+
+        final directClient = _CallbackClient((_) async {
+          return http.StreamedResponse(
+            http.ByteStream(directController.stream),
+            403,
+            headers: const <String, String>{'content-type': 'text/plain'},
+          );
+        });
+        final proxyClient = _CallbackClient((_) async {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[
+              <int>[1, 2, 3],
+              <int>[4, 5, 6],
+            ]),
+            200,
+            contentLength: 6,
+            headers: const <String, String>{'content-type': 'audio/mpeg'},
+          );
+        });
+        final executor = OutboundHttpExecutor(
+          jpProxyUri: Uri.parse('http://proxy.example.com:8080'),
+          directClient: directClient,
+          proxyClient: proxyClient,
+          dnsLookup: (host) async => <InternetAddress>[
+            InternetAddress('93.184.216.34'),
+          ],
+        );
+        addTearDown(executor.close);
+
+        final result = await executor.executeStream(
+          url: 'https://cdn.example.com/track.mp3',
+          allowedHosts: const <String>['cdn.example.com'],
+          jpProxyPolicy: JpProxyPolicy.fallback403451,
+          maxBytes: 16,
+        );
+        await directCancelled.future.timeout(const Duration(seconds: 5));
+        expect(result.statusCode, 200);
+        expect(result.contentLength, 6);
+        final collected = BytesBuilder(copy: false);
+        await for (final chunk in result.bodyStream) {
+          collected.add(chunk);
+        }
+        expect(collected.takeBytes(), <int>[1, 2, 3, 4, 5, 6]);
+      });
+
+      test('rejects non-raster and empty payloads with 415 without draining tail chunks', () async {
+        var tailEmitted = false;
+        final badController = StreamController<List<int>>();
+        final badCancelled = Completer<void>();
+        badController.onCancel = () {
+          if (!badCancelled.isCompleted) {
+            badCancelled.complete();
+          }
+        };
+        badController.add(utf8.encode('<html>not an image</html>'));
+        badController.onListen = () {
+          scheduleMicrotask(() {
+            if (!badController.isClosed && !badCancelled.isCompleted) {
+              tailEmitted = true;
+              badController.add(List<int>.filled(1024, 0x41));
+            }
+          });
+        };
+        addTearDown(() => badController.close().catchError((Object _) {}));
+
+        final badFetcher = RunnerMediaFetcher(
+          httpExecutor: OutboundHttpExecutor(
+            directClient: _CallbackClient(
+              (_) async => http.StreamedResponse(
+                badController.stream,
+                200,
+                headers: const <String, String>{'content-type': 'image/png'},
+              ),
+            ),
+          ),
+        );
+        addTearDown(badFetcher.httpExecutor.close);
+
+        await expectLater(
+          badFetcher.fetchStream(
+            const RunnerFetchMediaRequest(
+              url: 'https://cdn.example.com/fake.png',
+              allowedHosts: <String>['cdn.example.com'],
+              maxBytes: 4096,
+              requireRasterImage: true,
+            ),
+          ),
+          throwsA(isA<UnsupportedMediaTypeError>()),
+        );
+        await badCancelled.future.timeout(const Duration(seconds: 5));
+        expect(tailEmitted, isFalse);
+
+        // Empty 0-byte body with requireRasterImage fails closed with 415.
+        final emptyFetcher = RunnerMediaFetcher(
+          httpExecutor: OutboundHttpExecutor(
+            directClient: _CallbackClient(
+              (_) async => http.StreamedResponse(
+                const Stream<List<int>>.empty(),
+                200,
+                contentLength: 0,
+                headers: const <String, String>{'content-type': 'image/png'},
+              ),
+            ),
+          ),
+        );
+        addTearDown(emptyFetcher.httpExecutor.close);
+        await expectLater(
+          emptyFetcher.fetchStream(
+            const RunnerFetchMediaRequest(
+              url: 'https://cdn.example.com/empty.png',
+              allowedHosts: <String>['cdn.example.com'],
+              maxBytes: 1024,
+              requireRasterImage: true,
+            ),
+          ),
+          throwsA(isA<UnsupportedMediaTypeError>()),
+        );
+      });
+
+      test('ArrRunnerRpcServer serves POST /rpc/v1/media/stream and keeps /rpc/v1/media/fetch intact', () async {
+        final pngChunk1 = <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A];
+        final pngChunk2 = <int>[0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+        final pngChunk3 = <int>[0x49, 0x48, 0x44, 0x52, 0x01, 0x02, 0x03, 0x04];
+        final fullPng = <int>[...pngChunk1, ...pngChunk2, ...pngChunk3];
+
+        final rpcServer = ArrRunnerRpcServer(
+          runnerToken: 'stream-token',
+          mediaFetcher: RunnerMediaFetcher(
+            httpExecutor: OutboundHttpExecutor(
+              directClient: _CallbackClient((_) async {
+                return http.StreamedResponse(
+                  Stream<List<int>>.fromIterable(<List<int>>[
+                    pngChunk1,
+                    pngChunk2,
+                    pngChunk3,
+                  ]),
+                  200,
+                  contentLength: fullPng.length,
+                  headers: const <String, String>{
+                    'content-type': 'application/octet-stream',
+                  },
+                );
+              }),
+            ),
+          ),
+          onStageArtifact: (_) async => const StageArtifactResponse(
+            stagedId: 'ext_1',
+            sha256: 'abc',
+            sizeBytes: 3,
+          ),
+          onDeleteArtifact: (_) async {},
+        );
+        final server = await rpcServer.start(bindHost: '127.0.0.1', port: 0);
+        addTearDown(() => rpcServer.close(force: true));
+
+        final payload = jsonEncode(
+          const RunnerFetchMediaRequest(
+            url: 'https://cdn.example.com/page.png',
+            allowedHosts: <String>['cdn.example.com'],
+            maxBytes: 1024,
+            requireRasterImage: true,
+          ).toJson(),
+        );
+
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+
+        final streamRequest = await client.post(
+          '127.0.0.1',
+          server.port,
+          '/rpc/v1/media/stream',
+        );
+        streamRequest.headers.set('content-type', 'application/json');
+        streamRequest.headers.set('x-runner-token', 'stream-token');
+        streamRequest.write(payload);
+        final streamResponse = await streamRequest.close();
+        expect(streamResponse.statusCode, 200);
+        expect(
+          streamResponse.headers.contentType?.mimeType,
+          'application/octet-stream',
+        );
+        expect(
+          streamResponse.headers.value('x-media-content-type'),
+          'image/png',
+        );
+        expect(streamResponse.headers.value('cache-control'), 'no-store');
+        expect(
+          streamResponse.headers.value('x-content-type-options'),
+          'nosniff',
+        );
+        expect(
+          streamResponse.headers.value(mediaStreamFramingHeader),
+          mediaStreamFramingVersion,
+        );
+        expect(
+          streamResponse.headers.value(mediaStreamContentLengthHeader),
+          '${fullPng.length}',
+        );
+        expect(streamResponse.contentLength, -1);
+        final framedBytes = await streamResponse.fold<BytesBuilder>(
+          BytesBuilder(copy: false),
+          (builder, chunk) => builder..add(chunk),
+        );
+        final reader = MediaStreamFrameReader(
+          Stream<List<int>>.value(framedBytes.takeBytes()),
+          deadline: DateTime.now().add(const Duration(seconds: 5)),
+          timeoutMessage: 'timed out',
+        );
+        final decodedPayload = BytesBuilder(copy: false);
+        var sawEnd = false;
+        while (!sawEnd) {
+          final tag = await reader.readTag();
+          expect(tag, isNotNull);
+          if (tag == mediaStreamDataFrame) {
+            final len = await reader.readUint32BigEndian(eofMessage: 'eof');
+            decodedPayload.add(
+              await reader.readExactBytes(len, eofMessage: 'eof'),
+            );
+          } else if (tag == mediaStreamEndFrame) {
+            final total = await reader.readUint64BigEndian(eofMessage: 'eof');
+            expect(total, fullPng.length);
+            sawEnd = true;
+          } else {
+            fail('Unexpected frame tag: $tag');
+          }
+        }
+        expect(await reader.readTag(), isNull);
+        expect(decodedPayload.takeBytes(), fullPng);
+
+        // Legacy JSON base64 endpoint continues working identically.
+        final fetchRequest = await client.post(
+          '127.0.0.1',
+          server.port,
+          '/rpc/v1/media/fetch',
+        );
+        fetchRequest.headers.set('content-type', 'application/json');
+        fetchRequest.headers.set('x-runner-token', 'stream-token');
+        fetchRequest.write(payload);
+        final fetchResponse = await fetchRequest.close();
+        expect(fetchResponse.statusCode, 200);
+        final fetchJson = jsonDecode(
+          await fetchResponse.transform(utf8.decoder).join(),
+        ) as Map<String, Object?>;
+        final decodedFetch = RunnerFetchMediaResponse.fromJson(fetchJson);
+        expect(decodedFetch.contentType, 'image/png');
+        expect(decodedFetch.sizeBytes, fullPng.length);
+        expect(base64Decode(decodedFetch.base64Bytes), fullPng);
+      });
+
+      test('ArrRunnerRpcServer returns 502 response_size_exceeded for declared and chunked overflows', () async {
+        var mode = 'declared';
+        final rpcServer = ArrRunnerRpcServer(
+          runnerToken: 'stream-token',
+          mediaFetcher: RunnerMediaFetcher(
+            httpExecutor: OutboundHttpExecutor(
+              directClient: _CallbackClient((_) async {
+                if (mode == 'declared') {
+                  return http.StreamedResponse(
+                    Stream<List<int>>.value(List<int>.filled(32, 0x41)),
+                    200,
+                    contentLength: 32,
+                    headers: const <String, String>{
+                      'content-type': 'application/octet-stream',
+                    },
+                  );
+                }
+                return http.StreamedResponse(
+                  Stream<List<int>>.fromIterable(<List<int>>[
+                    <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+                    List<int>.filled(24, 0x42),
+                  ]),
+                  200,
+                  headers: const <String, String>{
+                    'content-type': 'application/octet-stream',
+                  },
+                );
+              }),
+            ),
+          ),
+          onStageArtifact: (_) async => const StageArtifactResponse(
+            stagedId: 'ext_1',
+            sha256: 'abc',
+            sizeBytes: 3,
+          ),
+          onDeleteArtifact: (_) async {},
+        );
+        final server = await rpcServer.start(bindHost: '127.0.0.1', port: 0);
+        addTearDown(() => rpcServer.close(force: true));
+
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+
+        Future<({int statusCode, Map<String, Object?> json})> postStream({
+          required int maxBytes,
+          required bool requireRasterImage,
+        }) async {
+          final req = await client.post(
+            '127.0.0.1',
+            server.port,
+            '/rpc/v1/media/stream',
+          );
+          req.headers.set('content-type', 'application/json');
+          req.headers.set('x-runner-token', 'stream-token');
+          req.write(
+            jsonEncode(
+              RunnerFetchMediaRequest(
+                url: 'https://cdn.example.com/oversized.bin',
+                allowedHosts: const <String>['cdn.example.com'],
+                maxBytes: maxBytes,
+                requireRasterImage: requireRasterImage,
+              ).toJson(),
+            ),
+          );
+          final res = await req.close();
+          final body = await res.transform(utf8.decoder).join();
+          return (
+            statusCode: res.statusCode,
+            json: jsonDecode(body) as Map<String, Object?>,
+          );
+        }
+
+        // Declared Content-Length exceeds request.maxBytes.
+        final declared = await postStream(
+          maxBytes: 16,
+          requireRasterImage: false,
+        );
+        expect(declared.statusCode, 502);
+        expect(
+          (declared.json['error'] as Map<String, Object?>)['code'],
+          'response_size_exceeded',
+        );
+
+        // Chunked response (no Content-Length) exceeds request.maxBytes during peek.
+        mode = 'chunked';
+        final chunked = await postStream(
+          maxBytes: 16,
+          requireRasterImage: true,
+        );
+        expect(chunked.statusCode, 502);
+        expect(
+          (chunked.json['error'] as Map<String, Object?>)['code'],
+          'response_size_exceeded',
+        );
+
+        // Direct executeStream chunked overflow (no peek) throws response_size_exceeded.
+        final streamed = await rpcServer.mediaFetcher.httpExecutor
+            .executeStream(
+              url: 'https://cdn.example.com/oversized.bin',
+              allowedHosts: const <String>['cdn.example.com'],
+              jpProxyPolicy: JpProxyPolicy.never,
+              maxBytes: 16,
+            );
+        await expectLater(
+          streamed.bodyStream.drain<void>(),
+          throwsA(
+            isA<UpstreamError>().having(
+              (error) => error.code,
+              'code',
+              'response_size_exceeded',
+            ),
+          ),
+        );
+      });
+    },
+  );
 }
 
 final class _ZipSpec {

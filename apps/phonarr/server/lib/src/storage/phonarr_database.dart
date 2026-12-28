@@ -113,6 +113,22 @@ final List<DatabaseMigration> phonarrMigrations = <DatabaseMigration>[
       );
     },
   ),
+  DatabaseMigration(
+    version: 3,
+    description:
+        'Persist subtitle state, audio format, and relative_path index',
+    up: (Database database) {
+      database
+        ..execute('ALTER TABLE asmr_works ADD COLUMN lrc_mode TEXT;')
+        ..execute('ALTER TABLE asmr_works ADD COLUMN subtitles_status TEXT;')
+        ..execute('ALTER TABLE asmr_works ADD COLUMN subtitles_error TEXT;')
+        ..execute('ALTER TABLE asmr_works ADD COLUMN audio_format TEXT;')
+        ..execute(
+          'CREATE INDEX IF NOT EXISTS idx_asmr_works_relative_path '
+          'ON asmr_works (relative_path);',
+        );
+    },
+  ),
 ];
 
 /// Cohesive persistence facade over `Phonarr.db` exposing typed repositories.
@@ -578,8 +594,9 @@ final class AsmrWorkRepository {
       'INSERT INTO asmr_works ('
       '  external_id, provider_id, work_code, title, circle, voice_actors_json, '
       '  tags_json, is_adult, relative_path, track_count, has_scripts, '
-      '  has_extras, extras_count, jellyfin_item_id, updated_at'
-      ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      '  has_extras, extras_count, lrc_mode, subtitles_status, '
+      '  subtitles_error, audio_format, jellyfin_item_id, updated_at'
+      ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(provider_id, external_id) DO UPDATE SET '
       '  work_code = excluded.work_code, title = excluded.title, '
       '  circle = excluded.circle, voice_actors_json = excluded.voice_actors_json, '
@@ -587,6 +604,10 @@ final class AsmrWorkRepository {
       '  relative_path = excluded.relative_path, track_count = excluded.track_count, '
       '  has_scripts = excluded.has_scripts, has_extras = excluded.has_extras, '
       '  extras_count = excluded.extras_count, '
+      '  lrc_mode = COALESCE(excluded.lrc_mode, asmr_works.lrc_mode), '
+      '  subtitles_status = COALESCE(excluded.subtitles_status, asmr_works.subtitles_status), '
+      '  subtitles_error = COALESCE(excluded.subtitles_error, asmr_works.subtitles_error), '
+      '  audio_format = COALESCE(excluded.audio_format, asmr_works.audio_format), '
       '  jellyfin_item_id = COALESCE(excluded.jellyfin_item_id, asmr_works.jellyfin_item_id), '
       '  updated_at = excluded.updated_at;',
       <Object?>[
@@ -603,6 +624,10 @@ final class AsmrWorkRepository {
         work.hasScripts ? 1 : 0,
         work.hasExtras ? 1 : 0,
         work.extrasCount,
+        work.lrcMode,
+        work.subtitlesStatus,
+        work.subtitlesError,
+        work.audioFormat,
         work.jellyfinItemId,
         work.updatedAt,
       ],
@@ -638,6 +663,71 @@ final class AsmrWorkRepository {
           ),
         )
         .toList(growable: false);
+  }
+
+  /// Finds the work uniquely identified by ([providerId], [externalId]).
+  AsmrWorkRecord? findByKey(String providerId, String externalId) {
+    final rows = _manager.database.select(
+      'SELECT * FROM asmr_works WHERE provider_id = ? AND external_id = ? LIMIT 1;',
+      <Object?>[providerId, externalId],
+    );
+    if (rows.isEmpty) {
+      return null;
+    }
+    return _mapWork(rows.first);
+  }
+
+  /// Resolves a library work by composite key when [providerId] is non-empty,
+  /// otherwise falls back to [findByExternalId] (preserving `409` on ambiguity).
+  AsmrWorkRecord? resolveWork(String externalId, {String? providerId}) {
+    final trimmedProvider = providerId?.trim();
+    if (trimmedProvider != null && trimmedProvider.isNotEmpty) {
+      return findByKey(trimmedProvider, externalId);
+    }
+    return findByExternalId(externalId);
+  }
+
+  /// Updates only the supplied subtitle state columns for
+  /// ([providerId], [externalId]). When [clearSubtitlesError] is `true`,
+  /// `subtitles_error` is reset to `NULL`.
+  void updateSubtitleState({
+    required String providerId,
+    required String externalId,
+    String? lrcMode,
+    String? subtitlesStatus,
+    String? subtitlesError,
+    bool clearSubtitlesError = false,
+    DateTime? now,
+  }) {
+    final setClauses = <String>[];
+    final parameters = <Object?>[];
+    if (lrcMode != null) {
+      setClauses.add('lrc_mode = ?');
+      parameters.add(lrcMode);
+    }
+    if (subtitlesStatus != null) {
+      setClauses.add('subtitles_status = ?');
+      parameters.add(subtitlesStatus);
+    }
+    if (clearSubtitlesError) {
+      setClauses.add('subtitles_error = NULL');
+    } else if (subtitlesError != null) {
+      setClauses.add('subtitles_error = ?');
+      parameters.add(subtitlesError);
+    }
+    if (setClauses.isEmpty) {
+      return;
+    }
+    setClauses.add('updated_at = ?');
+    parameters
+      ..add(formatSqliteUtcTimestamp(now ?? DateTime.now()))
+      ..add(providerId)
+      ..add(externalId);
+    _manager.database.execute(
+      'UPDATE asmr_works SET ${setClauses.join(', ')} '
+      'WHERE provider_id = ? AND external_id = ?;',
+      parameters,
+    );
   }
 
   /// Finds the unique work matching [externalId], throwing [ConflictError] if
@@ -685,6 +775,10 @@ final class AsmrWorkRepository {
     hasScripts: (row['has_scripts'] as int) != 0,
     hasExtras: (row['has_extras'] as int) != 0,
     extrasCount: row['extras_count'] as int,
+    lrcMode: row['lrc_mode'] as String?,
+    subtitlesStatus: row['subtitles_status'] as String?,
+    subtitlesError: row['subtitles_error'] as String?,
+    audioFormat: row['audio_format'] as String?,
     jellyfinItemId: row['jellyfin_item_id'] as String?,
     updatedAt: row['updated_at'] as String,
   );

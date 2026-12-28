@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 import '../clients/anilist_client.dart';
 import '../clients/runner_rpc_client.dart';
@@ -80,7 +81,7 @@ final class FulfillmentService {
     ];
     return FulfillmentSystemStatus(
       appName: 'Inkarr',
-      version: '0.3.0',
+      version: '0.4.0',
       mediaType: 'manga',
       capabilities: capabilities,
       providers: providers,

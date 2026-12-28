@@ -398,6 +398,7 @@ Stream<List<int>> _enforceResponseLimits(
     unawaited(discardResponseStream(response));
     throw UpstreamError(
       'Response exceeded maximum allowed size of $maxResponseBytes bytes.',
+      code: 'response_size_exceeded',
     );
   }
 
@@ -438,6 +439,7 @@ Stream<List<int>> _readCappedChunks(
       if (totalBytes > maxResponseBytes) {
         throw UpstreamError(
           'Response exceeded maximum allowed size of $maxResponseBytes bytes.',
+          code: 'response_size_exceeded',
         );
       }
       yield chunk;

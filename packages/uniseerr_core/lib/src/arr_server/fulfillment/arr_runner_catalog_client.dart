@@ -45,7 +45,7 @@ final class ArrRunnerCatalogClient {
     String? query,
     String? cursor,
     int page = 1,
-    int limit = 24,
+    int? limit = 24,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
     registerSecretSettings(settings);
@@ -58,7 +58,7 @@ final class ArrRunnerCatalogClient {
         if (query != null && query.isNotEmpty) 'query': query,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
         'page': page,
-        'limit': limit,
+        'limit': ?limit,
         'settings': settings,
       },
     );
@@ -71,7 +71,7 @@ final class ArrRunnerCatalogClient {
     required String query,
     String? cursor,
     int page = 1,
-    int limit = 24,
+    int? limit = 24,
     Map<String, Object?> settings = const <String, Object?>{},
   }) async {
     registerSecretSettings(settings);
@@ -82,7 +82,7 @@ final class ArrRunnerCatalogClient {
         'query': query,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
         'page': page,
-        'limit': limit,
+        'limit': ?limit,
         'settings': settings,
       },
     );

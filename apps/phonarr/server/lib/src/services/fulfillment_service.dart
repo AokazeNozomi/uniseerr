@@ -74,7 +74,7 @@ final class FulfillmentService {
     ];
     return FulfillmentSystemStatus(
       appName: 'Phonarr',
-      version: '0.3.0',
+      version: '0.4.0',
       mediaType: 'asmr',
       capabilities: capabilities,
       providers: providers,
@@ -367,29 +367,50 @@ final class FulfillmentService {
 
   /// Returns a single promoted library item, enriched with live KeigoSub status
   /// when configured.
-  Future<FulfillmentLibraryItem> getLibraryItem(String externalId) async {
-    final work = database.works.findByExternalId(externalId);
+  Future<FulfillmentLibraryItem> getLibraryItem(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final work = database.works.resolveWork(externalId, providerId: providerId);
     if (work == null) {
       throw NotFoundError('Library work "$externalId" was not found.');
     }
-    final extraState = <String, Object?>{};
     if (keigoSubClient.isConfigured) {
       try {
         final status = await keigoSubClient.getStatus(
           work.workCode ?? work.externalId,
         );
-        extraState['subtitlesStatus'] = status.status;
+        final isError = status.status.trim().toLowerCase() == 'error';
+        final rawError = status.raw['error'];
+        final errorMessage = rawError is String && rawError.trim().isNotEmpty
+            ? rawError.trim()
+            : null;
+        database.works.updateSubtitleState(
+          providerId: work.providerId,
+          externalId: work.externalId,
+          subtitlesStatus: status.status,
+          subtitlesError: isError ? errorMessage : null,
+          clearSubtitlesError: !isError,
+        );
+        final updatedWork =
+            database.works.findByKey(work.providerId, work.externalId) ?? work;
+        return updatedWork.toFulfillmentLibraryItem();
       } on DomainError {
-        extraState['subtitlesStatus'] = 'unavailable';
+        return work.toFulfillmentLibraryItem(
+          extraCapabilitiesState: const <String, Object?>{
+            'subtitlesStatus': 'unavailable',
+          },
+        );
       }
     }
-    return work.toFulfillmentLibraryItem(extraCapabilitiesState: extraState);
+    return work.toFulfillmentLibraryItem();
   }
 
   /// Executes a post-promotion library action (`generate_subtitles`,
   /// `set_lrc_mode`, `export_extras_cbz`, or `rescan`).
   Future<FulfillmentActionResult> runLibraryAction({
     required String externalId,
+    String? providerId,
     required String action,
     Map<String, Object?> parameters = const <String, Object?>{},
   }) async {
@@ -404,7 +425,7 @@ final class FulfillmentService {
       );
     }
 
-    final work = database.works.findByExternalId(externalId);
+    final work = database.works.resolveWork(externalId, providerId: providerId);
     if (work == null) {
       throw NotFoundError('Library work "$externalId" was not found.');
     }
@@ -444,20 +465,38 @@ final class FulfillmentService {
           parameters['lrcMode'],
           fallback: database.settings.getDefaultLrcMode(),
         );
-        final result = await keigoSubClient.submitJob(
-          externalId: work.workCode ?? work.externalId,
-          targetPath: targetPath,
-          title: work.title,
-          groupName: work.circle,
-          castNames: work.voiceActors,
-          scriptPaths: scriptPaths,
-          sourceLanguage: parameters['sourceLanguage'] is String
-              ? parameters['sourceLanguage'] as String
-              : null,
-          targetLanguage: parameters['targetLanguage'] is String
-              ? parameters['targetLanguage'] as String
-              : null,
+        final KeigoSubJobResult result;
+        try {
+          result = await keigoSubClient.submitJob(
+            externalId: work.workCode ?? work.externalId,
+            targetPath: targetPath,
+            title: work.title,
+            groupName: work.circle,
+            castNames: work.voiceActors,
+            scriptPaths: scriptPaths,
+            sourceLanguage: parameters['sourceLanguage'] is String
+                ? parameters['sourceLanguage'] as String
+                : null,
+            targetLanguage: parameters['targetLanguage'] is String
+                ? parameters['targetLanguage'] as String
+                : null,
+            lrcMode: effectiveLrcMode,
+          );
+        } on DomainError catch (error) {
+          database.works.updateSubtitleState(
+            providerId: work.providerId,
+            externalId: work.externalId,
+            subtitlesStatus: 'error',
+            subtitlesError: error.message,
+          );
+          rethrow;
+        }
+        database.works.updateSubtitleState(
+          providerId: work.providerId,
+          externalId: work.externalId,
           lrcMode: effectiveLrcMode,
+          subtitlesStatus: result.status,
+          clearSubtitlesError: true,
         );
         return FulfillmentActionResult(
           ok: true,
@@ -477,6 +516,13 @@ final class FulfillmentService {
           targetPath: targetPath,
           lrcMode: normalizedMode,
         );
+        if (result.ok) {
+          database.works.updateSubtitleState(
+            providerId: work.providerId,
+            externalId: work.externalId,
+            lrcMode: normalizedMode,
+          );
+        }
         return FulfillmentActionResult(
           ok: result.ok,
           message: 'LRC mode updated to "$normalizedMode".',
@@ -486,6 +532,7 @@ final class FulfillmentService {
       case 'export_extras_cbz':
         final outputFile = await extrasService.exportExtrasCbzToDoujinshiDir(
           work.externalId,
+          providerId: work.providerId,
         );
         return FulfillmentActionResult(
           ok: true,

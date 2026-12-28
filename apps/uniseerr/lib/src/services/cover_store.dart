@@ -9,6 +9,7 @@ import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';
@@ -189,6 +190,9 @@ class CoverStore {
             fulfillmentCoverRef: fulfillmentCoverRef?.trim(),
           );
     _putToken(nextMetadata);
+    if (isAdult) {
+      database.ratchetLibraryItemAdult(mediaId);
+    }
     _scheduleIndexSave();
     return '/api/v1/covers/token/$token';
   }
@@ -275,6 +279,7 @@ class CoverStore {
   /// Permanently marks every stored cover token matching [mediaId] as adult
   /// without disturbing LRU order.
   void ratchetCanonicalMediaAdult(CanonicalMediaId mediaId) {
+    database.ratchetLibraryItemAdult(mediaId);
     final tokens = _tokensByCanonicalKey[mediaId.key];
     if (tokens == null || tokens.isEmpty) {
       return;
@@ -384,6 +389,9 @@ class CoverStore {
           );
     await _writeCachedBytes(token, bytes);
     _putToken(metadata);
+    if (isAdult) {
+      database.ratchetLibraryItemAdult(mediaId);
+    }
     _scheduleIndexSave();
     return token;
   }

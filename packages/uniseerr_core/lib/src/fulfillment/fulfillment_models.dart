@@ -378,6 +378,7 @@ final class FulfillmentRequestPayload {
 final class FulfillmentJobStatus {
   const FulfillmentJobStatus({
     required this.remoteRequestId,
+    this.title,
     required this.status,
     required this.progressPercent,
     required this.stage,
@@ -390,6 +391,7 @@ final class FulfillmentJobStatus {
   factory FulfillmentJobStatus.fromJson(Map<String, Object?> json) {
     return FulfillmentJobStatus(
       remoteRequestId: JsonReaders.requireString(json, 'remoteRequestId'),
+      title: JsonReaders.optionalString(json, 'title'),
       status: JsonReaders.requireString(json, 'status'),
       progressPercent: JsonReaders.requireDouble(json, 'progressPercent'),
       stage: JsonReaders.requireString(json, 'stage'),
@@ -401,6 +403,7 @@ final class FulfillmentJobStatus {
   }
 
   final String remoteRequestId;
+  final String? title;
   final String status;
   final double progressPercent;
   final String stage;
@@ -411,6 +414,7 @@ final class FulfillmentJobStatus {
 
   Map<String, Object?> toJson() => <String, Object?>{
     'remoteRequestId': remoteRequestId,
+    if (title != null) 'title': title,
     'status': status,
     'progressPercent': progressPercent,
     'stage': stage,

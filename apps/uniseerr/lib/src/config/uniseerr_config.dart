@@ -58,9 +58,9 @@ final class UniseerrConfig {
     Set<String> externalAdminGroups = const <String>{},
     this.staticDir,
   }) : trustedProxies = trustedProxies ?? TrustedProxyPolicy.parse(null),
-       oidcAllowedGroups = Set<String>.unmodifiable(oidcAllowedGroups),
-       oidcAdminGroups = Set<String>.unmodifiable(oidcAdminGroups),
-       oidcAdultGroups = Set<String>.unmodifiable(oidcAdultGroups),
+       oidcAllowedGroups = _normalizeLowercaseSet(oidcAllowedGroups),
+       oidcAdminGroups = _normalizeLowercaseSet(oidcAdminGroups),
+       oidcAdultGroups = _normalizeLowercaseSet(oidcAdultGroups),
        externalAdminUsers = _normalizeLowercaseSet(externalAdminUsers),
        externalAdminGroups = _normalizeLowercaseSet(externalAdminGroups) {
     if (port < 1 || port > 65535) {
@@ -136,9 +136,12 @@ final class UniseerrConfig {
       oidcClientSecret: _optionalValue(env['OIDC_CLIENT_SECRET']),
       oidcProviderName: _optionalValue(env['OIDC_PROVIDER_NAME']) ?? 'OIDC',
       oidcScopes: _optionalValue(env['OIDC_SCOPES']) ?? 'openid profile email',
-      oidcAllowedGroups: _parseCsvSet(env['OIDC_ALLOWED_GROUPS']),
-      oidcAdminGroups: _parseCsvSet(env['OIDC_ADMIN_GROUPS']),
-      oidcAdultGroups: _parseCsvSet(env['OIDC_ADULT_GROUPS']),
+      oidcAllowedGroups: _parseCsvSet(
+        env['OIDC_ALLOWED_GROUPS'],
+        lowercase: true,
+      ),
+      oidcAdminGroups: _parseCsvSet(env['OIDC_ADMIN_GROUPS'], lowercase: true),
+      oidcAdultGroups: _parseCsvSet(env['OIDC_ADULT_GROUPS'], lowercase: true),
       oidcAutoLogin: oidcAutoLogin,
       oidcAllowLocalFallback: oidcAllowLocalFallback,
       externalAdminUsers: _parseCsvSet(

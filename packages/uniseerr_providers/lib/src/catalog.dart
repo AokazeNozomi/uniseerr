@@ -1,12 +1,8 @@
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../errors/domain_errors.dart';
-import '../security/host_pacer.dart';
-import '../security/public_http_client.dart';
-import '../security/secret_redactor.dart';
-import '../security/url_policy.dart';
 import 'provider.dart';
 
 /// Bind credentials to a host chosen by the application, outside JavaScript.
