@@ -56,6 +56,9 @@ final class UniseerrConfig {
     this.oidcAllowLocalFallback = false,
     Set<String> externalAdminUsers = const <String>{},
     Set<String> externalAdminGroups = const <String>{},
+    this.librarySyncIntervalMinutes = 15,
+    this.requestPollIntervalSeconds = 60,
+    this.watchRuleIntervalMinutes = 60,
     this.staticDir,
   }) : trustedProxies = trustedProxies ?? TrustedProxyPolicy.parse(null),
        oidcAllowedGroups = _normalizeLowercaseSet(oidcAllowedGroups),
@@ -71,6 +74,27 @@ final class UniseerrConfig {
     }
     if (configDir.trim().isEmpty) {
       throw ArgumentError.value(configDir, 'configDir', 'Must not be empty.');
+    }
+    if (librarySyncIntervalMinutes < 0) {
+      throw ArgumentError.value(
+        librarySyncIntervalMinutes,
+        'librarySyncIntervalMinutes',
+        'Must be >= 0.',
+      );
+    }
+    if (requestPollIntervalSeconds < 0) {
+      throw ArgumentError.value(
+        requestPollIntervalSeconds,
+        'requestPollIntervalSeconds',
+        'Must be >= 0.',
+      );
+    }
+    if (watchRuleIntervalMinutes < 0) {
+      throw ArgumentError.value(
+        watchRuleIntervalMinutes,
+        'watchRuleIntervalMinutes',
+        'Must be >= 0.',
+      );
     }
   }
 
@@ -152,6 +176,21 @@ final class UniseerrConfig {
         env['EXTERNAL_ADMIN_GROUPS'],
         lowercase: true,
       ),
+      librarySyncIntervalMinutes: _parseNonNegativeInt(
+        env['LIBRARY_SYNC_INTERVAL_MINUTES'],
+        name: 'LIBRARY_SYNC_INTERVAL_MINUTES',
+        fallback: 15,
+      ),
+      requestPollIntervalSeconds: _parseNonNegativeInt(
+        env['REQUEST_POLL_INTERVAL_SECONDS'],
+        name: 'REQUEST_POLL_INTERVAL_SECONDS',
+        fallback: 60,
+      ),
+      watchRuleIntervalMinutes: _parseNonNegativeInt(
+        env['WATCH_RULE_INTERVAL_MINUTES'],
+        name: 'WATCH_RULE_INTERVAL_MINUTES',
+        fallback: 60,
+      ),
       staticDir: _optionalValue(env['STATIC_DIR']),
     );
   }
@@ -177,6 +216,9 @@ final class UniseerrConfig {
   final bool oidcAllowLocalFallback;
   final Set<String> externalAdminUsers;
   final Set<String> externalAdminGroups;
+  final int librarySyncIntervalMinutes;
+  final int requestPollIntervalSeconds;
+  final int watchRuleIntervalMinutes;
   final String? staticDir;
 
   /// Path to UniSeerr's SQLite database inside [configDir].
@@ -226,6 +268,9 @@ final class UniseerrConfig {
     'externalAdminUserCount': externalAdminUsers.length,
     'externalAdminGroupsConfigured': externalAdminGroups.isNotEmpty,
     'externalAdminGroupCount': externalAdminGroups.length,
+    'librarySyncIntervalMinutes': librarySyncIntervalMinutes,
+    'requestPollIntervalSeconds': requestPollIntervalSeconds,
+    'watchRuleIntervalMinutes': watchRuleIntervalMinutes,
     'staticDir': staticDir,
   };
 
@@ -238,6 +283,24 @@ final class UniseerrConfig {
     if (parsed == null || parsed < 1 || parsed > 65535) {
       throw FormatException(
         'Invalid PORT "$rawValue". Expected an integer between 1 and 65535.',
+      );
+    }
+    return parsed;
+  }
+
+  static int _parseNonNegativeInt(
+    String? rawValue, {
+    required String name,
+    required int fallback,
+  }) {
+    final trimmed = _optionalValue(rawValue);
+    if (trimmed == null) {
+      return fallback;
+    }
+    final parsed = int.tryParse(trimmed);
+    if (parsed == null || parsed < 0) {
+      throw FormatException(
+        'Invalid integer for $name: "$rawValue". Expected >= 0.',
       );
     }
     return parsed;

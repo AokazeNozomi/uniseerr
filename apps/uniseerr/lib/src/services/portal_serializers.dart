@@ -284,6 +284,7 @@ final class PortalSerializers {
         'query': rule.query,
         'maxPages': rule.maxPages,
         'isAdult': rule.isAdult,
+        'autoRequest': rule.autoRequest,
         'enabled': rule.enabled,
         'autoPaused': rule.autoPaused,
         if (rule.autoPaused)
@@ -321,9 +322,11 @@ final class PortalSerializers {
     }
     final capabilities = _extractCapabilities(item.capabilitiesState);
     final rawLrcMode = item.capabilitiesState['lrcMode'];
-    final lrcMode = rawLrcMode == 'bilingual' || rawLrcMode == 'en'
-        ? rawLrcMode as String
-        : null;
+    final lrcMode = switch (rawLrcMode) {
+      'bilingual' => 'bilingual',
+      'en-only' || 'en' => 'en-only',
+      _ => null,
+    };
     final resolvedCover =
         coverUrl ??
         (item.coverRef != null && item.coverRef!.startsWith('/')
@@ -409,21 +412,32 @@ final class PortalSerializers {
   static Map<String, Object?> _extractCapabilities(
     Map<String, Object?> capabilitiesState,
   ) {
+    final capabilities = <String, Object?>{};
     final nested = capabilitiesState['capabilities'];
     if (nested is Map) {
-      return <String, Object?>{
-        for (final entry in nested.entries)
-          if (entry.key is String) entry.key as String: entry.value,
-      };
+      for (final entry in nested.entries) {
+        if (entry.key is String) {
+          capabilities[entry.key as String] = entry.value;
+        }
+      }
     }
-    return <String, Object?>{
-      for (final key in const <String>[
-        'hydrate',
-        'generateSubtitles',
-        'lrcToggle',
-        'extrasGallery',
-      ])
-        if (capabilitiesState[key] is bool) key: capabilitiesState[key],
-    };
+    for (final key in const <String>[
+      'hydrate',
+      'generateSubtitles',
+      'lrcToggle',
+      'extrasGallery',
+    ]) {
+      if (capabilitiesState[key] is bool && !capabilities.containsKey(key)) {
+        capabilities[key] = capabilitiesState[key];
+      }
+    }
+    if (!capabilities.containsKey('extrasGallery')) {
+      final rawExtrasCount = capabilitiesState['extrasCount'];
+      final extrasCount = rawExtrasCount is num ? rawExtrasCount : 0;
+      if (capabilitiesState['hasExtras'] == true || extrasCount > 0) {
+        capabilities['extrasGallery'] = true;
+      }
+    }
+    return capabilities;
   }
 }

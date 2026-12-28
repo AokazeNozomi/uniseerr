@@ -69,9 +69,13 @@ Future<void> main() async {
     config.port,
   );
   server.autoCompress = true;
+  app.portalScheduler.start();
   logger.info(
     'UniSeerr listening on http://${server.address.host}:${server.port} '
-    '(authMode=${config.authMode.wireValue}, allowAdult=${config.allowAdultContent})',
+    '(authMode=${config.authMode.wireValue}, allowAdult=${config.allowAdultContent}, '
+    'syncInterval=${config.librarySyncIntervalMinutes}m, '
+    'pollInterval=${config.requestPollIntervalSeconds}s, '
+    'watchInterval=${config.watchRuleIntervalMinutes}m)',
   );
 
   var shuttingDown = false;
@@ -82,6 +86,7 @@ Future<void> main() async {
     shuttingDown = true;
     logger.info('Received ${signal.name}, shutting down gracefully.');
     await server.close(force: false);
+    await app.portalScheduler.stop();
     app.close();
     exit(0);
   }

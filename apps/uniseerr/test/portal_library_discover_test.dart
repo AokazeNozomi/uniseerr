@@ -463,7 +463,7 @@ void main() {
         memberSfwQuotaLimit: 1,
         internalHttpClient: MockClient((request) async {
           if (request.url.host == 'phonarr' &&
-              request.url.path == '/api/v1/library/RJ888888/extras/file') {
+              request.url.path == '/api/v1/library/RJ888888/extras/big.bin') {
             return http.Response.bytes(Uint8List(64), 200);
           }
           return http.Response('not found', 404);
@@ -1799,7 +1799,7 @@ void main() {
               200,
             );
           }
-          if (request.url.path == '/api/v1/library/ITEM-1/extras/file') {
+          if (request.url.path == '/api/v1/library/ITEM-1/extras/cover.png') {
             return http.Response.bytes(Uint8List.fromList(<int>[1, 2, 3]), 200);
           }
           return http.Response('not found', 404);
@@ -1852,9 +1852,390 @@ void main() {
       expect(recordedUris[0].queryParameters['providerId'], 'custom-store');
       expect(recordedUris[1].path, '/api/v1/library/ITEM-1/extras');
       expect(recordedUris[1].queryParameters['providerId'], 'custom-store');
-      expect(recordedUris[2].path, '/api/v1/library/ITEM-1/extras/file');
+      expect(recordedUris[2].path, '/api/v1/library/ITEM-1/extras/cover.png');
       expect(recordedUris[2].queryParameters['providerId'], 'custom-store');
-      expect(recordedUris[2].queryParameters['id'], 'cover.png');
+    });
+
+    test('derives Fulfillment capabilities from system status and item state, normalizes Phonarr actions and LRC modes, and proxies nested extras safely', () async {
+      final upstreamCalls = <({String method, Uri uri, String body})>[];
+      final portal = _buildPortal(
+        configDir: tempDir,
+        internalHttpClient: MockClient((request) async {
+          upstreamCalls.add((
+            method: request.method,
+            uri: request.url,
+            body: request.body,
+          ));
+          final host = request.url.host;
+          final urlPath = request.url.path;
+          if (host == 'inkarr-real' && urlPath == '/api/v1/system/status') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'appName': 'Inkarr',
+                'version': '0.4.0',
+                'mediaType': 'manga',
+                'capabilities': <String>[
+                  'catalog',
+                  'requests',
+                  'library',
+                  'hydrate',
+                ],
+                'providers': const <Object?>[],
+              }),
+              200,
+            );
+          }
+          if (host == 'inkarr-real' && urlPath == '/api/v1/library') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'externalId': 'M-1',
+                    'providerId': 'anilist',
+                    'canonicalIds': <String, String>{'anilist': 'M-1'},
+                    'title': 'Real Inkarr Manga',
+                    'isAdult': false,
+                    'capabilitiesState': <String, Object?>{
+                      'hasComicInfo': true,
+                      'format': 'cbz',
+                      'pageCount': 42,
+                      'chapterCount': 1,
+                    },
+                    'updatedAt': '2026-12-27T00:00:00.000000Z',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (host == 'phonarr-real' && urlPath == '/api/v1/system/status') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'appName': 'Phonarr',
+                'version': '0.4.0',
+                'mediaType': 'asmr',
+                'capabilities': <String>[
+                  'catalog',
+                  'requests',
+                  'library',
+                  'extras_cbz',
+                  'subtitles',
+                  'lrc_modes',
+                ],
+                'providers': const <Object?>[],
+              }),
+              200,
+            );
+          }
+          if (host == 'phonarr-real' && urlPath == '/api/v1/library') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'externalId': 'A-1',
+                    'providerId': 'asmr-200',
+                    'canonicalIds': <String, String>{'asmr-200': 'A-1'},
+                    'title': 'Real Phonarr With Extras',
+                    'isAdult': false,
+                    'capabilitiesState': <String, Object?>{
+                      'trackCount': 5,
+                      'hasScripts': true,
+                      'hasExtras': true,
+                      'extrasCount': 2,
+                      'lrcMode': 'en-only',
+                      'subtitlesStatus': 'idle',
+                    },
+                    'updatedAt': '2026-12-27T00:00:00.000000Z',
+                  },
+                  <String, Object?>{
+                    'externalId': 'A-2',
+                    'providerId': 'asmr-200',
+                    'canonicalIds': <String, String>{'asmr-200': 'A-2'},
+                    'title': 'Real Phonarr No Extras',
+                    'isAdult': false,
+                    'capabilitiesState': <String, Object?>{
+                      'trackCount': 2,
+                      'hasScripts': false,
+                      'hasExtras': false,
+                      'extrasCount': 0,
+                    },
+                    'updatedAt': '2026-12-27T00:00:00.000000Z',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (host == 'phonarr-real' &&
+              urlPath == '/api/v1/library/A-1/actions') {
+            final payload = jsonDecode(request.body) as Map<String, Object?>;
+            final action = payload['action'];
+            if (action == 'generate_subtitles') {
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'ok': true,
+                  'message': 'queued',
+                  'data': <String, Object?>{'status': 'queued'},
+                }),
+                200,
+              );
+            }
+            if (action == 'set_lrc_mode') {
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'ok': true,
+                  'message': 'updated',
+                  'data': <String, Object?>{'ok': true},
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'error': <String, Object?>{
+                  'code': 'validation_error',
+                  'message': 'Unsupported library action "$action".',
+                },
+              }),
+              400,
+            );
+          }
+          if (host == 'phonarr-real' &&
+              urlPath == '/api/v1/library/A-1/extras') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'relativePath': 'booklet/01.jpg',
+                    'name': '01.jpg',
+                    'sizeBytes': 12,
+                    'isRasterImage': true,
+                    'contentType': 'image/jpeg',
+                  },
+                  <String, Object?>{
+                    'relativePath': 'notes.svg',
+                    'name': 'notes.svg',
+                    'sizeBytes': 24,
+                    'isRasterImage': false,
+                    'contentType': 'application/octet-stream',
+                  },
+                  <String, Object?>{
+                    'relativePath': '../escape.jpg',
+                    'name': 'escape.jpg',
+                    'sizeBytes': 10,
+                    'isRasterImage': true,
+                    'contentType': 'image/jpeg',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (host == 'phonarr-real' &&
+              urlPath == '/api/v1/library/A-1/extras/booklet/01.jpg') {
+            return http.Response.bytes(
+              Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]),
+              200,
+            );
+          }
+          return http.Response('unexpected $host $urlPath', 404);
+        }),
+      );
+      portal.database
+        ..createInstance(
+          id: 'inkarr-real',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Inkarr Real',
+          baseUrl: 'http://inkarr-real:8092',
+          apiKey: 'ink-key',
+          mediaTypes: const <MediaType>[MediaType.manga],
+        )
+        ..createInstance(
+          id: 'phonarr-real',
+          kind: ServiceInstanceKind.phonarr,
+          name: 'Phonarr Real',
+          baseUrl: 'http://phonarr-real:8090',
+          apiKey: 'pho-key',
+          mediaTypes: const <MediaType>[MediaType.audio],
+        );
+
+      expect(
+        (await portal.send(
+          'POST',
+          '/api/v1/library/sync',
+          apiKey: portal.adminAdultKey,
+          body: const <String, Object?>{},
+        )).statusCode,
+        200,
+      );
+
+      final libResp = await portal.send(
+        'GET',
+        '/api/v1/library',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(libResp.statusCode, 200);
+      final items =
+          ((jsonDecode(await libResp.readAsString())
+                      as Map<String, Object?>)['items']
+                  as List<Object?>)
+              .cast<Map<String, Object?>>();
+      final byId = <String, Map<String, Object?>>{
+        for (final item in items) item['id'] as String: item,
+      };
+      expect(
+        (byId['manga:anilist:M-1']!['capabilities']
+            as Map<String, Object?>)['hydrate'],
+        isTrue,
+      );
+      final a1 = byId['audio:asmr-200:A-1']!;
+      expect(a1['lrcMode'], 'en-only');
+      expect(a1['capabilities'], <String, Object?>{
+        'generateSubtitles': true,
+        'lrcToggle': true,
+        'extrasGallery': true,
+      });
+      final a2 = byId['audio:asmr-200:A-2']!;
+      expect(a2['capabilities'], <String, Object?>{
+        'generateSubtitles': true,
+        'lrcToggle': true,
+        'extrasGallery': false,
+      });
+
+      // Composite /subtitles -> generate_subtitles
+      final subsResp = await portal.send(
+        'POST',
+        '/api/v1/library/${Uri.encodeComponent('audio:asmr-200:A-1')}/subtitles',
+        apiKey: portal.memberSfwKey,
+        body: const <String, Object?>{},
+      );
+      expect(subsResp.statusCode, 200);
+      final subsCall = upstreamCalls.last;
+      expect(subsCall.uri.path, '/api/v1/library/A-1/actions');
+      expect(subsCall.uri.queryParameters['providerId'], 'asmr-200');
+      expect(
+        (jsonDecode(subsCall.body) as Map<String, Object?>)['action'],
+        'generate_subtitles',
+      );
+      expect(
+        portal.database
+            .getLibraryItem(
+              CanonicalMediaId(
+                mediaType: MediaType.audio,
+                providerId: 'asmr-200',
+                externalId: 'A-1',
+              ),
+            )!
+            .capabilitiesState['subtitlesStatus'],
+        'queued',
+      );
+
+      // Composite /lrc rejects invalid mode before upstream HTTP.
+      final callsBeforeInvalid = upstreamCalls.length;
+      final badLrcResp = await portal.send(
+        'POST',
+        '/api/v1/library/${Uri.encodeComponent('audio:asmr-200:A-1')}/lrc',
+        apiKey: portal.memberSfwKey,
+        body: const <String, Object?>{'mode': 'bogus'},
+      );
+      expect(badLrcResp.statusCode, 400);
+      expect(upstreamCalls.length, callsBeforeInvalid);
+
+      // Composite /lrc normalizes legacy 'en' -> 'en-only' and persists 'bilingual'.
+      final lrcEnResp = await portal.send(
+        'POST',
+        '/api/v1/library/${Uri.encodeComponent('audio:asmr-200:A-1')}/lrc',
+        apiKey: portal.memberSfwKey,
+        body: const <String, Object?>{'mode': 'en'},
+      );
+      expect(lrcEnResp.statusCode, 200);
+      final lrcEnBody =
+          jsonDecode(upstreamCalls.last.body) as Map<String, Object?>;
+      expect(lrcEnBody['action'], 'set_lrc_mode');
+      expect(
+        (lrcEnBody['parameters'] as Map<String, Object?>)['lrcMode'],
+        'en-only',
+      );
+      expect(
+        (lrcEnBody['parameters'] as Map<String, Object?>).containsKey('mode'),
+        isFalse,
+      );
+
+      final lrcBiResp = await portal.send(
+        'POST',
+        '/api/v1/library/${Uri.encodeComponent('audio:asmr-200:A-1')}/lrc',
+        apiKey: portal.memberSfwKey,
+        body: const <String, Object?>{'lrcMode': 'bilingual'},
+      );
+      expect(lrcBiResp.statusCode, 200);
+      expect(
+        portal.database
+            .getLibraryItem(
+              CanonicalMediaId(
+                mediaType: MediaType.audio,
+                providerId: 'asmr-200',
+                externalId: 'A-1',
+              ),
+            )!
+            .capabilitiesState['lrcMode'],
+        'bilingual',
+      );
+
+      // Extras listing parses Phonarr ExtraFileEntry and drops traversal paths.
+      final extrasResp = await portal.send(
+        'GET',
+        '/api/v1/library/${Uri.encodeComponent('audio:asmr-200:A-1')}/extras',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(extrasResp.statusCode, 200);
+      final extraItems =
+          ((jsonDecode(await extrasResp.readAsString())
+                      as Map<String, Object?>)['items']
+                  as List<Object?>)
+              .cast<Map<String, Object?>>();
+      expect(extraItems, hasLength(2));
+      expect(extraItems[0]['id'], 'booklet/01.jpg');
+      expect(extraItems[0]['title'], '01.jpg');
+      expect(extraItems[0]['kind'], 'image');
+      expect(extraItems[0]['mimeType'], 'image/jpeg');
+      expect(extraItems[0]['sizeBytes'], 12);
+      expect(extraItems[1]['id'], 'notes.svg');
+      expect(extraItems[1]['kind'], 'file');
+
+      // Nested extra proxy hits /extras/booklet/01.jpg and sets inline filename="01.jpg".
+      final nestedFileResp = await portal.send(
+        'GET',
+        '/api/v1/library/${Uri.encodeComponent('audio:asmr-200:A-1')}/extras/file?id=booklet%2F01.jpg',
+        apiKey: portal.memberSfwKey,
+      );
+      expect(nestedFileResp.statusCode, 200);
+      expect(nestedFileResp.headers['content-type'], 'image/jpeg');
+      expect(
+        nestedFileResp.headers['content-disposition'],
+        'inline; filename="01.jpg"',
+      );
+      expect(
+        upstreamCalls.last.uri.path,
+        '/api/v1/library/A-1/extras/booklet/01.jpg',
+      );
+      expect(upstreamCalls.last.uri.queryParameters['providerId'], 'asmr-200');
+
+      // Traversal & malformed extra asset identifiers return 400.
+      for (final badId in const <String>[
+        '../x',
+        'a//b',
+        r'a\b',
+        '/abs',
+        'a/.',
+        'a/',
+      ]) {
+        final badResp = await portal.send(
+          'GET',
+          '/api/v1/library/${Uri.encodeComponent('audio:asmr-200:A-1')}/extras/file?id=${Uri.encodeQueryComponent(badId)}',
+          apiKey: portal.memberSfwKey,
+        );
+        expect(badResp.statusCode, 400, reason: 'Expected 400 for id="$badId"');
+      }
     });
   });
 }

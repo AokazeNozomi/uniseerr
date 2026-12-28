@@ -344,7 +344,7 @@ void main() {
           'PRAGMA journal_mode;',
         );
         expect(modeRow.first.values.first.toString().toLowerCase(), 'wal');
-        expect(fileDatabase.manager.schemaVersion, 2);
+        expect(fileDatabase.manager.schemaVersion, 3);
       } finally {
         fileDatabase.close();
       }
@@ -1033,6 +1033,31 @@ void main() {
       try {
         raw
           ..execute('DELETE FROM schema_migrations WHERE version >= 2;')
+          ..execute('DROP TABLE IF EXISTS watch_rule_matches;')
+          ..execute('DROP TABLE watch_rules;')
+          ..execute('''
+              CREATE TABLE watch_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                query TEXT NOT NULL,
+                max_pages INTEGER NOT NULL DEFAULT 3,
+                is_adult INTEGER NOT NULL DEFAULT 0 CHECK (is_adult IN (0, 1)),
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                auto_paused INTEGER NOT NULL DEFAULT 0 CHECK (auto_paused IN (0, 1)),
+                last_checked_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              );
+              ''')
+          ..execute(
+            'CREATE INDEX idx_watch_rules_user ON watch_rules(user_id);',
+          )
+          ..execute(
+            'CREATE INDEX idx_watch_rules_enabled_adult ON watch_rules(enabled, is_adult);',
+          )
           ..execute('''
               INSERT INTO users (
                 id, username, display_name, role, created_at, updated_at
@@ -1099,7 +1124,7 @@ void main() {
 
       final migrated = UniseerrDatabase.open(dbPath);
       try {
-        expect(migrated.manager.schemaVersion, 2);
+        expect(migrated.manager.schemaVersion, 3);
         final sql = migrated.manager.database;
 
         final userRow = sql
@@ -1334,6 +1359,124 @@ void main() {
         () => database.updateMediaRequest(req.id, message: '   '),
         throwsA(isA<ValidationError>()),
       );
+    });
+
+    test('migrates v2 database to v3 preserving watch_rules and deduplicating watch_rule_matches', () {
+      final tempDir = createPackageTestTempDir('uniseerr_v3_mig_');
+      final dbPath = path.join(tempDir.path, 'UniSeerr.db');
+      final opener = UniseerrDatabase.open(dbPath);
+      final u = opener.createInitialAdmin(
+        username: 'mig-admin',
+        displayName: 'Mig Admin',
+      );
+      opener.createWatchRule(
+        userId: u.id,
+        name: 'Legacy Rule',
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        query: 'legacy',
+      );
+      opener.close();
+      final rawV2 = sqlite3.open(dbPath);
+      try {
+        rawV2
+          ..execute('DROP TABLE IF EXISTS watch_rule_matches;')
+          ..execute(
+            'CREATE TABLE watch_rules_v2 AS SELECT id, user_id, name, media_type, provider_id, query, max_pages, is_adult, enabled, auto_paused, last_checked_at, created_at, updated_at FROM watch_rules;',
+          )
+          ..execute('DROP TABLE watch_rules;')
+          ..execute('''
+            CREATE TABLE watch_rules (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              name TEXT NOT NULL,
+              media_type TEXT NOT NULL,
+              provider_id TEXT NOT NULL,
+              query TEXT NOT NULL,
+              max_pages INTEGER NOT NULL DEFAULT 3,
+              is_adult INTEGER NOT NULL DEFAULT 0 CHECK (is_adult IN (0, 1)),
+              enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+              auto_paused INTEGER NOT NULL DEFAULT 0 CHECK (auto_paused IN (0, 1)),
+              last_checked_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+          ''')
+          ..execute('INSERT INTO watch_rules SELECT * FROM watch_rules_v2;')
+          ..execute('DROP TABLE watch_rules_v2;')
+          ..execute('DELETE FROM schema_migrations WHERE version >= 3;');
+      } finally {
+        rawV2.dispose();
+      }
+
+      final upgraded = UniseerrDatabase.open(dbPath);
+      addTearDown(upgraded.close);
+      final rule = upgraded.listWatchRules().single;
+      expect(rule.name, 'Legacy Rule');
+      expect(rule.autoRequest, isFalse);
+
+      final now = DateTime.utc(2026, 12, 27, 22, 0);
+      final first = upgraded.watchRules.recordNewMatches(
+        rule.id,
+        const <WatchRuleMatchCandidate>[
+          WatchRuleMatchCandidate(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: '42',
+            title: 'Answer Movie',
+          ),
+        ],
+        now: now,
+      );
+      expect(first, hasLength(1));
+
+      final second = upgraded.watchRules.recordNewMatches(
+        rule.id,
+        const <WatchRuleMatchCandidate>[
+          WatchRuleMatchCandidate(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: '42',
+            title: 'Answer Movie',
+          ),
+          WatchRuleMatchCandidate(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: '43',
+            title: 'Sequel Movie',
+          ),
+        ],
+        now: now,
+      );
+      expect(second.map((item) => item.externalId), <String>['43']);
+    });
+
+    test('UniseerrConfig parses scheduler interval env vars and rejects invalid values', () {
+      final defaults = UniseerrConfig.fromEnvironment(const <String, String>{});
+      expect(defaults.librarySyncIntervalMinutes, 15);
+      expect(defaults.requestPollIntervalSeconds, 60);
+      expect(defaults.watchRuleIntervalMinutes, 60);
+
+      final disabled = UniseerrConfig.fromEnvironment(const <String, String>{
+        'LIBRARY_SYNC_INTERVAL_MINUTES': '0',
+        'REQUEST_POLL_INTERVAL_SECONDS': '0',
+        'WATCH_RULE_INTERVAL_MINUTES': '0',
+      });
+      expect(disabled.librarySyncIntervalMinutes, 0);
+      expect(disabled.requestPollIntervalSeconds, 0);
+      expect(disabled.watchRuleIntervalMinutes, 0);
+
+      for (final (key, badValue) in const <(String, String)>[
+        ('LIBRARY_SYNC_INTERVAL_MINUTES', '-1'),
+        ('REQUEST_POLL_INTERVAL_SECONDS', 'abc'),
+        ('WATCH_RULE_INTERVAL_MINUTES', '-5'),
+      ]) {
+        expect(
+          () => UniseerrConfig.fromEnvironment(<String, String>{key: badValue}),
+          throwsA(isA<FormatException>()),
+          reason: 'Expected FormatException for $key=$badValue',
+        );
+      }
     });
   });
 }

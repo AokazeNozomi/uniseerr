@@ -13,3 +13,4 @@ workspace:
   - apps/inkarr/runner
   - apps/phonarr/server
   - apps/phonarr/runner
+  - tests/integration

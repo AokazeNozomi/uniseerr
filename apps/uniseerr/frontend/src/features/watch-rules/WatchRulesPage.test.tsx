@@ -21,6 +21,7 @@ describe('WatchRulesPage', () => {
         query: 'artist',
         maxPages: 2,
         isAdult: true,
+        autoRequest: false,
         enabled: false,
         autoPaused: true,
         autoPauseReason: 'Paused because adult content access was revoked.',
@@ -38,6 +39,7 @@ describe('WatchRulesPage', () => {
         const created: WatchRule = {
           id: '2',
           ...body,
+          autoRequest: body.autoRequest ?? false,
           enabled: true,
           autoPaused: false,
         };
@@ -45,8 +47,9 @@ describe('WatchRulesPage', () => {
         return Response.json(created, { status: 201 });
       }
       if (url.endsWith('/api/v1/watch-rules/1') && init?.method === 'PATCH') {
+        const patch = JSON.parse(String(init.body)) as Partial<WatchRule>;
         rules = rules.map((rule) =>
-          rule.id === '1' ? { ...rule, enabled: true, autoPaused: false } : rule,
+          rule.id === '1' ? { ...rule, ...patch } : rule,
         );
         return Response.json(rules[0]);
       }
@@ -75,9 +78,23 @@ describe('WatchRulesPage', () => {
     await user.type(screen.getByLabelText('Provider'), 'anilist');
     await user.type(screen.getByLabelText('Search Query'), 'fantasy');
     await user.click(screen.getByLabelText('Include 18+ results'));
+    await user.click(screen.getByLabelText('Auto-request new matches'));
     await user.click(screen.getByRole('button', { name: 'Add Rule' }));
 
     expect(await screen.findByText('New Release Rule')).toBeVisible();
+    expect(screen.getByText('Auto-Request')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Enable Auto-Request' }));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([url, init]) =>
+            String(url).endsWith('/api/v1/watch-rules/1') &&
+            init?.method === 'PATCH' &&
+            String(init.body).includes('"autoRequest":true'),
+        ),
+      ).toBe(true),
+    );
 
     await user.click(screen.getByRole('button', { name: 'Delete Paused Adult Rule' }));
     await waitFor(() => expect(screen.queryByText('Paused Adult Rule')).not.toBeInTheDocument());

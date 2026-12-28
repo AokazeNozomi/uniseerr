@@ -48,6 +48,9 @@ The published `compose.yaml` runs with:
 | `OIDC_ALLOW_LOCAL_FALLBACK` | `false` | Show local username/password sign-in alongside OIDC |
 | `EXTERNAL_ADMIN_USERS` | unset | Comma-separated `Remote-User` values granted the `admin` role in `external` mode |
 | `EXTERNAL_ADMIN_GROUPS` | unset | Comma-separated `Remote-Groups` values granted the `admin` role in `external` mode |
+| `LIBRARY_SYNC_INTERVAL_MINUTES` | `15` | Periodic library ownership sync interval in minutes (`0` disables) |
+| `REQUEST_POLL_INTERVAL_SECONDS` | `60` | Periodic Fulfillment/ownership request polling interval in seconds (`0` disables) |
+| `WATCH_RULE_INTERVAL_MINUTES` | `60` | Periodic watch-rule evaluation interval in minutes (`0` disables) |
 
 UniSeerr stores its SQLite database and encrypted/redacted integration settings under `/config` (protect `/config` with host-level disk encryption or backups as appropriate). Optional regional egress proxies are configured on external runner sidecars such as `phonarr-runner` or `inkarr-runner`, not on UniSeerr.
 

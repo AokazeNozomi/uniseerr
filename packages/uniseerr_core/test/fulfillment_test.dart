@@ -329,6 +329,11 @@ void main() {
             );
           }
           if (request.url.pathSegments.last == 'cancel') {
+            expect(
+              request.headers['content-type'],
+              contains('application/json'),
+            );
+            expect(request.body, '{}');
             return http.Response(
               jsonEncode(<String, Object?>{
                 'remoteRequestId': 'req:42',

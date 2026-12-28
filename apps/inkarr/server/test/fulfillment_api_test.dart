@@ -711,16 +711,61 @@ Future<void> main() async {
       'x-api-key': 'inkarr-api-key-test',
       'content-type': 'application/json',
     };
+    // Library item GET and actions support ?providerId= query parameter parity
+    // and reject conflicting query vs body providerId values with 400.
+    final getA = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8092/api/v1/library/SHARED-LIB-1?providerId=provider-a',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(getA.statusCode, 200);
+    expect(
+      (jsonDecode(await getA.readAsString())
+          as Map<String, Object?>)['providerId'],
+      'provider-a',
+    );
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse(
+            'http://localhost:8092/api/v1/library/SHARED-LIB-1?providerId=missing',
+          ),
+          headers: authHeaders,
+        ),
+      )).statusCode,
+      404,
+    );
+
+    final conflictAction = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse(
+          'http://localhost:8092/api/v1/library/SHARED-LIB-1/actions/hydrate?providerId=provider-a',
+        ),
+        headers: authHeaders,
+        body: jsonEncode(const <String, Object?>{
+          'providerId': 'provider-b',
+          'anilistId': 888,
+        }),
+      ),
+    );
+    expect(conflictAction.statusCode, 400);
+
     final hydrateResp = await app.handler(
       shelf.Request(
         'POST',
         Uri.parse(
-          'http://localhost:8092/api/v1/library/SHARED-LIB-1/actions/hydrate',
+          'http://localhost:8092/api/v1/library/SHARED-LIB-1/actions?providerId=provider-a',
         ),
         headers: authHeaders,
         body: jsonEncode(const <String, Object?>{
-          'providerId': 'provider-a',
-          'anilistId': 888,
+          'action': 'hydrate',
+          'parameters': <String, Object?>{'anilistId': 888},
         }),
       ),
     );
@@ -738,7 +783,7 @@ Future<void> main() async {
       shelf.Request(
         'POST',
         Uri.parse(
-          'http://localhost:8092/api/v1/library/SHARED-LIB-1/actions/reinject_comicinfo',
+          'http://localhost:8092/api/v1/library/SHARED-LIB-1/actions/reinject_comicinfo?providerId=provider-a',
         ),
         headers: authHeaders,
         body: jsonEncode(const <String, Object?>{'providerId': 'provider-a'}),

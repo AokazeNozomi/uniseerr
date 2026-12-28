@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: UniSeerr API
-  version: 1.3.0
+  version: 1.4.0
   description: >
     Pure-API unified multi-media discovery, request, library ownership, watch
     rule, and instance-bound fulfillment portal for Movies, TV, Anime,
@@ -155,7 +155,7 @@ components:
         lastTestedAt: { type: string, format: date-time }
     WatchRule:
       type: object
-      required: [id, name, mediaType, providerId, query, maxPages, isAdult, enabled, autoPaused]
+      required: [id, name, mediaType, providerId, query, maxPages, isAdult, autoRequest, enabled, autoPaused]
       properties:
         id: { type: string }
         name: { type: string }
@@ -164,6 +164,7 @@ components:
         query: { type: string }
         maxPages: { type: integer }
         isAdult: { type: boolean }
+        autoRequest: { type: boolean }
         enabled: { type: boolean }
         autoPaused: { type: boolean }
         autoPauseReason: { type: string }
@@ -631,11 +632,12 @@ paths:
   /api/v1/library/{itemKey}/lrc:
     post:
       tags: [Library]
-      summary: Switch lyric mode for a composite library item key
+      summary: Switch lyric mode for a composite library item key (accepts lrcMode "en-only" or "bilingual"; legacy "mode"/"en" aliases supported)
       parameters:
         - { name: itemKey, in: path, required: true, schema: { type: string } }
       responses:
         '200': { description: Action result }
+        '400': { description: Unsupported LRC mode }
   /api/v1/library/{itemKey}/extras:
     get:
       tags: [Library]
@@ -647,7 +649,7 @@ paths:
   /api/v1/library/{itemKey}/extras/file:
     get:
       tags: [Library]
-      summary: Proxy bonus extra file by composite library item key
+      summary: Proxy bonus extra file by composite library item key (supports nested relative paths under _extras/)
       parameters:
         - { name: itemKey, in: path, required: true, schema: { type: string } }
         - { name: id, in: query, required: true, schema: { type: string } }
@@ -677,6 +679,7 @@ paths:
                 query: { type: string }
                 maxPages: { type: integer, default: 3, minimum: 1, maximum: 20 }
                 isAdult: { type: boolean }
+                autoRequest: { type: boolean, default: false }
                 enabled: { type: boolean }
       responses:
         '201': { description: Watch rule created }

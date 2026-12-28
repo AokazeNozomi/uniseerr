@@ -20,6 +20,7 @@ final class WatchRuleRepository {
     required String query,
     int maxPages = 3,
     bool isAdult = false,
+    bool autoRequest = false,
     bool enabled = true,
     DateTime? now,
   }) {
@@ -31,8 +32,8 @@ final class WatchRuleRepository {
       '''
       INSERT INTO watch_rules (
         user_id, name, media_type, provider_id, query, max_pages,
-        is_adult, enabled, auto_paused, last_checked_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?);
+        is_adult, auto_request, enabled, auto_paused, last_checked_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?);
       ''',
       <Object?>[
         userId,
@@ -42,6 +43,7 @@ final class WatchRuleRepository {
         requireNonEmptyText(query, 'query'),
         maxPages,
         isAdult ? 1 : 0,
+        autoRequest ? 1 : 0,
         enabled ? 1 : 0,
         timestamp,
         timestamp,
@@ -66,8 +68,10 @@ final class WatchRuleRepository {
     String? query,
     int? maxPages,
     bool? isAdult,
+    bool? autoRequest,
     bool? enabled,
     bool? autoPaused,
+    bool resetLastChecked = false,
     DateTime? now,
   }) {
     if (maxPages != null && maxPages < 1) {
@@ -83,6 +87,7 @@ final class WatchRuleRepository {
         return null;
       }
       final existing = WatchRuleRecord.fromRow(rows.first);
+      final existingLastCheckedAt = rows.first['last_checked_at'];
       database.execute(
         '''
         UPDATE watch_rules SET
@@ -90,8 +95,10 @@ final class WatchRuleRepository {
           query = ?,
           max_pages = ?,
           is_adult = ?,
+          auto_request = ?,
           enabled = ?,
           auto_paused = ?,
+          last_checked_at = ?,
           updated_at = ?
         WHERE id = ?;
         ''',
@@ -100,8 +107,10 @@ final class WatchRuleRepository {
           query != null ? requireNonEmptyText(query, 'query') : existing.query,
           maxPages ?? existing.maxPages,
           (isAdult ?? existing.isAdult) ? 1 : 0,
+          (autoRequest ?? existing.autoRequest) ? 1 : 0,
           (enabled ?? existing.enabled) ? 1 : 0,
           (autoPaused ?? existing.autoPaused) ? 1 : 0,
+          resetLastChecked ? null : existingLastCheckedAt,
           timestamp,
           id,
         ],
@@ -111,6 +120,99 @@ final class WatchRuleRepository {
         <Object?>[id],
       );
       return WatchRuleRecord.fromRow(updatedRows.first);
+    });
+  }
+
+  /// Returns all enabled, non-paused watch rules eligible for scheduled runs.
+  List<WatchRuleRecord> listScheduledCandidateRules() {
+    final rows = _database.select(
+      'SELECT * FROM watch_rules WHERE enabled = 1 AND auto_paused = 0 ORDER BY id ASC;',
+    );
+    return rows.map(WatchRuleRecord.fromRow).toList(growable: false);
+  }
+
+  /// Returns candidates from [candidates] that are not yet recorded in
+  /// `watch_rule_matches` for [ruleId], deduplicating within [candidates].
+  List<WatchRuleMatchCandidate> filterUnseenMatches(
+    int ruleId,
+    List<WatchRuleMatchCandidate> candidates,
+  ) {
+    if (candidates.isEmpty) {
+      return const <WatchRuleMatchCandidate>[];
+    }
+    final seenInBatch = <String>{};
+    final unseen = <WatchRuleMatchCandidate>[];
+    for (final candidate in candidates) {
+      final providerId = candidate.providerId.trim().toLowerCase();
+      final externalId = candidate.externalId.trim();
+      final key =
+          '${candidate.mediaType.wireValue}\x00$providerId\x00$externalId';
+      if (!seenInBatch.add(key)) {
+        continue;
+      }
+      final existing = _database.select(
+        '''
+        SELECT 1 FROM watch_rule_matches
+        WHERE rule_id = ? AND media_type = ? AND provider_id = ? AND external_id = ?
+        LIMIT 1;
+        ''',
+        <Object?>[
+          ruleId,
+          candidate.mediaType.wireValue,
+          providerId,
+          externalId,
+        ],
+      );
+      if (existing.isEmpty) {
+        unseen.add(candidate);
+      }
+    }
+    return unseen;
+  }
+
+  /// Atomically records [candidates] for [ruleId] using `INSERT OR IGNORE` and
+  /// returns only matches that were newly inserted.
+  List<WatchRuleMatchCandidate> recordNewMatches(
+    int ruleId,
+    List<WatchRuleMatchCandidate> candidates, {
+    DateTime? now,
+  }) {
+    if (candidates.isEmpty) {
+      return const <WatchRuleMatchCandidate>[];
+    }
+    final timestamp = sqliteUtcNow(now);
+    return _manager.runInImmediateTransaction((database) {
+      final ruleExists = database.select(
+        'SELECT 1 FROM watch_rules WHERE id = ? LIMIT 1;',
+        <Object?>[ruleId],
+      );
+      if (ruleExists.isEmpty) {
+        return const <WatchRuleMatchCandidate>[];
+      }
+      final newlySeen = <WatchRuleMatchCandidate>[];
+      for (final candidate in candidates) {
+        database.execute(
+          '''
+          INSERT OR IGNORE INTO watch_rule_matches (
+            rule_id, media_type, provider_id, external_id, title, seen_at
+          ) VALUES (?, ?, ?, ?, ?, ?);
+          ''',
+          <Object?>[
+            ruleId,
+            candidate.mediaType.wireValue,
+            candidate.providerId.trim().toLowerCase(),
+            candidate.externalId.trim(),
+            candidate.title.trim().isEmpty
+                ? candidate.externalId.trim()
+                : candidate.title.trim(),
+            timestamp,
+          ],
+        );
+        if (database.updatedRows > 0) {
+          newlySeen.add(candidate);
+        }
+      }
+      return newlySeen;
     });
   }
 

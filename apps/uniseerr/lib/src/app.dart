@@ -22,6 +22,7 @@ import 'services/cover_store.dart';
 import 'services/discover_service.dart';
 import 'services/integration_service.dart';
 import 'services/library_sync_service.dart';
+import 'services/portal_scheduler.dart';
 import 'services/request_service.dart';
 import 'services/watch_rule_service.dart';
 import 'services/webhook_service.dart';
@@ -71,6 +72,7 @@ class UniseerrApp {
     required this.requestService,
     required this.librarySyncService,
     required this.watchRuleService,
+    required this.portalScheduler,
     required this.webhookService,
     required this.adminService,
     required this.routeRegistry,
@@ -92,6 +94,7 @@ class UniseerrApp {
   final RequestService requestService;
   final LibrarySyncService librarySyncService;
   final WatchRuleService watchRuleService;
+  final PortalScheduler portalScheduler;
   final WebhookService webhookService;
   final AdminService adminService;
   final RouteRegistry routeRegistry;
@@ -319,7 +322,26 @@ class UniseerrApp {
       final watchRuleService = WatchRuleService(
         database: resolvedDatabase,
         discoverService: discoverService,
+        config: config,
+        requestService: requestService,
+        redactor: resolvedRedactor,
+        logger: logger,
         clock: clock,
+      );
+
+      final portalScheduler = PortalScheduler(
+        librarySyncService: librarySyncService,
+        requestService: requestService,
+        watchRuleService: watchRuleService,
+        librarySyncInterval: Duration(
+          minutes: config.librarySyncIntervalMinutes,
+        ),
+        requestPollInterval: Duration(
+          seconds: config.requestPollIntervalSeconds,
+        ),
+        watchRuleInterval: Duration(minutes: config.watchRuleIntervalMinutes),
+        redactor: resolvedRedactor,
+        logger: logger,
       );
 
       final webhookService = WebhookService(
@@ -442,6 +464,7 @@ class UniseerrApp {
         requestService: requestService,
         librarySyncService: librarySyncService,
         watchRuleService: watchRuleService,
+        portalScheduler: portalScheduler,
         webhookService: webhookService,
         adminService: adminService,
         routeRegistry: routeRegistry,

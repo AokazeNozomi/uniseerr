@@ -54,13 +54,14 @@ Follow [docs/architecture/TESTING.md](docs/architecture/TESTING.md):
 ## 5. Verification Before Committing
 ```bash
 dart pub get
-dart format --output=none --set-exit-if-changed packages apps
+dart format --output=none --set-exit-if-changed packages apps tests
 dart analyze --fatal-infos
 (cd packages/uniseerr_core && dart test)
 (cd packages/uniseerr_providers && dart test)
 (cd apps/uniseerr && dart test)
 (cd apps/inkarr/server && dart test) && (cd apps/inkarr/runner && dart test)
 (cd apps/phonarr/server && dart test) && (cd apps/phonarr/runner && dart test)
+(cd tests/integration && dart test -r expanded)
 npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_providers/tsconfig.json
 npm run typecheck --workspaces --if-present && npm test --workspaces --if-present && npm run build --workspaces --if-present
 mkdocs build --strict -f apps/uniseerr/mkdocs.yml

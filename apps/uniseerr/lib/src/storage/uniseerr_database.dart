@@ -43,6 +43,12 @@ class UniseerrDatabase {
       description: 'Normalize pre-upgrade millisecond UTC timestamps to microsecond width',
       up: _normalizeTimestampsV2,
     ),
+    DatabaseMigration(
+      version: 3,
+      description:
+          'Add watch_rules.auto_request and watch_rule_matches dedup table',
+      up: _migrateWatchRulesV3,
+    ),
   ];
 
   /// Opens or creates the SQLite database at [filePath] and runs migrations.
@@ -274,6 +280,28 @@ class UniseerrDatabase {
           ''');
       }
     }
+  }
+
+  static void _migrateWatchRulesV3(Database database) {
+    database
+      ..execute('''
+        ALTER TABLE watch_rules
+          ADD COLUMN auto_request INTEGER NOT NULL DEFAULT 0 CHECK (auto_request IN (0, 1));
+      ''')
+      ..execute('''
+        CREATE TABLE watch_rule_matches (
+          rule_id INTEGER NOT NULL REFERENCES watch_rules(id) ON DELETE CASCADE,
+          media_type TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          external_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          seen_at TEXT NOT NULL,
+          PRIMARY KEY (rule_id, media_type, provider_id, external_id)
+        );
+      ''')
+      ..execute(
+        'CREATE INDEX idx_watch_rule_matches_seen ON watch_rule_matches(rule_id, seen_at);',
+      );
   }
 
   /// Closes the underlying SQLite connection.
@@ -598,6 +626,10 @@ class UniseerrDatabase {
   LibraryItemRecord? getLibraryItem(CanonicalMediaId id) =>
       library.getLibraryItem(id);
 
+  LibraryItemRecord? findMatchingLibraryItemForRequest(
+    MediaRequestRecord request,
+  ) => library.findMatchingLibraryItemForRequest(request);
+
   int countLibraryItems({
     required bool allowAdult,
     MediaType? mediaType,
@@ -728,6 +760,9 @@ class UniseerrDatabase {
   void ratchetInstanceAdultData(String instanceId, {DateTime? now}) =>
       requests.ratchetInstanceAdultData(instanceId, now: now);
 
+  List<MediaRequestRecord> listActiveMediaRequests() =>
+      requests.listActiveMediaRequests();
+
   List<MediaRequestRecord> listMediaRequests({
     required bool allowAdult,
     int? requestedByUserId,
@@ -827,6 +862,7 @@ class UniseerrDatabase {
     required String query,
     int maxPages = 3,
     bool isAdult = false,
+    bool autoRequest = false,
     bool enabled = true,
     DateTime? now,
   }) => watchRules.createWatchRule(
@@ -837,6 +873,7 @@ class UniseerrDatabase {
     query: query,
     maxPages: maxPages,
     isAdult: isAdult,
+    autoRequest: autoRequest,
     enabled: enabled,
     now: now,
   );
@@ -850,8 +887,10 @@ class UniseerrDatabase {
     String? query,
     int? maxPages,
     bool? isAdult,
+    bool? autoRequest,
     bool? enabled,
     bool? autoPaused,
+    bool resetLastChecked = false,
     DateTime? now,
   }) => watchRules.updateWatchRule(
     id,
@@ -859,10 +898,26 @@ class UniseerrDatabase {
     query: query,
     maxPages: maxPages,
     isAdult: isAdult,
+    autoRequest: autoRequest,
     enabled: enabled,
     autoPaused: autoPaused,
+    resetLastChecked: resetLastChecked,
     now: now,
   );
+
+  List<WatchRuleRecord> listScheduledCandidateRules() =>
+      watchRules.listScheduledCandidateRules();
+
+  List<WatchRuleMatchCandidate> filterUnseenWatchRuleMatches(
+    int ruleId,
+    List<WatchRuleMatchCandidate> candidates,
+  ) => watchRules.filterUnseenMatches(ruleId, candidates);
+
+  List<WatchRuleMatchCandidate> recordNewWatchRuleMatches(
+    int ruleId,
+    List<WatchRuleMatchCandidate> candidates, {
+    DateTime? now,
+  }) => watchRules.recordNewMatches(ruleId, candidates, now: now);
 
   void touchWatchRuleChecked(int id, DateTime checkedAt) =>
       watchRules.touchWatchRuleChecked(id, checkedAt);

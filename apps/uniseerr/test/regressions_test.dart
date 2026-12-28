@@ -1331,16 +1331,40 @@ void main() {
           return http.Response(
             jsonEncode(<String, Object?>{
               'data': <String, Object?>{
-                'titles': <Map<String, Object?>>[
-                  <String, Object?>{
-                    'id': 'sc-1',
-                    'name': 'Blank Provider Ids',
-                    'facet': 'series',
-                    'monitored': true,
-                    'anilistId': '  ',
-                    'tmdbId': '',
-                  },
-                ],
+                'titles': <String, Object?>{
+                  'hasMore': false,
+                  'totalCount': 2,
+                  'items': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'id': 'sc-1',
+                      'name': 'Blank Provider Ids',
+                      'facet': 'SERIES',
+                      'monitored': true,
+                      'sizeBytes': 2048,
+                      'episodesOnDisk': 1,
+                      'episodesOwned': 1,
+                      'externalIds': <Map<String, Object?>>[
+                        <String, Object?>{'source': 'anilist', 'value': '  '},
+                        <String, Object?>{'source': 'tmdb', 'value': ''},
+                      ],
+                    },
+                    <String, Object?>{
+                      'id': 'sc-unowned',
+                      'name': 'Monitored Only Title',
+                      'facet': 'ANIME',
+                      'monitored': true,
+                      'sizeBytes': 0,
+                      'episodesOnDisk': 0,
+                      'episodesOwned': 0,
+                      'externalIds': <Map<String, Object?>>[
+                        <String, Object?>{
+                          'source': 'anilist',
+                          'value': '99999',
+                        },
+                      ],
+                    },
+                  ],
+                },
               },
             }),
             200,
@@ -1394,6 +1418,16 @@ void main() {
         ),
       ),
       isNotNull,
+    );
+    expect(
+      database.getLibraryItem(
+        CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: '99999',
+        ),
+      ),
+      isNull,
     );
     expect(
       database.getLibraryItem(

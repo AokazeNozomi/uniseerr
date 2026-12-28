@@ -185,7 +185,7 @@ class FulfillmentClient {
       'requests',
       remoteRequestId,
       'cancel',
-    ]);
+    ], body: const <String, Object?>{});
     return FulfillmentJobStatus.fromJson(json);
   }
 

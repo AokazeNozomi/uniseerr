@@ -1,6 +1,6 @@
 name: phonarr
 description: Core Phonarr server, audio transcoding/tagging pipeline, Prowlarr/download client ingestion, KeigoSub client, and Fulfillment Protocol v1 API.
-version: 0.4.0
+version: 0.5.0
 repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 

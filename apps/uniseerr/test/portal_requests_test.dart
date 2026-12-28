@@ -162,7 +162,8 @@ Future<void> main() async {
           201,
         );
       }
-      if (host == 'phonarr' && path == '/api/v1/library/RJ123456/extras/file') {
+      if (host == 'phonarr' &&
+          request.url.path == '/api/v1/library/RJ123456/extras/art.png') {
         return http.Response.bytes(validPngBytes, 200);
       }
       if (host == 'phonarr' && path == '/api/v1/library/RJ123456/extras') {
@@ -170,10 +171,11 @@ Future<void> main() async {
           jsonEncode(<String, Object?>{
             'items': <Map<String, Object?>>[
               <String, Object?>{
-                'id': 'art.png',
-                'title': 'Cover Art',
-                'kind': 'image',
-                'mimeType': 'image/png',
+                'relativePath': 'art.png',
+                'name': 'art.png',
+                'sizeBytes': validPngBytes.length,
+                'isRasterImage': true,
+                'contentType': 'image/png',
               },
             ],
           }),
@@ -1259,6 +1261,696 @@ Future<void> main() async {
                 as Map<String, Object?>)['error']
             as Map<String, Object?>)['code'],
         'duplicate_active_request',
+      );
+    });
+
+    test('pollActiveRequests polls Fulfillment in batches, reconciles Scryer/Radarr/Sonarr ownership, honors monotonicity, and isolates errors', () async {
+      final now = DateTime.utc(2026, 12, 27, 21, 0);
+      final notifications = <({String url, String eventType})>[];
+      final statusBatchSizes = <int>[];
+      final database = UniseerrDatabase.inMemory()
+        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..createInstance(
+          id: 'inkarr-ok',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Inkarr OK',
+          baseUrl: 'http://inkarr-ok:8092',
+          apiKey: 'ink-key',
+          mediaTypes: const <MediaType>[MediaType.manga],
+        )
+        ..createInstance(
+          id: 'inkarr-down',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Inkarr Down',
+          baseUrl: 'http://inkarr-down:8092',
+          apiKey: 'ink-down-key',
+          mediaTypes: const <MediaType>[MediaType.manga],
+        )
+        ..createInstance(
+          id: 'scryer-1',
+          kind: ServiceInstanceKind.scryer,
+          name: 'Scryer',
+          baseUrl: 'http://scryer-1:8080',
+          apiKey: 'sc-key',
+          mediaTypes: const <MediaType>[MediaType.anime],
+        );
+
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(
+          configDir: tempDir.path,
+          allowAdultContent: true,
+          anilistEnabled: false,
+        ),
+        database: database,
+        clock: () => now,
+        internalHttpClient: MockClient((request) async {
+          if (request.url.host == 'inkarr-down') {
+            return http.Response('offline', 503);
+          }
+          if (request.url.host == 'inkarr-ok' &&
+              request.url.path == '/api/v1/system/status') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'appName': 'Inkarr',
+                'version': '0.5.0',
+                'mediaType': 'manga',
+                'capabilities': <String>['hydrate'],
+                'providers': const <String>[],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'inkarr-ok' &&
+              request.url.path == '/api/v1/requests/status') {
+            final ids =
+                (request.url.queryParametersAll['ids'] ?? const <String>[])
+                    .expand((value) => value.split(','))
+                    .map((value) => value.trim())
+                    .where((value) => value.isNotEmpty)
+                    .toList();
+            statusBatchSizes.add(ids.length);
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  if (ids.contains('rem-complete'))
+                    <String, Object?>{
+                      'remoteRequestId': 'rem-complete',
+                      'status': 'completed',
+                      'progressPercent': 100.0,
+                      'stage': 'completed',
+                      'libraryExternalId': 'M-DONE',
+                    },
+                  if (ids.contains('rem-adult'))
+                    <String, Object?>{
+                      'remoteRequestId': 'rem-adult',
+                      'status': 'completed',
+                      'progressPercent': 100.0,
+                      'stage': 'completed',
+                      'libraryExternalId': 'M-ADULT',
+                    },
+                  if (ids.contains('rem-fetch-fail'))
+                    <String, Object?>{
+                      'remoteRequestId': 'rem-fetch-fail',
+                      'status': 'completed',
+                      'progressPercent': 100.0,
+                      'stage': 'completed',
+                      'libraryExternalId': 'M-PRESERVE',
+                    },
+                  if (ids.contains('rem-fail-closed'))
+                    <String, Object?>{
+                      'remoteRequestId': 'rem-fail-closed',
+                      'status': 'completed',
+                      'progressPercent': 100.0,
+                      'stage': 'completed',
+                      'libraryExternalId': 'M-FAIL-CLOSED',
+                    },
+                  if (ids.contains('rem-existing-lib'))
+                    <String, Object?>{
+                      'remoteRequestId': 'rem-existing-lib',
+                      'status': 'downloading',
+                      'progressPercent': 45.0,
+                      'stage': 'downloading',
+                    },
+                  if (ids.contains('rem-stale'))
+                    <String, Object?>{
+                      'remoteRequestId': 'rem-stale',
+                      'status': 'downloading',
+                      'progressPercent': 20.0,
+                      'stage': 'downloading',
+                    },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'inkarr-ok' &&
+              request.url.path == '/api/v1/library/M-DONE') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'externalId': 'M-DONE',
+                'providerId': 'prov',
+                'canonicalIds': <String, String>{
+                  'prov': 'M-DONE',
+                  'anilist': '4242',
+                },
+                'title': 'Completed Manga',
+                'subtitle': 'Vol. 1',
+                'isAdult': false,
+                'capabilitiesState': <String, Object?>{
+                  'hasComicInfo': true,
+                  'format': 'cbz',
+                },
+                'updatedAt': '2026-12-27T21:00:00.000000Z',
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'inkarr-ok' &&
+              request.url.path == '/api/v1/library/M-ADULT') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'externalId': 'M-ADULT',
+                'providerId': 'prov',
+                'canonicalIds': <String, String>{'prov': 'M-ADULT'},
+                'title': 'Promoted Adult Manga',
+                'isAdult': true,
+                'capabilitiesState': <String, Object?>{'format': 'cbz'},
+                'updatedAt': '2026-12-27T21:00:00.000000Z',
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'inkarr-ok' &&
+              (request.url.path == '/api/v1/library/M-PRESERVE' ||
+                  request.url.path == '/api/v1/library/M-FAIL-CLOSED')) {
+            return http.Response('unavailable', 503);
+          }
+          return http.Response('unexpected', 404);
+        }),
+        notificationHttpClient: MockClient((request) async {
+          final payload = jsonDecode(request.body) as Map<String, Object?>;
+          notifications.add((
+            url: request.url.toString(),
+            eventType: payload['event'] as String,
+          ));
+          return http.Response('{"ok":true}', 200);
+        }),
+      );
+      addTearDown(app.close);
+
+      final doneReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-DONE',
+        ),
+        title: 'Completed Manga',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-ok',
+        remoteRequestId: 'rem-complete',
+        now: now,
+      );
+      final adultReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-ADULT',
+        ),
+        title: 'Promoted Adult Manga',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-ok',
+        remoteRequestId: 'rem-adult',
+        now: now,
+      );
+      final preserveReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-PRESERVE',
+        ),
+        title: 'Preserved Manga',
+        isAdult: true,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-ok',
+        remoteRequestId: 'rem-fetch-fail',
+        now: now,
+      );
+      database.upsertLibraryItem(
+        id: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-PRESERVE',
+        ),
+        canonicalIds: const <String, String>{'prov': 'M-PRESERVE', 'mal': '99'},
+        title: 'Preserved Manga',
+        subtitle: 'Original Subtitle',
+        isAdult: true,
+        instanceId: 'inkarr-ok',
+        playbackUrl: 'https://komga.example/book/1',
+        coverRef: '/api/v1/covers/sfw/m-preserve',
+        capabilitiesState: const <String, Object?>{
+          'capabilities': <String, Object?>{'hydrate': true},
+          'format': 'cbz',
+        },
+        updatedAt: now,
+      );
+      final failClosedReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-FAIL-CLOSED',
+        ),
+        title: 'Unverified Completion Manga',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-ok',
+        remoteRequestId: 'rem-fail-closed',
+        now: now,
+      );
+      final existingLibReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-EXISTING',
+        ),
+        title: 'Existing Upgrade Manga',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-ok',
+        remoteRequestId: 'rem-existing-lib',
+        now: now,
+      );
+      database.upsertLibraryItem(
+        id: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-EXISTING',
+        ),
+        canonicalIds: const <String, String>{'prov': 'M-EXISTING'},
+        title: 'Existing Upgrade Manga',
+        isAdult: false,
+        instanceId: 'inkarr-ok',
+        updatedAt: now,
+      );
+      final staleReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-STALE',
+        ),
+        title: 'Processing Manga',
+        isAdult: false,
+        status: RequestStatus.processing,
+        progressPercent: 80,
+        fulfillmentInstanceId: 'inkarr-ok',
+        remoteRequestId: 'rem-stale',
+        now: now,
+      );
+      // Add extra active requests so batch polling crosses the 100-ID chunk boundary.
+      for (var i = 0; i < 98; i++) {
+        database.createMediaRequest(
+          mediaId: CanonicalMediaId(
+            mediaType: MediaType.manga,
+            providerId: 'prov',
+            externalId: 'M-BULK-$i',
+          ),
+          title: 'Bulk Manga $i',
+          isAdult: false,
+          status: RequestStatus.submitted,
+          fulfillmentInstanceId: 'inkarr-ok',
+          remoteRequestId: 'rem-bulk-$i',
+          now: now,
+        );
+      }
+      database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-DOWN',
+        ),
+        title: 'Down Instance Manga',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-down',
+        remoteRequestId: 'rem-down',
+        now: now,
+      );
+      final scryerReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: '185515',
+        ),
+        title: 'Multi-Season Anime',
+        isAdult: false,
+        status: RequestStatus.downloading,
+        progressPercent: 50,
+        fulfillmentInstanceId: 'scryer-1',
+        now: now,
+      );
+      database.upsertLibraryItem(
+        id: CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: '158559',
+        ),
+        canonicalIds: const <String, String>{'anilist': '158559'},
+        title: 'Multi-Season Anime',
+        isAdult: false,
+        instanceId: 'scryer-1',
+        capabilitiesState: const <String, Object?>{
+          'externalIds': <String, List<String>>{
+            'anilist': <String>['158559', '185515'],
+          },
+        },
+        updatedAt: now,
+      );
+
+      final summary = await app.requestService.pollActiveRequests();
+      expect(summary['errors'], 2);
+      expect(statusBatchSizes, equals(<int>[100, 4]));
+      expect(
+        database.getMediaRequestById(doneReq.id)!.status,
+        RequestStatus.available,
+      );
+      final doneItem = database.getLibraryItem(
+        CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-DONE',
+        ),
+      )!;
+      expect(doneItem.canonicalIds['anilist'], '4242');
+      expect(doneItem.subtitle, 'Vol. 1');
+      expect(
+        (doneItem.capabilitiesState['capabilities'] as Map)['hydrate'],
+        isTrue,
+      );
+
+      // Promoted adult library item ratchets request & library item and notifies ONLY adult webhook.
+      expect(database.getMediaRequestById(adultReq.id)!.isAdult, isTrue);
+      expect(
+        database
+            .getLibraryItem(
+              CanonicalMediaId(
+                mediaType: MediaType.manga,
+                providerId: 'prov',
+                externalId: 'M-ADULT',
+              ),
+            )!
+            .isAdult,
+        isTrue,
+      );
+      expect(
+        notifications
+            .where((n) => n.url == 'https://hooks.example.com/adult')
+            .toList(),
+        hasLength(2),
+      );
+      expect(
+        notifications
+            .where((n) => n.url == 'https://hooks.example.com/sfw')
+            .toList(),
+        hasLength(2),
+      );
+
+      // Non-adult completion whose getLibraryItem fails must fail closed (defer transition).
+      expect(
+        database.getMediaRequestById(failClosedReq.id)!.status,
+        RequestStatus.submitted,
+      );
+      expect(
+        database.getLibraryItem(
+          CanonicalMediaId(
+            mediaType: MediaType.manga,
+            providerId: 'prov',
+            externalId: 'M-FAIL-CLOSED',
+          ),
+        ),
+        isNull,
+      );
+
+      // Failed getLibraryItem preserves same-instance metadata & derived capabilities.
+      expect(
+        database.getMediaRequestById(preserveReq.id)!.status,
+        RequestStatus.available,
+      );
+      final preservedItem = database.getLibraryItem(
+        CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-PRESERVE',
+        ),
+      )!;
+      expect(preservedItem.canonicalIds['mal'], '99');
+      expect(preservedItem.subtitle, 'Original Subtitle');
+      expect(preservedItem.playbackUrl, 'https://komga.example/book/1');
+      expect(preservedItem.coverRef, '/api/v1/covers/sfw/m-preserve');
+      expect(
+        (preservedItem.capabilitiesState['capabilities'] as Map)['hydrate'],
+        isTrue,
+      );
+
+      // Authoritative in-progress Inkarr job is NOT prematurely completed by existing library row.
+      expect(
+        database.getMediaRequestById(existingLibReq.id)!.status,
+        RequestStatus.downloading,
+      );
+      expect(
+        database.getMediaRequestById(staleReq.id)!.status,
+        RequestStatus.processing,
+      );
+      expect(
+        database.getMediaRequestById(scryerReq.id)!.status,
+        RequestStatus.available,
+      );
+      expect(
+        notifications.where((n) => n.eventType == 'request_available'),
+        hasLength(4),
+      );
+
+      // Non-numeric extrasCount must not throw during capability derivation or serialization.
+      final derived = LibrarySyncService.mergeDerivedCapabilities(
+        ServiceInstanceKind.phonarr,
+        const <String, Object?>{'extrasCount': 'invalid'},
+        null,
+      );
+      expect((derived['capabilities'] as Map)['extrasGallery'], isFalse);
+      final serialized = PortalSerializers.libraryItem(
+        LibraryItemRecord(
+          mediaType: MediaType.audio,
+          providerId: 'prov',
+          externalId: 'BAD-EXTRAS',
+          canonicalIds: const <String, String>{},
+          title: 'Bad Extras Count',
+          isAdult: false,
+          capabilitiesState: const <String, Object?>{'extrasCount': 'invalid'},
+          updatedAt: now,
+        ),
+      );
+      expect((serialized['capabilities'] as Map)['extrasGallery'], isNot(true));
+
+      // Transient /system/status failure must not clobber existing same-instance capabilities.
+      final preservedPhonarr = LibrarySyncService.mergeDerivedCapabilities(
+        ServiceInstanceKind.phonarr,
+        const <String, Object?>{'format': 'flac'},
+        null,
+        existingCapabilitiesState: const <String, Object?>{
+          'capabilities': <String, Object?>{
+            'generateSubtitles': true,
+            'lrcToggle': true,
+          },
+        },
+      );
+      final preservedPhonarrCaps = preservedPhonarr['capabilities'] as Map;
+      expect(preservedPhonarrCaps['generateSubtitles'], isTrue);
+      expect(preservedPhonarrCaps['lrcToggle'], isTrue);
+      final preservedInkarr = LibrarySyncService.mergeDerivedCapabilities(
+        ServiceInstanceKind.inkarr,
+        const <String, Object?>{'format': 'cbz'},
+        null,
+        existingCapabilitiesState: const <String, Object?>{
+          'capabilities': <String, Object?>{'hydrate': false},
+        },
+      );
+      expect((preservedInkarr['capabilities'] as Map)['hydrate'], isFalse);
+      // Healthy /system/status lacking 'hydrate' sets hydrate=false (differs from null fallback).
+      final nonHydratingInkarr = LibrarySyncService.mergeDerivedCapabilities(
+        ServiceInstanceKind.inkarr,
+        const <String, Object?>{'format': 'cbz'},
+        const FulfillmentSystemStatus(
+          appName: 'Inkarr',
+          version: '0.5.0',
+          mediaType: 'manga',
+          capabilities: <String>[],
+          providers: <FulfillmentProviderInfo>[],
+        ),
+      );
+      expect((nonHydratingInkarr['capabilities'] as Map)['hydrate'], isFalse);
+    });
+
+    test('pollActiveRequests ownership reconciliation checks coverStore adult status and ratchets matched library items', () async {
+      final now = DateTime.utc(2026, 12, 27, 21, 30);
+      final notifications = <({String url, String eventType})>[];
+      final database = UniseerrDatabase.inMemory()
+        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..createInstance(
+          id: 'scryer-1',
+          kind: ServiceInstanceKind.scryer,
+          name: 'Scryer',
+          baseUrl: 'http://scryer-1:8080',
+          apiKey: 'sc-key',
+          mediaTypes: const <MediaType>[MediaType.anime],
+        );
+
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(
+          configDir: tempDir.path,
+          allowAdultContent: true,
+          anilistEnabled: false,
+        ),
+        database: database,
+        clock: () => now,
+        notificationHttpClient: MockClient((request) async {
+          final payload = jsonDecode(request.body) as Map<String, Object?>;
+          notifications.add((
+            url: request.url.toString(),
+            eventType: payload['event'] as String,
+          ));
+          return http.Response('{"ok":true}', 200);
+        }),
+      );
+      addTearDown(app.close);
+
+      final reqMediaId = CanonicalMediaId(
+        mediaType: MediaType.anime,
+        providerId: 'anilist',
+        externalId: '185515',
+      );
+      final matchedMediaId = CanonicalMediaId(
+        mediaType: MediaType.anime,
+        providerId: 'anilist',
+        externalId: '158559',
+      );
+      final req = database.createMediaRequest(
+        mediaId: reqMediaId,
+        title: 'Ratcheted Anime',
+        isAdult: false,
+        status: RequestStatus.downloading,
+        progressPercent: 50,
+        fulfillmentInstanceId: 'scryer-1',
+        now: now,
+      );
+      // CoverStore marks the requested ID adult after request creation without ratcheting media_requests.
+      app.coverStore.registerCover(
+        mediaId: reqMediaId,
+        isAdult: true,
+        remoteUrl: 'https://s4.anilist.co/file/anilistcdn/cover/185515.jpg',
+      );
+      database.upsertLibraryItem(
+        id: matchedMediaId,
+        canonicalIds: const <String, String>{'anilist': '158559'},
+        title: 'Ratcheted Anime',
+        isAdult: false,
+        instanceId: 'scryer-1',
+        capabilitiesState: const <String, Object?>{
+          'externalIds': <String, List<String>>{
+            'anilist': <String>['158559', '185515'],
+          },
+        },
+        updatedAt: now,
+      );
+
+      await app.requestService.pollActiveRequests();
+      expect(
+        database.getMediaRequestById(req.id)!.status,
+        RequestStatus.available,
+      );
+      expect(database.getMediaRequestById(req.id)!.isAdult, isTrue);
+      expect(database.getLibraryItem(matchedMediaId)!.isAdult, isTrue);
+      expect(
+        notifications.where((n) => n.url == 'https://hooks.example.com/sfw'),
+        isEmpty,
+      );
+      expect(
+        notifications.where((n) => n.url == 'https://hooks.example.com/adult'),
+        hasLength(1),
+      );
+    });
+
+    test('pollActiveRequests ownership reconciliation prefers older adult alias row over newer SFW alias row', () async {
+      final earlier = DateTime.utc(2026, 12, 27, 19, 0);
+      final later = DateTime.utc(2026, 12, 27, 22, 0);
+      final notifications = <({String url, String eventType})>[];
+      final database = UniseerrDatabase.inMemory()
+        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..createInstance(
+          id: 'scryer-1',
+          kind: ServiceInstanceKind.scryer,
+          name: 'Scryer',
+          baseUrl: 'http://scryer-1:8080',
+          apiKey: 'sc-key',
+          mediaTypes: const <MediaType>[MediaType.anime],
+        );
+
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(
+          configDir: tempDir.path,
+          allowAdultContent: true,
+          anilistEnabled: false,
+        ),
+        database: database,
+        clock: () => later,
+        notificationHttpClient: MockClient((request) async {
+          final payload = jsonDecode(request.body) as Map<String, Object?>;
+          notifications.add((
+            url: request.url.toString(),
+            eventType: payload['event'] as String,
+          ));
+          return http.Response('{"ok":true}', 200);
+        }),
+      );
+      addTearDown(app.close);
+
+      final req = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: '185515',
+        ),
+        title: 'Ambiguous Alias Anime',
+        isAdult: false,
+        status: RequestStatus.downloading,
+        progressPercent: 50,
+        fulfillmentInstanceId: 'scryer-1',
+        now: earlier,
+      );
+      // Older adult alias row.
+      database.upsertLibraryItem(
+        id: CanonicalMediaId(
+          mediaType: MediaType.tv,
+          providerId: 'tvdb',
+          externalId: '999',
+        ),
+        canonicalIds: const <String, String>{'anilist': '185515'},
+        title: 'Adult Alias',
+        isAdult: true,
+        instanceId: 'scryer-1',
+        updatedAt: earlier,
+      );
+      // Newer SFW alias row.
+      database.upsertLibraryItem(
+        id: CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: '158559',
+        ),
+        canonicalIds: const <String, String>{'anilist': '158559'},
+        title: 'SFW Alias',
+        isAdult: false,
+        instanceId: 'scryer-1',
+        capabilitiesState: const <String, Object?>{
+          'externalIds': <String, List<String>>{
+            'anilist': <String>['158559', '185515'],
+          },
+        },
+        updatedAt: later,
+      );
+
+      await app.requestService.pollActiveRequests();
+      expect(database.getMediaRequestById(req.id)!.isAdult, isTrue);
+      expect(
+        notifications.where((n) => n.url == 'https://hooks.example.com/sfw'),
+        isEmpty,
+      );
+      expect(
+        notifications.where((n) => n.url == 'https://hooks.example.com/adult'),
+        hasLength(1),
       );
     });
   });

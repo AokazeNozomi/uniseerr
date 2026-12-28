@@ -448,7 +448,22 @@ void main() {
           }
           final body = jsonDecode(request.body) as Map<String, Object?>;
           final query = body['query'] as String;
+          final variables = body['variables'] as Map<String, Object?>?;
           if (query.contains('addTitleAndQueueDownload')) {
+            final input = variables!['input'] as Map<String, Object?>;
+            expect(input['facet'], 'ANIME');
+            expect(input['tmdbId'], 1234);
+            expect(input.containsKey('anilistId'), isFalse);
+            expect(input.containsKey('rootFolderPath'), isFalse);
+            expect(
+              input['externalIds'],
+              contains(
+                equals(<String, Object?>{
+                  'source': 'anilist',
+                  'value': '21507',
+                }),
+              ),
+            );
             return http.Response(
               jsonEncode(<String, Object?>{
                 'data': <String, Object?>{
@@ -464,12 +479,39 @@ void main() {
               200,
             );
           }
-          if (query.contains('addTitle')) {
+          expect(query, contains(r'$facet: MediaFacetValue'));
+          expect(variables?['facet'], anyOf(isNull, 'ANIME'));
+          final offset = (variables?['offset'] as int?) ?? 0;
+          if (offset == 0) {
             return http.Response(
               jsonEncode(<String, Object?>{
                 'data': <String, Object?>{
-                  'addTitle': <String, Object?>{
-                    'title': <String, Object?>{'id': 't-1', 'name': 'Show'},
+                  'titles': <String, Object?>{
+                    'hasMore': true,
+                    'totalCount': 2,
+                    'items': <Map<String, Object?>>[
+                      <String, Object?>{
+                        'id': 't-1',
+                        'name': 'Show 1',
+                        'facet': 'SERIES',
+                        'monitored': true,
+                        'sizeBytes': 1024,
+                        'episodesOnDisk': 1,
+                        'episodesOwned': 1,
+                        'episodesTotal': 12,
+                        'externalIds': <Map<String, Object?>>[
+                          <String, Object?>{'source': 'tvdb', 'value': '777'},
+                          <String, Object?>{
+                            'source': 'anilist',
+                            'value': '100',
+                          },
+                          <String, Object?>{
+                            'source': 'anilist',
+                            'value': '101',
+                          },
+                        ],
+                      },
+                    ],
                   },
                 },
               }),
@@ -479,15 +521,23 @@ void main() {
           return http.Response(
             jsonEncode(<String, Object?>{
               'data': <String, Object?>{
-                'titles': <Map<String, Object?>>[
-                  <String, Object?>{
-                    'id': 't-1',
-                    'name': 'Show',
-                    'facet': 'series',
-                    'monitored': true,
-                    'tvdbId': '777',
-                  },
-                ],
+                'titles': <String, Object?>{
+                  'hasMore': false,
+                  'totalCount': 2,
+                  'items': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'id': 't-2',
+                      'name': 'Monitored Only',
+                      'facet': 'ANIME',
+                      'monitored': true,
+                      'sizeBytes': 0,
+                      'episodesOnDisk': 0,
+                      'episodesOwned': 0,
+                      'episodesTotal': 12,
+                      'externalIds': const <Map<String, Object?>>[],
+                    },
+                  ],
+                },
               },
             }),
             200,
@@ -495,14 +545,47 @@ void main() {
         }),
       );
       expect(await scryer.getHealth(), isTrue);
-      expect((await scryer.getTitles()).single.tvdbId, '777');
+      final titles = await scryer.getTitles(facet: 'anime');
+      expect(titles, hasLength(2));
+      expect(titles[0].tvdbId, '777');
+      expect(titles[0].anilistId, '100');
+      expect(titles[0].externalIdsBySource['anilist'], <String>['100', '101']);
+      expect(titles[0].hasFiles, isTrue);
+      expect(titles[1].hasFiles, isFalse);
       expect(
         (await scryer.addTitleAndQueueDownload(
           name: 'Queued Show',
-          facet: 'series',
+          facet: 'anime',
+          tmdbId: '1234',
+          anilistId: '21507',
+          rootFolderPath: '/ignored',
         )).queued,
         isTrue,
       );
+
+      // Guard against infinite/200-page loops when Scryer returns hasMore=true with empty items.
+      var emptyPageCalls = 0;
+      final emptyScryer = ScryerClient(
+        baseUrl: 'http://scryer.internal:8080',
+        apiKey: 'scryer-key',
+        httpClient: MockClient((request) async {
+          emptyPageCalls += 1;
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'data': <String, Object?>{
+                'titles': <String, Object?>{
+                  'hasMore': true,
+                  'totalCount': 10,
+                  'items': const <Object?>[],
+                },
+              },
+            }),
+            200,
+          );
+        }),
+      );
+      expect(await emptyScryer.getTitles(), isEmpty);
+      expect(emptyPageCalls, 1);
     });
 
     test('JellyfinClient, KomgaClient, and ShokoClient parse libraries and build deep links', () async {

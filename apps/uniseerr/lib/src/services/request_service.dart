@@ -14,6 +14,7 @@ import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'cover_store.dart';
 import 'integration_service.dart';
+import 'library_sync_service.dart';
 import 'portal_serializers.dart';
 
 /// Handles media request creation, `AdultPolicy` gating, rolling quota
@@ -512,6 +513,404 @@ class RequestService {
       );
     }
     return _serializeRequest(updated);
+  }
+
+  /// Applies a monotonic fulfillment status update (shared by inbound
+  /// webhooks and background polling), ratcheting adult flags, optionally
+  /// upserting the promoted library item on `available`, and dispatching
+  /// isolated terminal notifications.
+  Future<({MediaRequestRecord record, bool applied})>
+  applyFulfillmentStatusUpdate({
+    required MediaRequestRecord target,
+    required ServiceInstanceRecord instance,
+    required String rawStatus,
+    required double progressPercent,
+    String? remoteRequestId,
+    String? stage,
+    String? message,
+    bool clearMessage = false,
+    String? error,
+    bool eventIsAdult = false,
+    String? libraryExternalId,
+    Map<String, String>? libraryCanonicalIds,
+    String? librarySubtitle,
+    String? libraryPlaybackUrl,
+    String? libraryCoverRef,
+    Map<String, Object?>? libraryCapabilitiesState,
+  }) async {
+    final normalizedRemoteRequestId = normalizeOptionalText(remoteRequestId);
+    final normalizedStage = normalizeOptionalText(stage);
+    final normalizedMessage = normalizeOptionalText(message);
+    final normalizedError = normalizeOptionalText(error);
+    final normalizedLibraryExternalId = normalizeOptionalText(
+      libraryExternalId,
+    );
+
+    final rawCoverUrl = target.options['coverUrl'];
+    final coverIsAdult =
+        rawCoverUrl is String && coverStore.isCoverUrlAdult(rawCoverUrl);
+    final libraryMediaId = normalizedLibraryExternalId != null
+        ? CanonicalMediaId(
+            mediaType: target.mediaType,
+            providerId: target.providerId,
+            externalId: normalizedLibraryExternalId,
+          )
+        : null;
+    final existingLibrary = libraryMediaId != null
+        ? database.getLibraryItem(libraryMediaId)
+        : null;
+    final effectiveIsAdult =
+        target.isAdult ||
+        eventIsAdult ||
+        instance.isAdult ||
+        (existingLibrary?.isAdult ?? false) ||
+        coverStore.isCanonicalMediaAdult(target.mediaId) ||
+        coverIsAdult ||
+        (libraryMediaId != null &&
+            libraryMediaId != target.mediaId &&
+            coverStore.isCanonicalMediaAdult(libraryMediaId));
+    if (effectiveIsAdult) {
+      if (!target.isAdult) {
+        database.ratchetRequestAdult(target.id, now: _clock());
+      }
+      database.ratchetLibraryItemAdult(target.mediaId, now: _clock());
+      coverStore.ratchetCanonicalMediaAdult(target.mediaId);
+      if (libraryMediaId != null && libraryMediaId != target.mediaId) {
+        database.ratchetLibraryItemAdult(libraryMediaId, now: _clock());
+        coverStore.ratchetCanonicalMediaAdult(libraryMediaId);
+      }
+    }
+
+    final nextStatus = parseFulfillmentStatus(rawStatus);
+    final updated = database.transitionIfAccepted(
+      target.id,
+      predicate: (current) =>
+          current.fulfillmentInstanceId == instance.id &&
+          (current.remoteRequestId == null ||
+              normalizedRemoteRequestId == null ||
+              current.remoteRequestId == normalizedRemoteRequestId) &&
+          acceptsFulfillmentUpdate(current, nextStatus, progressPercent) &&
+          !((normalizedRemoteRequestId == null ||
+                  current.remoteRequestId == normalizedRemoteRequestId) &&
+              current.status == nextStatus &&
+              current.progressPercent == progressPercent &&
+              (normalizedStage == null || current.stage == normalizedStage)),
+      status: nextStatus,
+      remoteRequestId: normalizedRemoteRequestId,
+      progressPercent: progressPercent,
+      stage: normalizedStage,
+      message: normalizedMessage,
+      clearMessage: clearMessage && normalizedMessage == null,
+      error: normalizedError,
+      clearError: normalizedError == null,
+      now: _clock(),
+    );
+    if (updated == null) {
+      final latest = database.getMediaRequestById(target.id);
+      if (latest == null) {
+        throw const NotFoundError('Referenced media request was not found.');
+      }
+      if (latest.fulfillmentInstanceId != instance.id) {
+        throw const ForbiddenError(
+          'Webhook instance does not own the referenced media request.',
+          code: 'webhook_cross_instance_forbidden',
+        );
+      }
+      if (latest.remoteRequestId != null &&
+          normalizedRemoteRequestId != null &&
+          latest.remoteRequestId != normalizedRemoteRequestId) {
+        throw const ForbiddenError(
+          'Webhook refers to a different fulfillment job.',
+        );
+      }
+      return (record: latest, applied: false);
+    }
+
+    if (nextStatus == RequestStatus.available && libraryMediaId != null) {
+      final sameInstance =
+          existingLibrary != null && existingLibrary.instanceId == instance.id;
+      final mergedCanonicalIds = <String, String>{
+        if (sameInstance) ...existingLibrary.canonicalIds,
+        ...?libraryCanonicalIds,
+        target.providerId: target.externalId,
+      };
+      final mergedCapabilitiesState = _mergeCapabilitiesState(
+        sameInstance
+            ? existingLibrary.capabilitiesState
+            : const <String, Object?>{},
+        libraryCapabilitiesState ?? const <String, Object?>{},
+      );
+      database.upsertLibraryItem(
+        id: libraryMediaId,
+        canonicalIds: mergedCanonicalIds,
+        title: target.title,
+        subtitle:
+            normalizeOptionalText(librarySubtitle) ??
+            (sameInstance ? existingLibrary.subtitle : null),
+        isAdult: effectiveIsAdult,
+        instanceId: instance.id,
+        playbackUrl:
+            normalizeOptionalText(libraryPlaybackUrl) ??
+            (sameInstance ? existingLibrary.playbackUrl : null),
+        coverRef:
+            normalizeOptionalText(libraryCoverRef) ??
+            (sameInstance ? existingLibrary.coverRef : null),
+        capabilitiesState: mergedCapabilitiesState,
+        updatedAt: _clock(),
+      );
+    }
+
+    if (nextStatus == RequestStatus.available ||
+        nextStatus == RequestStatus.failed) {
+      await sendNotification(
+        NotificationEvent(
+          eventType: nextStatus == RequestStatus.available
+              ? 'request_available'
+              : 'request_failed',
+          title: nextStatus == RequestStatus.available
+              ? 'Now available: ${updated.title}'
+              : 'Request failed: ${updated.title}',
+          message: nextStatus == RequestStatus.available
+              ? 'Completed by ${instance.name}.'
+              : (normalizedError ?? 'Fulfillment failed in ${instance.name}.'),
+          isAdult: effectiveIsAdult,
+          mediaType: updated.mediaType,
+          timestamp: _clock(),
+        ),
+      );
+    }
+    return (record: updated, applied: true);
+  }
+
+  /// Polls active Fulfillment requests in batches and reconciles remaining
+  /// active `*arr`/Scryer requests against confirmed on-disk `library_items`.
+  Future<Map<String, Object?>> pollActiveRequests() async {
+    final activeRequests = database.listActiveMediaRequests();
+    var updatedCount = 0;
+    var errorCount = 0;
+
+    final polledFulfillmentRequestIds = <int>{};
+    final byFulfillmentInstance = <String, List<MediaRequestRecord>>{};
+    for (final request in activeRequests) {
+      final instanceId = request.fulfillmentInstanceId;
+      final remoteId = request.remoteRequestId;
+      if (instanceId == null ||
+          instanceId.isEmpty ||
+          remoteId == null ||
+          remoteId.isEmpty) {
+        continue;
+      }
+      final instance = database.getInstanceById(instanceId);
+      if (instance != null &&
+          (instance.kind == ServiceInstanceKind.inkarr ||
+              instance.kind == ServiceInstanceKind.phonarr)) {
+        polledFulfillmentRequestIds.add(request.id);
+        if (instance.enabled) {
+          byFulfillmentInstance
+              .putIfAbsent(instanceId, () => <MediaRequestRecord>[])
+              .add(request);
+        }
+      }
+    }
+
+    for (final entry in byFulfillmentInstance.entries) {
+      final instance = database.getInstanceById(entry.key);
+      if (instance == null || !instance.enabled) {
+        continue;
+      }
+      final byRemoteId = <String, List<MediaRequestRecord>>{};
+      for (final request in entry.value) {
+        byRemoteId
+            .putIfAbsent(request.remoteRequestId!, () => <MediaRequestRecord>[])
+            .add(request);
+      }
+      final remoteIds = byRemoteId.keys.toList(growable: false);
+      final client = integrationService.createFulfillmentClient(instance);
+      FulfillmentSystemStatus? systemStatus;
+      var fetchedSystemStatus = false;
+      try {
+        for (var start = 0; start < remoteIds.length; start += 100) {
+          final end = start + 100 < remoteIds.length
+              ? start + 100
+              : remoteIds.length;
+          final chunk = remoteIds.sublist(start, end);
+          final statuses = await client.getRequestsStatus(chunk);
+          for (final job in statuses) {
+            final targets = byRemoteId[job.remoteRequestId];
+            if (targets == null) {
+              continue;
+            }
+            for (final target in targets) {
+              final nextStatus = parseFulfillmentStatus(job.status);
+              var libraryIsAdult = false;
+              Map<String, String>? libraryCanonicalIds;
+              String? librarySubtitle;
+              Map<String, Object?>? libraryCapabilities;
+              final libExternalId = normalizeOptionalText(
+                job.libraryExternalId,
+              );
+              if (nextStatus == RequestStatus.available &&
+                  libExternalId != null) {
+                final existingLibraryItem = database.getLibraryItem(
+                  CanonicalMediaId(
+                    mediaType: target.mediaType,
+                    providerId: target.providerId,
+                    externalId: libExternalId,
+                  ),
+                );
+                final alreadyAdult =
+                    _resolveRequestAdult(
+                      target,
+                      overrideTargetInstanceId: instance.id,
+                    ) ||
+                    (existingLibraryItem?.isAdult ?? false);
+                if (!fetchedSystemStatus) {
+                  fetchedSystemStatus = true;
+                  try {
+                    systemStatus = await client.getSystemStatus();
+                  } on Object catch (error) {
+                    _logger.fine(
+                      'Best-effort system status fetch failed after poll '
+                      'completion for instance=${instance.id}: '
+                      '${redactor.redactString(error.toString())}',
+                    );
+                  }
+                }
+                try {
+                  final libItem = await client.getLibraryItem(
+                    libExternalId,
+                    providerId: target.providerId,
+                  );
+                  libraryIsAdult = libItem.isAdult;
+                  libraryCanonicalIds = libItem.canonicalIds;
+                  librarySubtitle = libItem.subtitle;
+                  libraryCapabilities =
+                      LibrarySyncService.mergeDerivedCapabilities(
+                        instance.kind,
+                        libItem.capabilitiesState,
+                        systemStatus,
+                        existingCapabilitiesState:
+                            existingLibraryItem != null &&
+                                existingLibraryItem.instanceId == instance.id
+                            ? existingLibraryItem.capabilitiesState
+                            : null,
+                      );
+                } on Object catch (error) {
+                  if (!alreadyAdult) {
+                    errorCount += 1;
+                    _logger.warning(
+                      'Deferring completion for request=${target.id} because '
+                      'library item fetch failed and adult status cannot be '
+                      'verified: ${redactor.redactString(error.toString())}',
+                    );
+                    continue;
+                  }
+                  _logger.fine(
+                    'Best-effort library fetch failed after poll completion '
+                    'for request=${target.id}: '
+                    '${redactor.redactString(error.toString())}',
+                  );
+                }
+              }
+              final outcome = await applyFulfillmentStatusUpdate(
+                target: target,
+                instance: instance,
+                rawStatus: job.status,
+                progressPercent: job.progressPercent,
+                remoteRequestId: job.remoteRequestId,
+                stage: job.stage,
+                message: job.message,
+                error: job.error,
+                eventIsAdult: libraryIsAdult,
+                libraryExternalId: libExternalId,
+                libraryCanonicalIds: libraryCanonicalIds,
+                librarySubtitle: librarySubtitle,
+                libraryCapabilitiesState: libraryCapabilities,
+              );
+              if (outcome.applied) {
+                updatedCount += 1;
+              }
+            }
+          }
+        }
+      } on Object catch (error) {
+        errorCount += 1;
+        _logger.warning(
+          'Request poll failed for instance=${instance.id}: '
+          '${redactor.redactString(error.toString())}',
+        );
+      } finally {
+        client.close();
+      }
+    }
+
+    // Reconcile active non-webhook / *arr / Scryer requests against confirmed library ownership.
+    for (final original in activeRequests) {
+      if (polledFulfillmentRequestIds.contains(original.id)) {
+        continue;
+      }
+      final current = database.getMediaRequestById(original.id);
+      if (current == null ||
+          const <RequestStatus>{
+                RequestStatus.submitted,
+                RequestStatus.downloading,
+                RequestStatus.processing,
+              }.contains(current.status) ==
+              false) {
+        continue;
+      }
+      final matched = database.findMatchingLibraryItemForRequest(current);
+      if (matched == null || matched.instanceId == null) {
+        continue;
+      }
+      final effectiveIsAdult =
+          _resolveRequestAdult(
+            current,
+            overrideTargetInstanceId: matched.instanceId,
+          ) ||
+          matched.isAdult ||
+          coverStore.isCanonicalMediaAdult(matched.id);
+      if (effectiveIsAdult) {
+        if (!current.isAdult) {
+          database.ratchetRequestAdult(current.id, now: _clock());
+        }
+        database.ratchetLibraryItemAdult(matched.id, now: _clock());
+        coverStore.ratchetCanonicalMediaAdult(current.mediaId);
+        coverStore.ratchetCanonicalMediaAdult(matched.id);
+      }
+      final updated = database.transitionIfAccepted(
+        current.id,
+        predicate: (latest) =>
+            acceptsFulfillmentUpdate(latest, RequestStatus.available, 100),
+        status: RequestStatus.available,
+        progressPercent: 100,
+        stage: 'available',
+        clearError: true,
+        now: _clock(),
+      );
+      if (updated != null) {
+        updatedCount += 1;
+        final sourceInstance = database.getInstanceById(matched.instanceId!);
+        await sendNotification(
+          NotificationEvent(
+            eventType: 'request_available',
+            title: 'Now available: ${updated.title}',
+            message: sourceInstance != null
+                ? 'Detected in ${sourceInstance.name}.'
+                : 'Detected in synced library.',
+            isAdult: effectiveIsAdult,
+            mediaType: updated.mediaType,
+            timestamp: _clock(),
+          ),
+        );
+      }
+    }
+
+    return <String, Object?>{
+      'checked': activeRequests.length,
+      'updated': updatedCount,
+      'errors': errorCount,
+    };
   }
 
   /// Sends a notification event strictly isolating SFW and adult webhook
@@ -1131,6 +1530,32 @@ class RequestService {
         );
       }
     }
+  }
+
+  static Map<String, Object?> _mergeCapabilitiesState(
+    Map<String, Object?> existing,
+    Map<String, Object?> incoming,
+  ) {
+    if (existing.isEmpty) {
+      return incoming;
+    }
+    if (incoming.isEmpty) {
+      return existing;
+    }
+    final merged = <String, Object?>{...existing, ...incoming};
+    final existingCaps = existing['capabilities'];
+    final incomingCaps = incoming['capabilities'];
+    if (existingCaps is Map && incomingCaps is Map) {
+      merged['capabilities'] = <String, Object?>{
+        for (final entry in existingCaps.entries)
+          if (entry.key is String) entry.key as String: entry.value,
+        for (final entry in incomingCaps.entries)
+          if (entry.key is String) entry.key as String: entry.value,
+      };
+    } else if (existingCaps is Map && !incoming.containsKey('capabilities')) {
+      merged['capabilities'] = existingCaps;
+    }
+    return merged;
   }
 
   static Map<String, Object?>? _parseReleaseOverride(

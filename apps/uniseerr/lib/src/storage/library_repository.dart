@@ -122,6 +122,54 @@ final class LibraryRepository {
     return rows.isEmpty ? null : LibraryItemRecord.fromRow(rows.first);
   }
 
+  /// Internal ownership reconciliation lookup matching exact media keys or
+  /// compatible `canonical_ids_json` / `externalIds` (including multi-season
+  /// Scryer entries).
+  LibraryItemRecord? findMatchingLibraryItemForRequest(
+    MediaRequestRecord request,
+  ) {
+    final exact = getLibraryItem(request.mediaId);
+    if (exact != null && exact.isAdult) {
+      return exact;
+    }
+    final compatibleTypes = request.mediaType == MediaType.anime
+        ? <Object?>[MediaType.anime.wireValue, MediaType.tv.wireValue]
+        : <Object?>[request.mediaType.wireValue];
+    final placeholders = List<String>.filled(
+      compatibleTypes.length,
+      '?',
+    ).join(', ');
+    final rows = _database.select(
+      'SELECT * FROM library_items WHERE media_type IN ($placeholders) '
+      'ORDER BY is_adult DESC, updated_at DESC;',
+      compatibleTypes,
+    );
+    final expectedProvider = request.providerId.trim().toLowerCase();
+    final expectedExternalId = request.externalId.trim();
+    for (final row in rows) {
+      final candidate = LibraryItemRecord.fromRow(row);
+      final matchesCanonical =
+          candidate.canonicalIds[expectedProvider] == expectedExternalId;
+      final rawExternalIds = candidate.capabilitiesState['externalIds'];
+      final matchesExternal =
+          rawExternalIds is Map &&
+          rawExternalIds[expectedProvider] is List &&
+          (rawExternalIds[expectedProvider] as List).any(
+            (entry) => entry is String && entry.trim() == expectedExternalId,
+          );
+      if (matchesCanonical || matchesExternal) {
+        if (candidate.isAdult) {
+          return candidate;
+        }
+        if (exact != null) {
+          return exact;
+        }
+        return candidate;
+      }
+    }
+    return exact;
+  }
+
   int countLibraryItems({
     required bool allowAdult,
     MediaType? mediaType,

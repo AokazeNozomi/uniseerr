@@ -27,6 +27,7 @@ export function WatchRulesPage() {
   const [maxPagesInput, setMaxPagesInput] = useState('3');
   const [maxPagesError, setMaxPagesError] = useState<string | null>(null);
   const [isAdult, setIsAdult] = useState(false);
+  const [autoRequest, setAutoRequest] = useState(false);
 
   const rulesQuery = useQuery({
     queryKey: ['watch-rules'],
@@ -44,6 +45,7 @@ export function WatchRulesPage() {
           query: query.trim(),
           maxPages,
           isAdult: auth.effectiveAllowAdult ? isAdult : false,
+          autoRequest,
         }),
       }),
     onSuccess: async () => {
@@ -53,6 +55,7 @@ export function WatchRulesPage() {
       setMaxPagesInput('3');
       setMaxPagesError(null);
       setIsAdult(false);
+      setAutoRequest(false);
       await queryClient.invalidateQueries({ queryKey: ['watch-rules'] });
     },
     onError: (error) => {
@@ -229,6 +232,16 @@ export function WatchRulesPage() {
             Include 18+ results
           </label>
         ) : null}
+
+        <label className="flex items-center gap-2 self-end pb-2 text-sm text-slate-200 md:col-span-2">
+          <input
+            type="checkbox"
+            checked={autoRequest}
+            onChange={(event) => setAutoRequest(event.target.checked)}
+            className="h-4 w-4 rounded border-slate-600 bg-[#0b0f19] accent-indigo-500"
+          />
+          Auto-request new matches
+        </label>
       </form>
 
       {rulesQuery.isLoading ? (
@@ -258,6 +271,7 @@ export function WatchRulesPage() {
                   <Badge tone="neutral">{mediaDomainLabel(rule.mediaType)}</Badge>
                   <Badge tone="indigo">{rule.providerId.toUpperCase()}</Badge>
                   <Badge tone="neutral">maxPages: {rule.maxPages}</Badge>
+                  {rule.autoRequest ? <Badge tone="indigo">Auto-Request</Badge> : null}
                   {auth.effectiveAllowAdult && rule.isAdult ? <Badge tone="rose">18+</Badge> : null}
                   {rule.autoPaused ? (
                     <Badge tone="amber">
@@ -272,7 +286,24 @@ export function WatchRulesPage() {
                 ) : null}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={updateMutation.isPending || deleteMutation.isPending}
+                  onClick={() =>
+                    updateMutation.mutate({
+                      id: rule.id,
+                      patch: { autoRequest: !rule.autoRequest },
+                    })
+                  }
+                  className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                    rule.autoRequest
+                      ? 'bg-indigo-500/25 text-indigo-200 hover:bg-indigo-500/35'
+                      : 'border border-slate-700 bg-slate-900/70 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {rule.autoRequest ? 'Disable Auto-Request' : 'Enable Auto-Request'}
+                </button>
                 <button
                   type="button"
                   disabled={updateMutation.isPending || deleteMutation.isPending}

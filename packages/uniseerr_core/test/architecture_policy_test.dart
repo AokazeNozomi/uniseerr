@@ -290,7 +290,7 @@ void main() {
     'Dart test suites never leak temp directories via Directory.systemTemp',
     () {
       final violations = <String>[];
-      for (final rootName in const <String>['packages', 'apps']) {
+      for (final rootName in const <String>['packages', 'apps', 'tests']) {
         final root = Directory(path.join(repoRoot.path, rootName));
         for (final file in _listFiles(
           root,
@@ -314,7 +314,7 @@ void main() {
 
   test('Dart and frontend test suites avoid wall-clock sleeps', () {
     final violations = <String>[];
-    for (final rootName in const <String>['packages', 'apps']) {
+    for (final rootName in const <String>['packages', 'apps', 'tests']) {
       final root = Directory(path.join(repoRoot.path, rootName));
       for (final file in _listFiles(
         root,

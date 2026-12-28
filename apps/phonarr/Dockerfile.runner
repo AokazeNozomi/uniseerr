@@ -18,6 +18,7 @@ COPY apps/inkarr/server/pubspec.yaml apps/inkarr/server/pubspec.yaml
 COPY apps/inkarr/runner/pubspec.yaml apps/inkarr/runner/pubspec.yaml
 COPY apps/phonarr/server/pubspec.yaml apps/phonarr/server/pubspec.yaml
 COPY apps/phonarr/runner/pubspec.yaml apps/phonarr/runner/pubspec.yaml
+COPY tests/integration/pubspec.yaml tests/integration/pubspec.yaml
 RUN dart pub get
 COPY packages/uniseerr_core/lib/ packages/uniseerr_core/lib/
 COPY apps/phonarr/runner/bin/ apps/phonarr/runner/bin/

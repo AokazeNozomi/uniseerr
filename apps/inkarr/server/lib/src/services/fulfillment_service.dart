@@ -81,7 +81,7 @@ final class FulfillmentService {
     ];
     return FulfillmentSystemStatus(
       appName: 'Inkarr',
-      version: '0.4.0',
+      version: '0.5.0',
       mediaType: 'manga',
       capabilities: capabilities,
       providers: providers,
@@ -380,8 +380,14 @@ final class FulfillmentService {
   }
 
   /// Returns a single promoted library item.
-  FulfillmentLibraryItem getLibraryItem(String externalId) {
-    final work = database.works.findByExternalId(externalId);
+  FulfillmentLibraryItem getLibraryItem(
+    String externalId, {
+    String? providerId,
+  }) {
+    final normalizedProvider = _normalizeOptionalProvider(providerId);
+    final work = normalizedProvider != null
+        ? database.works.findByKey(normalizedProvider, externalId)
+        : database.works.findByExternalId(externalId);
     if (work == null) {
       throw NotFoundError('Library work "$externalId" was not found.');
     }
@@ -392,15 +398,24 @@ final class FulfillmentService {
   /// `reinject_comicinfo`).
   Future<FulfillmentActionResult> runLibraryAction({
     required String externalId,
+    String? providerId,
     required String action,
     Map<String, Object?> parameters = const <String, Object?>{},
   }) async {
     final normalizedAction = action.trim().toLowerCase();
-    final rawProviderId = parameters['providerId'];
-    final providerId =
-        rawProviderId is String && rawProviderId.trim().isNotEmpty
-        ? rawProviderId.trim()
+    final queryProvider = _normalizeOptionalProvider(providerId);
+    final rawParamProvider = parameters['providerId'];
+    final paramProvider = rawParamProvider is String
+        ? _normalizeOptionalProvider(rawParamProvider)
         : null;
+    if (queryProvider != null &&
+        paramProvider != null &&
+        queryProvider != paramProvider) {
+      throw const ValidationError(
+        'Conflicting providerId values in query and parameters.',
+      );
+    }
+    final resolvedProviderId = queryProvider ?? paramProvider;
     switch (normalizedAction) {
       case 'rescan':
         final scannedCount = await libraryService.scanLibrary();
@@ -423,7 +438,7 @@ final class FulfillmentService {
           }
           final result = await metadataHydrator.hydrateFromTargetSource(
             externalId: externalId,
-            providerId: providerId,
+            providerId: resolvedProviderId,
             targetProviderId: targetProviderId,
             targetExternalId: targetExternalId,
           );
@@ -479,7 +494,7 @@ final class FulfillmentService {
             : null;
         final result = await metadataHydrator.hydrateFromAniList(
           externalId: externalId,
-          providerId: providerId,
+          providerId: resolvedProviderId,
           anilistId: anilistId,
           query: query,
         );
@@ -497,7 +512,7 @@ final class FulfillmentService {
       case 'reinject_comicinfo':
         final result = await metadataHydrator.reinjectComicInfo(
           externalId,
-          providerId: providerId,
+          providerId: resolvedProviderId,
         );
         return FulfillmentActionResult(
           ok: true,
@@ -654,6 +669,14 @@ final class FulfillmentService {
       jpProxyPolicy: JpProxyPolicy.fallback403451,
       useRunner: true,
     );
+  }
+
+  static String? _normalizeOptionalProvider(String? rawProviderId) {
+    if (rawProviderId == null) {
+      return null;
+    }
+    final trimmed = rawProviderId.trim();
+    return trimmed.isEmpty ? null : trimmed;
   }
 
   static String _generateRequestId() {

@@ -215,29 +215,48 @@ class LibrarySyncService {
       userAllowAdult: userAllowAdult,
     );
     final instance = _requireFulfillmentInstance(item);
+    final normalizedAction = action.trim().toLowerCase();
+    final effectiveAction = instance.kind == ServiceInstanceKind.phonarr
+        ? switch (normalizedAction) {
+            'subtitles' => 'generate_subtitles',
+            'lrc' => 'set_lrc_mode',
+            _ => normalizedAction,
+          }
+        : normalizedAction;
+
+    final forwardedParameters = Map<String, Object?>.from(parameters);
+    String? canonicalLrcMode;
+    if (effectiveAction == 'set_lrc_mode' || effectiveAction == 'lrc') {
+      final rawMode = parameters['lrcMode'] ?? parameters['mode'];
+      canonicalLrcMode = _tryNormalizeLrcMode(rawMode);
+      if (canonicalLrcMode == null) {
+        throw const ValidationError(
+          'Parameter "lrcMode" must be "en-only" or "bilingual".',
+        );
+      }
+      forwardedParameters
+        ..remove('mode')
+        ..['lrcMode'] = canonicalLrcMode;
+    }
+
     final client = integrationService.createFulfillmentClient(instance);
     try {
       final result = await client.runLibraryAction(
         mediaId.externalId,
-        action,
-        parameters,
+        effectiveAction,
+        forwardedParameters,
         providerId: mediaId.providerId,
       );
-      if (action == 'lrc' && parameters['mode'] is String) {
-        final latest = database.getLibraryItem(item.id) ?? item;
-        final nextState = Map<String, Object?>.from(latest.capabilitiesState)
-          ..['lrcMode'] = parameters['mode'];
-        _upsertSyncedItem(
-          id: latest.id,
-          canonicalIds: latest.canonicalIds,
-          title: latest.title,
-          subtitle: latest.subtitle,
-          isAdult: latest.isAdult,
-          instanceId: latest.instanceId,
-          playbackUrl: latest.playbackUrl,
-          coverRef: latest.coverRef,
-          capabilitiesState: nextState,
-        );
+      if (result.ok && canonicalLrcMode != null) {
+        _mergeLibraryCapabilitiesState(item, <String, Object?>{
+          'lrcMode': canonicalLrcMode,
+        });
+      } else if (result.ok &&
+          effectiveAction == 'generate_subtitles' &&
+          result.data['status'] is String) {
+        _mergeLibraryCapabilitiesState(item, <String, Object?>{
+          'subtitlesStatus': result.data['status'],
+        });
       }
       return result.toJson();
     } finally {
@@ -283,10 +302,26 @@ class LibrarySyncService {
           continue;
         }
         final map = Map<String, Object?>.from(entry);
-        final assetId = map['id'] is String ? map['id'] as String : '';
-        if (assetId.isEmpty) {
+        final rawAssetId =
+            (map['relativePath'] as String?) ?? (map['id'] as String?) ?? '';
+        final segments = _tryParseSafeExtraSegments(rawAssetId);
+        if (segments == null) {
           continue;
         }
+        final assetId = segments.join('/');
+        final title =
+            normalizeOptionalText(map['name'] as String?) ??
+            normalizeOptionalText(map['title'] as String?) ??
+            segments.last;
+        final mimeType =
+            normalizeOptionalText(map['contentType'] as String?) ??
+            normalizeOptionalText(map['mimeType'] as String?);
+        final kind =
+            normalizeOptionalText(map['kind'] as String?) ??
+            ((map['isRasterImage'] == true ||
+                    (mimeType?.startsWith('image/') ?? false))
+                ? 'image'
+                : 'file');
         final proxyUrl =
             '/api/v1/library/${Uri.encodeComponent(mediaId.mediaType.wireValue)}'
             '/${Uri.encodeComponent(mediaId.providerId)}'
@@ -294,10 +329,11 @@ class LibrarySyncService {
             '/extras/file?id=${Uri.encodeQueryComponent(assetId)}';
         assets.add(<String, Object?>{
           'id': assetId,
-          'title': (map['title'] as String?) ?? assetId,
-          'kind': (map['kind'] as String?) ?? 'file',
+          'title': title,
+          'kind': kind,
           'url': proxyUrl,
-          if (map['mimeType'] is String) 'mimeType': map['mimeType'],
+          'mimeType': ?mimeType,
+          if (map['sizeBytes'] is int) 'sizeBytes': map['sizeBytes'],
         });
       }
       return assets;
@@ -315,13 +351,7 @@ class LibrarySyncService {
     required bool serverAllowAdult,
     required bool userAllowAdult,
   }) async {
-    final trimmedAssetId = assetId.trim();
-    if (trimmedAssetId.isEmpty ||
-        trimmedAssetId.contains('..') ||
-        trimmedAssetId.contains('/') ||
-        trimmedAssetId.contains(r'\')) {
-      throw const ValidationError('Invalid extra asset identifier.');
-    }
+    final segments = _requireSafeExtraSegments(assetId);
     final item = _requireVisibleLibraryItem(
       mediaId,
       serverAllowAdult: serverAllowAdult,
@@ -336,12 +366,16 @@ class LibrarySyncService {
       maxResponseBytes: maxExtraFileBytes,
     );
     try {
-      final uri = client.buildUri(
-        '/api/v1/library/${Uri.encodeComponent(mediaId.externalId)}/extras/file',
-        queryParameters: <String, Object?>{
-          'id': trimmedAssetId,
-          'providerId': mediaId.providerId,
-        },
+      final uri = client.buildUriWithSegments(
+        <String>[
+          'api',
+          'v1',
+          'library',
+          mediaId.externalId,
+          'extras',
+          ...segments,
+        ],
+        queryParameters: <String, Object?>{'providerId': mediaId.providerId},
       );
       final request = http.Request('GET', uri)
         ..headers['x-api-key'] = instance.apiKey ?? '';
@@ -354,7 +388,10 @@ class LibrarySyncService {
       }
       final bytes = response.bodyBytes;
       final detectedRaster = detectRasterImage(bytes)?.mimeType;
-      final safeFilename = _sanitizeFilename(trimmedAssetId);
+      final safeFilename = sanitizeFilename(
+        segments.last,
+        fallback: 'extra.bin',
+      );
       if (detectedRaster != null) {
         return ProxiedExtraAsset(
           bytes: bytes,
@@ -530,42 +567,60 @@ class LibrarySyncService {
       redactor: redactor,
     );
     try {
-      final titles = await client.getTitles();
-      var count = 0;
-      for (final title in titles) {
-        final mediaType = switch (title.facet.toLowerCase()) {
-          'movie' => MediaType.movie,
-          'anime' => MediaType.anime,
-          _ => MediaType.tv,
-        };
-        final anilistId = normalizeOptionalText(title.anilistId);
-        final tmdbId = normalizeOptionalText(title.tmdbId);
-        final tvdbId = normalizeOptionalText(title.tvdbId);
-        final malId = normalizeOptionalText(title.malId);
-        final providerId = anilistId != null
-            ? 'anilist'
-            : (tmdbId != null ? 'tmdb' : 'scryer');
-        final externalId = anilistId ?? tmdbId ?? title.id;
-        if (_tryUpsertSyncedItem(
-          id: CanonicalMediaId(
-            mediaType: mediaType,
-            providerId: providerId,
-            externalId: externalId,
-          ),
-          canonicalIds: <String, String>{
-            'tmdb': ?tmdbId,
-            'tvdb': ?tvdbId,
-            'anilist': ?anilistId,
-            'mal': ?malId,
-          },
-          title: title.name,
-          isAdult: instance.isAdult,
-          instanceId: instance.id,
-        )) {
-          count += 1;
+      const pageSize = 200;
+      var synced = 0;
+      for (var page = 0; page < _maxSyncPages; page += 1) {
+        final result = await client.getTitlesPage(
+          limit: pageSize,
+          offset: page * pageSize,
+        );
+        for (final title in result.items) {
+          if (!title.hasFiles) {
+            continue;
+          }
+          final mediaType = switch (title.facet.toLowerCase()) {
+            'movie' => MediaType.movie,
+            'anime' => MediaType.anime,
+            _ => MediaType.tv,
+          };
+          final anilistId = normalizeOptionalText(title.anilistId);
+          final tmdbId = normalizeOptionalText(title.tmdbId);
+          final tvdbId = normalizeOptionalText(title.tvdbId);
+          final malId = normalizeOptionalText(title.malId);
+          final imdbId = normalizeOptionalText(title.imdbId);
+          final providerId = anilistId != null
+              ? 'anilist'
+              : (tmdbId != null ? 'tmdb' : 'scryer');
+          final externalId = anilistId ?? tmdbId ?? title.id;
+          final capabilitiesState = title.externalIdsBySource.isNotEmpty
+              ? <String, Object?>{'externalIds': title.externalIdsBySource}
+              : const <String, Object?>{};
+          if (_tryUpsertSyncedItem(
+            id: CanonicalMediaId(
+              mediaType: mediaType,
+              providerId: providerId,
+              externalId: externalId,
+            ),
+            canonicalIds: <String, String>{
+              'tmdb': ?tmdbId,
+              'tvdb': ?tvdbId,
+              'anilist': ?anilistId,
+              'mal': ?malId,
+              'imdb': ?imdbId,
+            },
+            title: title.name,
+            isAdult: instance.isAdult,
+            instanceId: instance.id,
+            capabilitiesState: capabilitiesState,
+          )) {
+            synced += 1;
+          }
+        }
+        if (result.items.isEmpty || !result.hasMore) {
+          break;
         }
       }
-      return count;
+      return synced;
     } finally {
       client.close();
     }
@@ -693,6 +748,16 @@ class LibrarySyncService {
   Future<int> _syncFulfillment(ServiceInstanceRecord instance) async {
     final client = integrationService.createFulfillmentClient(instance);
     try {
+      FulfillmentSystemStatus? systemStatus;
+      try {
+        systemStatus = await client.getSystemStatus();
+      } on Object catch (error) {
+        _logger.warning(
+          'Unable to fetch system status for ${instance.name} during sync; '
+          'using fallback capability inference: '
+          '${redactor.redactString(error.toString())}',
+        );
+      }
       final mediaType = instance.kind == ServiceInstanceKind.phonarr
           ? MediaType.audio
           : MediaType.manga;
@@ -700,19 +765,31 @@ class LibrarySyncService {
         pageSize: 200,
         startPage: 1,
         fetchPage: (page, size) => client.listLibrary(page: page, limit: size),
-        onItem: (item) => _tryUpsertSyncedItem(
-          id: CanonicalMediaId(
+        onItem: (item) {
+          final mediaId = CanonicalMediaId(
             mediaType: mediaType,
             providerId: item.providerId.toLowerCase(),
             externalId: item.externalId,
-          ),
-          canonicalIds: item.canonicalIds,
-          title: item.title,
-          subtitle: item.subtitle,
-          isAdult: instance.isAdult || item.isAdult,
-          instanceId: instance.id,
-          capabilitiesState: item.capabilitiesState,
-        ),
+          );
+          final existing = database.getLibraryItem(mediaId);
+          return _tryUpsertSyncedItem(
+            id: mediaId,
+            canonicalIds: item.canonicalIds,
+            title: item.title,
+            subtitle: item.subtitle,
+            isAdult: instance.isAdult || item.isAdult,
+            instanceId: instance.id,
+            capabilitiesState: mergeDerivedCapabilities(
+              instance.kind,
+              item.capabilitiesState,
+              systemStatus,
+              existingCapabilitiesState:
+                  existing != null && existing.instanceId == instance.id
+                  ? existing.capabilitiesState
+                  : null,
+            ),
+          );
+        },
       );
     } finally {
       client.close();
@@ -850,8 +927,155 @@ class LibrarySyncService {
     return fallback;
   }
 
-  static String _sanitizeFilename(String raw) {
-    final cleaned = raw.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-    return cleaned.isEmpty ? 'extra.bin' : cleaned;
+  void _mergeLibraryCapabilitiesState(
+    LibraryItemRecord item,
+    Map<String, Object?> patch,
+  ) {
+    final latest = database.getLibraryItem(item.id) ?? item;
+    final nextState = Map<String, Object?>.from(latest.capabilitiesState)
+      ..addAll(patch);
+    _upsertSyncedItem(
+      id: latest.id,
+      canonicalIds: latest.canonicalIds,
+      title: latest.title,
+      subtitle: latest.subtitle,
+      isAdult: latest.isAdult,
+      instanceId: latest.instanceId,
+      playbackUrl: latest.playbackUrl,
+      coverRef: latest.coverRef,
+      capabilitiesState: nextState,
+    );
+  }
+
+  /// Merges upstream library capabilities with fallback flags derived from
+  /// [systemStatus] and item metadata (`hasExtras`, `extrasCount`).
+  ///
+  /// When [systemStatus] is unavailable (`null`), preserves existing
+  /// same-instance capability flags from [existingCapabilitiesState] instead of
+  /// clobbering them with fallback defaults.
+  static Map<String, Object?> mergeDerivedCapabilities(
+    ServiceInstanceKind kind,
+    Map<String, Object?> rawState,
+    FulfillmentSystemStatus? systemStatus, {
+    Map<String, Object?>? existingCapabilitiesState,
+  }) {
+    final derived = <String, Object?>{};
+    final nested = rawState['capabilities'];
+    if (nested is Map) {
+      for (final entry in nested.entries) {
+        if (entry.key is String) {
+          derived[entry.key as String] = entry.value;
+        }
+      }
+    }
+    for (final key in const <String>[
+      'hydrate',
+      'generateSubtitles',
+      'lrcToggle',
+      'extrasGallery',
+    ]) {
+      if (rawState[key] is bool && !derived.containsKey(key)) {
+        derived[key] = rawState[key];
+      }
+    }
+    Object? existingCapabilityValue(String key) {
+      final existingNested = existingCapabilitiesState?['capabilities'];
+      if (existingNested is Map && existingNested.containsKey(key)) {
+        return existingNested[key];
+      }
+      if (existingCapabilitiesState != null &&
+          existingCapabilitiesState.containsKey(key)) {
+        return existingCapabilitiesState[key];
+      }
+      return null;
+    }
+
+    if (kind == ServiceInstanceKind.inkarr) {
+      if (systemStatus != null) {
+        derived.putIfAbsent(
+          'hydrate',
+          () => systemStatus.capabilities.contains('hydrate'),
+        );
+      } else if (!derived.containsKey('hydrate')) {
+        final existingHydrate = existingCapabilityValue('hydrate');
+        derived['hydrate'] = existingHydrate is bool ? existingHydrate : true;
+      }
+    } else if (kind == ServiceInstanceKind.phonarr) {
+      final rawExtrasCount = rawState['extrasCount'];
+      final extrasCount = rawExtrasCount is num ? rawExtrasCount : 0;
+      if (systemStatus != null) {
+        derived
+          ..putIfAbsent(
+            'generateSubtitles',
+            () => systemStatus.capabilities.contains('subtitles'),
+          )
+          ..putIfAbsent(
+            'lrcToggle',
+            () => systemStatus.capabilities.contains('lrc_modes'),
+          );
+      } else {
+        if (!derived.containsKey('generateSubtitles')) {
+          final existingSubtitles = existingCapabilityValue(
+            'generateSubtitles',
+          );
+          if (existingSubtitles is bool) {
+            derived['generateSubtitles'] = existingSubtitles;
+          }
+        }
+        if (!derived.containsKey('lrcToggle')) {
+          final existingLrc = existingCapabilityValue('lrcToggle');
+          if (existingLrc is bool) {
+            derived['lrcToggle'] = existingLrc;
+          }
+        }
+      }
+      derived.putIfAbsent(
+        'extrasGallery',
+        () => rawState['hasExtras'] == true || extrasCount > 0,
+      );
+    }
+    if (derived.isEmpty) {
+      return rawState;
+    }
+    return <String, Object?>{...rawState, 'capabilities': derived};
+  }
+
+  static String? _tryNormalizeLrcMode(Object? rawMode) {
+    if (rawMode is! String) {
+      return null;
+    }
+    return switch (rawMode.trim().toLowerCase()) {
+      'en' || 'en-only' => 'en-only',
+      'bilingual' => 'bilingual',
+      _ => null,
+    };
+  }
+
+  static final RegExp _controlCharPattern = RegExp(r'[\x00-\x1f\x7f]');
+
+  static List<String>? _tryParseSafeExtraSegments(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('/') ||
+        trimmed.endsWith('/') ||
+        trimmed.contains(r'\') ||
+        _controlCharPattern.hasMatch(trimmed)) {
+      return null;
+    }
+    final segments = trimmed.split('/');
+    for (final segment in segments) {
+      if (segment.isEmpty || segment == '.' || segment == '..') {
+        return null;
+      }
+    }
+    return segments;
+  }
+
+  static List<String> _requireSafeExtraSegments(String rawPath) {
+    final segments = _tryParseSafeExtraSegments(rawPath);
+    if (segments == null) {
+      throw const ValidationError('Invalid extra asset identifier.');
+    }
+    return segments;
   }
 }

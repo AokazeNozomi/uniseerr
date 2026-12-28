@@ -320,6 +320,25 @@ final class RequestRepository {
     });
   }
 
+  /// Lists all active media requests eligible for background polling or
+  /// ownership reconciliation without a row cap.
+  List<MediaRequestRecord> listActiveMediaRequests() {
+    final rows = _database.select(
+      '''
+      SELECT * FROM media_requests
+      WHERE status IN (?, ?, ?, ?)
+      ORDER BY id ASC;
+      ''',
+      <Object?>[
+        RequestStatus.approved.wireValue,
+        RequestStatus.submitted.wireValue,
+        RequestStatus.downloading.wireValue,
+        RequestStatus.processing.wireValue,
+      ],
+    );
+    return rows.map(MediaRequestRecord.fromRow).toList(growable: false);
+  }
+
   List<MediaRequestRecord> listMediaRequests({
     required bool allowAdult,
     int? requestedByUserId,

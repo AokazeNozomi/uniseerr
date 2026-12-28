@@ -155,12 +155,38 @@ class DiscoverService {
     required bool userAllowAdult,
     int page = 1,
   }) async {
+    final result = await searchWithStatus(
+      query: query,
+      mediaTypeFilter: mediaTypeFilter,
+      providerId: providerId,
+      serverAllowAdult: serverAllowAdult,
+      userAllowAdult: userAllowAdult,
+      page: page,
+    );
+    return result.response;
+  }
+
+  /// Performs unified omnisearch and also reports whether any upstream search
+  /// failed so callers (such as baseline watch-rule seeding) avoid treating
+  /// transient outages as genuine empty result sets.
+  Future<({Map<String, Object?> response, bool hasUpstreamError})>
+  searchWithStatus({
+    required String query,
+    String? mediaTypeFilter,
+    String? providerId,
+    required bool serverAllowAdult,
+    required bool userAllowAdult,
+    int page = 1,
+  }) async {
     final trimmedQuery = query.trim();
     if (trimmedQuery.isEmpty) {
-      return const <String, Object?>{
-        'items': <Map<String, Object?>>[],
-        'total': 0,
-      };
+      return (
+        response: const <String, Object?>{
+          'items': <Map<String, Object?>>[],
+          'total': 0,
+        },
+        hasUpstreamError: false,
+      );
     }
     final effectiveAdult = AdultPolicy.effectiveAllowAdult(
       serverAllowAdult: serverAllowAdult,
@@ -181,10 +207,13 @@ class DiscoverService {
         .toSet();
     if (normalizedType != 'all' &&
         (parsedType == null || !enabledDomains.contains(parsedType))) {
-      return const <String, Object?>{
-        'items': <Map<String, Object?>>[],
-        'total': 0,
-      };
+      return (
+        response: const <String, Object?>{
+          'items': <Map<String, Object?>>[],
+          'total': 0,
+        },
+        hasUpstreamError: false,
+      );
     }
     final normalizedProvider = providerId?.trim().toLowerCase();
     final providerSegment =
@@ -201,10 +230,11 @@ class DiscoverService {
     ]);
     final cached = cache.get(cacheKey);
     List<CatalogItem> items;
+    var hasUpstreamError = false;
     if (cached is List<CatalogItem>) {
       items = cached;
     } else {
-      items = await _fetchSearchItems(
+      final fetched = await _fetchSearchItems(
         query: trimmedQuery,
         normalizedType: normalizedType,
         providerId: normalizedProvider,
@@ -212,7 +242,11 @@ class DiscoverService {
         allowAdult: effectiveAdult,
         page: page,
       );
-      cache.set(cacheKey, items);
+      items = fetched.items;
+      hasUpstreamError = fetched.hasUpstreamError;
+      if (!hasUpstreamError) {
+        cache.set(cacheKey, items);
+      }
     }
 
     final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
@@ -243,7 +277,10 @@ class DiscoverService {
         ),
       );
     }
-    return <String, Object?>{'items': visible, 'total': visible.length};
+    return (
+      response: <String, Object?>{'items': visible, 'total': visible.length},
+      hasUpstreamError: hasUpstreamError,
+    );
   }
 
   /// Browses items from a specific provider or media type.
@@ -710,7 +747,7 @@ class DiscoverService {
     return <Map<String, Object?>>[for (final rail in resolved) ?rail];
   }
 
-  Future<List<CatalogItem>> _fetchSearchItems({
+  Future<({List<CatalogItem> items, bool hasUpstreamError})> _fetchSearchItems({
     required String query,
     required String normalizedType,
     String? providerId,
@@ -730,6 +767,7 @@ class DiscoverService {
         enabledDomains.contains(type) && (includeAll || selectedType == type);
 
     final tasks = <Future<List<CatalogItem>>>[];
+    var hasUpstreamError = false;
 
     if (allowTmdb &&
         tmdbClient != null &&
@@ -748,6 +786,7 @@ class DiscoverService {
                 item,
           ];
         } on Object catch (error) {
+          hasUpstreamError = true;
           _logger.warning(
             'TMDB multi search failed: '
             '${_redactor.redactString(error.toString())}',
@@ -768,6 +807,7 @@ class DiscoverService {
               allowAdult: allowAdult,
             );
           } on Object catch (error) {
+            hasUpstreamError = true;
             _logger.warning(
               'AniList anime search failed: '
               '${_redactor.redactString(error.toString())}',
@@ -786,6 +826,7 @@ class DiscoverService {
               allowAdult: allowAdult,
             );
           } on Object catch (error) {
+            hasUpstreamError = true;
             _logger.warning(
               'AniList manga search failed: '
               '${_redactor.redactString(error.toString())}',
@@ -805,6 +846,7 @@ class DiscoverService {
           query: query,
           page: page,
           allowAdult: allowAdult,
+          onError: () => hasUpstreamError = true,
         ),
       );
     }
@@ -818,6 +860,7 @@ class DiscoverService {
           query: query,
           page: page,
           allowAdult: allowAdult,
+          onError: () => hasUpstreamError = true,
         ),
       );
     }
@@ -825,12 +868,14 @@ class DiscoverService {
     final batches = await Future.wait(tasks);
     final results = <CatalogItem>[for (final batch in batches) ...batch];
 
-    if (!filterByProvider) {
-      return results;
-    }
-    return results
-        .where((item) => item.id.providerId.toLowerCase() == providerId)
-        .toList(growable: false);
+    return (
+      items: !filterByProvider
+          ? results
+          : results
+                .where((item) => item.id.providerId.toLowerCase() == providerId)
+                .toList(growable: false),
+      hasUpstreamError: hasUpstreamError,
+    );
   }
 
   Future<List<CatalogItem>> _fetchBrowseItems({
@@ -843,7 +888,7 @@ class DiscoverService {
     required bool allowAdult,
   }) async {
     if (query != null && query.isNotEmpty) {
-      return _fetchSearchItems(
+      final fetched = await _fetchSearchItems(
         query: query,
         normalizedType: mediaType?.wireValue ?? 'all',
         providerId: providerId,
@@ -851,6 +896,7 @@ class DiscoverService {
         allowAdult: allowAdult,
         page: page,
       );
+      return fetched.items;
     }
     if (providerId == 'tmdb') {
       if (tmdbClient == null) {
@@ -1011,6 +1057,7 @@ class DiscoverService {
     int page = 1,
     int limit = 24,
     required bool allowAdult,
+    void Function()? onError,
   }) async {
     final eligible = database
         .listInstances(kind: kind, enabled: true)
@@ -1071,6 +1118,7 @@ class DiscoverService {
           }
           return mapped;
         } on Object catch (error) {
+          onError?.call();
           _logger.warning(
             'Fulfillment catalog query failed on instance=${instance.id}: '
             '${_redactor.redactString(error.toString())}',

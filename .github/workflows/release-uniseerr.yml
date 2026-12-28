@@ -47,7 +47,7 @@ jobs:
         run: dart pub get
 
       - name: Format check
-        run: dart format --output=none --set-exit-if-changed packages apps
+        run: dart format --output=none --set-exit-if-changed packages apps tests
 
       - name: Analyze workspace
         run: dart analyze --fatal-infos
@@ -63,6 +63,10 @@ jobs:
       - name: Run UniSeerr tests
         working-directory: apps/uniseerr
         run: dart test
+
+      - name: Run cross-app loopback integration tests
+        working-directory: tests/integration
+        run: dart test -r expanded
 
       - name: Check JavaScript providers
         run: npx --yes --package typescript@5.9.3 tsc -p packages/uniseerr_providers/tsconfig.json

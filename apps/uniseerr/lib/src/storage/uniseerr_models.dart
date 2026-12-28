@@ -565,6 +565,26 @@ final class QuotaUsageEventRecord {
   final DateTime createdAt;
 }
 
+/// Match candidate tracked inside `watch_rule_matches` for deduplication.
+@immutable
+final class WatchRuleMatchCandidate {
+  const WatchRuleMatchCandidate({
+    required this.mediaType,
+    required this.providerId,
+    required this.externalId,
+    required this.title,
+    this.isAdult = false,
+    this.coverUrl,
+  });
+
+  final MediaType mediaType;
+  final String providerId;
+  final String externalId;
+  final String title;
+  final bool isAdult;
+  final String? coverUrl;
+}
+
 /// Saved watch rule for automated discovery monitoring.
 @immutable
 final class WatchRuleRecord {
@@ -577,6 +597,7 @@ final class WatchRuleRecord {
     required this.query,
     required this.maxPages,
     required this.isAdult,
+    this.autoRequest = false,
     required this.enabled,
     required this.autoPaused,
     this.lastCheckedAt,
@@ -595,6 +616,7 @@ final class WatchRuleRecord {
       query: row['query'] as String,
       maxPages: row['max_pages'] as int,
       isAdult: (row['is_adult'] as int) != 0,
+      autoRequest: (row['auto_request'] as int) != 0,
       enabled: (row['enabled'] as int) != 0,
       autoPaused: (row['auto_paused'] as int) != 0,
       lastCheckedAt: rawLastChecked != null
@@ -613,6 +635,7 @@ final class WatchRuleRecord {
   final String query;
   final int maxPages;
   final bool isAdult;
+  final bool autoRequest;
   final bool enabled;
   final bool autoPaused;
   final DateTime? lastCheckedAt;
@@ -628,6 +651,7 @@ final class WatchRuleRecord {
     'query': query,
     'maxPages': maxPages,
     'isAdult': isAdult,
+    'autoRequest': autoRequest,
     'enabled': enabled,
     'autoPaused': autoPaused,
     if (lastCheckedAt != null)

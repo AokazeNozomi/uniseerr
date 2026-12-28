@@ -2,8 +2,6 @@ import 'dart:convert';
 
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../clients/notification_client.dart';
-import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'request_service.dart';
@@ -121,137 +119,25 @@ class WebhookService {
         'Webhook refers to a different fulfillment job.',
       );
     }
-    final rawCoverUrl = target.options['coverUrl'];
-    final coverIsAdult =
-        rawCoverUrl is String &&
-        requestService.coverStore.isCoverUrlAdult(rawCoverUrl);
-    final libraryMediaId =
-        event.libraryExternalId != null && event.libraryExternalId!.isNotEmpty
-        ? CanonicalMediaId(
-            mediaType: target.mediaType,
-            providerId: target.providerId,
-            externalId: event.libraryExternalId!,
-          )
-        : null;
-    final effectiveIsAdult =
-        target.isAdult ||
-        event.isAdult ||
-        instance.isAdult ||
-        requestService.coverStore.isCanonicalMediaAdult(target.mediaId) ||
-        coverIsAdult ||
-        (libraryMediaId != null &&
-            libraryMediaId != target.mediaId &&
-            requestService.coverStore.isCanonicalMediaAdult(libraryMediaId));
-    if (effectiveIsAdult) {
-      if (!target.isAdult) {
-        database.ratchetRequestAdult(target.id, now: _clock());
-      }
-      database.ratchetLibraryItemAdult(target.mediaId, now: _clock());
-      requestService.coverStore.ratchetCanonicalMediaAdult(target.mediaId);
-      if (libraryMediaId != null && libraryMediaId != target.mediaId) {
-        database.ratchetLibraryItemAdult(libraryMediaId, now: _clock());
-        requestService.coverStore.ratchetCanonicalMediaAdult(libraryMediaId);
-      }
-    }
-
-    final nextStatus = RequestService.parseFulfillmentStatus(event.status);
-    final updated = database.transitionIfAccepted(
-      target.id,
-      predicate: (current) =>
-          current.fulfillmentInstanceId == instanceId &&
-          (current.remoteRequestId == null ||
-              normalizedRemoteRequestId == null ||
-              current.remoteRequestId == normalizedRemoteRequestId) &&
-          RequestService.acceptsFulfillmentUpdate(
-            current,
-            nextStatus,
-            event.progressPercent,
-          ) &&
-          !((normalizedRemoteRequestId == null ||
-                  current.remoteRequestId == normalizedRemoteRequestId) &&
-              current.status == nextStatus &&
-              current.progressPercent == event.progressPercent &&
-              (normalizedStage == null || current.stage == normalizedStage)),
-      status: nextStatus,
-      remoteRequestId: normalizedRemoteRequestId,
+    final outcome = await requestService.applyFulfillmentStatusUpdate(
+      target: target,
+      instance: instance,
+      rawStatus: event.status,
       progressPercent: event.progressPercent,
+      remoteRequestId: normalizedRemoteRequestId,
       stage: normalizedStage,
       clearMessage: true,
       error: normalizedError,
-      clearError: normalizedError == null,
-      now: _clock(),
+      eventIsAdult: event.isAdult,
+      libraryExternalId: event.libraryExternalId,
     );
-    if (updated == null) {
-      final latest = database.getMediaRequestById(target.id);
-      if (latest == null) {
-        throw const NotFoundError('Referenced media request was not found.');
-      }
-      if (latest.fulfillmentInstanceId != instanceId) {
-        throw const ForbiddenError(
-          'Webhook instance does not own the referenced media request.',
-          code: 'webhook_cross_instance_forbidden',
-        );
-      }
-      if (latest.remoteRequestId != null &&
-          normalizedRemoteRequestId != null &&
-          latest.remoteRequestId != normalizedRemoteRequestId) {
-        throw const ForbiddenError(
-          'Webhook refers to a different fulfillment job.',
-        );
-      }
-      return <String, Object?>{
-        'ok': true,
-        'ignored': true,
-        'requestId': '${latest.id}',
-        'status': latest.status.wireValue,
-        'progressPercent': latest.progressPercent,
-        'stage': latest.stage,
-      };
-    }
-
-    if (nextStatus == RequestStatus.available &&
-        event.libraryExternalId != null &&
-        event.libraryExternalId!.isNotEmpty) {
-      database.upsertLibraryItem(
-        id: CanonicalMediaId(
-          mediaType: target.mediaType,
-          providerId: target.providerId,
-          externalId: event.libraryExternalId!,
-        ),
-        canonicalIds: <String, String>{target.providerId: target.externalId},
-        title: target.title,
-        isAdult: effectiveIsAdult,
-        instanceId: instanceId,
-        updatedAt: _clock(),
-      );
-    }
-
-    if (nextStatus == RequestStatus.available ||
-        nextStatus == RequestStatus.failed) {
-      await requestService.sendNotification(
-        NotificationEvent(
-          eventType: nextStatus == RequestStatus.available
-              ? 'request_available'
-              : 'request_failed',
-          title: nextStatus == RequestStatus.available
-              ? 'Now available: ${updated.title}'
-              : 'Request failed: ${updated.title}',
-          message: nextStatus == RequestStatus.available
-              ? 'Completed by ${instance.name}.'
-              : (normalizedError ?? 'Fulfillment failed in ${instance.name}.'),
-          isAdult: effectiveIsAdult,
-          mediaType: updated.mediaType,
-          timestamp: _clock(),
-        ),
-      );
-    }
-
     return <String, Object?>{
       'ok': true,
-      'requestId': '${updated.id}',
-      'status': updated.status.wireValue,
-      'progressPercent': updated.progressPercent,
-      'stage': updated.stage,
+      if (!outcome.applied) 'ignored': true,
+      'requestId': '${outcome.record.id}',
+      'status': outcome.record.status.wireValue,
+      'progressPercent': outcome.record.progressPercent,
+      'stage': outcome.record.stage,
     };
   }
 }

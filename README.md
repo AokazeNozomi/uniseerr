@@ -17,7 +17,7 @@
 | [`packages/uniseerr_core`](./packages/uniseerr_core) | Shared Dart security/HTTP/Fulfillment core (`uniseerr_core`), receiver boilerplate (`arr_server.dart`), and runner primitives (`arr_runner.dart`) | — | Bundled into each server/runner image |
 | [`packages/uniseerr_providers`](./packages/uniseerr_providers) | Removable built-in QuickJS metadata extensions (`tmdb.js`, `anilist.js`) and packager CLI | — | Bundled into UniSeerr and Inkarr images |
 | [`packages/arr-ui`](./packages/arr-ui) | Shared React app shell, queue view, HTTP client, and UI primitives for Inkarr and Phonarr frontends | — | Bundled into Inkarr/Phonarr images |
-| [`tests/integration`](./tests/integration) | Offline multi-app Docker smoke tests | — | — |
+| [`tests/integration`](./tests/integration) | Real loopback multi-app integration tests (`UniSeerr` ↔ `Inkarr` ↔ `Phonarr`) | — | — |
 
 External companion repositories remain separate: **`AokazeNozomi/unisource`** and **`AokazeNozomi/phonarr-extensions`**.
 
@@ -47,6 +47,6 @@ See [AGENTS.md](./AGENTS.md) for boundaries and verification commands.
 
 ```bash
 dart pub get
-dart format --output=none --set-exit-if-changed packages apps
+dart format --output=none --set-exit-if-changed packages apps tests
 dart analyze --fatal-infos
 ```

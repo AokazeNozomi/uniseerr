@@ -1,7 +1,7 @@
 # UniSeerr
 
 !!! warning "Beta"
-    UniSeerr v1.3.0 is currently in **beta**. API shapes and companion service integrations are actively evolving.
+    UniSeerr v1.4.0 is currently in **beta**. API shapes and companion service integrations are actively evolving.
 
 **UniSeerr** is a pure-API discovery and request portal unifying five media domains under a single self-hosted web interface:
 

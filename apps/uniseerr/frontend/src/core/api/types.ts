@@ -152,7 +152,7 @@ export interface LibraryItem {
   coverUrl?: string;
   isAdult?: boolean;
   sourceInstanceName?: string;
-  lrcMode?: 'en' | 'bilingual';
+  lrcMode?: 'en-only' | 'bilingual';
   capabilities?: LibraryCapabilities;
   mediaServerLinks?: MediaServerLink[];
   addedAt?: string;
@@ -164,6 +164,7 @@ export interface ExtraAsset {
   kind: string;
   url: string;
   mimeType?: string;
+  sizeBytes?: number;
 }
 
 export interface WatchRule {
@@ -174,6 +175,7 @@ export interface WatchRule {
   query: string;
   maxPages: number;
   isAdult: boolean;
+  autoRequest: boolean;
   enabled: boolean;
   autoPaused: boolean;
   autoPauseReason?: string;

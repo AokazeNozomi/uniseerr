@@ -212,3 +212,66 @@ describe('LibraryPage pagination', () => {
     expect(libraryUrls.at(-1)).toContain('offset=0');
   });
 });
+
+describe('LibraryPage capabilities and LRC mode normalization', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('renders derived capability actions and toggles lrcMode between en-only and bilingual', async () => {
+    const user = userEvent.setup();
+    const actionRequests: Array<{ url: string; body: unknown }> = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(
+          makeAuthStatus({ id: 'u1', username: 'alice', role: 'user' }),
+        );
+      }
+      if (url.includes('/lrc')) {
+        actionRequests.push({
+          url,
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        return Response.json({ ok: true });
+      }
+      if (url.includes('/api/v1/library')) {
+        return Response.json({
+          items: [
+            {
+              id: 'audio:asmr-200:A-1',
+              mediaType: 'audio',
+              providerId: 'asmr-200',
+              externalId: 'A-1',
+              title: 'Voicework 1',
+              lrcMode: 'en-only',
+              capabilities: {
+                hydrate: true,
+                generateSubtitles: true,
+                lrcToggle: true,
+                extrasGallery: true,
+              },
+            },
+          ],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderWithAuth(<LibraryPage />);
+
+    expect(await screen.findByRole('button', { name: 'Hydrate' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Generate Subs' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Extras Gallery' })).toBeInTheDocument();
+    const lrcButton = screen.getByRole('button', { name: 'Switch to Bilingual LRC' });
+    await user.click(lrcButton);
+
+    expect(actionRequests).toHaveLength(1);
+    expect(actionRequests[0].body).toEqual({ lrcMode: 'bilingual' });
+  });
+});

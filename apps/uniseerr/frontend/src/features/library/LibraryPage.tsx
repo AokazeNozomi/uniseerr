@@ -200,7 +200,7 @@ export function LibraryPage() {
           {items.map((item) => {
             const capabilities = item.capabilities ?? {};
             const showAdultBadge = auth.effectiveAllowAdult && item.isAdult === true;
-            const nextLrcMode = item.lrcMode === 'bilingual' ? 'en' : 'bilingual';
+            const nextLrcMode = item.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
             const links = (item.mediaServerLinks ?? [])
               .map((link) => ({ ...link, safeUrl: safeExternalUrl(link.url) }))
               .filter((link): link is typeof link & { safeUrl: string } => Boolean(link.safeUrl));
@@ -262,7 +262,7 @@ export function LibraryPage() {
                           itemActionMutation.mutate({
                             id: item.id,
                             endpoint: 'lrc',
-                            body: { mode: nextLrcMode },
+                            body: { lrcMode: nextLrcMode },
                           })
                         }
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"

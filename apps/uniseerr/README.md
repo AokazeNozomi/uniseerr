@@ -7,7 +7,7 @@
   <a href="https://github.com/AokazeNozomi/uniseerr/pkgs/container/uniseerr"><img src="https://img.shields.io/badge/ghcr.io-uniseerr-4f46e5?logo=docker&logoColor=white" alt="GHCR Image" /></a>
 </p>
 
-> **Beta:** UniSeerr v1.3.0 is currently in beta; APIs and companion integrations are actively evolving.
+> **Beta:** UniSeerr v1.4.0 is currently in beta; APIs and companion integrations are actively evolving.
 
 **UniSeerr** is a free and open source pure-API discovery and request portal for Movies, TV, Anime, Manga/Comics, and Audio/Voiceworks. It integrates with the services you already run: **Radarr**, **Sonarr**, **Whisparr**, **Scryer**, **Inkarr**, **Phonarr**, **Jellyfin**, **Komga**, and **Shoko**.
 

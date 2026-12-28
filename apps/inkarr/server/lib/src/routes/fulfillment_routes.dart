@@ -199,6 +199,7 @@ void registerFulfillmentRoutes({
   ) {
     final item = fulfillmentService.getLibraryItem(
       decodeRouteParam(externalId, 'externalId'),
+      providerId: request.requestedUri.queryParameters['providerId'],
     );
     return jsonResponse(200, item.toJson());
   });
@@ -216,6 +217,7 @@ void registerFulfillmentRoutes({
     }
     final result = await fulfillmentService.runLibraryAction(
       externalId: decodeRouteParam(externalId, 'externalId'),
+      providerId: request.requestedUri.queryParameters['providerId'],
       action: actionRequest.action,
       parameters: actionRequest.parameters,
     );
@@ -232,6 +234,7 @@ void registerFulfillmentRoutes({
           : body;
       final result = await fulfillmentService.runLibraryAction(
         externalId: decodeRouteParam(externalId, 'externalId'),
+        providerId: request.requestedUri.queryParameters['providerId'],
         action: decodeRouteParam(action, 'action'),
         parameters: parameters,
       );

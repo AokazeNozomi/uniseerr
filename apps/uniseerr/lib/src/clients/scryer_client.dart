@@ -5,7 +5,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 /// Title record returned by Scryer GraphQL `titles` query.
 @immutable
 final class ScryerTitle {
-  const ScryerTitle({
+  ScryerTitle({
     required this.id,
     required this.name,
     required this.facet,
@@ -16,20 +16,83 @@ final class ScryerTitle {
     this.anilistId,
     this.malId,
     this.year,
-  });
+    this.sizeBytes,
+    this.episodesOnDisk,
+    this.episodesOwned,
+    this.episodesTotal,
+    Map<String, List<String>> externalIdsBySource =
+        const <String, List<String>>{},
+  }) : externalIdsBySource = Map<String, List<String>>.unmodifiable(
+         <String, List<String>>{
+           for (final entry in externalIdsBySource.entries)
+             entry.key: List<String>.unmodifiable(entry.value),
+         },
+       );
 
   factory ScryerTitle.fromJson(Map<String, Object?> json) {
+    final bySource = <String, List<String>>{};
+    final rawExternalIds = json['externalIds'];
+    if (rawExternalIds is List) {
+      for (final entry in rawExternalIds) {
+        if (entry is! Map) {
+          continue;
+        }
+        final source = (entry['source'] as String?)?.trim().toLowerCase();
+        final value = (entry['value'] as String?)?.trim();
+        if (source == null ||
+            source.isEmpty ||
+            value == null ||
+            value.isEmpty) {
+          continue;
+        }
+        final values = bySource.putIfAbsent(source, () => <String>[]);
+        if (!values.contains(value)) {
+          values.add(value);
+        }
+      }
+    }
+    String? pickId(String source, String legacyKey) {
+      final fromList = bySource[source];
+      if (fromList != null && fromList.isNotEmpty) {
+        return fromList.first;
+      }
+      final legacy = json[legacyKey];
+      return legacy is String && legacy.trim().isNotEmpty
+          ? legacy.trim()
+          : null;
+    }
+
+    int? parseOptionalInt(Object? raw) {
+      if (raw is int) {
+        return raw;
+      }
+      if (raw is num) {
+        return raw.toInt();
+      }
+      if (raw is String) {
+        return int.tryParse(raw.trim());
+      }
+      return null;
+    }
+
     return ScryerTitle(
       id: (json['id'] as String?) ?? '',
       name: (json['name'] as String?) ?? '',
       facet: (json['facet'] as String?) ?? '',
       monitored: json['monitored'] == true,
-      tvdbId: json['tvdbId'] as String?,
-      tmdbId: json['tmdbId'] as String?,
-      imdbId: json['imdbId'] as String?,
-      anilistId: json['anilistId'] as String?,
-      malId: json['malId'] as String?,
-      year: json['year'] as int?,
+      tvdbId: pickId('tvdb', 'tvdbId'),
+      tmdbId: pickId('tmdb', 'tmdbId'),
+      imdbId: (json['imdbId'] as String?)?.trim().isNotEmpty == true
+          ? (json['imdbId'] as String).trim()
+          : pickId('imdb', 'imdbId'),
+      anilistId: pickId('anilist', 'anilistId'),
+      malId: pickId('mal', 'malId'),
+      year: parseOptionalInt(json['year']),
+      sizeBytes: parseOptionalInt(json['sizeBytes']),
+      episodesOnDisk: parseOptionalInt(json['episodesOnDisk']),
+      episodesOwned: parseOptionalInt(json['episodesOwned']),
+      episodesTotal: parseOptionalInt(json['episodesTotal']),
+      externalIdsBySource: bySource,
     );
   }
 
@@ -43,6 +106,31 @@ final class ScryerTitle {
   final String? anilistId;
   final String? malId;
   final int? year;
+  final int? sizeBytes;
+  final int? episodesOnDisk;
+  final int? episodesOwned;
+  final int? episodesTotal;
+  final Map<String, List<String>> externalIdsBySource;
+
+  /// Whether Scryer reports actual downloaded/owned files on disk for this title.
+  bool get hasFiles =>
+      (sizeBytes != null && sizeBytes! > 0) ||
+      (episodesOnDisk != null && episodesOnDisk! > 0) ||
+      (episodesOwned != null && episodesOwned! > 0);
+}
+
+/// Paginated response wrapper for Scryer's `TitleCatalogPayload`.
+@immutable
+final class ScryerTitlePage {
+  ScryerTitlePage({
+    required List<ScryerTitle> items,
+    required this.hasMore,
+    required this.totalCount,
+  }) : items = List<ScryerTitle>.unmodifiable(items);
+
+  final List<ScryerTitle> items;
+  final bool hasMore;
+  final int totalCount;
 }
 
 /// Result returned by Scryer's `addTitleAndQueueDownload` mutation.
@@ -78,18 +166,26 @@ class ScryerClient {
   }
 
   static const String _titlesQuery = '''
-      query Titles(\$facet: MediaFacet) {
-        titles(facet: \$facet) {
-          id
-          name
-          facet
-          monitored
-          tvdbId
-          tmdbId
-          imdbId
-          anilistId
-          malId
-          year
+      query Titles(\$facet: MediaFacetValue, \$limit: Int, \$offset: Int) {
+        titles(facet: \$facet, limit: \$limit, offset: \$offset) {
+          hasMore
+          totalCount
+          items {
+            id
+            name
+            facet
+            monitored
+            year
+            imdbId
+            sizeBytes
+            episodesOnDisk
+            episodesOwned
+            episodesTotal
+            externalIds {
+              source
+              value
+            }
+          }
         }
       }
 ''';
@@ -125,21 +221,74 @@ class ScryerClient {
     return true;
   }
 
-  /// Queries existing library titles for ownership sync.
-  Future<List<ScryerTitle>> getTitles({String? facet}) async {
+  /// Queries a single page of Scryer library titles.
+  Future<ScryerTitlePage> getTitlesPage({
+    String? facet,
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    final normalizedFacet = facet?.trim().toUpperCase();
     final data = await _postGraphQl(_titlesQuery, <String, Object?>{
-      if (facet != null && facet.trim().isNotEmpty)
-        'facet': facet.trim().toLowerCase(),
+      if (normalizedFacet != null && normalizedFacet.isNotEmpty)
+        'facet': normalizedFacet,
+      'limit': limit,
+      'offset': offset,
     });
-    final rawTitles = data['titles'];
-    if (rawTitles is! List) {
-      return const <ScryerTitle>[];
+    final rawPayload = data['titles'];
+    if (rawPayload is List) {
+      final items = <ScryerTitle>[
+        for (final entry in rawPayload)
+          if (entry is Map)
+            ScryerTitle.fromJson(Map<String, Object?>.from(entry)),
+      ];
+      return ScryerTitlePage(
+        items: items,
+        hasMore: false,
+        totalCount: items.length,
+      );
     }
-    return <ScryerTitle>[
-      for (final entry in rawTitles)
-        if (entry is Map)
-          ScryerTitle.fromJson(Map<String, Object?>.from(entry)),
-    ];
+    if (rawPayload is! Map) {
+      return ScryerTitlePage(
+        items: const <ScryerTitle>[],
+        hasMore: false,
+        totalCount: 0,
+      );
+    }
+    final rawItems = rawPayload['items'];
+    final items = rawItems is List
+        ? <ScryerTitle>[
+            for (final entry in rawItems)
+              if (entry is Map)
+                ScryerTitle.fromJson(Map<String, Object?>.from(entry)),
+          ]
+        : const <ScryerTitle>[];
+    final hasMore = rawPayload['hasMore'] == true;
+    final rawTotal = rawPayload['totalCount'];
+    final totalCount = rawTotal is num ? rawTotal.toInt() : items.length;
+    return ScryerTitlePage(
+      items: items,
+      hasMore: hasMore,
+      totalCount: totalCount,
+    );
+  }
+
+  /// Queries existing library titles across pages (up to 200 pages).
+  Future<List<ScryerTitle>> getTitles({String? facet}) async {
+    const pageSize = 200;
+    const maxPages = 200;
+    final all = <ScryerTitle>[];
+    for (var page = 0; page < maxPages; page += 1) {
+      final result = await getTitlesPage(
+        facet: facet,
+        limit: pageSize,
+        offset: page * pageSize,
+      );
+      all.addAll(result.items);
+      if (result.items.isEmpty || !result.hasMore) {
+        break;
+      }
+    }
+    return all;
   }
 
   /// Calls Scryer's `addTitleAndQueueDownload` GraphQL mutation.
@@ -196,18 +345,27 @@ class ScryerClient {
     String? rootFolderPath,
     required bool monitored,
     required List<String> tags,
-  }) => <String, Object?>{
-    'name': name,
-    'facet': facet.trim().toLowerCase(),
-    if (tvdbId != null && tvdbId.isNotEmpty) 'tvdbId': tvdbId,
-    if (tmdbId != null && tmdbId.isNotEmpty) 'tmdbId': tmdbId,
-    if (imdbId != null && imdbId.isNotEmpty) 'imdbId': imdbId,
-    if (anilistId != null && anilistId.isNotEmpty) 'anilistId': anilistId,
-    if (rootFolderPath != null && rootFolderPath.isNotEmpty)
-      'rootFolderPath': rootFolderPath,
-    'monitored': monitored,
-    'tags': tags,
-  };
+  }) {
+    final parsedTmdbId = tmdbId != null && tmdbId.trim().isNotEmpty
+        ? int.tryParse(tmdbId.trim())
+        : null;
+    final externalIds = <Map<String, Object?>>[
+      if (anilistId != null && anilistId.trim().isNotEmpty)
+        <String, Object?>{'source': 'anilist', 'value': anilistId.trim()},
+      if (tmdbId != null && tmdbId.trim().isNotEmpty && parsedTmdbId == null)
+        <String, Object?>{'source': 'tmdb', 'value': tmdbId.trim()},
+    ];
+    return <String, Object?>{
+      'name': name,
+      'facet': facet.trim().toUpperCase(),
+      if (tvdbId != null && tvdbId.trim().isNotEmpty) 'tvdbId': tvdbId.trim(),
+      'tmdbId': ?parsedTmdbId,
+      if (imdbId != null && imdbId.trim().isNotEmpty) 'imdbId': imdbId.trim(),
+      if (externalIds.isNotEmpty) 'externalIds': externalIds,
+      'monitored': monitored,
+      'tags': tags,
+    };
+  }
 
   Future<Map<String, Object?>> _postGraphQl(
     String query,

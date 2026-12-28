@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Inkarr API
-  version: 0.4.0
+  version: 0.5.0
   description: >-
     Zero-scraper Manga, Comics, and Doujinshi acquisition and CBZ packaging
     service implementing Fulfillment Protocol v1, multi-ecosystem TrustGate
@@ -576,6 +576,7 @@ paths:
       summary: Fetch a single promoted library work
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
       responses:
         '200':
           description: Library work record.
@@ -593,6 +594,7 @@ paths:
       summary: Execute a post-promotion library action (Fulfillment Protocol v1)
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
       requestBody:
         required: true
         content:
@@ -622,6 +624,7 @@ paths:
       summary: Execute a named post-promotion library action
       parameters:
         - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
         - name: action
           in: path
           required: true
