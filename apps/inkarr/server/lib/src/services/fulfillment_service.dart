@@ -83,7 +83,7 @@ final class FulfillmentService {
     ];
     return FulfillmentSystemStatus(
       appName: 'Inkarr',
-      version: '0.5.1',
+      version: '0.6.0',
       mediaType: 'manga',
       capabilities: capabilities,
       providers: providers,

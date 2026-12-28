@@ -50,7 +50,7 @@ void registerDocsRoutes(
   String? staticDir,
 }) {
   routes.get('/healthz', (shelf.Request request) {
-    return jsonResponse(<String, Object?>{'status': 'ok', 'version': '1.4.1'});
+    return jsonResponse(<String, Object?>{'status': 'ok', 'version': '1.5.0'});
   });
 
   routes.get('/api-docs', (shelf.Request request) {
