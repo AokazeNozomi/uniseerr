@@ -9,7 +9,7 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
     vi.restoreAllMocks();
   });
 
-  it('reviews TrustGate fields and submits expectedSha256 approve contract', async () => {
+  it('defaults to Installed tab, hides raw SHA on table rows, and approves TrustGate expectedSha256', async () => {
     const user = userEvent.setup();
     const sha = 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0';
     const prevSha = '0000000000000000000000000000000000000000000000000000000000001111';
@@ -49,6 +49,17 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
               installed: true,
               updatedAt: '2026-12-02T00:00:00Z',
             },
+            {
+              id: 'uninstalled-audio',
+              repoId: 'repo-1',
+              name: 'Uninstalled Audio Source',
+              version: '0.5.0',
+              downloadUrl: 'https://example.org/extensions/uninstalled.px',
+              sha256: 'b'.repeat(64),
+              allowedHosts: ['audio.example.org'],
+              status: 'pending_approval',
+              installed: false,
+            },
           ],
         });
       }
@@ -77,7 +88,11 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
     render(<ExtensionsView />);
 
     expect(await screen.findByText('Sample Audio Source')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
+    expect(screen.getByRole('tab', { name: /Installed/i })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByText('Uninstalled Audio Source')).not.toBeInTheDocument();
+    expect(screen.queryByText(sha)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Review Trust Gate/i }));
 
     expect(
       screen.getByRole('dialog', { name: 'TrustGate — Sample Audio Source' }),
@@ -187,5 +202,87 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
     );
     expect(putCall).toBeDefined();
     expect(JSON.parse(String(putCall?.[1]?.body))).toEqual({ locale: 'en-US' });
+  });
+
+  it('prunes removed uninstalled pending_approval bundles on repo sync while keeping digest_changed bundles and updating review count', async () => {
+    const user = userEvent.setup();
+    const onReviewCountChange = vi.fn();
+    const sha = 'd'.repeat(64);
+    const prevSha = 'e'.repeat(64);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/extensions/repos') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'repo-1',
+              name: 'Audio Repo',
+              indexUrl: 'https://example.org/audio/index.json',
+              enabled: true,
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'ext-digest',
+              repoId: 'repo-1',
+              name: 'Digest Changed Ext',
+              version: '1.1.0',
+              downloadUrl: 'https://example.org/audio/digest.px',
+              sha256: sha,
+              approvedSha256: prevSha,
+              status: 'digest_changed',
+              installed: false,
+            },
+            {
+              id: 'ext-removed',
+              repoId: 'repo-1',
+              name: 'Removed Pending Ext',
+              version: '0.1.0',
+              downloadUrl: 'https://example.org/audio/removed.px',
+              sha256: 'f'.repeat(64),
+              status: 'pending_approval',
+              installed: false,
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/extensions/repos/repo-1/sync' && init?.method === 'POST') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'ext-kept',
+              repoId: 'repo-1',
+              name: 'Kept Pending Ext',
+              version: '0.2.0',
+              downloadUrl: 'https://example.org/audio/kept.px',
+              sha256: '1'.repeat(64),
+              status: 'pending_approval',
+              installed: false,
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<ExtensionsView onReviewCountChange={onReviewCountChange} />);
+
+    await screen.findByText('Digest Changed Ext');
+    expect(onReviewCountChange).toHaveBeenLastCalledWith(1);
+
+    await user.click(screen.getByRole('button', { name: /Repositories/i }));
+    await user.click(await screen.findByRole('button', { name: 'Sync repository Audio Repo' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Digest Changed Ext')).toBeInTheDocument();
+      expect(screen.getByText('Kept Pending Ext')).toBeInTheDocument();
+      expect(screen.queryByText('Removed Pending Ext')).not.toBeInTheDocument();
+    });
+    expect(onReviewCountChange).toHaveBeenLastCalledWith(1);
   });
 });

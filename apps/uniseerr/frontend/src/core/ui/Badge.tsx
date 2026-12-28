@@ -1,14 +1,13 @@
 import type { AvailabilityStatus, RequestStatus } from '../api/types';
 
-type BadgeTone = 'neutral' | 'indigo' | 'emerald' | 'amber' | 'rose' | 'sky';
+export type BadgeTone = 'neutral' | 'sky' | 'emerald' | 'amber' | 'rose';
 
 const TONE_CLASSES: Record<BadgeTone, string> = {
   neutral: 'bg-slate-800/90 text-slate-200 border-slate-600/50',
-  indigo: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/40',
+  sky: 'bg-sky-500/20 text-sky-200 border-sky-400/40',
   emerald: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40',
   amber: 'bg-amber-500/20 text-amber-200 border-amber-400/40',
   rose: 'bg-rose-500/20 text-rose-200 border-rose-400/40',
-  sky: 'bg-sky-500/20 text-sky-200 border-sky-400/40',
 };
 
 export function Badge({
@@ -34,7 +33,7 @@ export function AvailabilityBadge({ status }: { status?: AvailabilityStatus }) {
     case 'available':
       return <Badge tone="emerald">Available</Badge>;
     case 'requested':
-      return <Badge tone="indigo">Requested</Badge>;
+      return <Badge tone="sky">Requested</Badge>;
     case 'pending':
       return <Badge tone="amber">Pending</Badge>;
     default:
@@ -48,7 +47,7 @@ export function RequestStatusBadge({ status }: { status: RequestStatus }) {
       return <Badge tone="emerald">Available</Badge>;
     case 'approved':
     case 'queued':
-      return <Badge tone="indigo">{status === 'approved' ? 'Approved' : 'Queued'}</Badge>;
+      return <Badge tone="sky">{status === 'approved' ? 'Approved' : 'Queued'}</Badge>;
     case 'downloading':
     case 'processing':
       return <Badge tone="sky">{status === 'downloading' ? 'Downloading' : 'Processing'}</Badge>;

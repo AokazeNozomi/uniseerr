@@ -4,12 +4,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../test/http_fixtures';
 import { QueueView } from './QueueView';
 
-describe('QueueView Prowlarr grab', () => {
+describe('QueueView (Wave 1 tabs & Prowlarr grab)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.history.replaceState(null, '', '/queue');
   });
 
-  it('extracts RJ/BJ/VJ work code as externalId and falls back to release guid otherwise', async () => {
+  it('extracts RJ/BJ/VJ work code as externalId on the Prowlarr Search tab and falls back to release guid', async () => {
     const user = userEvent.setup();
     const requestBodies: Array<Record<string, unknown>> = [];
 
@@ -59,6 +60,9 @@ describe('QueueView Prowlarr grab', () => {
 
     render(<QueueView username="alice" />);
 
+    await user.click(await screen.findByRole('tab', { name: 'Prowlarr Search' }));
+    expect(window.location.search).toContain('tab=search');
+
     const searchInput = await screen.findByPlaceholderText(
       'Search by work title, circle, or RJ code…',
     );
@@ -98,7 +102,9 @@ describe('QueueView Prowlarr grab', () => {
     });
   });
 
-  it('disables Cancel for cancelled, completed, and failed requests and enables it for queued and downloading', async () => {
+  it('omits Cancel button on terminal requests in History & Requests and shows it for active ones', async () => {
+    const user = userEvent.setup();
+
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/queue') {
@@ -120,11 +126,17 @@ describe('QueueView Prowlarr grab', () => {
 
     render(<QueueView username="alice" />);
 
-    expect(
-      await screen.findByRole('button', { name: 'Cancel request RJ000001' }),
-    ).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Cancel request RJ000002' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Cancel request RJ000003' })).toBeDisabled();
+    expect(await screen.findByRole('button', { name: 'Cancel request RJ000004' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Cancel request RJ000005' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Cancel request RJ000001' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /History & Requests/i }));
+    expect(window.location.search).toContain('tab=history');
+
+    expect((await screen.findAllByText('RJ000001')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByRole('button', { name: 'Cancel request RJ000001' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Cancel request RJ000002' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Cancel request RJ000003' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel request RJ000004' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Cancel request RJ000005' })).toBeEnabled();
   });

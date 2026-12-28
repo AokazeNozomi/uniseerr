@@ -4,9 +4,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { jsonResponse } from '../test/http_fixtures';
 
+function handleEmptyShellFetch(url: string): Response | null {
+  if (url === '/api/v1/library') return jsonResponse({ items: [] });
+  if (url === '/api/v1/queue') return jsonResponse({ items: [] });
+  if (url === '/api/v1/requests') return jsonResponse({ items: [] });
+  if (url === '/api/v1/extensions') return jsonResponse({ items: [] });
+  return null;
+}
+
 describe('Auth gate', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.history.replaceState(null, '', '/');
   });
 
   it('shows setup form when setupRequired is true and creates admin account', async () => {
@@ -22,9 +31,8 @@ describe('Auth gate', () => {
           201,
         );
       }
-      if (url === '/api/v1/library') {
-        return jsonResponse({ items: [] });
-      }
+      const shell = handleEmptyShellFetch(url);
+      if (shell) return shell;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -70,9 +78,8 @@ describe('Auth gate', () => {
           expiresAt: '2026-12-30T00:00:00Z',
         });
       }
-      if (url === '/api/v1/library') {
-        return jsonResponse({ items: [] });
-      }
+      const shell = handleEmptyShellFetch(url);
+      if (shell) return shell;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 

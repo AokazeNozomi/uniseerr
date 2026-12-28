@@ -23,9 +23,13 @@ export type LrcMode = 'en-only' | 'bilingual' | 'ja' | 'none';
 export interface LibraryWork {
   id: string;
   providerId: string;
+  canonicalIds?: Record<string, string>;
   title: string;
   circle?: string | null;
   workCode?: string | null;
+  coverUrl?: string | null;
+  isAdult?: boolean;
+  voiceActors?: string[];
   trackCount: number;
   hasScripts: boolean;
   extrasCount: number;
@@ -37,7 +41,12 @@ export interface LibraryWork {
   updatedAt?: string | null;
 }
 
-export type ExtraKind = 'image' | 'text' | 'pdf' | 'other';
+export interface ScanLibraryResult {
+  ok: boolean;
+  scannedWorks: number;
+}
+
+export type ExtraKind = 'image' | 'text' | 'audio' | 'pdf' | 'other';
 
 export interface ExtraItem {
   id: string;
@@ -78,4 +87,9 @@ export interface UpdateSettingsInput {
   preferLossless?: boolean;
   transcodeWavToFlac?: boolean;
   defaultLrcMode?: 'en-only' | 'bilingual';
+}
+
+export interface ShellQueueSnapshot {
+  queueCount: number;
+  queuedKeys: ReadonlySet<string>;
 }

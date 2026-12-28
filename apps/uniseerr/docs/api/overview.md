@@ -38,10 +38,11 @@ All `POST`, `PUT`, and `PATCH` requests should send `Content-Type: application/j
 
 - `/healthz` — unauthenticated liveness check
 - `/api/v1/auth/*` — status, setup, login, logout, OIDC PKCE flow
-- `/api/v1/discover`, `/api/v1/search`, `/api/v1/covers/*` — multi-domain catalog discovery & cover proxy
-- `/api/v1/requests/*` — create, list, approve, decline, cancel
-- `/api/v1/library/*` — unified ownership sync (`POST /api/v1/library/sync` is admin-only) & capability-gated fulfillment actions
-- `/api/v1/watch-rules/*` — automated watch rule CRUD
+- `/api/v1/discover`, `/api/v1/discover/providers`, `/api/v1/catalog/browse`, `/api/v1/search`, `/api/v1/covers/*` — extension-driven multi-domain catalog discovery (with `railOffset`/`railLimit`, `failedProviders`, `providerCounts`), searchable provider listing, and dynamic cover proxy
+- `/api/v1/extensions`, `/api/v1/extensions/repos/*`, `/api/v1/extensions/install`, `/api/v1/extensions/{id}/approve`, `/api/v1/extensions/{id}/settings`, `/api/v1/extensions/restore-builtins` — admin-only metadata extension repository sync, SHA-256 Trust Gate approval, redacted secret settings, removal (with built-in tombstones), and restore
+- `/api/v1/requests/*` — create, list, approve (optional `targetInstanceId`), decline, cancel
+- `/api/v1/library/*` — unified ownership sync (`POST /api/v1/library/sync` is admin-only), escaped search (`?q=`), allowlisted sorting (`?sort=recent|title_asc|title_desc`), and capability-gated fulfillment actions
+- `/api/v1/watch-rules/*` — automated watch rule CRUD and manual execution (`POST /api/v1/watch-rules/{id}/run`)
 - `/api/v1/users/me/api-keys` — personal API key management (create, list, revoke)
 - `/api/v1/settings`, `/api/v1/instances/*`, `/api/v1/users/*` — admin configuration
 - `/api/v1/webhooks/fulfillment/{instanceId}` — HMAC-verified inbound fulfillment webhooks

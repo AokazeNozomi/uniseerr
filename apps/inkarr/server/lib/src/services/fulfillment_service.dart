@@ -537,7 +537,7 @@ final class FulfillmentService {
             targetProviderId.trim().toLowerCase() != 'anilist') {
           if (targetExternalId is! String || targetExternalId.trim().isEmpty) {
             throw const ValidationError(
-              'Parameter "targetExternalId" is required when hydrating from a target source extension.',
+              'Parameter "targetExternalId" is required when refreshing metadata from a target source extension.',
             );
           }
           final result = await metadataHydrator.hydrateFromTargetSource(
@@ -548,7 +548,7 @@ final class FulfillmentService {
           );
           return FulfillmentActionResult(
             ok: true,
-            message: 'Metadata hydrated from "${result.source}".',
+            message: 'Metadata refreshed from "${result.source}".',
             data: <String, Object?>{
               'source': result.source,
               'sourceExternalId': result.sourceExternalId,
@@ -604,7 +604,7 @@ final class FulfillmentService {
         );
         return FulfillmentActionResult(
           ok: true,
-          message: 'Metadata hydrated from AniList.',
+          message: 'Metadata refreshed from AniList.',
           data: <String, Object?>{
             'source': result.source,
             'sourceExternalId': result.sourceExternalId,

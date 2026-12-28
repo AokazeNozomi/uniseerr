@@ -9,7 +9,7 @@ export function LoadingState({
 }) {
   return (
     <div className={`flex items-center justify-center text-slate-400 ${className}`}>
-      <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-400" aria-hidden="true" />
+      <Loader2 className="mr-2 h-5 w-5 animate-spin text-sky-400" aria-hidden="true" />
       {label}
     </div>
   );

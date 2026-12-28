@@ -39,6 +39,8 @@ void registerLibraryRoutes(
       userAllowAdult: auth.user.allowAdult,
       mediaType: mediaType,
       instanceId: query['instanceId'],
+      query: query['q'],
+      sort: query['sort'] ?? 'recent',
       limit: limit,
       offset: offset,
     );

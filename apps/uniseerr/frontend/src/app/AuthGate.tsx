@@ -8,9 +8,12 @@ const AuthContext = createContext<AuthStatus | null>(null);
 const SessionResetContext = createContext<(() => Promise<void>) | null>(null);
 
 export async function resetSessionQueries(queryClient: QueryClient): Promise<void> {
-  queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== 'auth-status' });
+  const nonAuthFilter = { predicate: (query: { queryKey: readonly unknown[] }) => query.queryKey[0] !== 'auth-status' };
+  await queryClient.cancelQueries(nonAuthFilter);
+  queryClient.removeQueries(nonAuthFilter);
   queryClient.getMutationCache().clear();
   await queryClient.refetchQueries({ queryKey: ['auth-status'] });
+  queryClient.removeQueries(nonAuthFilter);
 }
 
 export function useAuth(): AuthStatus {
@@ -65,7 +68,7 @@ export function AuthGate({
   if (statusQuery.isLoading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#0b0f19] text-slate-300">
-        <Loader2 className="mr-2.5 h-5 w-5 animate-spin text-indigo-400" />
+        <Loader2 className="mr-2.5 h-5 w-5 animate-spin text-sky-400" />
         <span>Loading UniSeerr…</span>
       </div>
     );
@@ -85,7 +88,7 @@ export function AuthGate({
           <button
             type="button"
             onClick={() => void statusQuery.refetch()}
-            className="mt-6 inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500"
+            className="mt-6 inline-flex items-center gap-2 rounded-xl bg-sky-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-sky-500"
           >
             <RefreshCw className="h-4 w-4" />
             Retry
@@ -214,7 +217,7 @@ function AuthScreen({
     <div className="flex min-h-screen items-center justify-center bg-[#0b0f19] p-4">
       <div className="w-full max-w-md rounded-2xl border border-slate-700/60 bg-[#141c2f] p-8 shadow-2xl">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-950/50">
+          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-sky-600 text-white shadow-lg shadow-sky-950/50">
             <Sparkles className="h-6 w-6" aria-hidden="true" />
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white">UniSeerr</h1>
@@ -245,7 +248,7 @@ function AuthScreen({
             <button
               type="button"
               onClick={onRetry}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500"
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500"
             >
               <RefreshCw className="h-4 w-4" />
               Retry
@@ -256,7 +259,7 @@ function AuthScreen({
             {isOidc ? (
               <a
                 href={OIDC_LOGIN_PATH}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500"
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500"
               >
                 <KeyRound className="h-4 w-4" />
                 {ssoLabel}
@@ -293,7 +296,7 @@ function AuthScreen({
                     autoComplete="username"
                     value={username}
                     onChange={(event) => setUsername(event.target.value)}
-                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                     placeholder="admin"
                   />
                 </div>
@@ -309,7 +312,7 @@ function AuthScreen({
                       autoComplete="email"
                       value={email}
                       onChange={(event) => setEmail(event.target.value)}
-                      className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                      className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                       placeholder="admin@example.com"
                     />
                   </div>
@@ -327,7 +330,7 @@ function AuthScreen({
                     autoComplete={isSetup ? 'new-password' : 'current-password'}
                     value={password}
                     onChange={(event) => setPassword(event.target.value)}
-                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                     placeholder={isSetup ? 'At least 10 characters' : 'Enter password'}
                   />
                   {isSetup ? (
@@ -349,7 +352,7 @@ function AuthScreen({
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-60"
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:opacity-60"
                 >
                   {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
                   {isSetup ? 'Create Admin Account' : 'Sign In'}

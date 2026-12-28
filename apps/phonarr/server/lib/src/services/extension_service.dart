@@ -271,6 +271,7 @@ final class ExtensionService {
         extensionId,
         expectedSha256: actualSha,
         artifactPath: targetFile.path,
+        expectedPolicy: latestBeforeWrite,
       );
     } on DomainError {
       final currentAfterConflict = database.extensions.getExtension(
@@ -328,7 +329,11 @@ final class ExtensionService {
       maxPxEntries: maxPxEntries,
       maxPxUncompressedBytes: maxPxUncompressedBytes,
     );
-    database.extensions.approveExtension(extensionId, actualSha);
+    database.extensions.approveExtension(
+      extensionId,
+      actualSha,
+      expectedPolicy: extension,
+    );
     return _requireExtension(extensionId);
   });
 

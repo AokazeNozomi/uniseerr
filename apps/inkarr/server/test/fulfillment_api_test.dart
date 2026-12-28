@@ -464,6 +464,7 @@ Future<void> main() async {
       await hydrateResponse.readAsString(),
     ) as Map<String, Object?>;
     expect(hydrateJson['ok'], isTrue);
+    expect(hydrateJson['message'], 'Metadata refreshed from AniList.');
     expect((hydrateJson['data'] as Map<String, Object?>)['source'], 'anilist');
     expect(await app.komgaNotifier.flushNow(), isTrue);
     expect(komgaCalls, contains('POST /api/v1/libraries/komga-lib-1/scan'));

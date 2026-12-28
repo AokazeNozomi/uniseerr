@@ -2,18 +2,28 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 
+import 'package:meta/meta.dart';
 import 'package:quickjs/quickjs.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Hashing an ID keeps every QuickJS handle on the isolate that created it.
 /// Only synchronous generator steps enter the queue. HTTP stays on the caller.
 final class ProviderPool {
-  ProviderPool({int workers = 4, this.idle = const Duration(minutes: 5)})
-    : _workers = List.filled(
-        RangeError.checkValueInInterval(workers, 1, 64),
-        null,
-      );
+  ProviderPool({
+    int workers = 4,
+    this.idle = const Duration(minutes: 5),
+    int maxInactiveEngines = 4,
+  }) : _maxInactiveEngines = RangeError.checkValueInInterval(
+         maxInactiveEngines,
+         1,
+         256,
+       ),
+       _workers = List.filled(
+         RangeError.checkValueInInterval(workers, 1, 64),
+         null,
+       );
   final Duration idle;
+  final int _maxInactiveEngines;
   final List<_Worker?> _workers;
   int _sequence = 0;
 
@@ -26,7 +36,7 @@ final class ProviderPool {
   }) async {
     final start = (id, source, jsonEncode([operation, input]));
     final index = id.hashCode % _workers.length;
-    final worker = _workers[index] ??= _Worker(idle, () {
+    final worker = _workers[index] ??= _Worker(idle, _maxInactiveEngines, () {
       _workers[index] = null;
     });
     final call = ++_sequence;
@@ -55,6 +65,23 @@ final class ProviderPool {
     }
   }
 
+  /// Evicts cached runtime state for [id] so updates or removals take effect
+  /// immediately. In-flight calls finish on their existing runtime before it
+  /// is disposed.
+  void evict(String id) {
+    final index = id.hashCode % _workers.length;
+    _workers[index]?.evict(id);
+  }
+
+  /// Returns the cached engine IDs held by the worker serving [id].
+  @visibleForTesting
+  Future<Set<String>> debugEngineIdsFor(String id) async {
+    final index = id.hashCode % _workers.length;
+    final worker = _workers[index];
+    if (worker == null) return const <String>{};
+    return worker.debugEngineIds();
+  }
+
   void close() {
     for (final worker in _workers) {
       worker?.close();
@@ -67,22 +94,22 @@ typedef _Step = (int, _Start?, String?);
 typedef _Result = Map<String, Object?>?;
 
 final class _Worker {
-  _Worker(Duration idle, this.onClose) {
+  _Worker(Duration idle, int maxInactiveEngines, this.onClose) {
     port.handler = _receive;
-    unawaited(_spawn(idle));
+    unawaited(_spawn(idle, maxInactiveEngines));
   }
   final void Function() onClose;
   final port = RawReceivePort();
   final pending = <int, Completer<_Result>>{};
-  final backlog = <_Step>[];
+  final backlog = <Object>[];
   SendPort? commands;
   bool closed = false;
 
-  Future<void> _spawn(Duration idle) async {
+  Future<void> _spawn(Duration idle, int maxInactiveEngines) async {
     try {
       final isolate = await Isolate.spawn(
         _run,
-        (port.sendPort, idle),
+        (port.sendPort, idle, maxInactiveEngines),
         onExit: port.sendPort,
         onError: port.sendPort,
         debugName: 'provider-runner',
@@ -124,6 +151,35 @@ final class _Worker {
 
   void finish(int call) => commands?.send(call);
 
+  void evict(String id) {
+    if (closed) return;
+    if (commands case final SendPort target) {
+      target.send(id);
+    } else {
+      backlog.add(id);
+    }
+  }
+
+  Future<Set<String>> debugEngineIds() async {
+    if (closed) return const <String>{};
+    final replyPort = ReceivePort();
+    try {
+      final request = (replyPort.sendPort,);
+      if (commands case final SendPort target) {
+        target.send(request);
+      } else {
+        backlog.add(request);
+      }
+      final result = await replyPort.first;
+      if (result is List<Object?>) {
+        return result.cast<String>().toSet();
+      }
+      return const <String>{};
+    } finally {
+      replyPort.close();
+    }
+  }
+
   void close() {
     if (closed) return;
     closed = true;
@@ -145,6 +201,7 @@ final class _Engine {
     ..memoryLimit = 128 * 1024 * 1024
     ..maxStackSize = 256 * 1024;
   int active = 0;
+  bool evicted = false;
   Timer? eviction;
 
   String evaluate(JsContext context, String source) {
@@ -164,26 +221,59 @@ final class _Engine {
   }
 }
 
-void _run((SendPort, Duration) init) {
-  final (reply, idle) = init;
+void _run((SendPort, Duration, int) init) {
+  final (reply, idle, maxInactiveEngines) = init;
   final commands = ReceivePort();
   final engines = <String, _Engine>{};
+  final evictedEngines = <_Engine>{};
   final inactive = <String>{};
-  final calls = <int, (String, JsContext)>{};
-  void evict(String id) {
-    if (inactive.remove(id)) engines.remove(id)!.dispose();
+  final calls = <int, (String, _Engine, JsContext)>{};
+
+  void evictInactive(String id, [_Engine? expected]) {
+    final engine = engines[id];
+    if (engine == null) {
+      inactive.remove(id);
+      return;
+    }
+    if (expected != null && !identical(engine, expected)) return;
+    if (inactive.remove(id)) {
+      engines.remove(id);
+      engine.dispose();
+    }
+  }
+
+  void evictById(String id) {
+    final engine = engines.remove(id);
+    if (engine == null) return;
+    inactive.remove(id);
+    engine.eviction?.cancel();
+    engine.eviction = null;
+    engine.evicted = true;
+    if (engine.active == 0) {
+      engine.dispose();
+    } else {
+      evictedEngines.add(engine);
+    }
   }
 
   void finish(int call) {
     final state = calls.remove(call);
     if (state == null) return;
-    final (id, context) = state;
+    final (id, engine, context) = state;
     context.dispose();
-    final engine = engines[id]!;
     if (--engine.active == 0) {
-      inactive.add(id);
-      engine.eviction = Timer(idle, () => evict(id));
-      if (inactive.length > 4) evict(inactive.first);
+      if (engine.evicted) {
+        evictedEngines.remove(engine);
+        engine.dispose();
+      } else {
+        inactive.remove(id);
+        inactive.add(id);
+        engine.eviction?.cancel();
+        engine.eviction = Timer(idle, () => evictInactive(id, engine));
+        while (inactive.length > maxInactiveEngines) {
+          evictInactive(inactive.first);
+        }
+      }
     }
   }
 
@@ -192,18 +282,30 @@ void _run((SendPort, Duration) init) {
     if (message == null) {
       commands.close();
       for (final state in calls.values) {
-        state.$2.dispose();
+        state.$3.dispose();
       }
       calls.clear();
       for (final engine in engines.values) {
         engine.dispose();
       }
+      for (final engine in evictedEngines) {
+        engine.dispose();
+      }
       engines.clear();
+      evictedEngines.clear();
       inactive.clear();
       return;
     }
     if (message is int) {
       finish(message);
+      return;
+    }
+    if (message is String) {
+      evictById(message);
+      return;
+    }
+    if (message case (final SendPort inspector,)) {
+      inspector.send(engines.keys.toList(growable: false));
       return;
     }
     final (call, start, response) = message as _Step;
@@ -218,14 +320,14 @@ void _run((SendPort, Duration) init) {
         engine.eviction?.cancel();
         inactive.remove(id);
         engine.active++;
-        calls[call] = (id, context);
+        calls[call] = (id, engine, context);
         engine.evaluate(
           context,
           '$script\n;const iterator=provider(...JSON.parse(${jsonEncode(args)}));void 0',
         );
       }
-      final (id, context) = calls[call]!;
-      final raw = engines[id]!.evaluate(
+      final (_, engine, context) = calls[call]!;
+      final raw = engine.evaluate(
         context,
         'JSON.stringify(iterator.next(JSON.parse(${jsonEncode(response ?? 'null')})))',
       );

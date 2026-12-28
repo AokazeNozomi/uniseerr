@@ -27,6 +27,7 @@ export interface LibraryWork {
   title: string;
   author?: string | null;
   canonicalIds: Record<string, string>;
+  relativePath?: string | null;
   chapterCount: number;
   pageCount: number;
   format?: string | null;

@@ -1,55 +1,120 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   BookOpen,
   FileCode2,
   FolderSync,
-  Layers,
+  LayoutGrid,
+  List,
   RefreshCw,
   Search,
-  Sparkles,
+  X,
 } from 'lucide-react';
 import {
   Badge,
   ErrorBanner,
   isAbortError,
-  NoticeBanner,
   useBusyIds,
+  useDebouncedValue,
   useLatestRequest,
-  type BadgeTone,
+  useToast,
 } from '@uniseerr/arr-ui';
 import { api, ApiError, isSafeHttpOrRelativeUrl } from '../api/client';
 import type { HydrationStatus, LibraryWork } from '../api/types';
+import { LibraryWorkDrawer, metadataStatusBadge } from './LibraryWorkDrawer';
 
-function hydrationBadge(status: HydrationStatus): { label: string; tone: BadgeTone } {
-  switch (status) {
-    case 'hydrated':
-      return { label: 'Hydrated', tone: 'emerald' };
-    case 'pending':
-      return { label: 'Hydration Pending', tone: 'amber' };
-    case 'error':
-      return { label: 'Hydration Error', tone: 'rose' };
-    case 'unmatched':
-      return { label: 'Unmatched', tone: 'sky' };
-    case 'missing':
-    default:
-      return { label: 'Not Hydrated', tone: 'neutral' };
-  }
-}
+type LibraryFilter = 'all' | 'matched' | 'missing' | 'unmatched' | 'error' | 'adult';
+type LibraryViewMode = 'table' | 'grid';
+type LibrarySortColumn = 'title' | 'chapterCount' | 'pageCount' | 'status';
+
+const SEARCH_DEBOUNCE_MS = 150;
+
+const STATUS_SORT_RANK: Record<HydrationStatus, number> = {
+  hydrated: 0,
+  pending: 1,
+  missing: 2,
+  unmatched: 3,
+  error: 4,
+};
+
+const FILTER_OPTIONS: ReadonlyArray<{ id: LibraryFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'matched', label: 'Matched' },
+  { id: 'missing', label: 'No Metadata' },
+  { id: 'unmatched', label: 'Unmatched' },
+  { id: 'error', label: 'Error' },
+  { id: 'adult', label: '18+' },
+];
 
 function workCompositeKey(work: LibraryWork): string {
   return `${work.providerId}:${work.id}`;
 }
 
-export function LibraryView() {
+function matchesFilter(work: LibraryWork, filter: LibraryFilter): boolean {
+  switch (filter) {
+    case 'matched':
+      return work.hydrationStatus === 'hydrated';
+    case 'missing':
+      return work.hydrationStatus === 'missing' || work.hydrationStatus === 'pending';
+    case 'unmatched':
+      return work.hydrationStatus === 'unmatched';
+    case 'error':
+      return work.hydrationStatus === 'error';
+    case 'adult':
+      return work.isAdult;
+    case 'all':
+    default:
+      return true;
+  }
+}
+
+function sanitizeUiMessage(message: string | null | undefined, fallback: string): string {
+  if (!message || /hydrat/i.test(message)) {
+    return fallback;
+  }
+  return message;
+}
+
+export interface LibraryViewProps {
+  onWorksChange?: (works: readonly LibraryWork[]) => void;
+}
+
+export function LibraryView({ onWorksChange }: LibraryViewProps = {}) {
+  const toast = useToast();
   const [works, setWorks] = useState<LibraryWork[]>([]);
   const [query, setQuery] = useState('');
+  const [activeFilter, setActiveFilter] = useState<LibraryFilter>('all');
+  const [viewMode, setViewMode] = useState<LibraryViewMode>('table');
+  const [sortColumn, setSortColumn] = useState<LibrarySortColumn>('title');
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
+  const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [activeWorkKey, setActiveWorkKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [failedCoverUrls, setFailedCoverUrls] = useState<Set<string>>(() => new Set());
+
+  const debouncedQuery = useDebouncedValue(query, SEARCH_DEBOUNCE_MS);
   const { addBusyId, removeBusyId, isBusy } = useBusyIds();
   const loadRequest = useLatestRequest();
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const onWorksChangeRef = useRef(onWorksChange);
+
+  useEffect(() => {
+    onWorksChangeRef.current = onWorksChange;
+  }, [onWorksChange]);
+
+  const markCoverFailed = useCallback((url: string) => {
+    setFailedCoverUrls((current) => {
+      if (current.has(url)) return current;
+      const next = new Set(current);
+      next.add(url);
+      return next;
+    });
+  }, []);
 
   const loadLibrary = useCallback(async () => {
     const handle = loadRequest.begin();
@@ -60,6 +125,17 @@ export function LibraryView() {
       if (!handle.isCurrent()) return;
       setFailedCoverUrls(new Set());
       setWorks(items);
+      const validKeys = new Set(items.map(workCompositeKey));
+      setSelectedKeys((current) => {
+        if (current.size === 0) return current;
+        const next = new Set<string>();
+        for (const key of current) {
+          if (validKeys.has(key)) next.add(key);
+        }
+        return next.size === current.size ? current : next;
+      });
+      setActiveWorkKey((current) => (current && validKeys.has(current) ? current : null));
+      onWorksChangeRef.current?.(items);
     } catch (caught) {
       if (!handle.isCurrent() || isAbortError(caught)) return;
       setError(caught instanceof ApiError ? caught.message : 'Failed to load library.');
@@ -74,36 +150,147 @@ export function LibraryView() {
     void loadLibrary();
   }, [loadLibrary]);
 
+  const filterCounts = useMemo<Record<LibraryFilter, number>>(() => {
+    const counts: Record<LibraryFilter, number> = {
+      all: works.length,
+      matched: 0,
+      missing: 0,
+      unmatched: 0,
+      error: 0,
+      adult: 0,
+    };
+    for (const work of works) {
+      if (work.hydrationStatus === 'hydrated') counts.matched += 1;
+      if (work.hydrationStatus === 'missing' || work.hydrationStatus === 'pending') {
+        counts.missing += 1;
+      }
+      if (work.hydrationStatus === 'unmatched') counts.unmatched += 1;
+      if (work.hydrationStatus === 'error') counts.error += 1;
+      if (work.isAdult) counts.adult += 1;
+    }
+    return counts;
+  }, [works]);
+
+  const normalizedQuery = debouncedQuery.trim().toLowerCase();
+
+  const visibleWorks = useMemo(() => {
+    const filtered = works.filter((work) => {
+      if (!matchesFilter(work, activeFilter)) return false;
+      if (!normalizedQuery) return true;
+      const canonicalValues = Object.entries(work.canonicalIds)
+        .map(([key, value]) => `${key}:${value}`.toLowerCase())
+        .join(' ');
+      const tagsText = work.tags.join(' ').toLowerCase();
+      return (
+        work.title.toLowerCase().includes(normalizedQuery) ||
+        (work.author ?? '').toLowerCase().includes(normalizedQuery) ||
+        canonicalValues.includes(normalizedQuery) ||
+        tagsText.includes(normalizedQuery)
+      );
+    });
+    const multiplier = sortDirection === 'asc' ? 1 : -1;
+    return [...filtered].sort((left, right) => {
+      switch (sortColumn) {
+        case 'chapterCount':
+          return (left.chapterCount - right.chapterCount) * multiplier;
+        case 'pageCount':
+          return (left.pageCount - right.pageCount) * multiplier;
+        case 'status':
+          return (
+            (STATUS_SORT_RANK[left.hydrationStatus] - STATUS_SORT_RANK[right.hydrationStatus]) *
+            multiplier
+          );
+        case 'title':
+        default:
+          return left.title.localeCompare(right.title) * multiplier;
+      }
+    });
+  }, [activeFilter, normalizedQuery, sortColumn, sortDirection, works]);
+
+  const visibleKeys = useMemo(() => visibleWorks.map(workCompositeKey), [visibleWorks]);
+  const selectedVisibleCount = useMemo(
+    () => visibleKeys.filter((key) => selectedKeys.has(key)).length,
+    [selectedKeys, visibleKeys],
+  );
+  const allVisibleSelected = visibleKeys.length > 0 && selectedVisibleCount === visibleKeys.length;
+  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const activeWork = useMemo(
+    () =>
+      activeWorkKey
+        ? (works.find((work) => workCompositeKey(work) === activeWorkKey) ?? null)
+        : null,
+    [activeWorkKey, works],
+  );
+
+  function toggleSort(column: LibrarySortColumn) {
+    if (sortColumn === column) {
+      setSortDirection((current) => (current === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortColumn(column);
+      setSortDirection(column === 'chapterCount' || column === 'pageCount' ? 'desc' : 'asc');
+    }
+  }
+
+  function toggleWorkSelected(key: string) {
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  }
+
+  function toggleAllVisible() {
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      if (allVisibleSelected) {
+        for (const key of visibleKeys) next.delete(key);
+      } else {
+        for (const key of visibleKeys) next.add(key);
+      }
+      return next;
+    });
+  }
+
   async function handleRescanLibrary() {
     setScanning(true);
     setError(null);
-    setNotice(null);
     try {
       const result = await api.scanLibrary();
       const fallbackMessage =
         typeof result.scannedWorks === 'number'
           ? `Library scan completed (${result.scannedWorks} works).`
           : 'Library scan completed.';
-      setNotice(result.message ?? fallbackMessage);
+      toast.success(sanitizeUiMessage(result.message, fallbackMessage));
       await loadLibrary();
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : 'Failed to rescan library.');
+      const message = caught instanceof ApiError ? caught.message : 'Failed to rescan library.';
+      setError(message);
+      toast.error(message);
     } finally {
       setScanning(false);
     }
   }
 
-  async function handleHydrate(work: LibraryWork) {
+  async function handleRefreshMetadata(work: LibraryWork) {
     const key = workCompositeKey(work);
     addBusyId(key);
-    setError(null);
-    setNotice(null);
     try {
       const result = await api.hydrateLibraryWork(work.id, work.providerId);
-      setNotice(result.message ?? `Hydrated metadata for "${work.title}".`);
+      toast.success(sanitizeUiMessage(result.message, `Refreshed metadata for "${work.title}".`));
       await loadLibrary();
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : 'Failed to hydrate metadata.');
+      toast.error(caught instanceof ApiError ? caught.message : 'Failed to refresh metadata.');
     } finally {
       removeBusyId(key);
     }
@@ -112,199 +299,489 @@ export function LibraryView() {
   async function handleReinjectComicInfo(work: LibraryWork) {
     const key = workCompositeKey(work);
     addBusyId(key);
-    setError(null);
-    setNotice(null);
     try {
       const result = await api.reinjectComicInfo(work.id, work.providerId);
-      setNotice(result.message ?? `Re-injected ComicInfo.xml for "${work.title}".`);
+      toast.success(
+        sanitizeUiMessage(result.message, `Re-injected ComicInfo.xml for "${work.title}".`),
+      );
       await loadLibrary();
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : 'Failed to re-inject ComicInfo.xml.');
+      toast.error(
+        caught instanceof ApiError ? caught.message : 'Failed to re-inject ComicInfo.xml.',
+      );
     } finally {
       removeBusyId(key);
     }
   }
 
-  const normalizedQuery = query.trim().toLowerCase();
-  const filteredWorks = normalizedQuery
-    ? works.filter((work) => {
-        const canonicalValues = Object.entries(work.canonicalIds)
-          .map(([key, value]) => `${key}:${value}`.toLowerCase())
-          .join(' ');
-        return (
-          work.title.toLowerCase().includes(normalizedQuery) ||
-          (work.author ?? '').toLowerCase().includes(normalizedQuery) ||
-          canonicalValues.includes(normalizedQuery)
+  async function runBulkAction(action: 'metadata' | 'comicinfo') {
+    const targets = works.filter((work) => selectedKeys.has(workCompositeKey(work)));
+    if (targets.length === 0 || bulkBusy) return;
+
+    setBulkBusy(true);
+    const targetKeys = targets.map(workCompositeKey);
+    for (const key of targetKeys) addBusyId(key);
+
+    try {
+      const settled = await Promise.allSettled(
+        targets.map((work) =>
+          action === 'metadata'
+            ? api.hydrateLibraryWork(work.id, work.providerId)
+            : api.reinjectComicInfo(work.id, work.providerId),
+        ),
+      );
+
+      let succeeded = 0;
+      const failedKeys = new Set<string>();
+      settled.forEach((outcome, index) => {
+        if (outcome.status === 'fulfilled') {
+          succeeded += 1;
+        } else {
+          failedKeys.add(targetKeys[index]);
+        }
+      });
+
+      const failed = failedKeys.size;
+      const verbPast =
+        action === 'metadata' ? 'Refreshed metadata' : 'Re-injected ComicInfo.xml';
+      const verbInf =
+        action === 'metadata' ? 'refresh metadata' : 're-inject ComicInfo.xml';
+
+      if (failed === 0) {
+        toast.success(`${verbPast} for ${succeeded} of ${targets.length} works.`);
+      } else if (succeeded > 0) {
+        toast.warning(
+          `${verbPast} for ${succeeded} of ${targets.length} works (${failed} failed).`,
         );
-      })
-    : works;
+      } else {
+        toast.error(`Failed to ${verbInf} for ${failed} work${failed === 1 ? '' : 's'}.`);
+      }
+
+      setSelectedKeys(failedKeys);
+      await loadLibrary();
+    } finally {
+      for (const key of targetKeys) removeBusyId(key);
+      setBulkBusy(false);
+    }
+  }
+
+  function renderSortIcon(column: LibrarySortColumn) {
+    if (sortColumn !== column) return <ArrowUpDown className="h-3.5 w-3.5 text-slate-600" />;
+    return sortDirection === 'asc' ? (
+      <ArrowUp className="h-3.5 w-3.5 text-[var(--arr-accent-text)]" />
+    ) : (
+      <ArrowDown className="h-3.5 w-3.5 text-[var(--arr-accent-text)]" />
+    );
+  }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">Library</h1>
-          <p className="mt-1 text-sm text-slate-400">
-            Manga, comics, and doujinshi collections with canonical IDs, AniList hydration, and ComicInfo.xml packaging.
-          </p>
-        </div>
+    <div className="space-y-5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <h1 className="text-2xl font-semibold tracking-tight text-white">Library</h1>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
+          <div className="relative flex-1 sm:flex-none">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
             <input
               type="search"
+              aria-label="Filter library"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="Filter works…"
-              className="w-52 rounded-lg border border-[#232B40] bg-[#111520] py-2 pr-3 pl-9 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-[#232B40] bg-[#111520] py-2 pr-3 pl-9 text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none sm:w-56"
             />
           </div>
+
+          <div
+            role="group"
+            aria-label="View mode"
+            className="flex items-center gap-0.5 rounded-lg border border-[#232B40] bg-[#0B0D14] p-0.5"
+          >
+            <button
+              type="button"
+              aria-label="Table view"
+              aria-pressed={viewMode === 'table'}
+              onClick={() => setViewMode('table')}
+              className={`rounded-md p-1.5 transition ${
+                viewMode === 'table'
+                  ? 'bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)]'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <List className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              aria-label="Grid view"
+              aria-pressed={viewMode === 'grid'}
+              onClick={() => setViewMode('grid')}
+              className={`rounded-md p-1.5 transition ${
+                viewMode === 'grid'
+                  ? 'bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)]'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <LayoutGrid className="h-4 w-4" />
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => void handleRescanLibrary()}
             disabled={scanning}
-            className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--arr-accent-btn-bg)] px-3 py-2 text-xs font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)] disabled:opacity-50"
           >
-            <FolderSync className={`h-4 w-4 ${scanning ? 'animate-spin' : ''}`} />
+            <FolderSync className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
             Rescan Library
           </button>
+
           <button
             type="button"
             onClick={() => void loadLibrary()}
             disabled={loading}
-            className="inline-flex items-center gap-2 rounded-lg border border-[#232B40] bg-[#111520] px-3 py-2 text-sm font-medium text-slate-200 transition hover:bg-[#192033] disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#232B40] bg-[#111520] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-[#192033] disabled:opacity-50"
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
         </div>
       </div>
 
       {error ? <ErrorBanner message={error} /> : null}
-      {notice ? <NoticeBanner message={notice} /> : null}
+
+      <div
+        role="group"
+        aria-label="Status filters"
+        className="flex flex-wrap items-center gap-1.5"
+      >
+        {FILTER_OPTIONS.map((option) => {
+          const active = activeFilter === option.id;
+          return (
+            <button
+              key={option.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setActiveFilter(option.id)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                active
+                  ? 'border-[var(--arr-accent-border)] bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)]'
+                  : 'border-[#232B40] bg-[#111520] text-slate-400 hover:border-[#2E3954] hover:text-slate-200'
+              }`}
+            >
+              <span>{option.label}</span>
+              <span className="tabular-nums opacity-75">{filterCounts[option.id]}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {selectedKeys.size > 0 ? (
+        <div
+          role="region"
+          aria-label="Bulk actions"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--arr-accent-border)] bg-[var(--arr-accent-soft)] px-4 py-2.5"
+        >
+          <span className="text-sm font-medium text-white tabular-nums">
+            {selectedKeys.size} selected
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction('metadata')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--arr-accent-btn-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${bulkBusy ? 'animate-spin' : ''}`} />
+              Refresh Metadata
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction('comicinfo')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3550] bg-[#111520] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#192033] disabled:opacity-50"
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+              Re-inject ComicInfo
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => setSelectedKeys(new Set())}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-slate-300 transition hover:bg-black/25 hover:text-white disabled:opacity-50"
+            >
+              <X className="h-3.5 w-3.5" />
+              Clear
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {loading && works.length === 0 ? (
         <div className="rounded-xl border border-[#1F2638] bg-[#111520] p-10 text-center text-sm text-slate-400">
           Loading library…
         </div>
-      ) : filteredWorks.length === 0 ? (
+      ) : visibleWorks.length === 0 ? (
         <div className="rounded-xl border border-[#1F2638] bg-[#111520] p-10 text-center">
           <BookOpen className="mx-auto mb-3 h-8 w-8 text-slate-600" />
           <p className="text-sm font-medium text-slate-300">No library works found</p>
           <p className="mt-1 text-xs text-slate-500">
-            {normalizedQuery
-              ? 'Try clearing your search filter.'
-              : 'Import manga, comics, or doujinshi via Prowlarr or a trusted extension, or rescan your library.'}
+            {normalizedQuery || activeFilter !== 'all'
+              ? 'Try adjusting your search or filter.'
+              : 'Import manga, comics, or doujinshi or rescan your library.'}
           </p>
         </div>
+      ) : viewMode === 'table' ? (
+        <div className="overflow-x-auto rounded-xl border border-[#1F2638] bg-[#111520]">
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-[#1F2638] text-[11px] uppercase tracking-wide text-slate-500">
+              <tr>
+                <th className="w-10 px-4 py-2.5">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    aria-label="Select all visible works"
+                    checked={allVisibleSelected}
+                    onChange={toggleAllVisible}
+                    className="h-4 w-4 rounded border-[#2E3954] bg-[#0B0D14] accent-emerald-500"
+                  />
+                </th>
+                <th
+                  className="px-3 py-2.5 font-medium"
+                  aria-sort={
+                    sortColumn === 'title'
+                      ? sortDirection === 'asc'
+                        ? 'ascending'
+                        : 'descending'
+                      : 'none'
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('title')}
+                    className="inline-flex items-center gap-1 hover:text-slate-200"
+                  >
+                    Title
+                    {renderSortIcon('title')}
+                  </button>
+                </th>
+                <th
+                  className="px-3 py-2.5 text-right font-medium"
+                  aria-sort={
+                    sortColumn === 'chapterCount'
+                      ? sortDirection === 'asc'
+                        ? 'ascending'
+                        : 'descending'
+                      : 'none'
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('chapterCount')}
+                    className="inline-flex items-center gap-1 hover:text-slate-200"
+                  >
+                    Chapters
+                    {renderSortIcon('chapterCount')}
+                  </button>
+                </th>
+                <th
+                  className="px-3 py-2.5 text-right font-medium"
+                  aria-sort={
+                    sortColumn === 'pageCount'
+                      ? sortDirection === 'asc'
+                        ? 'ascending'
+                        : 'descending'
+                      : 'none'
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('pageCount')}
+                    className="inline-flex items-center gap-1 hover:text-slate-200"
+                  >
+                    Pages
+                    {renderSortIcon('pageCount')}
+                  </button>
+                </th>
+                <th
+                  className="px-4 py-2.5 font-medium"
+                  aria-sort={
+                    sortColumn === 'status'
+                      ? sortDirection === 'asc'
+                        ? 'ascending'
+                        : 'descending'
+                      : 'none'
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('status')}
+                    className="inline-flex items-center gap-1 hover:text-slate-200"
+                  >
+                    Status
+                    {renderSortIcon('status')}
+                  </button>
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1A2030]">
+              {visibleWorks.map((work) => {
+                const workKey = workCompositeKey(work);
+                const selected = selectedKeys.has(workKey);
+                const statusInfo = metadataStatusBadge(work.hydrationStatus);
+                const safeCover = isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
+
+                return (
+                  <tr
+                    key={workKey}
+                    onClick={() => setActiveWorkKey(workKey)}
+                    className={`cursor-pointer transition ${
+                      selected ? 'bg-emerald-500/[0.06]' : 'hover:bg-[#151B2A]'
+                    }`}
+                  >
+                    <td
+                      className="px-4 py-2.5"
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${work.title}`}
+                        checked={selected}
+                        onChange={() => toggleWorkSelected(workKey)}
+                        className="h-4 w-4 rounded border-[#2E3954] bg-[#0B0D14] accent-emerald-500"
+                      />
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-10 w-7 shrink-0 items-center justify-center overflow-hidden rounded border border-[#232B40] bg-[#0B0D14]">
+                          {safeCover && !failedCoverUrls.has(safeCover) ? (
+                            <img
+                              src={safeCover}
+                              alt={work.title}
+                              loading="lazy"
+                              decoding="async"
+                              onError={() => markCoverFailed(safeCover)}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <BookOpen className="h-3.5 w-3.5 text-emerald-400/60" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setActiveWorkKey(workKey);
+                            }}
+                            className="block max-w-md truncate text-left font-medium text-white hover:text-[var(--arr-accent-text)]"
+                          >
+                            {work.title}
+                          </button>
+                          {work.author ? (
+                            <p className="max-w-md truncate text-xs text-slate-400">
+                              {work.author}
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-xs text-slate-300 tabular-nums">
+                      {work.chapterCount}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-xs text-slate-300 tabular-nums">
+                      {work.pageCount}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+                        {work.isAdult ? <Badge tone="rose">18+</Badge> : null}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          {filteredWorks.map((work) => {
-            const hydrationBadgeInfo = hydrationBadge(work.hydrationStatus);
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
+          {visibleWorks.map((work) => {
             const workKey = workCompositeKey(work);
-            const busy = isBusy(workKey);
+            const selected = selectedKeys.has(workKey);
+            const statusInfo = metadataStatusBadge(work.hydrationStatus);
             const safeCover = isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
-            const canonicalEntries = Object.entries(work.canonicalIds);
 
             return (
               <article
                 key={workKey}
-                className="flex flex-col justify-between gap-4 rounded-xl border border-[#1F2638] bg-[#111520] p-5 transition hover:border-[#2C3754]"
+                onClick={() => setActiveWorkKey(workKey)}
+                className={`group relative flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-[#111520] transition ${
+                  selected
+                    ? 'border-[var(--arr-accent-border)] ring-1 ring-[var(--arr-accent-ring)]'
+                    : 'border-[#1F2638] hover:border-[var(--arr-accent-border)]'
+                }`}
               >
-                <div className="flex gap-4">
-                  <div className="flex h-24 w-18 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#232B40] bg-[#0B0D14]">
-                    {safeCover && !failedCoverUrls.has(safeCover) ? (
-                      <img
-                        src={safeCover}
-                        alt={work.title}
-                        loading="lazy"
-                        decoding="async"
-                        onError={() => {
-                          setFailedCoverUrls((current) => {
-                            if (current.has(safeCover)) return current;
-                            const next = new Set(current);
-                            next.add(safeCover);
-                            return next;
-                          });
-                        }}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <BookOpen className="h-7 w-7 text-indigo-400/70" />
-                    )}
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {work.format ? <Badge>{work.format.toUpperCase()}</Badge> : null}
-                      {work.isAdult ? <Badge tone="rose">18+</Badge> : null}
-                      <Badge tone={hydrationBadgeInfo.tone}>
-                        <Sparkles className="h-3 w-3" />
-                        {hydrationBadgeInfo.label}
-                      </Badge>
-                      {work.hasComicInfo ? (
-                        <Badge tone="indigo">ComicInfo.xml</Badge>
-                      ) : null}
-                    </div>
-
-                    <h2 className="mt-2 truncate text-base font-semibold text-white">{work.title}</h2>
-                    {work.author ? <p className="truncate text-xs text-slate-400">{work.author}</p> : null}
-
-                    <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-300">
-                      <span className="inline-flex items-center gap-1 rounded bg-[#181E2E] px-2 py-1 tabular-nums">
-                        <BookOpen className="h-3 w-3 text-slate-400" />
-                        {work.chapterCount} chapter{work.chapterCount === 1 ? '' : 's'}
-                      </span>
-                      <span className="inline-flex items-center gap-1 rounded bg-[#181E2E] px-2 py-1 tabular-nums">
-                        <Layers className="h-3 w-3 text-slate-400" />
-                        {work.pageCount} page{work.pageCount === 1 ? '' : 's'}
-                      </span>
-                    </div>
-
-                    {canonicalEntries.length > 0 ? (
-                      <div className="mt-2.5 flex flex-wrap gap-1.5">
-                        {canonicalEntries.map(([key, value]) => (
-                          <span
-                            key={`${key}-${value}`}
-                            className="inline-flex items-center rounded border border-[#263049] bg-[#0B0D14] px-2 py-0.5 font-mono text-[11px] text-indigo-200"
-                          >
-                            {key}: {value}
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
-
-                    {work.hydrationError ? (
-                      <p className="mt-2 text-xs text-rose-300">{work.hydrationError}</p>
-                    ) : null}
-                  </div>
+                <div
+                  className="absolute top-2 left-2 z-10"
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={`Select ${work.title}`}
+                    checked={selected}
+                    onChange={() => toggleWorkSelected(workKey)}
+                    className="h-4 w-4 rounded border-[#2E3954] bg-[#0B0D14]/90 accent-emerald-500 shadow"
+                  />
                 </div>
 
-                <div className="flex flex-wrap gap-2 border-t border-[#1F2638] pt-3">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleHydrate(work)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Hydrate Metadata
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleReinjectComicInfo(work)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3550] bg-[#161C2B] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1E263A] disabled:opacity-50"
-                  >
-                    <FileCode2 className="h-3.5 w-3.5" />
-                    Re-inject ComicInfo
-                  </button>
+                <div className="flex aspect-[2/3] w-full items-center justify-center overflow-hidden bg-[#0B0D14]">
+                  {safeCover && !failedCoverUrls.has(safeCover) ? (
+                    <img
+                      src={safeCover}
+                      alt={work.title}
+                      loading="lazy"
+                      decoding="async"
+                      onError={() => markCoverFailed(safeCover)}
+                      className="h-full w-full object-cover transition duration-200 group-hover:scale-[1.02]"
+                    />
+                  ) : (
+                    <BookOpen className="h-8 w-8 text-emerald-400/50" />
+                  )}
+                </div>
+
+                <div className="flex flex-1 flex-col gap-1.5 p-3">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+                    {work.isAdult ? <Badge tone="rose">18+</Badge> : null}
+                  </div>
+                  <h2 className="line-clamp-2 text-sm font-semibold text-white">{work.title}</h2>
+                  {work.author ? (
+                    <p className="line-clamp-1 text-xs text-slate-400">{work.author}</p>
+                  ) : null}
+                  <p className="mt-auto pt-1 text-[11px] text-slate-500 tabular-nums">
+                    {work.chapterCount} ch · {work.pageCount} pg
+                  </p>
                 </div>
               </article>
             );
           })}
         </div>
       )}
+
+      {activeWork ? (
+        <LibraryWorkDrawer
+          work={activeWork}
+          busy={isBusy(workCompositeKey(activeWork))}
+          coverFailed={Boolean(
+            isSafeHttpOrRelativeUrl(activeWork.coverUrl) &&
+              activeWork.coverUrl &&
+              failedCoverUrls.has(activeWork.coverUrl),
+          )}
+          onCoverError={markCoverFailed}
+          onRefreshMetadata={(work) => void handleRefreshMetadata(work)}
+          onReinjectComicInfo={(work) => void handleReinjectComicInfo(work)}
+          onClose={() => setActiveWorkKey(null)}
+        />
+      ) : null}
     </div>
   );
 }

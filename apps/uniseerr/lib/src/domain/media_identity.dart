@@ -205,9 +205,7 @@ final class CatalogItem {
     final contentRating = ContentRating.parseOrUnknown(
       _optionalString(json['contentRating']),
     );
-    final isAdult = rawIsAdult is bool
-        ? rawIsAdult
-        : contentRating == ContentRating.adult;
+    final isAdult = rawIsAdult == true || contentRating == ContentRating.adult;
 
     return CatalogItem(
       id: id,

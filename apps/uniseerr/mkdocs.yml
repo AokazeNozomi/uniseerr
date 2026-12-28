@@ -10,15 +10,15 @@ theme:
   palette:
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: indigo
-      accent: deep purple
+      primary: light blue
+      accent: blue
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: indigo
-      accent: deep purple
+      primary: light blue
+      accent: blue
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
@@ -51,6 +51,7 @@ nav:
   - Configuration:
       - Authentication & SSO: configuration/authentication.md
       - Integrations & Webhooks: configuration/integrations.md
+      - Metadata Extensions: configuration/extensions.md
       - Adult Content Policy: configuration/adult-policy.md
   - API:
       - Overview & Security: api/overview.md

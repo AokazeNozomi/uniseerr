@@ -174,11 +174,13 @@ final class LibraryRepository {
     required bool allowAdult,
     MediaType? mediaType,
     String? instanceId,
+    String? query,
   }) {
     final (where, arguments) = _buildLibraryWhereClause(
       allowAdult: allowAdult,
       mediaType: mediaType,
       instanceId: instanceId,
+      query: query,
     );
     final rows = _database.select(
       'SELECT COUNT(*) AS count FROM library_items $where;',
@@ -191,28 +193,55 @@ final class LibraryRepository {
     required bool allowAdult,
     MediaType? mediaType,
     String? instanceId,
+    String? query,
+    String sort = 'recent',
     int limit = 100,
     int offset = 0,
   }) {
+    final orderBy = resolveLibrarySortOrder(sort);
     final (where, arguments) = _buildLibraryWhereClause(
       allowAdult: allowAdult,
       mediaType: mediaType,
       instanceId: instanceId,
+      query: query,
     );
     arguments
       ..add(limit)
       ..add(offset);
     final rows = _database.select(
-      'SELECT * FROM library_items $where ORDER BY updated_at DESC, media_type ASC, provider_id ASC, external_id ASC LIMIT ? OFFSET ?;',
+      'SELECT * FROM library_items $where ORDER BY $orderBy LIMIT ? OFFSET ?;',
       arguments,
     );
     return rows.map(LibraryItemRecord.fromRow).toList(growable: false);
+  }
+
+  /// Resolves a strict allowlisted SQL `ORDER BY` clause for library queries.
+  static String resolveLibrarySortOrder(String sort) {
+    return switch (sort.trim().toLowerCase()) {
+      '' || 'recent' =>
+        'updated_at DESC, media_type ASC, provider_id ASC, external_id ASC',
+      'title_asc' => 'title COLLATE NOCASE ASC, media_type ASC, provider_id ASC, external_id ASC',
+      'title_desc' => 'title COLLATE NOCASE DESC, media_type ASC, provider_id ASC, external_id ASC',
+      _ => throw const ValidationError(
+        'Query parameter "sort" must be one of: recent, title_asc, title_desc.',
+      ),
+    };
+  }
+
+  /// Escapes SQL `LIKE` wildcard characters (`\`, `%`, `_`) for use with
+  /// `ESCAPE '\'`.
+  static String escapeSqlLikePattern(String raw) {
+    return raw
+        .replaceAll(r'\', r'\\')
+        .replaceAll('%', r'\%')
+        .replaceAll('_', r'\_');
   }
 
   static (String, List<Object?>) _buildLibraryWhereClause({
     required bool allowAdult,
     MediaType? mediaType,
     String? instanceId,
+    String? query,
   }) {
     final clauses = <String>[];
     final arguments = <Object?>[];
@@ -234,6 +263,17 @@ final class LibraryRepository {
     if (instanceId != null) {
       clauses.add('instance_id = ?');
       arguments.add(instanceId);
+    }
+    final trimmedQuery = query?.trim();
+    if (trimmedQuery != null && trimmedQuery.isNotEmpty) {
+      final likePattern = '%${escapeSqlLikePattern(trimmedQuery)}%';
+      clauses.add(
+        r"(title LIKE ? ESCAPE '\' OR COALESCE(subtitle, '') LIKE ? ESCAPE '\' OR external_id LIKE ? ESCAPE '\')",
+      );
+      arguments
+        ..add(likePattern)
+        ..add(likePattern)
+        ..add(likePattern);
     }
     final where = clauses.isEmpty ? '' : 'WHERE ${clauses.join(' AND ')}';
     return (where, arguments);

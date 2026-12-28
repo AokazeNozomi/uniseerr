@@ -111,7 +111,52 @@ final class LibraryScanner {
         defaultIsAdult: false,
       ),
     );
-    return List<ScannedLibraryWork>.unmodifiable(works);
+    return List<ScannedLibraryWork>.unmodifiable(
+      _disambiguateDuplicateLocalIds(works),
+    );
+  }
+
+  static List<ScannedLibraryWork> _disambiguateDuplicateLocalIds(
+    List<ScannedLibraryWork> works,
+  ) {
+    final localIdCounts = <String, int>{};
+    for (final work in works) {
+      if (work.providerId == 'local') {
+        localIdCounts[work.externalId] =
+            (localIdCounts[work.externalId] ?? 0) + 1;
+      }
+    }
+    if (!localIdCounts.values.any((count) => count > 1)) {
+      return works;
+    }
+    return works
+        .map((work) {
+          if (work.providerId != 'local' ||
+              (localIdCounts[work.externalId] ?? 0) <= 1) {
+            return work;
+          }
+          final suffix = sha256Hex(work.relativePath).substring(0, 8);
+          final disambiguatedId = '${work.externalId}-$suffix';
+          final updatedCanonicalIds = work.canonicalIds.containsKey('local')
+              ? <String, String>{...work.canonicalIds, 'local': disambiguatedId}
+              : work.canonicalIds;
+          return ScannedLibraryWork(
+            externalId: disambiguatedId,
+            providerId: work.providerId,
+            canonicalIds: updatedCanonicalIds,
+            title: work.title,
+            authors: work.authors,
+            artists: work.artists,
+            tags: work.tags,
+            language: work.language,
+            isAdult: work.isAdult,
+            defaultIsAdult: work.defaultIsAdult,
+            relativePath: work.relativePath,
+            pageCount: work.pageCount,
+            chapterCount: work.chapterCount,
+          );
+        })
+        .toList(growable: false);
   }
 
   Future<List<ScannedLibraryWork>> _scanRoot({
@@ -145,9 +190,9 @@ final class LibraryScanner {
         continue;
       }
       if (prefix == 'manga' && relative.contains('/')) {
-        final seriesFolder = relative.split('/').first;
+        final seriesDirPath = path.posix.dirname(relative);
         seriesGroups
-            .putIfAbsent(seriesFolder, () => <File>[])
+            .putIfAbsent(seriesDirPath, () => <File>[])
             .add(File(entity.path));
       } else {
         final work = await _inspectSingleCbz(
@@ -163,7 +208,7 @@ final class LibraryScanner {
 
     for (final entry in seriesGroups.entries) {
       final work = await _inspectSeriesDirectory(
-        seriesFolder: entry.key,
+        seriesFolder: path.posix.basename(entry.key),
         cbzFiles: entry.value,
         storedRelativePath: '$prefix/${entry.key}',
         defaultIsAdult: defaultIsAdult,

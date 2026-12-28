@@ -418,6 +418,51 @@ void main() {
       expect(afterTarget.comicInfo?.title, 'Target Hydrated Title');
       expect(afterTarget.comicInfo?.tags, contains('verified'));
 
+      final coverCache = CoverCacheService(
+        coversDirectory: Directory(path.join(tempDir.path, 'msg_covers')),
+        fetchRunnerMedia: (_) async => throw UnimplementedError(),
+      );
+      addTearDown(coverCache.close);
+      final fulfillmentService = FulfillmentService(
+        database: db,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        aniListClient: aniListClient,
+        coverCacheService: coverCache,
+        prowlarrClient: null,
+        libraryService: libraryService,
+        metadataHydrator: hydrator,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+        ),
+        clock: () => fixedTestUtcNow,
+      );
+      final targetAction = await fulfillmentService.runLibraryAction(
+        externalId: 'RJ01234567',
+        action: 'hydrate',
+        parameters: const <String, Object?>{
+          'targetProviderId': 'target-ext',
+          'targetExternalId': 'ext-99',
+        },
+      );
+      expect(targetAction.message, 'Metadata refreshed from "target-ext".');
+      await expectLater(
+        fulfillmentService.runLibraryAction(
+          externalId: 'RJ01234567',
+          action: 'hydrate',
+          parameters: const <String, Object?>{'targetProviderId': 'target-ext'},
+        ),
+        throwsA(
+          isA<ValidationError>().having(
+            (error) => error.message,
+            'message',
+            'Parameter "targetExternalId" is required when refreshing metadata from a target source extension.',
+          ),
+        ),
+      );
+
       expect(await komgaNotifier.flushNow(), isTrue);
       expect(komgaCalls, contains('POST /api/v1/libraries/lib-1/scan'));
       expect(mangaDir.path, isNotEmpty);
@@ -1222,6 +1267,219 @@ void main() {
       final work = migrated.works.findByKey('local', 'legacy-1')!;
       expect(work.title, 'Legacy Manga');
       expect(work.coverRef, isNull);
+    });
+
+    test('LibraryScanner groups nested manga folders, disambiguates duplicate local IDs, and scanLibrary prunes only superseded container rows', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'nested_scan_data'));
+      final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
+      final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+
+      final uniqueNestedDir = Directory(
+        path.join(mangaDir.path, 'mangas', 'SourceA', 'Unique Series'),
+      );
+      final dupSourceADir = Directory(
+        path.join(mangaDir.path, 'mangas', 'SourceA', 'Shared Title'),
+      );
+      final dupSourceBDir = Directory(
+        path.join(mangaDir.path, 'mangas', 'SourceB', 'Shared Title'),
+      );
+      final dupCodeADir = Directory(
+        path.join(mangaDir.path, 'mangas', 'SourceA', 'Work [RJ123456]'),
+      );
+      final dupCodeBDir = Directory(
+        path.join(mangaDir.path, 'mangas', 'SourceB', 'Work [RJ123456]'),
+      );
+      final activeRootSeriesDir = Directory(
+        path.join(mangaDir.path, 'Active Series'),
+      );
+      await uniqueNestedDir.create(recursive: true);
+      await dupSourceADir.create(recursive: true);
+      await dupSourceBDir.create(recursive: true);
+      await dupCodeADir.create(recursive: true);
+      await dupCodeBDir.create(recursive: true);
+      await activeRootSeriesDir.create(recursive: true);
+      await doujinshiDir.create(recursive: true);
+
+      final cbzBytes = ZipEncoder().encodeBytes(
+        Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+      );
+      await File(path.join(uniqueNestedDir.path, 'Ch01.cbz'))
+          .writeAsBytes(cbzBytes);
+      await File(path.join(uniqueNestedDir.path, 'Ch02.cbz'))
+          .writeAsBytes(cbzBytes);
+      await File(path.join(dupSourceADir.path, 'Ch01.cbz'))
+          .writeAsBytes(cbzBytes);
+      await File(path.join(dupSourceBDir.path, 'Ch01.cbz'))
+          .writeAsBytes(cbzBytes);
+      await File(path.join(dupCodeADir.path, 'Ch01.cbz'))
+          .writeAsBytes(cbzBytes);
+      await File(path.join(dupCodeBDir.path, 'Ch01.cbz'))
+          .writeAsBytes(cbzBytes);
+      await File(path.join(activeRootSeriesDir.path, 'Ch01.cbz'))
+          .writeAsBytes(cbzBytes);
+      await File(path.join(mangaDir.path, 'Standalone.cbz'))
+          .writeAsBytes(cbzBytes);
+
+      final nowIso = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.works
+        ..upsert(
+          MangaWorkRecord(
+            externalId: 'mangas',
+            providerId: 'local',
+            canonicalIds: const <String, String>{},
+            title: 'mangas',
+            authors: const <String>[],
+            artists: const <String>[],
+            tags: const <String>[],
+            isAdult: false,
+            relativePath: 'manga/mangas',
+            pageCount: 1,
+            chapterCount: 1,
+            updatedAt: nowIso,
+          ),
+        )
+        ..upsert(
+          MangaWorkRecord(
+            externalId: 'SourceA',
+            providerId: 'local',
+            canonicalIds: const <String, String>{},
+            title: 'SourceA',
+            authors: const <String>[],
+            artists: const <String>[],
+            tags: const <String>[],
+            isAdult: false,
+            relativePath: 'manga/mangas/SourceA',
+            pageCount: 1,
+            chapterCount: 1,
+            updatedAt: nowIso,
+          ),
+        )
+        ..upsert(
+          MangaWorkRecord(
+            externalId: 'Missing Series',
+            providerId: 'local',
+            canonicalIds: const <String, String>{},
+            title: 'Missing Series',
+            authors: const <String>[],
+            artists: const <String>[],
+            tags: const <String>[],
+            isAdult: false,
+            relativePath: 'manga/Missing Series',
+            pageCount: 1,
+            chapterCount: 1,
+            updatedAt: nowIso,
+          ),
+        )
+        ..upsert(
+          MangaWorkRecord(
+            externalId: 'ma',
+            providerId: 'local',
+            canonicalIds: const <String, String>{},
+            title: 'ma',
+            authors: const <String>[],
+            artists: const <String>[],
+            tags: const <String>[],
+            isAdult: false,
+            relativePath: 'manga/ma',
+            pageCount: 1,
+            chapterCount: 1,
+            updatedAt: nowIso,
+          ),
+        )
+        ..upsert(
+          MangaWorkRecord(
+            externalId: 'Missing Doujin',
+            providerId: 'local',
+            canonicalIds: const <String, String>{},
+            title: 'Missing Doujin',
+            authors: const <String>[],
+            artists: const <String>[],
+            tags: const <String>[],
+            isAdult: true,
+            relativePath: 'doujinshi/Missing Doujin.cbz',
+            pageCount: 1,
+            chapterCount: 1,
+            updatedAt: nowIso,
+          ),
+        );
+
+      final service = LibraryService(
+        database: db,
+        cbzPackager: CbzPackager(
+          mangaDirectory: mangaDir,
+          doujinshiDirectory: doujinshiDir,
+        ),
+        libraryScanner: LibraryScanner(
+          mangaDirectory: mangaDir,
+          doujinshiDirectory: doujinshiDir,
+        ),
+        komgaNotifier: KomgaNotifier(baseUrl: null, apiKey: null),
+        clock: () => fixedTestUtcNow,
+      );
+
+      final scannedCount = await service.scanLibrary();
+      expect(scannedCount, 7);
+
+      // Unique nested series keeps its unsuffixed local ID and groups chapters.
+      final uniqueWork = db.works.findByRelativePath(
+        'manga/mangas/SourceA/Unique Series',
+      );
+      expect(uniqueWork, isNotNull);
+      expect(uniqueWork!.externalId, 'Unique Series');
+      expect(uniqueWork.title, 'Unique Series');
+      expect(uniqueWork.chapterCount, 2);
+      expect(uniqueWork.pageCount, 2);
+
+      // Duplicate local basenames are deterministically disambiguated by relativePath hash.
+      const pathA = 'manga/mangas/SourceA/Shared Title';
+      const pathB = 'manga/mangas/SourceB/Shared Title';
+      final dupA = db.works.findByRelativePath(pathA);
+      final dupB = db.works.findByRelativePath(pathB);
+      expect(dupA, isNotNull);
+      expect(dupB, isNotNull);
+      expect(
+        dupA!.externalId,
+        'Shared Title-${sha256Hex(pathA).substring(0, 8)}',
+      );
+      expect(
+        dupB!.externalId,
+        'Shared Title-${sha256Hex(pathB).substring(0, 8)}',
+      );
+      expect(dupA.externalId, isNot(equals(dupB.externalId)));
+
+      // Duplicate local work codes also disambiguate canonicalIds['local'].
+      const codePathA = 'manga/mangas/SourceA/Work [RJ123456]';
+      const codePathB = 'manga/mangas/SourceB/Work [RJ123456]';
+      final codeA = db.works.findByRelativePath(codePathA);
+      final codeB = db.works.findByRelativePath(codePathB);
+      expect(codeA, isNotNull);
+      expect(codeB, isNotNull);
+      final expectedCodeIdA =
+          'RJ123456-${sha256Hex(codePathA).substring(0, 8)}';
+      final expectedCodeIdB =
+          'RJ123456-${sha256Hex(codePathB).substring(0, 8)}';
+      expect(codeA!.externalId, expectedCodeIdA);
+      expect(codeA.canonicalIds['local'], expectedCodeIdA);
+      expect(codeB!.externalId, expectedCodeIdB);
+      expect(codeB.canonicalIds['local'], expectedCodeIdB);
+
+      // Direct-root manga file remains a single-file work.
+      final standalone = db.works.findByRelativePath('manga/Standalone.cbz');
+      expect(standalone, isNotNull);
+      expect(standalone!.chapterCount, 1);
+
+      // Superseded container rows are pruned; unrelated rows remain intact.
+      expect(db.works.findByRelativePath('manga/mangas'), isNull);
+      expect(db.works.findByRelativePath('manga/mangas/SourceA'), isNull);
+      expect(db.works.findByRelativePath('manga/Missing Series'), isNotNull);
+      expect(db.works.findByRelativePath('manga/ma'), isNotNull);
+      expect(db.works.findByRelativePath('manga/Active Series'), isNotNull);
+      expect(
+        db.works.findByRelativePath('doujinshi/Missing Doujin.cbz'),
+        isNotNull,
+      );
     });
   });
 }

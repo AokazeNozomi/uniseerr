@@ -72,12 +72,14 @@ class LibrarySyncService {
   static const int maxLibraryPageLimit = 200;
 
   /// Lists a paginated slice of synced library items filtered strictly by
-  /// [AdultPolicy].
+  /// [AdultPolicy], optional search [query], and allowlisted [sort].
   Map<String, Object?> listLibrary({
     required bool serverAllowAdult,
     required bool userAllowAdult,
     MediaType? mediaType,
     String? instanceId,
+    String? query,
+    String sort = 'recent',
     int limit = defaultLibraryPageLimit,
     int offset = 0,
   }) {
@@ -91,6 +93,9 @@ class LibrarySyncService {
         'Query parameter "offset" must be a non-negative integer.',
       );
     }
+    final normalizedSort = sort.trim().toLowerCase().isEmpty
+        ? 'recent'
+        : sort.trim().toLowerCase();
     final allowAdult = AdultPolicy.effectiveAllowAdult(
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: userAllowAdult,
@@ -100,11 +105,14 @@ class LibrarySyncService {
         allowAdult: allowAdult,
         mediaType: mediaType,
         instanceId: instanceId,
+        query: query,
       );
       final items = database.listLibraryItems(
         allowAdult: allowAdult,
         mediaType: mediaType,
         instanceId: instanceId,
+        query: query,
+        sort: normalizedSort,
         limit: limit,
         offset: offset,
       );

@@ -167,6 +167,25 @@ void registerFulfillmentRoutes({
     });
   });
 
+  registry.addProtected1('GET', '/api/v1/library/<externalId>/cover', (
+    shelf.Request request,
+    String externalId,
+  ) async {
+    final cover = await fulfillmentService.getLibraryCoverBytes(
+      decodeRouteParam(externalId, 'externalId'),
+      providerId: request.requestedUri.queryParameters['providerId'],
+    );
+    return shelf.Response.ok(
+      cover.bytes,
+      headers: <String, String>{
+        'content-type': cover.contentType,
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': sandboxAssetContentSecurityPolicy,
+        'cache-control': 'private, no-store',
+      },
+    );
+  });
+
   registry.addProtected1('GET', '/api/v1/library/<externalId>', (
     shelf.Request request,
     String externalId,

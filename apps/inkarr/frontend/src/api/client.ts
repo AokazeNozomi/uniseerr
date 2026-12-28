@@ -112,6 +112,7 @@ function mapLibraryItem(raw: RawLibraryItem): LibraryWork {
     title: raw.title,
     author,
     canonicalIds,
+    relativePath: hasNonEmptyString(cap.relativePath) ? cap.relativePath : null,
     chapterCount: typeof cap.chapterCount === 'number' ? cap.chapterCount : 0,
     pageCount: typeof cap.pageCount === 'number' ? cap.pageCount : 0,
     format: typeof cap.format === 'string' ? cap.format : null,

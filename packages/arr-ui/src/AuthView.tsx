@@ -1,6 +1,6 @@
 import { useEffect, useState, type ComponentType, type FormEvent } from 'react';
 import { Lock, ShieldCheck } from 'lucide-react';
-import { ErrorBanner } from './ui';
+import { ErrorBanner, type AccentTheme } from './ui';
 
 export interface ArrAuthStatusLike {
   initialized: boolean;
@@ -12,6 +12,7 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
   appName,
   libraryNoun,
   AppIcon,
+  accent = 'emerald',
   mode,
   onSubmitSetup,
   onSubmitLogin,
@@ -21,6 +22,7 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
   appName: string;
   libraryNoun: string;
   AppIcon: ComponentType<{ className?: string }>;
+  accent?: AccentTheme;
   mode: 'setup' | 'login';
   onSubmitSetup: (credentials: { username: string; password: string }) => Promise<TStatus>;
   onSubmitLogin: (credentials: { username: string; password: string }) => Promise<TStatus>;
@@ -79,10 +81,13 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#0B0D14] px-4 py-12">
+    <div
+      data-accent={accent}
+      className="flex min-h-screen items-center justify-center bg-[#0B0D14] px-4 py-12"
+    >
       <div className="w-full max-w-md rounded-2xl border border-[#1F2638] bg-[#111520] p-7 shadow-2xl">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-500/40">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)] ring-1 ring-[var(--arr-accent-ring)]">
             <AppIcon className="h-6 w-6" />
           </div>
           <div>
@@ -93,7 +98,7 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
           </div>
         </div>
 
-        <div className="mb-5 flex items-center gap-2 rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">
+        <div className="mb-5 flex items-center gap-2 rounded-lg border border-[var(--arr-accent-border)] bg-[var(--arr-accent-soft)] px-3 py-2 text-xs text-[var(--arr-accent-text)]">
           {isSetup ? <ShieldCheck className="h-4 w-4 shrink-0" /> : <Lock className="h-4 w-4 shrink-0" />}
           <span>
             {isSetup
@@ -120,7 +125,7 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
               required
               value={username}
               onChange={(event) => setUsername(event.target.value)}
-              className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none focus:ring-1 focus:ring-[var(--arr-accent-ring)]"
               placeholder="admin"
             />
           </div>
@@ -136,7 +141,7 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
               required
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none focus:ring-1 focus:ring-[var(--arr-accent-ring)]"
               placeholder={isSetup ? 'At least 10 characters' : 'Enter password'}
             />
           </div>
@@ -153,7 +158,7 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
                 required
                 value={confirmPassword}
                 onChange={(event) => setConfirmPassword(event.target.value)}
-                className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none focus:ring-1 focus:ring-[var(--arr-accent-ring)]"
                 placeholder="Re-enter password"
               />
             </div>
@@ -162,7 +167,7 @@ export function ArrAuthView<TStatus extends ArrAuthStatusLike>({
           <button
             type="submit"
             disabled={submitting}
-            className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
+            className="w-full rounded-lg bg-[var(--arr-accent-btn-bg)] px-4 py-2.5 text-sm font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)] disabled:cursor-not-allowed disabled:opacity-60"
           >
             {submitting ? 'Please wait…' : isSetup ? 'Create admin account' : 'Sign in'}
           </button>

@@ -346,8 +346,17 @@ final class ExtensionRepositoryStore {
   }) {
     final now = _utcNowIso();
     return _manager.runInImmediateTransaction((database) {
+      final repoRows = database.select(
+        'SELECT 1 FROM extension_repos WHERE id = ? LIMIT 1;',
+        <Object?>[repoId],
+      );
+      if (repoRows.isEmpty) {
+        throw NotFoundError('Extension repository "$repoId" was not found.');
+      }
       final changes = <SyncedExtensionChange>[];
+      final syncedIds = <String>{};
       for (final entry in entries) {
+        syncedIds.add(entry.id);
         changes.add(
           _upsertDiscoveredInTransaction(
             database,
@@ -356,6 +365,20 @@ final class ExtensionRepositoryStore {
             now: now,
           ),
         );
+      }
+      final staleRows = database.select(
+        'SELECT id FROM installed_extensions '
+        "WHERE repo_id = ? AND artifact_path IS NULL AND approved_sha256 IS NULL AND status = 'pending_approval';",
+        <Object?>[repoId],
+      );
+      for (final row in staleRows) {
+        final staleId = row['id'] as String;
+        if (!syncedIds.contains(staleId)) {
+          database.execute(
+            'DELETE FROM installed_extensions WHERE id = ? AND repo_id = ?;',
+            <Object?>[staleId, repoId],
+          );
+        }
       }
       database.execute(
         'UPDATE extension_repos SET last_synced_at = ? WHERE id = ?;',
@@ -471,34 +494,36 @@ final class ExtensionRepositoryStore {
   }
 
   /// Persists [artifactPath] for [id] only if the row still exists and its
-  /// manifest `sha256` still matches [expectedSha256], returning the previous
-  /// `artifact_path` (if any).
+  /// manifest `sha256` (plus any supplied [expectedPolicy]) still matches,
+  /// returning the previous `artifact_path` (if any).
   String? setArtifactPathIfDigestMatches(
     String id, {
     required String expectedSha256,
     required String artifactPath,
+    InstalledExtension? expectedPolicy,
   }) => _manager.runInImmediateTransaction((database) {
     final rows = database.select(
-      'SELECT sha256, artifact_path FROM installed_extensions WHERE id = ? LIMIT 1;',
+      'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
       <Object?>[id],
     );
     if (rows.isEmpty) {
       throw NotFoundError('Extension "$id" was not found.');
     }
-    final currentSha = (rows.first['sha256'] as String).trim().toLowerCase();
+    final current = _mapExtension(rows.first);
     final normalizedExpected = expectedSha256.trim().toLowerCase();
-    if (!constantTimeEqualsString(currentSha, normalizedExpected)) {
+    if (!constantTimeEqualsString(current.sha256, normalizedExpected) ||
+        (expectedPolicy != null &&
+            !_sameTrustPolicy(current, expectedPolicy))) {
       throw ConflictError(
-        'Extension "$id" manifest digest changed while downloading; refusing install.',
+        'Extension "$id" manifest or policy changed while downloading; refusing install.',
       );
     }
-    final previousArtifactPath = rows.first['artifact_path'] as String?;
     database.execute(
       'UPDATE installed_extensions SET artifact_path = ?, updated_at = ? '
       'WHERE id = ?;',
       <Object?>[artifactPath, _utcNowIso(), id],
     );
-    return previousArtifactPath;
+    return current.artifactPath;
   });
 
   void clearArtifactPath(String id) {
@@ -509,19 +534,60 @@ final class ExtensionRepositoryStore {
     );
   }
 
-  void approveExtension(String id, String verifiedSha256) {
-    _manager.database.execute(
+  /// Marks [id] approved only when its persisted `sha256` (and optional
+  /// [expectedPolicy] / `artifact_path`) still matches the verified snapshot.
+  void approveExtension(
+    String id,
+    String verifiedSha256, {
+    InstalledExtension? expectedPolicy,
+  }) => _manager.runInImmediateTransaction((database) {
+    final normalizedSha = verifiedSha256.trim().toLowerCase();
+    final rows = database.select(
+      'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
+      <Object?>[id],
+    );
+    if (rows.isEmpty) {
+      throw NotFoundError('Extension "$id" was not found.');
+    }
+    final current = _mapExtension(rows.first);
+    if (!constantTimeEqualsString(current.sha256, normalizedSha) ||
+        (expectedPolicy != null &&
+            (current.artifactPath != expectedPolicy.artifactPath ||
+                !_sameTrustPolicy(current, expectedPolicy)))) {
+      throw ConflictError(
+        'Extension "$id" manifest or policy changed during approval; retry after reviewing.',
+      );
+    }
+    database.execute(
       'UPDATE installed_extensions SET '
       '  approved_sha256 = ?, status = ?, updated_at = ? '
-      'WHERE id = ?;',
+      'WHERE id = ? AND sha256 = ?;',
       <Object?>[
-        verifiedSha256.trim().toLowerCase(),
+        normalizedSha,
         ExtensionStatus.approved.wireValue,
         _utcNowIso(),
         id,
+        normalizedSha,
       ],
     );
-  }
+    if (database.updatedRows == 0) {
+      throw ConflictError(
+        'Extension "$id" changed while approving; retry after reviewing.',
+      );
+    }
+  });
+
+  static bool _sameTrustPolicy(
+    InstalledExtension left,
+    InstalledExtension right,
+  ) =>
+      _sameStringList(
+        canonicalizeAllowedHosts(left.allowedHosts),
+        canonicalizeAllowedHosts(right.allowedHosts),
+      ) &&
+      left.jpProxyPolicy == right.jpProxyPolicy &&
+      left.downloadUrl == right.downloadUrl &&
+      left.contentRating.trim() == right.contentRating.trim();
 
   void setStatus(String id, ExtensionStatus status) {
     _manager.database.execute(

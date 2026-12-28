@@ -99,7 +99,11 @@ describe('api client mutating request headers and error parsing', () => {
             externalId: `work-${index + 1}`,
             providerId: 'local',
             title: `Work ${index + 1}`,
-            capabilitiesState: { chapterCount: 1, pageCount: 10 },
+            capabilitiesState: {
+              chapterCount: 1,
+              pageCount: 10,
+              relativePath: `Manga/Work ${index + 1}`,
+            },
           })),
         });
       }
@@ -123,6 +127,7 @@ describe('api client mutating request headers and error parsing', () => {
     ]);
     expect(works).toHaveLength(53);
     expect(works[0].id).toBe('work-1');
+    expect(works[0].relativePath).toBe('Manga/Work 1');
     expect(works[52].id).toBe('work-53');
   });
 

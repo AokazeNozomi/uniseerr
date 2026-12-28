@@ -27,7 +27,7 @@ export function QueryErrorBanner({
       <button
         type="button"
         onClick={onRetry}
-        className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+        className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-sky-500"
       >
         Retry
       </button>

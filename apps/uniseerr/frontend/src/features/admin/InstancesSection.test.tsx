@@ -53,7 +53,7 @@ it('keeps the missing-key warning after health success and focuses the write-onl
   expect(await screen.findByText('API Key Set')).toBeVisible();
   expect(screen.queryByText('API key missing')).toBeNull();
   await user.click(screen.getByLabelText('Edit Anime'));
-  expect(field).toHaveValue('');
+  expect(screen.getByLabelText('API Key (write-only)')).toHaveValue('');
 });
 
 it('does not claim a stored key was verified', async () => {
@@ -127,7 +127,11 @@ it('switches webhook secret placeholder on origin change, preserves new edit tar
     expect(screen.getByText('Edit Instance: Second Instance')).toBeVisible(),
   );
 
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
   await user.click(screen.getByRole('button', { name: 'Delete First Instance' }));
+  const confirmButton = await screen.findByRole('button', { name: 'Remove' });
+  await user.click(confirmButton);
+  expect(confirmButton).toBeDisabled();
   expect(screen.getByRole('button', { name: 'Delete First Instance' })).toBeDisabled();
   expect(screen.getByRole('button', { name: 'Delete Second Instance' })).toBeDisabled();
   resolveDelete(new Response(null, { status: 204 }));

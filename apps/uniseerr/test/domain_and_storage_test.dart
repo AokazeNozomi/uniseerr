@@ -344,7 +344,7 @@ void main() {
           'PRAGMA journal_mode;',
         );
         expect(modeRow.first.values.first.toString().toLowerCase(), 'wal');
-        expect(fileDatabase.manager.schemaVersion, 3);
+        expect(fileDatabase.manager.schemaVersion, 4);
       } finally {
         fileDatabase.close();
       }
@@ -1033,6 +1033,10 @@ void main() {
       try {
         raw
           ..execute('DELETE FROM schema_migrations WHERE version >= 2;')
+          ..execute('DROP TABLE IF EXISTS metadata_builtin_tombstones;')
+          ..execute('DROP TABLE IF EXISTS metadata_extensions;')
+          ..execute('DROP TABLE IF EXISTS metadata_repo_entries;')
+          ..execute('DROP TABLE IF EXISTS metadata_extension_repos;')
           ..execute('DROP TABLE IF EXISTS watch_rule_matches;')
           ..execute('DROP TABLE watch_rules;')
           ..execute('''
@@ -1124,7 +1128,7 @@ void main() {
 
       final migrated = UniseerrDatabase.open(dbPath);
       try {
-        expect(migrated.manager.schemaVersion, 3);
+        expect(migrated.manager.schemaVersion, 4);
         final sql = migrated.manager.database;
 
         final userRow = sql
@@ -1380,6 +1384,10 @@ void main() {
       final rawV2 = sqlite3.open(dbPath);
       try {
         rawV2
+          ..execute('DROP TABLE IF EXISTS metadata_builtin_tombstones;')
+          ..execute('DROP TABLE IF EXISTS metadata_extensions;')
+          ..execute('DROP TABLE IF EXISTS metadata_repo_entries;')
+          ..execute('DROP TABLE IF EXISTS metadata_extension_repos;')
           ..execute('DROP TABLE IF EXISTS watch_rule_matches;')
           ..execute(
             'CREATE TABLE watch_rules_v2 AS SELECT id, user_id, name, media_type, provider_id, query, max_pages, is_adult, enabled, auto_paused, last_checked_at, created_at, updated_at FROM watch_rules;',

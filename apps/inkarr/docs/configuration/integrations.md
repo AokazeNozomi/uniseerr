@@ -16,7 +16,7 @@ Inkarr separates secrets (configured strictly via environment variables) from no
 | Service | Environment Variables | Purpose |
 | --- | --- | --- |
 | **Komga** | `KOMGA_URL`, `KOMGA_API_KEY`, `KOMGA_LIBRARY_ID` | Triggers library refreshes after atomic `.cbz` import into `MANGA_DIR` or `DOUJINSHI_DIR` |
-| **AniList** | `ANILIST_ENABLED` | Scoped metadata hydration (`POST /api/v1/library/{externalId}/actions/hydrate`) |
+| **AniList** | `ANILIST_ENABLED` | Scoped AniList metadata refresh (`POST /api/v1/library/{externalId}/actions/hydrate`) |
 | **UniSeerr Webhook** | `WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_INSTANCE_ID` | Optional HMAC-SHA256 signed Fulfillment Protocol v1 push updates |
 | **Library Directories** | `MANGA_DIR`, `DOUJINSHI_DIR` | Read-only environment-configured destination paths |
 
@@ -29,7 +29,11 @@ Inkarr separates secrets (configured strictly via environment variables) from no
 
 Configure non-secret pipeline defaults in **Settings** (`PUT /api/v1/settings`):
 
-- **`autoHydrateAniList`** (default `true`): Automatically hydrate AniList metadata for newly imported manga works.
+- **`autoHydrateAniList`** (default `true`): Automatically fetch AniList metadata for newly imported manga works.
+
+## Library Scanning
+
+`POST /api/v1/library/scan` recursively groups nested `.cbz` directories under `MANGA_DIR` (for example `manga/<source>/<series>/`) by their parent series directory, disambiguates duplicate `local` folder basenames with a deterministic SHA-256 path suffix, and atomically prunes stale container rows strictly superseded by nested works beneath them.
 
 ## JP Egress Proxy
 

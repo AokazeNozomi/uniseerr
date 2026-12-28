@@ -1,6 +1,8 @@
-import { CheckCircle2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Check, CheckCircle2, Copy } from 'lucide-react';
 import type { ArrExtensionBundle } from './api';
 import { normalizeVersion } from './http';
+import { useToast } from './Toast';
 import { ErrorBanner, Modal } from './ui';
 
 export interface ExtensionTrustModalProps {
@@ -26,6 +28,26 @@ export function ExtensionTrustModal({
   onDisable,
   onClose,
 }: ExtensionTrustModalProps) {
+  const toast = useToast();
+  const [copiedSha, setCopiedSha] = useState<string | null>(null);
+  const sha = bundle.sha256.trim();
+  const isCopied = Boolean(sha && copiedSha === sha);
+
+  useEffect(() => {
+    setCopiedSha(null);
+  }, [bundle.sha256, bundle.id]);
+
+  async function handleCopySha() {
+    if (!sha) return;
+    try {
+      await navigator.clipboard.writeText(sha);
+      setCopiedSha(sha);
+      toast.success('Copied SHA-256 digest.');
+    } catch {
+      toast.error('Unable to copy SHA-256 digest.');
+    }
+  }
+
   return (
     <Modal
       title={`${trustGateName} — ${bundle.name}`}
@@ -46,7 +68,7 @@ export function ExtensionTrustModal({
           </div>
         ) : null}
 
-        {!bundle.installed || !bundle.sha256.trim() ? (
+        {!bundle.installed || !sha ? (
           <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
             Install the bundle first so its SHA-256 digest can be verified.
           </div>
@@ -61,7 +83,7 @@ export function ExtensionTrustModal({
               {hasEcosystems && bundle.ecosystem ? (
                 <div>
                   <div className="font-medium text-slate-400">Ecosystem</div>
-                  <p className="mt-1 font-mono text-indigo-200">{bundle.ecosystem}</p>
+                  <p className="mt-1 font-mono text-[var(--arr-accent-text)]">{bundle.ecosystem}</p>
                 </div>
               ) : null}
               {bundle.contentRating ? (
@@ -88,13 +110,35 @@ export function ExtensionTrustModal({
           ) : null}
 
           <div>
-            <div className="font-medium text-slate-400">SHA-256 Digest</div>
-            {bundle.sha256.trim() ? (
-              <code className="mt-1 block break-all rounded bg-[#141926] p-2 font-mono text-[11px] text-indigo-200">
-                {bundle.sha256}
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-medium text-slate-400">SHA-256 Digest</div>
+              {sha ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCopySha()}
+                  aria-label="Copy SHA-256 digest"
+                  className="inline-flex items-center gap-1 rounded-md border border-[#263049] bg-[#141926] px-2 py-1 text-[11px] font-medium text-slate-200 transition hover:border-[var(--arr-accent-border)] hover:text-[var(--arr-accent-text)]"
+                >
+                  {isCopied ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-400" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      Copy SHA
+                    </>
+                  )}
+                </button>
+              ) : null}
+            </div>
+            {sha ? (
+              <code className="mt-1.5 block break-all rounded bg-[#141926] p-2 font-mono text-[11px] text-[var(--arr-accent-text)]">
+                {sha}
               </code>
             ) : (
-              <p className="mt-1 rounded bg-[#141926] p-2 text-[11px] text-slate-400">
+              <p className="mt-1.5 rounded bg-[#141926] p-2 text-[11px] text-slate-400">
                 Not computed yet — install the bundle first.
               </p>
             )}
@@ -148,7 +192,7 @@ export function ExtensionTrustModal({
           </button>
           <button
             type="button"
-            disabled={busy || !bundle.installed || !bundle.sha256.trim()}
+            disabled={busy || !bundle.installed || !sha}
             onClick={() => onApprove(bundle)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
           >

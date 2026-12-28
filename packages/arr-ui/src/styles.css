@@ -1,7 +1,45 @@
 @import "tailwindcss";
 
-:root {
+:root,
+[data-accent="emerald"] {
   color-scheme: dark;
+  --arr-accent-500: #10b981;
+  --arr-accent-600: #059669;
+  --arr-accent-alt: #14b8a6;
+  --arr-accent-text: #6ee7b7;
+  --arr-accent-soft: rgb(16 185 129 / 0.16);
+  --arr-accent-ring: rgb(16 185 129 / 0.38);
+  --arr-accent-border: rgb(16 185 129 / 0.45);
+  --arr-accent-btn-bg: #059669;
+  --arr-accent-btn-hover: #10b981;
+  --arr-accent-btn-fg: #ffffff;
+}
+
+[data-accent="amber"] {
+  color-scheme: dark;
+  --arr-accent-500: #f59e0b;
+  --arr-accent-600: #d97706;
+  --arr-accent-alt: #f97316;
+  --arr-accent-text: #fcd34d;
+  --arr-accent-soft: rgb(245 158 11 / 0.16);
+  --arr-accent-ring: rgb(245 158 11 / 0.38);
+  --arr-accent-border: rgb(245 158 11 / 0.45);
+  --arr-accent-btn-bg: #f59e0b;
+  --arr-accent-btn-hover: #d97706;
+  --arr-accent-btn-fg: #0b0d14;
+}
+
+@theme inline {
+  --color-accent: var(--arr-accent-500);
+  --color-accent-strong: var(--arr-accent-600);
+  --color-accent-alt: var(--arr-accent-alt);
+  --color-accent-text: var(--arr-accent-text);
+  --color-accent-soft: var(--arr-accent-soft);
+  --color-accent-ring: var(--arr-accent-ring);
+  --color-accent-border: var(--arr-accent-border);
+  --color-accent-btn: var(--arr-accent-btn-bg);
+  --color-accent-btn-hover: var(--arr-accent-btn-hover);
+  --color-accent-btn-fg: var(--arr-accent-btn-fg);
 }
 
 @layer base {

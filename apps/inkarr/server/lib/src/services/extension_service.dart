@@ -300,6 +300,7 @@ final class ExtensionService {
         expectedDownloadUrl: extension.downloadUrl,
         expectedVersion: extension.version,
         expectedSha256: extension.sha256,
+        expectedPolicy: extension,
       );
     } catch (_) {
       if (previousArtifactPath == null ||
@@ -355,6 +356,7 @@ final class ExtensionService {
       extensionId,
       actualSha,
       expectedArtifactPath: extension.artifactPath,
+      expectedPolicy: extension,
     );
     return _requireExtension(extensionId);
   });

@@ -114,4 +114,85 @@ function* provider(operation,input){
     ]);
     expect(order, ['a', 'b', 'a']);
   });
+
+  test(
+    'evict removes idle engine immediately without disturbing peers',
+    () async {
+      final pool = ProviderPool(
+        workers: 1,
+        idle: const Duration(minutes: 5),
+        maxInactiveEngines: 4,
+      );
+      addTearDown(pool.close);
+
+      const trivial = 'function* provider(){return {ok:true}}';
+      await pool.invoke('alpha', trivial, 'test', {});
+      await pool.invoke('beta', trivial, 'test', {});
+      expect(await pool.debugEngineIdsFor('alpha'), {'alpha', 'beta'});
+
+      pool.evict('alpha');
+      expect(await pool.debugEngineIdsFor('alpha'), {'beta'});
+    },
+  );
+
+  test('evict during in-flight call lets it finish and forces fresh engine for new calls', () async {
+    final pool = ProviderPool(
+      workers: 1,
+      idle: const Duration(minutes: 5),
+      maxInactiveEngines: 4,
+    );
+    addTearDown(pool.close);
+
+    final suspended = Completer<void>();
+    final release = Completer<Map<String, Object?>>();
+    final oldCall = pool.invoke(
+      'target',
+      'function* provider(){ const r = yield { step: 1 }; return { version: "old", r: r.body }; }',
+      'run',
+      {},
+      request: (_) {
+        suspended.complete();
+        return release.future;
+      },
+    );
+    await suspended.future;
+
+    pool.evict('target');
+    expect(await pool.debugEngineIdsFor('target'), isEmpty);
+
+    final newCall = await pool.invoke(
+      'target',
+      'function* provider(){ return { version: "new" }; }',
+      'run',
+      {},
+    );
+    expect(newCall, {'version': 'new'});
+    expect(await pool.debugEngineIdsFor('target'), {'target'});
+
+    release.complete({'body': 'done'});
+    expect(await oldCall, {'version': 'old', 'r': 'done'});
+    expect(await pool.debugEngineIdsFor('target'), {'target'});
+  });
+
+  test(
+    'bounded LRU eviction drops least recently used inactive engine',
+    () async {
+      final pool = ProviderPool(
+        workers: 1,
+        idle: const Duration(minutes: 5),
+        maxInactiveEngines: 2,
+      );
+      addTearDown(pool.close);
+
+      const trivial = 'function* provider(){return {ok:true}}';
+      await pool.invoke('one', trivial, 'test', {});
+      await pool.invoke('two', trivial, 'test', {});
+      expect(await pool.debugEngineIdsFor('one'), {'one', 'two'});
+
+      // Touch "one" so "two" becomes the least recently used engine.
+      await pool.invoke('one', trivial, 'test', {});
+      await pool.invoke('three', trivial, 'test', {});
+      expect(await pool.debugEngineIdsFor('one'), {'one', 'three'});
+    },
+  );
 }

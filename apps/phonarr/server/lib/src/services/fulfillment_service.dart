@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as path;
 import 'package:uniseerr_core/arr_server.dart';
@@ -404,6 +405,97 @@ final class FulfillmentService {
       }
     }
     return work.toFulfillmentLibraryItem();
+  }
+
+  /// Reads and magic-byte-verifies a promoted library work's `folder.jpg`
+  /// cover image without following symlinks or escaping `asmrDirectory`.
+  Future<CachedCoverImage> getLibraryCoverBytes(
+    String externalId, {
+    String? providerId,
+  }) async {
+    final work = database.works.resolveWork(externalId, providerId: providerId);
+    if (work == null) {
+      throw NotFoundError('Library work "$externalId" was not found.');
+    }
+    final workPath = resolvePathWithinRoot(asmrDirectory, work.relativePath);
+    final relativeSegments = path.posix.split(
+      work.relativePath.replaceAll(r'\', '/').trim(),
+    );
+    var walkedPath = asmrDirectory.path;
+    for (final segment in relativeSegments) {
+      if (segment.isEmpty || segment == '.') {
+        continue;
+      }
+      if (segment == '..') {
+        throw const ForbiddenError('Access outside library root is forbidden.');
+      }
+      walkedPath = path.join(walkedPath, segment);
+      if (await FileSystemEntity.type(walkedPath, followLinks: false) ==
+          FileSystemEntityType.link) {
+        throw const ForbiddenError(
+          'Access to symlink work directory is forbidden.',
+        );
+      }
+    }
+    if (await FileSystemEntity.type(workPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      throw const ForbiddenError(
+        'Access to symlink work directory is forbidden.',
+      );
+    }
+    final rawCoverPath = path.join(workPath, 'folder.jpg');
+    if (await FileSystemEntity.type(rawCoverPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      throw const ForbiddenError('Access to symlink cover is forbidden.');
+    }
+    final coverPath = resolvePathWithinRoot(Directory(workPath), 'folder.jpg');
+    final entityType = await FileSystemEntity.type(
+      coverPath,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.link) {
+      throw const ForbiddenError('Access to symlink cover is forbidden.');
+    }
+    if (entityType != FileSystemEntityType.file) {
+      throw NotFoundError(
+        'Cover image was not found for library work "$externalId".',
+      );
+    }
+    final file = File(coverPath);
+    final maxBytes = coverCacheService.maxCoverBytes;
+    final stat = await file.stat();
+    if (stat.size > maxBytes) {
+      throw ValidationError(
+        'Cover image exceeds maximum allowed size of $maxBytes bytes.',
+      );
+    }
+    final handle = await file.open();
+    final builder = BytesBuilder(copy: false);
+    try {
+      while (true) {
+        final remaining = maxBytes + 1 - builder.length;
+        final chunk = await handle.read(remaining);
+        if (chunk.isEmpty) {
+          break;
+        }
+        builder.add(chunk);
+        if (builder.length > maxBytes) {
+          throw ValidationError(
+            'Cover image exceeds maximum allowed size of $maxBytes bytes.',
+          );
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+    final bytes = builder.takeBytes();
+    final detected = detectRasterImage(bytes);
+    if (detected == null) {
+      throw NotFoundError(
+        'Cover image was not found for library work "$externalId".',
+      );
+    }
+    return CachedCoverImage(bytes: bytes, contentType: detected.mimeType);
   }
 
   /// Executes a post-promotion library action (`generate_subtitles`,

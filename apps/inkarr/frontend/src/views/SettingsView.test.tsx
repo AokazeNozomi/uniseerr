@@ -4,12 +4,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsView } from './SettingsView';
 import { jsonResponse } from '../test/http_fixtures';
 
+const TOGGLE_LABEL = 'Automatically fetch AniList metadata';
+
 describe('SettingsView', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('shows env-configured endpoints and paths as read-only and only persists autoHydrateAniList', async () => {
+  it('shows env-configured endpoints and paths as read-only, tracks isDirty, uses ToggleSwitch, and persists autoHydrateAniList without hydration copy', async () => {
     const user = userEvent.setup();
     let savedBody: unknown = null;
 
@@ -55,7 +57,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SettingsView />);
+    const { container } = render(<SettingsView />);
 
     expect(await screen.findByText('RUNNER_URL')).toBeInTheDocument();
     expect(screen.getByText('PROWLARR_URL')).toBeInTheDocument();
@@ -67,11 +69,20 @@ describe('SettingsView', () => {
     expect(screen.getByText('DOUJINSHI_DIR')).toBeInTheDocument();
     expect(screen.getByText('/data/doujinshi')).toBeInTheDocument();
 
-    // No editable text or URL inputs for env-configured endpoints/paths
+    // No editable text inputs, no redundant API Docs button, no hydration jargon
     expect(screen.queryAllByRole('textbox')).toHaveLength(0);
+    expect(screen.queryByRole('link', { name: /API Docs/i })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Prefer CBZ packaging')).not.toBeInTheDocument();
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/hydrat/i);
 
-    await user.click(screen.getByLabelText('Auto-hydrate AniList metadata'));
+    const toggle = screen.getByRole('switch', { name: TOGGLE_LABEL });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+
     await user.click(screen.getByRole('button', { name: 'Save Settings' }));
 
     await waitFor(() => {
@@ -82,9 +93,10 @@ describe('SettingsView', () => {
       });
     });
     expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
   });
 
-  it('defaults autoHydrateAniList to checked when settings are empty', async () => {
+  it('defaults autoHydrateAniList to enabled when settings are empty', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/system/summary') {
@@ -103,7 +115,10 @@ describe('SettingsView', () => {
 
     render(<SettingsView />);
 
-    expect(await screen.findByLabelText('Auto-hydrate AniList metadata')).toBeChecked();
+    expect(await screen.findByRole('switch', { name: TOGGLE_LABEL })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
   });
 
   it('mirrors KomgaNotifier.isConfigured for Komga library ID and basic auth credentials', async () => {
@@ -128,8 +143,8 @@ describe('SettingsView', () => {
 
     const { unmount } = render(<SettingsView />);
 
-    expect(await screen.findByText('KOMGA_LIBRARY_ID missing')).toBeInTheDocument();
-    expect(screen.getByText('Incomplete')).toBeInTheDocument();
+    expect(await screen.findByText('Incomplete')).toBeInTheDocument();
+    expect(screen.getByText('http://komga:25600 — KOMGA_LIBRARY_ID missing')).toBeInTheDocument();
     unmount();
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -156,10 +171,10 @@ describe('SettingsView', () => {
     render(<SettingsView />);
 
     expect(await screen.findByText('Connected')).toBeInTheDocument();
-    expect(screen.queryByText(/KOMGA_LIBRARY_ID missing/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Incomplete')).not.toBeInTheDocument();
   });
 
-  it('disables the auto-hydrate toggle and Refresh button while saving', async () => {
+  it('disables the metadata toggle and Refresh button while saving', async () => {
     const user = userEvent.setup();
     let resolveSave!: (value: Response) => void;
     const savePromise = new Promise<Response>((resolve) => {
@@ -187,19 +202,19 @@ describe('SettingsView', () => {
 
     render(<SettingsView />);
 
-    const checkbox = await screen.findByLabelText('Auto-hydrate AniList metadata');
+    const toggle = await screen.findByRole('switch', { name: TOGGLE_LABEL });
     const refreshButton = screen.getByRole('button', { name: 'Refresh' });
-    await user.click(checkbox);
+    await user.click(toggle);
     await user.click(screen.getByRole('button', { name: 'Save Settings' }));
 
-    expect(checkbox).toBeDisabled();
+    expect(toggle).toBeDisabled();
     expect(refreshButton).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled();
 
     resolveSave(jsonResponse({ settings: { autoHydrateAniList: 'true' } }));
 
     expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
-    expect(checkbox).toBeEnabled();
+    expect(toggle).toBeEnabled();
     expect(refreshButton).toBeEnabled();
   });
 
@@ -236,15 +251,15 @@ describe('SettingsView', () => {
 
     render(<SettingsView />);
 
-    const checkbox = await screen.findByLabelText('Auto-hydrate AniList metadata');
-    expect(checkbox).not.toBeChecked();
+    const toggle = await screen.findByRole('switch', { name: TOGGLE_LABEL });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
 
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    await user.click(checkbox);
+    await user.click(toggle);
     await user.click(screen.getByRole('button', { name: 'Save Settings' }));
 
     expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
-    expect(checkbox).toBeChecked();
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
 
     let markTextCompleted!: () => void;
@@ -264,7 +279,7 @@ describe('SettingsView', () => {
     await textCompleted;
     await Promise.resolve();
     await Promise.resolve();
-    expect(checkbox).toBeChecked();
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
   });
 });

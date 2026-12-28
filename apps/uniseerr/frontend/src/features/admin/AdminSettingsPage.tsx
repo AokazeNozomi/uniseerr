@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { BookOpen, ExternalLink, Loader2, Save, ShieldAlert } from 'lucide-react';
-import { useState } from 'react';
+import { BookOpen, ExternalLink, Loader2, RotateCcw, Save, ShieldAlert } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../../app/AuthGate';
 import { apiFetch, ApiError } from '../../core/api/client';
 import { invalidateAdultScopedQueries } from '../../core/api/invalidate';
@@ -8,17 +9,35 @@ import { MEDIA_DOMAINS, type AppSettings, type MediaDomain } from '../../core/ap
 import { EmptyState } from '../../core/ui/EmptyState';
 import { LoadingState } from '../../core/ui/LoadingState';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
+import { ToggleSwitch } from '../../core/ui/ToggleSwitch';
 import { useToast } from '../../core/ui/ToastProvider';
 import { InstancesSection } from './InstancesSection';
 import { UsersSection } from './UsersSection';
 
 type SettingsTab = 'general' | 'instances' | 'users';
 
+function resolveTab(raw?: string): SettingsTab {
+  if (raw === 'instances' || raw === 'users') {
+    return raw;
+  }
+  return 'general';
+}
+
+function sameDomains(a: readonly MediaDomain[], b: readonly MediaDomain[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  const setA = new Set(a);
+  return b.every((domain) => setA.has(domain));
+}
+
 export function AdminSettingsPage() {
   const auth = useAuth();
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
-  const [tab, setTab] = useState<SettingsTab>('general');
+  const params = useParams<{ tab?: string }>();
+  const navigate = useNavigate();
+  const tab = resolveTab(params.tab);
 
   const [allowAdultDraft, setAllowAdultDraft] = useState<boolean | null>(null);
   const [enabledDomainsDraft, setEnabledDomainsDraft] = useState<MediaDomain[] | null>(null);
@@ -36,9 +55,48 @@ export function AdminSettingsPage() {
     queryFn: () => apiFetch<AppSettings>('/api/v1/settings'),
   });
 
-  const allowAdultContent = allowAdultDraft ?? settingsQuery.data?.allowAdultContent ?? false;
-  const enabledDomains = enabledDomainsDraft ?? settingsQuery.data?.enabledDomains ?? [];
-  const defaultQuotaText = defaultQuotaDraft ?? String(settingsQuery.data?.defaultQuota ?? 10);
+  const savedSettings = settingsQuery.data;
+  const allowAdultContent = allowAdultDraft ?? savedSettings?.allowAdultContent ?? false;
+  const enabledDomains = useMemo(
+    () => enabledDomainsDraft ?? savedSettings?.enabledDomains ?? [],
+    [enabledDomainsDraft, savedSettings?.enabledDomains],
+  );
+  const defaultQuotaText = defaultQuotaDraft ?? String(savedSettings?.defaultQuota ?? 10);
+
+  const isDirty = useMemo(() => {
+    if (!savedSettings) {
+      return false;
+    }
+    const adultChanged =
+      allowAdultDraft !== null && allowAdultDraft !== savedSettings.allowAdultContent;
+    const domainsChanged =
+      enabledDomainsDraft !== null && !sameDomains(enabledDomainsDraft, savedSettings.enabledDomains);
+    const quotaChanged =
+      defaultQuotaDraft !== null && defaultQuotaDraft.trim() !== String(savedSettings.defaultQuota);
+    const webhooksChanged =
+      sfwWebhookUrl.trim().length > 0 ||
+      adultWebhookUrl.trim().length > 0 ||
+      webhookSecret.trim().length > 0;
+    return adultChanged || domainsChanged || quotaChanged || webhooksChanged;
+  }, [
+    savedSettings,
+    allowAdultDraft,
+    enabledDomainsDraft,
+    defaultQuotaDraft,
+    sfwWebhookUrl,
+    adultWebhookUrl,
+    webhookSecret,
+  ]);
+
+  function resetDrafts() {
+    setAllowAdultDraft(null);
+    setEnabledDomainsDraft(null);
+    setDefaultQuotaDraft(null);
+    setDefaultQuotaError(null);
+    setSfwWebhookUrl('');
+    setAdultWebhookUrl('');
+    setWebhookSecret('');
+  }
 
   const saveSettingsMutation = useMutation({
     mutationFn: (defaultQuota: number) => {
@@ -63,13 +121,7 @@ export function AdminSettingsPage() {
     },
     onSuccess: async (saved) => {
       queryClient.setQueryData(['admin-settings'], saved);
-      setAllowAdultDraft(null);
-      setEnabledDomainsDraft(null);
-      setDefaultQuotaDraft(null);
-      setDefaultQuotaError(null);
-      setSfwWebhookUrl('');
-      setAdultWebhookUrl('');
-      setWebhookSecret('');
+      resetDrafts();
       pushToast('Settings saved', 'success');
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['admin-settings'] }),
@@ -91,12 +143,13 @@ export function AdminSettingsPage() {
     );
   }
 
-  function toggleDomain(domain: MediaDomain) {
+  function toggleDomain(domain: MediaDomain, nextChecked: boolean) {
     setEnabledDomainsDraft((previous) => {
-      const current = previous ?? settingsQuery.data?.enabledDomains ?? [];
-      return current.includes(domain)
-        ? current.filter((entry) => entry !== domain)
-        : [...current, domain];
+      const current = previous ?? savedSettings?.enabledDomains ?? [];
+      if (nextChecked) {
+        return current.includes(domain) ? current : [...current, domain];
+      }
+      return current.filter((entry) => entry !== domain);
     });
   }
 
@@ -122,30 +175,25 @@ export function AdminSettingsPage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">Settings</h1>
-          <p className="mt-1 text-sm text-slate-400">
-            Configure adult policy, connected *arr and media server instances, webhooks, and users.
-          </p>
-        </div>
+        <h1 className="text-2xl font-bold tracking-tight text-white">Settings</h1>
 
         <div className="flex flex-wrap gap-2">
           <a
             href="/api-docs"
             target="_blank"
             rel="noreferrer noopener"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-3.5 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25"
           >
-            <BookOpen className="h-3.5 w-3.5" />
+            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
             API Docs
           </a>
           <a
             href="https://aokazenozomi.github.io/uniseerr/"
             target="_blank"
             rel="noreferrer noopener"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#141c2f] px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#141c2f] px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-800"
           >
-            <ExternalLink className="h-3.5 w-3.5" />
+            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
             Documentation
           </a>
         </div>
@@ -164,10 +212,10 @@ export function AdminSettingsPage() {
             type="button"
             role="tab"
             aria-selected={tab === id}
-            onClick={() => setTab(id)}
+            onClick={() => navigate(id === 'general' ? '/settings/general' : `/settings/${id}`)}
             className={`rounded-xl px-4 py-2 text-sm font-medium transition ${
               tab === id
-                ? 'bg-indigo-600 text-white'
+                ? 'bg-sky-600 text-white'
                 : 'text-slate-400 hover:bg-slate-800 hover:text-white'
             }`}
           >
@@ -186,50 +234,55 @@ export function AdminSettingsPage() {
             onRetry={() => void settingsQuery.refetch()}
           />
         ) : (
-          <form
-            onSubmit={handleSaveSettings}
-            className="space-y-6"
-          >
+          <form onSubmit={handleSaveSettings} className="space-y-6 pb-20">
             <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#141c2f] p-6">
               <h2 className="text-base font-semibold text-white">Adult Content Policy</h2>
-              <label className="flex items-start gap-3">
-                <input
-                  type="checkbox"
-                  checked={allowAdultContent}
-                  onChange={(event) => setAllowAdultDraft(event.target.checked)}
-                  className="mt-0.5 h-4 w-4 accent-rose-500"
-                />
-                <span className="text-sm text-slate-200">
+              <div className="flex items-start justify-between gap-4">
+                <label htmlFor="allow-adult-content" className="text-sm text-slate-200">
                   <span className="font-medium">Allow Adult Content (18+)</span>
                   <span className="mt-0.5 block text-xs text-slate-400">
-                    Disabled (SFW) by default. Even when enabled globally, each user must also have
-                    the per-user <code className="rounded bg-slate-800 px-1">allowAdult</code>{' '}
-                    permission enabled.
+                    Disabled (SFW) by default. Even when enabled globally, each user must also have{' '}
+                    <code className="rounded bg-slate-800 px-1">allowAdult</code> enabled.
                   </span>
-                </span>
-              </label>
+                </label>
+                <ToggleSwitch
+                  id="allow-adult-content"
+                  checked={allowAdultContent}
+                  onChange={(nextChecked) => setAllowAdultDraft(nextChecked)}
+                  label="Allow Adult Content (18+)"
+                />
+              </div>
             </section>
 
             <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#141c2f] p-6">
               <h2 className="text-base font-semibold text-white">Enabled Media Domains &amp; Quotas</h2>
-              <div className="flex flex-wrap gap-3">
-                {MEDIA_DOMAINS.map((domain) => (
-                  <label
-                    key={domain.value}
-                    className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-slate-200"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={enabledDomains.includes(domain.value)}
-                      onChange={() => toggleDomain(domain.value)}
-                      className="h-4 w-4 accent-indigo-500"
-                    />
-                    {domain.label}
-                  </label>
-                ))}
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+                {MEDIA_DOMAINS.map((domain) => {
+                  const switchId = `domain-toggle-${domain.value}`;
+                  return (
+                    <div
+                      key={domain.value}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-700/80 bg-[#0b0f19] px-3.5 py-2.5"
+                    >
+                      <label htmlFor={switchId} className="text-sm font-medium text-slate-200">
+                        {domain.label}
+                      </label>
+                      <ToggleSwitch
+                        id={switchId}
+                        size="sm"
+                        checked={enabledDomains.includes(domain.value)}
+                        onChange={(nextChecked) => toggleDomain(domain.value, nextChecked)}
+                        label={domain.label}
+                      />
+                    </div>
+                  );
+                })}
               </div>
-              <div className="max-w-xs">
-                <label htmlFor="default-quota" className="mb-1 block text-xs font-medium text-slate-300">
+              <div className="max-w-xs pt-1">
+                <label
+                  htmlFor="default-quota"
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                >
                   Default Weekly Request Quota
                 </label>
                 <input
@@ -250,7 +303,7 @@ export function AdminSettingsPage() {
                       );
                     }
                   }}
-                  className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white"
+                  className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white transition focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                 />
                 {defaultQuotaError ? (
                   <p role="alert" className="mt-1 text-xs text-rose-300">
@@ -269,7 +322,10 @@ export function AdminSettingsPage() {
 
               <div className="grid gap-4 md:grid-cols-2">
                 <div>
-                  <label htmlFor="sfw-webhook" className="mb-1 block text-xs font-medium text-slate-300">
+                  <label
+                    htmlFor="sfw-webhook"
+                    className="mb-1 block text-xs font-medium text-slate-300"
+                  >
                     SFW Notification Webhook URL
                   </label>
                   <input
@@ -279,16 +335,19 @@ export function AdminSettingsPage() {
                     value={sfwWebhookUrl}
                     onChange={(event) => setSfwWebhookUrl(event.target.value)}
                     placeholder={
-                      settingsQuery.data?.sfwWebhookUrlSet
+                      savedSettings?.sfwWebhookUrlSet
                         ? 'Stored — leave blank to keep'
                         : 'https://hooks.example.com/sfw'
                     }
-                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white placeholder-slate-500"
+                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white placeholder-slate-500 transition focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="adult-webhook" className="mb-1 block text-xs font-medium text-slate-300">
+                  <label
+                    htmlFor="adult-webhook"
+                    className="mb-1 block text-xs font-medium text-slate-300"
+                  >
                     Adult (18+) Notification Webhook URL
                   </label>
                   <input
@@ -298,16 +357,19 @@ export function AdminSettingsPage() {
                     value={adultWebhookUrl}
                     onChange={(event) => setAdultWebhookUrl(event.target.value)}
                     placeholder={
-                      settingsQuery.data?.adultWebhookUrlSet
+                      savedSettings?.adultWebhookUrlSet
                         ? 'Stored — leave blank to keep'
                         : 'https://hooks.example.com/adult'
                     }
-                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white placeholder-slate-500"
+                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white placeholder-slate-500 transition focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                   />
                 </div>
 
                 <div className="md:col-span-2">
-                  <label htmlFor="webhook-secret" className="mb-1 block text-xs font-medium text-slate-300">
+                  <label
+                    htmlFor="webhook-secret"
+                    className="mb-1 block text-xs font-medium text-slate-300"
+                  >
                     Outbound Webhook Signing Secret
                   </label>
                   <input
@@ -317,30 +379,48 @@ export function AdminSettingsPage() {
                     value={webhookSecret}
                     onChange={(event) => setWebhookSecret(event.target.value)}
                     placeholder={
-                      settingsQuery.data?.webhookSecretSet
+                      savedSettings?.webhookSecretSet
                         ? 'Stored — leave blank to keep'
                         : 'Optional HMAC-SHA256 secret'
                     }
-                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white placeholder-slate-500"
+                    className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white placeholder-slate-500 transition focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                   />
                 </div>
               </div>
             </section>
 
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={saveSettingsMutation.isPending}
-                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-60"
+            {isDirty ? (
+              <div
+                role="region"
+                aria-label="Unsaved changes"
+                className="sticky bottom-20 z-10 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-500/40 bg-[#0f1524]/95 px-5 py-3 shadow-2xl shadow-slate-950/70 backdrop-blur lg:bottom-4"
               >
-                {saveSettingsMutation.isPending ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Save className="h-4 w-4" />
-                )}
-                Save Settings
-              </button>
-            </div>
+                <p className="text-sm font-medium text-sky-100">You have unsaved changes.</p>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={saveSettingsMutation.isPending}
+                    onClick={resetDrafts}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                    Reset
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saveSettingsMutation.isPending}
+                    className="inline-flex items-center gap-2 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:opacity-60"
+                  >
+                    {saveSettingsMutation.isPending ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Save className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    Save Settings
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </form>
         )
       ) : tab === 'instances' ? (

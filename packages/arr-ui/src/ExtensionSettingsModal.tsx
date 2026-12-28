@@ -236,7 +236,7 @@ export function ExtensionSettingsModal({
   return (
     <Modal
       title={`Settings — ${extensionName}`}
-      subtitle="Per-extension settings stored locally. Leave stored secret fields blank to keep their current value."
+      subtitle="Leave stored secret fields blank to keep their current value."
       onClose={onClose}
       dismissible={!saving}
       maxWidthClass="max-w-lg"
@@ -276,14 +276,14 @@ export function ExtensionSettingsModal({
                       placeholder={
                         isStoredSecret ? 'Stored (leave blank to keep)' : 'Enter JSON value'
                       }
-                      className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                      className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none"
                     />
                   ) : !secret && entry.valueKind === 'boolean' ? (
                     <select
                       id={inputId}
                       value={entry.value}
                       onChange={(event) => handleEntryChange(entry.key, event.target.value)}
-                      className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                      className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white focus:border-[var(--arr-accent-border)] focus:outline-none"
                     >
                       <option value="true">true</option>
                       <option value="false">false</option>
@@ -299,7 +299,7 @@ export function ExtensionSettingsModal({
                       placeholder={
                         isStoredSecret ? 'Stored (leave blank to keep)' : 'Enter value'
                       }
-                      className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                      className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none"
                     />
                   )}
                 </div>
@@ -322,7 +322,7 @@ export function ExtensionSettingsModal({
                 setNewKey(event.target.value);
               }}
               placeholder="Key"
-              className="rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+              className="rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none"
             />
             <input
               type={newKeyIsSecret ? 'password' : 'text'}
@@ -334,7 +334,7 @@ export function ExtensionSettingsModal({
                 setNewValue(event.target.value);
               }}
               placeholder="Value"
-              className="rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+              className="rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none"
             />
             <button
               type="button"
@@ -359,7 +359,7 @@ export function ExtensionSettingsModal({
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--arr-accent-btn-bg)] px-4 py-2 text-sm font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)] disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
             {saving ? 'Saving…' : 'Save Settings'}

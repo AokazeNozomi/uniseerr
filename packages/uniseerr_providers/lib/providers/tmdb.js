@@ -8,31 +8,110 @@ function text(value) {
 function names(list) {
   return (list || []).map((v) => text(v?.name)).filter(Boolean);
 }
-/** @param {string} operation @param {Row} input @returns {Generator<Row,Row,{body:string}>} */
+/** @param {string} operation @param {Row} input @returns {Generator<Row,Row,{body:string,status?:number,contentType?:string}>} */
 function* provider(operation, input) {
   if (operation === "manifest")
     return {
-      apps: ["uniseerr"],
+      id: "tmdb",
       name: "TMDB",
+      version: "1.0.0",
+      description: "The Movie Database catalog and metadata provider.",
+      apps: ["uniseerr"],
+      hosts: ["api.themoviedb.org"],
       covers: ["image.tmdb.org"],
       media: ["movie", "tv"],
+      contentRating: "mixed",
+      languages: ["en-US", "ja-JP", "zh-CN", "ko-KR", "fr-FR", "de-DE", "es-ES"],
+      rails: [
+        {
+          id: "trending_movies",
+          label: "Trending Movies",
+          mediaType: "movie",
+          params: { operation: "trending", mediaType: "movie", timeWindow: "week" },
+        },
+        {
+          id: "trending_tv",
+          label: "Trending TV",
+          mediaType: "tv",
+          params: { operation: "trending", mediaType: "tv", timeWindow: "week" },
+        },
+        {
+          id: "popular_movies",
+          label: "Popular Movies",
+          mediaType: "movie",
+          sort: "popularity.desc",
+          params: {
+            operation: "discover",
+            mediaType: "movie",
+            sortBy: "popularity.desc",
+          },
+        },
+        {
+          id: "popular_tv",
+          label: "Popular TV",
+          mediaType: "tv",
+          sort: "popularity.desc",
+          params: {
+            operation: "discover",
+            mediaType: "tv",
+            sortBy: "popularity.desc",
+          },
+        },
+      ],
+      settings: [
+        {
+          key: "apiKey",
+          label: "API Key",
+          type: "secret",
+          secret: true,
+          required: false,
+          description: "TMDB v3 API key injected outside JavaScript.",
+          inject: {
+            kind: "query",
+            name: "api_key",
+            hosts: ["api.themoviedb.org"],
+          },
+        },
+      ],
     };
-  const {
-    mediaType: type,
-    language,
-    page,
-    sortBy,
-    withGenres,
-    allowAdult,
-  } = input;
+  let effectiveOperation = operation;
+  let type = input.mediaType;
+  let timeWindow = input.timeWindow;
+  const { language, page, sortBy, withGenres, allowAdult } = input;
   /** @type {Record<string,string>} */
   const query = { include_adult: String(!!allowAdult) };
   if (language) query.language = language;
   if (page) query.page = String(page);
   if (sortBy) query.sort_by = sortBy;
   if (withGenres != null) query.with_genres = String(withGenres);
+  if (effectiveOperation === "browse") {
+    const rail = text(input.rail);
+    if (rail === "trending_movies") {
+      effectiveOperation = "trending";
+      type = "movie";
+      timeWindow = timeWindow || "week";
+    } else if (rail === "trending_tv") {
+      effectiveOperation = "trending";
+      type = "tv";
+      timeWindow = timeWindow || "week";
+    } else if (rail === "popular_movies") {
+      effectiveOperation = "discover";
+      type = "movie";
+      if (!query.sort_by) query.sort_by = "popularity.desc";
+    } else if (rail === "popular_tv") {
+      effectiveOperation = "discover";
+      type = "tv";
+      if (!query.sort_by) query.sort_by = "popularity.desc";
+    } else {
+      effectiveOperation = "discover";
+      if (type !== "movie" && type !== "tv") type = "movie";
+    }
+    if (text(input.query)) {
+      effectiveOperation = "search";
+    }
+  }
   let path;
-  switch (operation) {
+  switch (effectiveOperation) {
     case "discover":
       if (type !== "movie" && type !== "tv") {
         throw Error("Invalid media type");
@@ -43,14 +122,14 @@ function* provider(operation, input) {
       if (type !== "movie" && type !== "tv" && type !== "all") {
         throw Error("Invalid media type");
       }
-      if (input.timeWindow !== "day" && input.timeWindow !== "week") {
+      if (timeWindow !== "day" && timeWindow !== "week") {
         throw Error("Invalid time window");
       }
       path =
         "/trending/" +
         encodeURIComponent(type) +
         "/" +
-        encodeURIComponent(input.timeWindow);
+        encodeURIComponent(timeWindow);
       break;
     case "search":
       path = "/search/multi";
@@ -70,10 +149,27 @@ function* provider(operation, input) {
     default:
       throw Error("Unknown catalog operation");
   }
-  const response = yield { path: "/3" + path, query, credential: "api_key" };
+  const response = yield {
+    host: "api.themoviedb.org",
+    method: "GET",
+    path: "/3" + path,
+    query,
+    credential: "api_key",
+  };
+  if (
+    typeof response.status === "number" &&
+    (response.status < 200 || response.status >= 300)
+  ) {
+    throw Error("TMDB request failed");
+  }
   const data = JSON.parse(response.body);
   const items = [];
-  const rows = operation === "detail" ? [data] : Array.isArray(data?.results) ? data.results : [];
+  const rows =
+    effectiveOperation === "detail"
+      ? [data]
+      : Array.isArray(data?.results)
+        ? data.results
+        : [];
   for (const row of rows) {
     if (!Number.isInteger(row?.id)) continue;
     const mediaType = row.media_type ?? (type === "all" ? "movie" : type);
@@ -81,7 +177,7 @@ function* provider(operation, input) {
     const title =
       text(row.title) ||
       text(row.name) ||
-      (operation === "detail" ? "Untitled (" + row.id + ")" : null);
+      (effectiveOperation === "detail" ? "Untitled (" + row.id + ")" : null);
     if (!title) continue;
     const original = text(row.original_title) || text(row.original_name);
     items.push({

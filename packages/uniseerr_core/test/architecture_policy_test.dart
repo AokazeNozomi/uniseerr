@@ -12,6 +12,61 @@ final RegExp _systemTempPattern = RegExp(r'\bDirectory\.systemTemp\b');
 final RegExp _wallClockSleepPattern = RegExp(
   r'\b(?:Future(?:<[^>]+>)?\.delayed|sleep|setTimeout)\s*\(',
 );
+final RegExp _purpleTokenPattern = RegExp(
+  r'\b(?:indigo|violet|purple|fuchsia)\b|#6366f1|#8b5cf6',
+  caseSensitive: false,
+);
+final RegExp _hydrationWordPattern = RegExp(r'hydrat', caseSensitive: false);
+final RegExp _jsxTextHydrationPattern = RegExp(
+  r'>([^<{]*hydrat[^<{]*)<',
+  caseSensitive: false,
+);
+const Set<String> _allowedHydrationWireStrings = <String>{
+  'hydrate',
+  'hydrated',
+  '/actions/hydrate',
+  '/api/v1/library/\${encodeURIComponent(workId)}/actions/hydrate',
+};
+
+Iterable<String> _extractQuotedLiterals(String source) sync* {
+  var index = 0;
+  while (index < source.length) {
+    final code = source.codeUnitAt(index);
+    if (code == 0x2F && index + 1 < source.length) {
+      final next = source.codeUnitAt(index + 1);
+      if (next == 0x2F) {
+        final newline = source.indexOf('\n', index + 2);
+        index = newline == -1 ? source.length : newline + 1;
+        continue;
+      }
+      if (next == 0x2A) {
+        final close = source.indexOf('*/', index + 2);
+        index = close == -1 ? source.length : close + 2;
+        continue;
+      }
+    }
+    if (code == 0x27 || code == 0x22 || code == 0x60) {
+      final quote = code;
+      final start = index + 1;
+      index = start;
+      while (index < source.length) {
+        final current = source.codeUnitAt(index);
+        if (current == 0x5C) {
+          index += 2;
+          continue;
+        }
+        if (current == quote) {
+          yield source.substring(start, index);
+          index++;
+          break;
+        }
+        index++;
+      }
+      continue;
+    }
+    index++;
+  }
+}
 
 const List<String> _uniseerrLayerOrder = <String>[
   'domain',
@@ -334,6 +389,92 @@ void main() {
         );
         if (_wallClockSleepPattern.hasMatch(content)) {
           violations.add(relative);
+        }
+      }
+    }
+    expect(violations, isEmpty);
+  });
+
+  test('frontend sources never use purple palette tokens', () {
+    const roots = <String>[
+      'packages/arr-ui/src',
+      'apps/inkarr/frontend/src',
+      'apps/phonarr/frontend/src',
+      'apps/uniseerr/frontend/src',
+    ];
+    final violations = <String>[];
+    for (final relativeRoot in roots) {
+      final dir = Directory(path.join(repoRoot.path, relativeRoot));
+      for (final file in _listFiles(
+        dir,
+        include: (filePath) =>
+            filePath.endsWith('.ts') ||
+            filePath.endsWith('.tsx') ||
+            filePath.endsWith('.css') ||
+            filePath.endsWith('.html'),
+      )) {
+        final content = file.readAsStringSync();
+        if (_purpleTokenPattern.hasMatch(content)) {
+          violations.add(_relativeTo(repoRoot, file));
+        }
+      }
+    }
+    for (final relativeIndex in const <String>[
+      'apps/uniseerr/frontend/index.html',
+      'apps/inkarr/frontend/index.html',
+      'apps/phonarr/frontend/index.html',
+    ]) {
+      final indexHtml = File(path.join(repoRoot.path, relativeIndex));
+      if (indexHtml.existsSync() &&
+          _purpleTokenPattern.hasMatch(indexHtml.readAsStringSync())) {
+        violations.add(relativeIndex);
+      }
+    }
+    expect(violations, isEmpty);
+  });
+
+  test('frontend user-facing strings never contain hydration jargon', () {
+    const roots = <String>[
+      'packages/arr-ui/src',
+      'apps/inkarr/frontend/src',
+      'apps/phonarr/frontend/src',
+      'apps/uniseerr/frontend/src',
+    ];
+    final violations = <String>[];
+    for (final relativeRoot in roots) {
+      final dir = Directory(path.join(repoRoot.path, relativeRoot));
+      for (final file in _listFiles(
+        dir,
+        include: (filePath) =>
+            (filePath.endsWith('.ts') || filePath.endsWith('.tsx')) &&
+            !filePath.endsWith('.test.ts') &&
+            !filePath.endsWith('.test.tsx'),
+      )) {
+        final rawSource = file.readAsStringSync();
+        for (final literal in _extractQuotedLiterals(rawSource)) {
+          if (!_hydrationWordPattern.hasMatch(literal) ||
+              _allowedHydrationWireStrings.contains(literal)) {
+            continue;
+          }
+          violations.add(
+            '${_relativeTo(repoRoot, file)} -> "${literal.trim()}"',
+          );
+        }
+        if (file.path.endsWith('.tsx')) {
+          final withoutComments = _stripLineComments(rawSource);
+          for (final match in _jsxTextHydrationPattern.allMatches(
+            withoutComments,
+          )) {
+            final jsxText = match.group(1)?.trim() ?? '';
+            if (jsxText.isEmpty ||
+                jsxText.contains('=') ||
+                jsxText.contains('=>') ||
+                jsxText.contains('?') ||
+                jsxText.contains(';')) {
+              continue;
+            }
+            violations.add('${_relativeTo(repoRoot, file)} -> "$jsxText"');
+          }
         }
       }
     }

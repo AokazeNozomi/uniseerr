@@ -20,9 +20,10 @@ UniSeerr mounts **`/config` only**. It contains zero `/data` mounts, zero downlo
 - [Installation](getting-started/installation.md) — deploy the ultra-lean `amd64`/`arm64` container.
 - [Authentication & SSO](configuration/authentication.md) — local Argon2id, OIDC 1.0 PKCE, and trusted-proxy auth.
 - [Integrations & Webhooks](configuration/integrations.md) — connect `*arr`, fulfillment services, and media servers.
+- [Metadata Extensions](configuration/extensions.md) — install, verify, and configure Discover metadata extensions and repositories.
 - [Adult Content Policy](configuration/adult-policy.md) — SFW-by-default global and per-user gating.
 - [API Overview & Security](api/overview.md) — authentication headers, error envelope, and self-hosted Swagger UI.
 
-## Built-in provider runtime
+## Metadata extension runtime
 
-Self-hosted `*arr` and media-server integrations use direct Dart `ServiceHttpClient` clients. Built-in JavaScript metadata extensions (`tmdb.js`, `anilist.js`) share four Dart worker isolates. Each active extension has its own QuickJS-ng runtime. Calls use fresh contexts and yield while the app handles HTTP and credentials. Requests to different hosts can overlap. Idle runtimes expire after five minutes. A native engine crash can affect the app. Source builds require a C compiler. UniSeerr contains zero Python runtime, zero store logins, and still delegates all acquisition to external services.
+Self-hosted `*arr` and media-server integrations use direct Dart `ServiceHttpClient` clients. Removable JavaScript metadata extensions (including built-in `tmdb.js` and `anilist.js`, plus administrator-installed repository extensions approved via SHA-256 Trust Gate) run in a per-instance pool of four Dart worker isolates with QuickJS-ng. Calls use fresh contexts and yield while Dart handles DNS-pinned HTTPS requests and host-scoped credential injection. Idle runtimes expire after five minutes and are evicted immediately on update, disable, or removal. Source builds require a C compiler. UniSeerr contains zero Python runtime, zero store logins, and still delegates all acquisition to external services.

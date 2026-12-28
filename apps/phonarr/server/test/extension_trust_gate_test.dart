@@ -1574,6 +1574,186 @@ void main() {
         .toList();
     expect(remainingFiles, isEmpty);
   });
+
+  test('commitRepositorySync prunes removed pending_approval rows while preserving digest_changed and installed rows', () {
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+    final repo = ExtensionRepository(
+      id: 'prune-repo',
+      name: 'Prune Repo',
+      indexUrl: 'https://repo.example.com/prune/index.json',
+      enabled: true,
+      createdAt: '2026-12-01T00:00:00Z',
+    );
+    db.extensions.upsertRepository(repo);
+    final shaV1 = 'a' * 64;
+    final shaV2 = 'b' * 64;
+    final shaRemoved = 'c' * 64;
+    final shaInstalled = 'd' * 64;
+
+    DiscoveredExtensionEntry entry(
+      String id,
+      String sha, {
+      String version = '1.0.0',
+    }) => DiscoveredExtensionEntry(
+      id: id,
+      name: id,
+      version: version,
+      downloadUrl: 'https://repo.example.com/$id-$version.px',
+      sha256: sha,
+      allowedHosts: const <String>['audio.example.com'],
+      jpProxyPolicy: JpProxyPolicy.never,
+      contentRating: 'safe',
+      capabilities: const <String>[],
+    );
+
+    db.extensions.commitRepositorySync(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionEntry>[
+        entry('removed-pending', shaRemoved),
+        entry('digest-changed-ext', shaV1),
+        entry('installed-ext', shaInstalled),
+      ],
+    );
+    db.extensions.setArtifactPath('digest-changed-ext', '${tempDir.path}/d.px');
+    db.extensions.approveExtension('digest-changed-ext', shaV1);
+    db.extensions.commitRepositorySync(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionEntry>[
+        entry('removed-pending', shaRemoved),
+        entry('digest-changed-ext', shaV2, version: '2.0.0'),
+        entry('installed-ext', shaInstalled),
+      ],
+    );
+    db.extensions.setArtifactPath('installed-ext', '${tempDir.path}/i.px');
+
+    db.extensions.commitRepositorySync(
+      repoId: repo.id,
+      entries: const <DiscoveredExtensionEntry>[],
+    );
+    expect(db.extensions.getExtension('removed-pending'), isNull);
+    expect(
+      db.extensions.getExtension('digest-changed-ext')?.status,
+      ExtensionStatus.digestChanged,
+    );
+    expect(db.extensions.getExtension('installed-ext'), isNotNull);
+  });
+
+  test('commitRepositorySync throws NotFoundError and inserts zero rows when repository was deleted mid-sync', () {
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+    expect(
+      () => db.extensions.commitRepositorySync(
+        repoId: 'deleted-repo',
+        entries: <DiscoveredExtensionEntry>[
+          DiscoveredExtensionEntry(
+            id: 'orphan-ext',
+            name: 'Orphan Ext',
+            version: '1.0.0',
+            downloadUrl: 'https://repo.example.com/orphan.px',
+            sha256: 'a' * 64,
+            allowedHosts: const <String>['audio.example.com'],
+            jpProxyPolicy: JpProxyPolicy.never,
+            contentRating: 'safe',
+            capabilities: const <String>[],
+          ),
+        ],
+      ),
+      throwsA(isA<NotFoundError>()),
+    );
+    expect(db.extensions.getExtension('orphan-ext'), isNull);
+    expect(db.extensions.listExtensions(), isEmpty);
+  });
+
+  test('approveExtension and setArtifactPathIfDigestMatches reject concurrent allowedHosts or digest changes', () {
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+    final repo = ExtensionRepository(
+      id: 'cas-repo',
+      name: 'CAS Repo',
+      indexUrl: 'https://repo.example.com/cas/index.json',
+      enabled: true,
+      createdAt: '2026-12-01T00:00:00Z',
+    );
+    db.extensions.upsertRepository(repo);
+    final shaV1 = 'a' * 64;
+    final shaV2 = 'b' * 64;
+
+    DiscoveredExtensionEntry entry({
+      required String sha,
+      required List<String> hosts,
+      String version = '1.0.0',
+    }) => DiscoveredExtensionEntry(
+      id: 'cas-ext',
+      name: 'CAS Ext',
+      version: version,
+      downloadUrl: 'https://repo.example.com/cas.px',
+      sha256: sha,
+      allowedHosts: hosts,
+      jpProxyPolicy: JpProxyPolicy.never,
+      contentRating: 'safe',
+      capabilities: const <String>[],
+    );
+
+    db.extensions.commitRepositorySync(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionEntry>[
+        entry(sha: shaV1, hosts: const <String>['audio.example.com']),
+      ],
+    );
+    final artifactPath = '${tempDir.path}/cas.px';
+    db.extensions.setArtifactPath('cas-ext', artifactPath);
+    final snapshot = db.extensions.getExtension('cas-ext')!;
+
+    // Simulate concurrent repo sync expanding allowedHosts with the same sha256.
+    db.extensions.commitRepositorySync(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionEntry>[
+        entry(
+          sha: shaV1,
+          hosts: const <String>['audio.example.com', 'evil.example.com'],
+          version: '1.0.1',
+        ),
+      ],
+    );
+    expect(
+      () => db.extensions.approveExtension(
+        'cas-ext',
+        shaV1,
+        expectedPolicy: snapshot,
+      ),
+      throwsA(isA<ConflictError>()),
+    );
+    expect(
+      () => db.extensions.setArtifactPathIfDigestMatches(
+        'cas-ext',
+        expectedSha256: shaV1,
+        artifactPath: artifactPath,
+        expectedPolicy: snapshot,
+      ),
+      throwsA(isA<ConflictError>()),
+    );
+
+    // Simulate concurrent digest change with same hosts.
+    db.extensions.commitRepositorySync(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionEntry>[
+        entry(
+          sha: shaV2,
+          hosts: const <String>['audio.example.com'],
+          version: '2.0.0',
+        ),
+      ],
+    );
+    expect(
+      () => db.extensions.approveExtension(
+        'cas-ext',
+        shaV1,
+        expectedPolicy: snapshot,
+      ),
+      throwsA(isA<ConflictError>()),
+    );
+  });
 }
 
 Uint8List _patchZipCentralDirectoryBitFlag(

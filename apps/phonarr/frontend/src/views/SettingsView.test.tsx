@@ -9,7 +9,7 @@ describe('SettingsView', () => {
     vi.restoreAllMocks();
   });
 
-  it('shows env-configured endpoints and paths as read-only and only persists runtime settings', async () => {
+  it('uses ToggleSwitches, tracks isDirty state, omits redundant docs link, and persists runtime settings only', async () => {
     const user = userEvent.setup();
     let savedBody: unknown = null;
 
@@ -71,11 +71,22 @@ describe('SettingsView', () => {
     expect(screen.getByText('ASMR_DIR')).toBeInTheDocument();
     expect(screen.getByText('DOUJINSHI_DIR')).toBeInTheDocument();
 
-    // No editable text or URL inputs for env-configured endpoints/paths
     expect(screen.queryAllByRole('textbox')).toHaveLength(0);
+    expect(screen.queryByRole('link', { name: /Documentation|API Docs/i })).not.toBeInTheDocument();
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
 
-    await user.click(screen.getByLabelText('Prefer lossless releases'));
-    await user.click(screen.getByLabelText('Transcode WAV to FLAC'));
+    const losslessSwitch = screen.getByRole('switch', { name: 'Prefer lossless releases' });
+    const transcodeSwitch = screen.getByRole('switch', { name: 'Transcode WAV to FLAC' });
+    expect(losslessSwitch).toHaveAttribute('aria-checked', 'true');
+    expect(transcodeSwitch).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(losslessSwitch);
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    expect(losslessSwitch).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(transcodeSwitch);
+    expect(transcodeSwitch).toHaveAttribute('aria-checked', 'true');
+
     await user.selectOptions(screen.getByLabelText('Default LRC Mode'), 'en-only');
     await user.click(screen.getByRole('button', { name: 'Save Settings' }));
 
@@ -89,6 +100,7 @@ describe('SettingsView', () => {
       });
     });
     expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
   });
 
   it('defaults Transcode WAV to FLAC to checked when settings are empty', async () => {
@@ -110,8 +122,8 @@ describe('SettingsView', () => {
 
     render(<SettingsView />);
 
-    const transcodeCheckbox = await screen.findByLabelText('Transcode WAV to FLAC');
-    expect(transcodeCheckbox).toBeChecked();
+    const transcodeSwitch = await screen.findByRole('switch', { name: 'Transcode WAV to FLAC' });
+    expect(transcodeSwitch).toHaveAttribute('aria-checked', 'true');
   });
 
   it('cancels an in-flight refresh when saving so stale responses cannot overwrite saved state', async () => {
@@ -180,8 +192,14 @@ describe('SettingsView', () => {
 
     await waitFor(() => {
       expect(screen.getByLabelText('Default LRC Mode')).toHaveValue('en-only');
-      expect(screen.getByLabelText('Prefer lossless releases')).toBeChecked();
-      expect(screen.getByLabelText('Transcode WAV to FLAC')).toBeChecked();
+      expect(screen.getByRole('switch', { name: 'Prefer lossless releases' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
+      expect(screen.getByRole('switch', { name: 'Transcode WAV to FLAC' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      );
     });
   });
 });

@@ -93,9 +93,39 @@ export interface MediaItem {
   mediaServerLinks?: MediaServerLink[];
 }
 
+export interface FailedProvider {
+  id: string;
+  message: string;
+}
+
+export interface DiscoverProviderRail {
+  id: string;
+  label: string;
+  description?: string;
+  mediaType?: MediaDomain;
+  sort?: string;
+  adultOnly: boolean;
+}
+
+export interface DiscoverProvider {
+  id: string;
+  name: string;
+  media: MediaDomain[];
+  contentRating: ExtensionContentRating;
+  languages: string[];
+  rails: DiscoverProviderRail[];
+  showInDiscover: boolean;
+  isBuiltin: boolean;
+}
+
+export interface DiscoverProvidersResponse {
+  items: DiscoverProvider[];
+}
+
 export interface DiscoverRail {
   id: string;
   title: string;
+  providerId?: string;
   mediaType?: MediaDomain;
   items: MediaItem[];
 }
@@ -103,11 +133,22 @@ export interface DiscoverRail {
 export interface DiscoverResponse {
   rails: DiscoverRail[];
   items?: MediaItem[];
+  failedProviders?: FailedProvider[];
+  providerCounts?: Record<string, number>;
+  totalRails?: number;
+  hasMoreRails?: boolean;
+}
+
+export interface CatalogBrowseResponse {
+  items: MediaItem[];
+  failedProviders?: FailedProvider[];
 }
 
 export interface SearchResponse {
   items: MediaItem[];
   total?: number;
+  failedProviders?: FailedProvider[];
+  providerCounts?: Record<string, number>;
 }
 
 export interface MediaDetail extends MediaItem {
@@ -115,6 +156,127 @@ export interface MediaDetail extends MediaItem {
   genres?: string[];
   pageCount?: number;
   durationMinutes?: number;
+  playbackUrl?: string;
+}
+
+export type LibrarySort = 'recent' | 'title_asc' | 'title_desc';
+
+export interface LibraryResponse {
+  items: LibraryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+export type ExtensionStatus = 'approved' | 'pending_approval' | 'disabled';
+export type ExtensionContentRating = 'safe' | 'mixed' | 'adult';
+
+export interface ExtensionSettingFieldSchema {
+  key: string;
+  label: string;
+  type: 'string' | 'text' | 'number' | 'boolean' | 'select' | string;
+  secret?: boolean;
+  required?: boolean;
+  description?: string;
+  defaultValue?: unknown;
+  options?: string[];
+}
+
+export interface RedactedSettingField {
+  key: string;
+  label: string;
+  type: string;
+  secret: boolean;
+  required: boolean;
+  description?: string;
+  defaultValue?: unknown;
+  options?: string[];
+  hasValue: boolean;
+  usesEnvFallback: boolean;
+  value?: unknown;
+}
+
+export interface InstalledExtension {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  sourceRepoId?: string;
+  sourceUrl?: string;
+  expectedSha256: string;
+  approvedSha256?: string;
+  trustedAt?: string;
+  status: ExtensionStatus;
+  isBuiltin: boolean;
+  isApproved: boolean;
+  enabled: boolean;
+  showInDiscover: boolean;
+  configured: boolean;
+  contentRating: ExtensionContentRating;
+  languages: string[];
+  media: string[];
+  hosts: string[];
+  covers: string[];
+  rails: DiscoverProviderRail[];
+  settingsSchema: ExtensionSettingFieldSchema[];
+  settings: RedactedSettingField[];
+  lastError?: string;
+  installedAt: string;
+  updatedAt: string;
+}
+
+export interface AvailableRepoEntry {
+  repoId: string;
+  repoName?: string;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  scriptUrl: string;
+  sha256: string;
+  contentRating: ExtensionContentRating;
+  languages: string[];
+  media: string[];
+  hosts: string[];
+  covers: string[];
+  installed: boolean;
+  installedVersion?: string;
+  updateAvailable: boolean;
+  updatedAt: string;
+}
+
+export interface ExtensionRepo {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  lastSyncedAt?: string;
+  lastError?: string;
+  entryCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExtensionsListResponse {
+  items: InstalledExtension[];
+  available: AvailableRepoEntry[];
+  repos: ExtensionRepo[];
+}
+
+export interface ExtensionRepoSyncResponse {
+  repo: ExtensionRepo;
+  synced: number;
+}
+
+export interface ExtensionSettingsResponse {
+  extensionId: string;
+  fields: RedactedSettingField[];
+}
+
+export interface ExtensionRestoreResponse {
+  restored: string[];
+  items: InstalledExtension[];
 }
 
 export interface MediaRequest {
@@ -313,6 +475,13 @@ export function safeExternalUrl(url: string | undefined): string | null {
     return null;
   }
   return null;
+}
+
+export function rawRailIdForProvider(rail: Pick<DiscoverRail, 'id' | 'providerId'>): string {
+  if (rail.providerId && rail.id.startsWith(`${rail.providerId}:`)) {
+    return rail.id.slice(rail.providerId.length + 1);
+  }
+  return rail.id;
 }
 
 export function safeCoverUrl(item: Pick<MediaItem, 'coverUrl' | 'mediaType' | 'providerId' | 'externalId'>): string {

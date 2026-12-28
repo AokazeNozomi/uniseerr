@@ -1,4 +1,5 @@
 import { screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LibraryItem } from '../../core/api/types';
 import { renderWithProviders } from '../../test/renderWithAuth';
@@ -17,7 +18,10 @@ describe('ExtrasModal', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders proxied image and file extras safely and blocks javascript URLs', async () => {
+  it('filters by file type, blocks javascript URLs, and closes only ImageLightbox on Escape', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       Response.json({
         items: [
@@ -38,10 +42,27 @@ describe('ExtrasModal', () => {
       }),
     );
 
-    renderWithProviders(<ExtrasModal item={sampleItem} onClose={vi.fn()} />);
+    renderWithProviders(<ExtrasModal item={sampleItem} onClose={onClose} />);
     expect(await screen.findByText('Cover Booklet')).toBeVisible();
     expect(screen.getByRole('img', { name: 'Cover Booklet' })).toBeVisible();
     expect(screen.getAllByRole('link', { name: 'Open' })).toHaveLength(1);
+
+    // File-type filter pills filter categories cleanly.
+    await user.click(screen.getByRole('tab', { name: 'Documents' }));
+    expect(screen.getByText('Script PDF')).toBeVisible();
+    expect(screen.queryByText('Cover Booklet')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Images' }));
+    expect(screen.getByText('Cover Booklet')).toBeVisible();
+
+    // Opening the lightbox disables Escape dismissal on the outer modal.
+    await user.click(screen.getByRole('button', { name: 'Preview Cover Booklet' }));
+    expect(await screen.findByRole('dialog', { name: 'Cover Booklet' })).toBeVisible();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Cover Booklet' })).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: 'Extras — Sample Audio Work' })).toBeVisible();
   });
 
   it('shows empty state when no extras are returned', async () => {

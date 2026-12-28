@@ -1385,4 +1385,156 @@ void main() {
     expect(extRowDuringDelete, isFalse);
     expect(await File(installed.artifactPath!).exists(), isFalse);
   });
+
+  test('syncRepositoryBatch prunes removed pending_approval rows while preserving digest_changed and installed rows', () async {
+    final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+    addTearDown(db.close);
+    final repo = ExtensionRepository(
+      id: 'prune-repo',
+      name: 'Prune Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/prune/index.json',
+      enabled: true,
+      createdAt: fixedTestUtcNow.toIso8601String(),
+    );
+    db.extensions.upsertRepository(repo);
+    final shaV1 = 'a' * 64;
+    final shaV2 = 'b' * 64;
+    final shaRemoved = 'c' * 64;
+    final shaInstalled = 'd' * 64;
+
+    DiscoveredExtensionInput entry(
+      String id,
+      String sha, {
+      String version = '1.0.0',
+    }) => DiscoveredExtensionInput(
+      id: id,
+      ecosystem: ExtensionEcosystem.aidoku,
+      name: id,
+      version: version,
+      downloadUrl: 'https://repo.example.com/$id-$version.aix',
+      sha256: sha,
+      languages: const <String>['en'],
+      contentRating: 'safe',
+    );
+
+    db.extensions.syncRepositoryBatch(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionInput>[
+        entry('removed-pending', shaRemoved),
+        entry('digest-changed-ext', shaV1),
+        entry('installed-ext', shaInstalled),
+      ],
+    );
+    db.extensions.setInstalledArtifact(
+      id: 'digest-changed-ext',
+      artifactPath: '${tempDir.path}/d.aix',
+    );
+    db.extensions.approveExtension('digest-changed-ext', shaV1);
+    // Trigger digest_changed (sets artifact_path = NULL while keeping approved_sha256).
+    db.extensions.syncRepositoryBatch(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionInput>[
+        entry('removed-pending', shaRemoved),
+        entry('digest-changed-ext', shaV2, version: '2.0.0'),
+        entry('installed-ext', shaInstalled),
+      ],
+    );
+    db.extensions.setInstalledArtifact(
+      id: 'installed-ext',
+      artifactPath: '${tempDir.path}/i.aix',
+    );
+
+    // Re-sync omitting all three entries: only uninstalled pending_approval is pruned.
+    db.extensions.syncRepositoryBatch(
+      repoId: repo.id,
+      entries: const <DiscoveredExtensionInput>[],
+    );
+    expect(db.extensions.getExtension('removed-pending'), isNull);
+    expect(
+      db.extensions.getExtension('digest-changed-ext')?.status,
+      ExtensionStatus.digestChanged,
+    );
+    expect(db.extensions.getExtension('installed-ext'), isNotNull);
+  });
+
+  test('setInstalledArtifact and approveExtension reject concurrent ecosystem or apiFamily changes', () {
+    final db = InkarrDatabase.inMemory();
+    addTearDown(db.close);
+    final repo = ExtensionRepository(
+      id: 'cas-repo',
+      name: 'CAS Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/cas/index.json',
+      enabled: true,
+      createdAt: '2026-12-01T00:00:00Z',
+    );
+    db.extensions.upsertRepository(repo);
+    final sha = 'e' * 64;
+    final artifactPath = '${tempDir.path}/cas.aix';
+
+    DiscoveredExtensionInput entry({
+      ExtensionEcosystem ecosystem = ExtensionEcosystem.aidoku,
+      String? apiFamily,
+    }) => DiscoveredExtensionInput(
+      id: 'cas-ext',
+      ecosystem: ecosystem,
+      name: 'CAS Ext',
+      version: '1.0.0',
+      downloadUrl: 'https://repo.example.com/cas.aix',
+      sha256: sha,
+      languages: const <String>['en'],
+      contentRating: 'safe',
+      apiFamily: apiFamily,
+    );
+
+    db.extensions.syncRepositoryBatch(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionInput>[entry()],
+    );
+    final snapshotNullFamily = db.extensions.getExtension('cas-ext')!;
+
+    // Concurrent sync changes api_family from NULL -> 'v2' while keeping sha/url/version identical.
+    db.extensions.syncRepositoryBatch(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionInput>[entry(apiFamily: 'v2')],
+    );
+    expect(
+      () => db.extensions.setInstalledArtifact(
+        id: 'cas-ext',
+        artifactPath: artifactPath,
+        sha256: sha,
+        expectedDownloadUrl: snapshotNullFamily.downloadUrl,
+        expectedVersion: snapshotNullFamily.version,
+        expectedSha256: snapshotNullFamily.sha256,
+        expectedPolicy: snapshotNullFamily,
+      ),
+      throwsA(isA<ConflictError>()),
+    );
+    expect(db.extensions.getExtension('cas-ext')?.artifactPath, isNull);
+
+    // Concurrent ecosystem change also triggers ConflictError on approveExtension.
+    final snapshotV2 = db.extensions.getExtension('cas-ext')!;
+    db.extensions.setInstalledArtifact(
+      id: 'cas-ext',
+      artifactPath: artifactPath,
+      sha256: sha,
+      expectedPolicy: snapshotV2,
+    );
+    db.extensions.syncRepositoryBatch(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionInput>[
+        entry(ecosystem: ExtensionEcosystem.tachi, apiFamily: 'v2'),
+      ],
+    );
+    expect(
+      () => db.extensions.approveExtension(
+        'cas-ext',
+        sha,
+        expectedArtifactPath: artifactPath,
+        expectedPolicy: snapshotV2,
+      ),
+      throwsA(isA<ConflictError>()),
+    );
+  });
 }

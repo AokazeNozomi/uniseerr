@@ -1,17 +1,26 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { ToastProvider } from '@uniseerr/arr-ui';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { LibraryView } from './LibraryView';
 import { jsonResponse } from '../test/http_fixtures';
+
+function renderLibraryView() {
+  return render(
+    <ToastProvider>
+      <LibraryView />
+    </ToastProvider>,
+  );
+}
 
 describe('LibraryView', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('displays counts, canonical IDs, hydration badge, and triggers hydrate, reinject, and rescan actions', async () => {
+  it('defaults to dense table view without subtitle or raw IDs, opens SlideOverDrawer, and runs Refresh Metadata, Re-inject ComicInfo, and Rescan Library with toasts', async () => {
     const user = userEvent.setup();
-    let isHydrated = false;
+    let isMatched = false;
     let hasComicInfo = false;
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -29,10 +38,10 @@ describe('LibraryView', () => {
                 authors: ['Example Author', 'Co Author'],
                 artists: ['Example Artist'],
                 tags: ['slice-of-life'],
-                relativePath: 'Sample Manga Volume',
+                relativePath: 'Manga/Sample Manga Volume',
                 chapterCount: 12,
                 pageCount: 248,
-                ...(isHydrated ? { hydrationStatus: 'hydrated' } : {}),
+                ...(isMatched ? { hydrationStatus: 'hydrated' } : {}),
                 hasComicInfo,
               },
               updatedAt: '2026-12-01T00:00:00Z',
@@ -41,7 +50,7 @@ describe('LibraryView', () => {
         });
       }
       if (url === '/api/v1/library/manga-1/actions/hydrate' && init?.method === 'POST') {
-        isHydrated = true;
+        isMatched = true;
         return jsonResponse({
           ok: true,
           message: 'AniList metadata hydrated.',
@@ -64,19 +73,38 @@ describe('LibraryView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<LibraryView />);
+    const { container } = renderLibraryView();
 
-    expect(await screen.findByText('Sample Manga Volume')).toBeInTheDocument();
-    expect(screen.getByText('Example Author, Co Author')).toBeInTheDocument();
-    expect(screen.getByText('12 chapters')).toBeInTheDocument();
-    expect(screen.getByText('248 pages')).toBeInTheDocument();
-    expect(screen.getByText('anilist: 105398')).toBeInTheDocument();
-    expect(screen.getByText('mal: 115714')).toBeInTheDocument();
-    expect(screen.getByText('Not Hydrated')).toBeInTheDocument();
+    const table = await screen.findByRole('table');
+    expect(screen.getByRole('button', { name: 'Table view' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByText(/AniList hydration/i)).not.toBeInTheDocument();
+    expect(within(table).getByText('Sample Manga Volume')).toBeInTheDocument();
+    expect(within(table).getByText('Example Author, Co Author')).toBeInTheDocument();
+    expect(within(table).getByText('12')).toBeInTheDocument();
+    expect(within(table).getByText('248')).toBeInTheDocument();
+    expect(within(table).getByText('No Metadata')).toBeInTheDocument();
+    // No raw local IDs or file paths cluttering table rows
+    expect(within(table).queryByText(/local:/i)).not.toBeInTheDocument();
+    expect(within(table).queryByText('Manga/Sample Manga Volume')).not.toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/hydrat/i);
 
-    await user.click(screen.getByRole('button', { name: 'Hydrate Metadata' }));
-    expect(await screen.findByText('AniList metadata hydrated.')).toBeInTheDocument();
-    expect(screen.getByText('Hydrated')).toBeInTheDocument();
+    await user.click(within(table).getByText('Sample Manga Volume'));
+
+    const drawer = await screen.findByRole('dialog', { name: 'Sample Manga Volume' });
+    expect(within(drawer).getByText('anilist:')).toBeInTheDocument();
+    expect(within(drawer).getByText('105398')).toBeInTheDocument();
+    expect(within(drawer).getByText('mal:')).toBeInTheDocument();
+    expect(within(drawer).getByText('115714')).toBeInTheDocument();
+    expect(within(drawer).getByText('Manga/Sample Manga Volume')).toBeInTheDocument();
+    expect(within(drawer).getByText('slice-of-life')).toBeInTheDocument();
+
+    await user.click(within(drawer).getByRole('button', { name: 'Refresh Metadata' }));
+    // Server message containing "hydrated" is sanitized so UI never displays hydration jargon.
+    expect(
+      await screen.findByText('Refreshed metadata for "Sample Manga Volume".'),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByText('Matched')).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/hydrat/i);
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/v1/library/manga-1/actions/hydrate',
       expect.objectContaining({
@@ -85,9 +113,9 @@ describe('LibraryView', () => {
       }),
     );
 
-    await user.click(screen.getByRole('button', { name: 'Re-inject ComicInfo' }));
+    await user.click(within(drawer).getByRole('button', { name: 'Re-inject ComicInfo' }));
     expect(await screen.findByText('ComicInfo.xml re-injected.')).toBeInTheDocument();
-    expect(screen.getByText('ComicInfo.xml')).toBeInTheDocument();
+    expect(within(drawer).getByText('ComicInfo.xml')).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/v1/library/manga-1/actions/reinject_comicinfo',
       expect.objectContaining({
@@ -96,6 +124,7 @@ describe('LibraryView', () => {
       }),
     );
 
+    await user.click(within(drawer).getByRole('button', { name: 'Close drawer' }));
     await user.click(screen.getByRole('button', { name: 'Rescan Library' }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
@@ -106,32 +135,58 @@ describe('LibraryView', () => {
     expect(await screen.findByText('Library scan completed (3 works).')).toBeInTheDocument();
   });
 
-  it('derives hydrated status from hydratedSource/hydratedExternalId and maps hasComicInfo', async () => {
+  it('supports grid toggle, column sorting, status filters, and debounced search', async () => {
+    const user = userEvent.setup();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/library?page=1&limit=50') {
         return jsonResponse({
           items: [
             {
-              externalId: 'manga-2',
+              externalId: 'w-1',
               providerId: 'local',
-              canonicalIds: { local: 'manga-2', anilist: '99999' },
-              title: 'Hydrated Series',
-              subtitle: 'Fallback Subtitle',
+              canonicalIds: { local: 'w-1', anilist: '101' },
+              title: 'Alpha Matched',
               isAdult: false,
-              mediaServerHint: 'komga:series:s1',
               capabilitiesState: {
-                authors: ['Author One', 'Author Two'],
-                artists: [],
-                tags: ['action'],
-                relativePath: 'Hydrated Series',
-                chapterCount: 4,
-                pageCount: 80,
+                chapterCount: 5,
+                pageCount: 100,
                 hydratedSource: 'anilist',
-                hydratedExternalId: '99999',
-                hasComicInfo: true,
+                hydratedExternalId: '101',
               },
-              updatedAt: '2026-12-02T00:00:00Z',
+            },
+            {
+              externalId: 'w-2',
+              providerId: 'local',
+              canonicalIds: { local: 'w-2' },
+              title: 'Beta Missing',
+              isAdult: false,
+              capabilitiesState: { chapterCount: 20, pageCount: 400 },
+            },
+            {
+              externalId: 'w-3',
+              providerId: 'local',
+              canonicalIds: { local: 'w-3' },
+              title: 'Gamma Unmatched',
+              isAdult: true,
+              capabilitiesState: {
+                chapterCount: 1,
+                pageCount: 24,
+                hydrationStatus: 'unmatched',
+              },
+            },
+            {
+              externalId: 'w-4',
+              providerId: 'local',
+              canonicalIds: { local: 'w-4' },
+              title: 'Delta Error',
+              isAdult: false,
+              capabilitiesState: {
+                chapterCount: 8,
+                pageCount: 160,
+                hydrationStatus: 'error',
+                hydrationError: 'AniList lookup timed out.',
+              },
             },
           ],
         });
@@ -139,20 +194,147 @@ describe('LibraryView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<LibraryView />);
+    renderLibraryView();
 
-    expect(await screen.findByText('Hydrated Series')).toBeInTheDocument();
-    expect(screen.getByText('Author One, Author Two')).toBeInTheDocument();
-    expect(screen.getByText('Hydrated')).toBeInTheDocument();
-    expect(screen.getByText('ComicInfo.xml')).toBeInTheDocument();
+    const table = await screen.findByRole('table');
+    const getRowTitles = () =>
+      within(table)
+        .getAllByRole('row')
+        .slice(1)
+        .map((row) => row.querySelector('td:nth-child(2) button')?.textContent);
+
+    expect(getRowTitles()).toEqual([
+      'Alpha Matched',
+      'Beta Missing',
+      'Delta Error',
+      'Gamma Unmatched',
+    ]);
+
+    // Sort by Chapters (first click desc)
+    await user.click(within(table).getByRole('button', { name: 'Chapters' }));
+    expect(getRowTitles()).toEqual([
+      'Beta Missing',
+      'Delta Error',
+      'Alpha Matched',
+      'Gamma Unmatched',
+    ]);
+
+    // Sort by Pages (first click desc, second asc)
+    await user.click(within(table).getByRole('button', { name: 'Pages' }));
+    await user.click(within(table).getByRole('button', { name: 'Pages' }));
+    expect(getRowTitles()).toEqual([
+      'Gamma Unmatched',
+      'Alpha Matched',
+      'Delta Error',
+      'Beta Missing',
+    ]);
+
+    // Status filter chips
+    const filters = screen.getByRole('group', { name: 'Status filters' });
+    await user.click(within(filters).getByRole('button', { name: /^Matched\s*1$/i }));
+    expect(getRowTitles()).toEqual(['Alpha Matched']);
+
+    await user.click(within(filters).getByRole('button', { name: /^No Metadata\s*1$/i }));
+    expect(getRowTitles()).toEqual(['Beta Missing']);
+
+    await user.click(within(filters).getByRole('button', { name: /^Unmatched\s*1$/i }));
+    expect(getRowTitles()).toEqual(['Gamma Unmatched']);
+
+    await user.click(within(filters).getByRole('button', { name: /^Error\s*1$/i }));
+    expect(getRowTitles()).toEqual(['Delta Error']);
+
+    await user.click(within(filters).getByRole('button', { name: /^18\+\s*1$/i }));
+    expect(getRowTitles()).toEqual(['Gamma Unmatched']);
+
+    await user.click(within(filters).getByRole('button', { name: /^All\s*4$/i }));
+    expect(getRowTitles()).toHaveLength(4);
+
+    // Debounced search
+    await user.type(screen.getByLabelText('Filter library'), 'delta');
+    await waitFor(() => {
+      expect(getRowTitles()).toEqual(['Delta Error']);
+    });
+
+    await user.clear(screen.getByLabelText('Filter library'));
+    await waitFor(() => {
+      expect(getRowTitles()).toHaveLength(4);
+    });
+
+    // Grid toggle
+    await user.click(screen.getByRole('button', { name: 'Grid view' }));
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    expect(screen.getByText('Alpha Matched').closest('article')).not.toBeNull();
+  });
+
+  it('supports bulk selection Refresh Metadata and Re-inject ComicInfo with partial failure summary toast', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=50') {
+        return jsonResponse({
+          items: [
+            {
+              externalId: 'ok-1',
+              providerId: 'local',
+              canonicalIds: { local: 'ok-1' },
+              title: 'Work One',
+              capabilitiesState: { chapterCount: 2, pageCount: 40 },
+            },
+            {
+              externalId: 'fail-2',
+              providerId: 'local',
+              canonicalIds: { local: 'fail-2' },
+              title: 'Work Two',
+              capabilitiesState: { chapterCount: 3, pageCount: 60 },
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/library/ok-1/actions/hydrate' && init?.method === 'POST') {
+        return jsonResponse({ ok: true });
+      }
+      if (url === '/api/v1/library/fail-2/actions/hydrate' && init?.method === 'POST') {
+        return jsonResponse({ error: { code: 'upstream_error', message: 'Timeout' } }, 502);
+      }
+      if (url === '/api/v1/library/fail-2/actions/reinject_comicinfo' && init?.method === 'POST') {
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderLibraryView();
+
+    await screen.findByText('Work One');
+    await user.click(screen.getByLabelText('Select all visible works'));
+
+    const bulkBar = await screen.findByRole('region', { name: 'Bulk actions' });
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+
+    await user.click(within(bulkBar).getByRole('button', { name: 'Refresh Metadata' }));
+
+    expect(
+      await screen.findByText('Refreshed metadata for 1 of 2 works (1 failed).'),
+    ).toBeInTheDocument();
+    // Failed item stays selected for retry
+    expect(within(screen.getByRole('region', { name: 'Bulk actions' })).getByText('1 selected')).toBeInTheDocument();
+
+    await user.click(
+      within(screen.getByRole('region', { name: 'Bulk actions' })).getByRole('button', {
+        name: 'Re-inject ComicInfo',
+      }),
+    );
+    expect(
+      await screen.findByText('Re-injected ComicInfo.xml for 1 of 1 works.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument();
   });
 
   it('keys works by providerId:externalId so busy state does not collide across providers', async () => {
     const user = userEvent.setup();
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    let resolveHydrate!: (value: Response) => void;
-    const hydratePromise = new Promise<Response>((resolve) => {
-      resolveHydrate = resolve;
+    let resolveRefresh!: (value: Response) => void;
+    const refreshPromise = new Promise<Response>((resolve) => {
+      resolveRefresh = resolve;
     });
 
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -178,26 +360,30 @@ describe('LibraryView', () => {
         });
       }
       if (url === '/api/v1/library/shared-100/actions/hydrate' && init?.method === 'POST') {
-        return hydratePromise;
+        return refreshPromise;
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<LibraryView />);
+    renderLibraryView();
 
-    const cardA = (await screen.findByText('Work From Provider A')).closest('article')!;
-    const cardB = screen.getByText('Work From Provider B').closest('article')!;
+    await user.click(await screen.findByText('Work From Provider A'));
+    const drawerA = screen.getByRole('dialog', { name: 'Work From Provider A' });
+    await user.click(within(drawerA).getByRole('button', { name: 'Refresh Metadata' }));
 
-    await user.click(within(cardA).getByRole('button', { name: 'Hydrate Metadata' }));
+    expect(within(drawerA).getByRole('button', { name: 'Refresh Metadata' })).toBeDisabled();
+    expect(within(drawerA).getByRole('button', { name: 'Re-inject ComicInfo' })).toBeDisabled();
 
-    expect(within(cardA).getByRole('button', { name: 'Hydrate Metadata' })).toBeDisabled();
-    expect(within(cardA).getByRole('button', { name: 'Re-inject ComicInfo' })).toBeDisabled();
-    expect(within(cardB).getByRole('button', { name: 'Hydrate Metadata' })).toBeEnabled();
-    expect(within(cardB).getByRole('button', { name: 'Re-inject ComicInfo' })).toBeEnabled();
+    await user.click(within(drawerA).getByRole('button', { name: 'Close drawer' }));
+    await user.click(screen.getByText('Work From Provider B'));
+    const drawerB = screen.getByRole('dialog', { name: 'Work From Provider B' });
 
-    resolveHydrate(jsonResponse({ ok: true, message: 'Hydrated A.' }));
+    expect(within(drawerB).getByRole('button', { name: 'Refresh Metadata' })).toBeEnabled();
+    expect(within(drawerB).getByRole('button', { name: 'Re-inject ComicInfo' })).toBeEnabled();
 
-    expect(await screen.findByText('Hydrated A.')).toBeInTheDocument();
+    resolveRefresh(jsonResponse({ ok: true, message: 'Refreshed A.' }));
+
+    expect(await screen.findByText('Refreshed A.')).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/v1/library/shared-100/actions/hydrate',
       expect.objectContaining({
@@ -205,16 +391,15 @@ describe('LibraryView', () => {
         body: JSON.stringify({ providerId: 'provider-a' }),
       }),
     );
-    expect(within(cardA).getByRole('button', { name: 'Hydrate Metadata' })).toBeEnabled();
     expect(consoleError).not.toHaveBeenCalledWith(
       expect.stringContaining('two children with the same key'),
       expect.anything(),
     );
   });
 
-  it('renders lazy cover images, falls back to placeholder on error, and updates coverUrl after hydration', async () => {
+  it('renders lazy cover images, falls back to placeholder on error, and updates coverUrl after metadata refresh', async () => {
     const user = userEvent.setup();
-    let hydrated = false;
+    let matched = false;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/library?page=1&limit=50') {
@@ -225,26 +410,26 @@ describe('LibraryView', () => {
               providerId: 'local',
               canonicalIds: { local: 'cover-work' },
               title: 'Cover Series',
-              coverUrl: hydrated
+              coverUrl: matched
                 ? '/api/v1/library/cover-work/cover?providerId=local&ref=abcdef'
                 : '/api/v1/library/cover-work/cover?providerId=local',
               capabilitiesState: {
                 chapterCount: 2,
                 pageCount: 40,
-                ...(hydrated ? { hydratedSource: 'anilist', hydratedExternalId: '123' } : {}),
+                ...(matched ? { hydratedSource: 'anilist', hydratedExternalId: '123' } : {}),
               },
             },
           ],
         });
       }
       if (url === '/api/v1/library/cover-work/actions/hydrate' && init?.method === 'POST') {
-        hydrated = true;
-        return jsonResponse({ ok: true, message: 'Hydrated.' });
+        matched = true;
+        return jsonResponse({ ok: true, message: 'Metadata updated.' });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<LibraryView />);
+    renderLibraryView();
 
     const initialImg = await screen.findByRole('img', { name: 'Cover Series' });
     expect(initialImg).toHaveAttribute('loading', 'lazy');
@@ -253,9 +438,12 @@ describe('LibraryView', () => {
     fireEvent.error(initialImg);
     expect(screen.queryByRole('img', { name: 'Cover Series' })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Hydrate Metadata' }));
-    const updatedImg = await screen.findByRole('img', { name: 'Cover Series' });
-    expect(updatedImg).toHaveAttribute(
+    await user.click(screen.getByText('Cover Series'));
+    const drawer = screen.getByRole('dialog', { name: 'Cover Series' });
+    await user.click(within(drawer).getByRole('button', { name: 'Refresh Metadata' }));
+
+    const updatedImgs = await screen.findAllByRole('img', { name: 'Cover Series' });
+    expect(updatedImgs[0]).toHaveAttribute(
       'src',
       '/api/v1/library/cover-work/cover?providerId=local&ref=abcdef',
     );

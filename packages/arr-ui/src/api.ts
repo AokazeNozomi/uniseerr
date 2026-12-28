@@ -86,6 +86,7 @@ export interface ArrBaseQueueJob {
   title: string;
   kind: string;
   status: string;
+  mediaKey?: string | null;
   progress?: number;
   message?: string | null;
   createdAt?: string | null;
@@ -248,11 +249,20 @@ function mapJobRecord(raw: RawJobRecord): ArrBaseQueueJob {
       ? `Attempt ${raw.attempts}/${raw.maxAttempts}`
       : null;
 
+  const mediaKey =
+    typeof nestedRequest?.providerId === 'string' &&
+    nestedRequest.providerId.trim() &&
+    typeof nestedRequest?.externalId === 'string' &&
+    nestedRequest.externalId.trim()
+      ? `${nestedRequest.providerId.trim()}:${nestedRequest.externalId.trim()}`
+      : null;
+
   return {
     id: String(raw.id),
     title,
     kind: raw.jobType,
     status: raw.status,
+    ...(mediaKey ? { mediaKey } : {}),
     ...(typeof payload.progressPercent === 'number' ? { progress: payload.progressPercent } : {}),
     message: raw.lastError ?? attemptsMessage,
     createdAt: raw.createdAt ?? null,

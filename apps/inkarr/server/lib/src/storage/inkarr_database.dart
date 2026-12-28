@@ -311,7 +311,9 @@ final class ExtensionRepositoryStore {
       }
       final results =
           <({InstalledExtension? prior, InstalledExtension saved})>[];
+      final syncedIds = <String>{};
       for (final entry in entries) {
+        syncedIds.add(entry.id);
         results.add(
           _upsertDiscoveredExtensionInTransaction(
             database,
@@ -320,6 +322,20 @@ final class ExtensionRepositoryStore {
             now: now,
           ),
         );
+      }
+      final staleRows = database.select(
+        'SELECT id FROM installed_extensions '
+        "WHERE repo_id = ? AND artifact_path IS NULL AND approved_sha256 IS NULL AND status = 'pending_approval';",
+        <Object?>[repoId],
+      );
+      for (final row in staleRows) {
+        final staleId = row['id'] as String;
+        if (!syncedIds.contains(staleId)) {
+          database.execute(
+            'DELETE FROM installed_extensions WHERE id = ? AND repo_id = ?;',
+            <Object?>[staleId, repoId],
+          );
+        }
       }
       database.execute(
         'UPDATE extension_repos SET last_synced_at = ? WHERE id = ?;',
@@ -442,8 +458,8 @@ final class ExtensionRepositoryStore {
   /// repositories whose catalog index omitted a digest).
   ///
   /// When optional CAS preconditions ([expectedDownloadUrl], [expectedVersion],
-  /// [expectedSha256]) are supplied, throws [ConflictError] if the row no
-  /// longer matches.
+  /// [expectedSha256], [expectedPolicy]) are supplied, throws [ConflictError]
+  /// if the row no longer matches.
   void setInstalledArtifact({
     required String id,
     required String artifactPath,
@@ -451,6 +467,7 @@ final class ExtensionRepositoryStore {
     String? expectedDownloadUrl,
     String? expectedVersion,
     String? expectedSha256,
+    InstalledExtension? expectedPolicy,
   }) {
     final normalizedDigest = sha256?.trim().toLowerCase();
     final setClauses = <String>[
@@ -478,6 +495,14 @@ final class ExtensionRepositoryStore {
       whereClauses.add('sha256 = ?');
       args.add(expectedSha256.trim().toLowerCase());
     }
+    if (expectedPolicy != null) {
+      whereClauses
+        ..add('ecosystem = ?')
+        ..add('api_family IS ?');
+      args
+        ..add(expectedPolicy.ecosystem.wireValue)
+        ..add(expectedPolicy.apiFamily);
+    }
     _manager.database.execute(
       'UPDATE installed_extensions SET ${setClauses.join(', ')} '
       'WHERE ${whereClauses.join(' AND ')};',
@@ -491,11 +516,12 @@ final class ExtensionRepositoryStore {
   }
 
   /// Marks [id] approved only when its persisted `sha256` (and optional
-  /// [expectedArtifactPath]) still matches [verifiedSha256].
+  /// [expectedArtifactPath] / [expectedPolicy]) still matches [verifiedSha256].
   void approveExtension(
     String id,
     String verifiedSha256, {
     String? expectedArtifactPath,
+    InstalledExtension? expectedPolicy,
   }) {
     final normalizedSha = verifiedSha256.trim().toLowerCase();
     final whereClauses = <String>['id = ?', 'sha256 = ?'];
@@ -509,6 +535,14 @@ final class ExtensionRepositoryStore {
     if (expectedArtifactPath != null) {
       whereClauses.add('artifact_path = ?');
       args.add(expectedArtifactPath);
+    }
+    if (expectedPolicy != null) {
+      whereClauses
+        ..add('ecosystem = ?')
+        ..add('api_family IS ?');
+      args
+        ..add(expectedPolicy.ecosystem.wireValue)
+        ..add(expectedPolicy.apiFamily);
     }
     _manager.database.execute(
       'UPDATE installed_extensions SET '

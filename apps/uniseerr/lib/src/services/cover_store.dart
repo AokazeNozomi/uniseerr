@@ -97,6 +97,7 @@ class CoverStore {
     required this.integrationService,
     http.Client? publicHttpClient,
     this._internalHttpClient,
+    this._allowedCoverHostsProvider,
     SecretRedactor? redactor,
     Logger? logger,
     this.maxImageBytes = defaultMaxImageBytes,
@@ -136,6 +137,7 @@ class CoverStore {
   final http.Client _publicHttpClient;
   final bool _ownsPublicClient;
   final http.Client? _internalHttpClient;
+  final FutureOr<Set<String>> Function()? _allowedCoverHostsProvider;
   final SecretRedactor redactor;
   final Logger _logger;
   final int maxImageBytes;
@@ -666,10 +668,14 @@ class CoverStore {
       throw const NotFoundError('Cover source URL is missing.');
     }
     final validated = validateStrictPublicHttpUrl(remoteUrl, httpsOnly: true);
+    final allowedHosts =
+        await (_allowedCoverHostsProvider?.call() ??
+            ProviderExtension.coverHosts());
+    final normalizedAllowed = <String>{
+      for (final host in allowedHosts) host.toLowerCase(),
+    };
     if (validated == null ||
-        !(await ProviderExtension.coverHosts()).contains(
-          validated.host.toLowerCase(),
-        )) {
+        !normalizedAllowed.contains(validated.host.toLowerCase())) {
       throw const ForbiddenError(
         'Cover host is not in the allowed official CDN list.',
       );

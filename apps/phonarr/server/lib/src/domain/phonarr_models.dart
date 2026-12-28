@@ -181,6 +181,9 @@ final class AsmrWorkRecord {
       providerId: externalId,
       if (workCode != null && workCode!.isNotEmpty) 'workCode': workCode!,
     };
+    final coverUrl =
+        '/api/v1/library/${Uri.encodeComponent(externalId)}/cover'
+        '?providerId=${Uri.encodeComponent(providerId)}';
     return FulfillmentLibraryItem(
       externalId: externalId,
       providerId: providerId,
@@ -191,6 +194,7 @@ final class AsmrWorkRecord {
       mediaServerHint: jellyfinItemId != null
           ? 'jellyfin:$jellyfinItemId'
           : 'jellyfin',
+      coverUrl: coverUrl,
       capabilitiesState: <String, Object?>{
         'trackCount': trackCount,
         'hasScripts': hasScripts,

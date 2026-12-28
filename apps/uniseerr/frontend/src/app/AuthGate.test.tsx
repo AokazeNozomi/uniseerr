@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthStatus } from '../core/api/types';
 import { AppShell } from './AppShell';
@@ -365,5 +365,152 @@ describe('AuthGate', () => {
     expect(await screen.findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
     expect(queryClient.getQueryData(['watch-rules'])).toBeUndefined();
     expect(statusRequests.length).toBeGreaterThan(countBefore);
+  });
+
+  it('preserves typed search query when changing source within 150ms debounce window', async () => {
+    const user = userEvent.setup();
+    function LocationProbe() {
+      const location = useLocation();
+      return <div data-testid="location-search">{location.search}</div>;
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json({
+          initialized: true,
+          authMode: 'local',
+          authenticated: true,
+          oidcEnabled: false,
+          user: {
+            id: 'u1',
+            username: 'alice',
+            role: 'user',
+            allowAdult: false,
+            autoApprove: false,
+            quotaLimit: 5,
+            enabled: true,
+          },
+          effectiveAllowAdult: false,
+        } satisfies AuthStatus);
+      }
+      if (url.endsWith('/api/v1/discover/providers')) {
+        return Response.json({
+          items: [
+            {
+              id: 'tmdb',
+              name: 'TMDB',
+              media: ['movie'],
+              contentRating: 'safe',
+              languages: ['en'],
+              rails: [],
+              showInDiscover: true,
+              isBuiltin: true,
+            },
+          ],
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/']}>
+          <AuthGate>
+            <AppShell>
+              <LocationProbe />
+            </AppShell>
+          </AuthGate>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const searchBox = await screen.findByPlaceholderText(/search/i);
+    await user.type(searchBox, 'nar');
+    await user.click(screen.getByRole('button', { name: 'Source filter' }));
+    await user.click(await screen.findByRole('option', { name: /TMDB/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-search').textContent).toContain('provider=tmdb');
+      expect(screen.getByTestId('location-search').textContent).toContain('q=nar');
+    });
+    expect(searchBox).toHaveValue('nar');
+  });
+
+  it('does not hijack navigation back to Discover when navigating away within 150ms of typing', async () => {
+    function NavProbe() {
+      const location = useLocation();
+      return (
+        <div>
+          <Link to="/requests">Go Requests</Link>
+          <div data-testid="current-path">
+            {location.pathname}
+            {location.search}
+          </div>
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json({
+          initialized: true,
+          authMode: 'local',
+          authenticated: true,
+          oidcEnabled: false,
+          user: {
+            id: 'u1',
+            username: 'alice',
+            role: 'user',
+            allowAdult: false,
+            autoApprove: false,
+            quotaLimit: 5,
+            enabled: true,
+          },
+          effectiveAllowAdult: false,
+        } satisfies AuthStatus);
+      }
+      if (url.endsWith('/api/v1/discover/providers')) {
+        return Response.json({ items: [] });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/']}>
+          <AuthGate>
+            <AppShell>
+              <Routes>
+                <Route path="/" element={<NavProbe />} />
+                <Route path="/requests" element={<NavProbe />} />
+              </Routes>
+            </AppShell>
+          </AuthGate>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const searchBox = await screen.findByPlaceholderText(/search/i);
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(searchBox, { target: { value: 'delayed' } });
+      fireEvent.click(screen.getByRole('link', { name: 'Go Requests' }));
+      expect(screen.getByTestId('current-path')).toHaveTextContent('/requests');
+
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(screen.getByTestId('current-path')).toHaveTextContent('/requests');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

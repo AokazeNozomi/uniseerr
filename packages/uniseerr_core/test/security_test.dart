@@ -1620,6 +1620,7 @@ void main() {
         '/%73wagger-ui/index.html',
         '/%2573wagger-ui/index.html',
         '/API/v1/health',
+        '/api/v1/missing',
         '/api-docs',
         '/%ZZ/bad',
       ]) {
@@ -1631,6 +1632,15 @@ void main() {
       for (final allowedPath in <String>[
         '/library',
         '/library/100%25-complete',
+        '/browse',
+        '/queue',
+        '/extensions',
+        '/settings',
+        '/media/manga/anilist/1',
+        '/requests',
+        '/watch-rules',
+        '/account',
+        '/settings/instances',
       ]) {
         final spaResponse = await handler(
           shelf.Request(

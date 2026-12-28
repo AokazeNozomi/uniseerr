@@ -58,7 +58,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               ? 'border-emerald-500/40 bg-emerald-950/90 text-emerald-100'
               : toast.tone === 'error'
                 ? 'border-rose-500/40 bg-rose-950/90 text-rose-100'
-                : 'border-indigo-500/40 bg-[#1c263f]/95 text-slate-100';
+                : 'border-sky-500/40 bg-[#1c263f]/95 text-slate-100';
           return (
             <div
               key={toast.id}

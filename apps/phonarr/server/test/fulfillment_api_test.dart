@@ -1420,4 +1420,501 @@ Future<void> main() async {
     expect(fileResp.statusCode, 200);
     expect(await fileResp.readAsString(), 'from prov-b');
   });
+
+  test('serves library folder.jpg cover securely, populates coverUrl, and rejects invalid/symlink/traversal/oversized covers', () async {
+    final pngBytes = <int>[
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+    ];
+    final asmrDir = Directory(path.join(tempDir.path, 'data', 'media', 'asmr'));
+    final doujinshiDir = Directory(
+      path.join(tempDir.path, 'data', 'doujinshi'),
+    );
+    await asmrDir.create(recursive: true);
+
+    // 1. Valid JPEG folder.jpg with spaces in externalId.
+    final validDir = Directory(path.join(asmrDir.path, 'Valid Work'));
+    await validDir.create(recursive: true);
+    await File(path.join(validDir.path, 'folder.jpg')).writeAsBytes(_jpegBytes);
+
+    // 2. Magic-byte detection overrides .jpg extension (PNG content served as image/png).
+    final pngDir = Directory(path.join(asmrDir.path, 'Png Work'));
+    await pngDir.create(recursive: true);
+    await File(path.join(pngDir.path, 'folder.jpg')).writeAsBytes(pngBytes);
+
+    // 3. Only folder.jpg is served (folder.png alone returns 404).
+    final missingDir = Directory(path.join(asmrDir.path, 'Missing Cover'));
+    await missingDir.create(recursive: true);
+    await File(path.join(missingDir.path, 'folder.png')).writeAsBytes(pngBytes);
+
+    // 4. Non-image bytes (SVG) in folder.jpg are rejected with 404.
+    final svgDir = Directory(path.join(asmrDir.path, 'Svg Cover'));
+    await svgDir.create(recursive: true);
+    await File(path.join(svgDir.path, 'folder.jpg'))
+        .writeAsString('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+
+    // 5. Oversized folder.jpg (> 10 MiB default maxCoverBytes) fails closed with 400.
+    final oversizedDir = Directory(path.join(asmrDir.path, 'Oversized'));
+    await oversizedDir.create(recursive: true);
+    final oversizedFile = File(path.join(oversizedDir.path, 'folder.jpg'));
+    final raf = await oversizedFile.open(mode: FileMode.write);
+    try {
+      await raf.writeFrom(_jpegBytes);
+      await raf.setPosition(10 * 1024 * 1024);
+      await raf.writeByte(0x00);
+    } finally {
+      await raf.close();
+    }
+
+    // 6. Disambiguated shared externalId across two providers.
+    final provADir = Directory(path.join(asmrDir.path, 'Shared A'));
+    final provBDir = Directory(path.join(asmrDir.path, 'Shared B'));
+    await provADir.create(recursive: true);
+    await provBDir.create(recursive: true);
+    await File(path.join(provADir.path, 'folder.jpg')).writeAsBytes(_jpegBytes);
+    await File(path.join(provBDir.path, 'folder.jpg')).writeAsBytes(pngBytes);
+
+    // 7. Intra-root symlinked folder.jpg and symlinked work dir (when OS permits).
+    final symlinkCoverDir = Directory(path.join(asmrDir.path, 'Symlink Cov'));
+    await symlinkCoverDir.create(recursive: true);
+    final symlinkWorkPath = path.join(asmrDir.path, 'Symlink Work');
+    var coverLinkCreated = false;
+    var workLinkCreated = false;
+    try {
+      await Link(path.join(symlinkCoverDir.path, 'folder.jpg'))
+          .create(path.join(validDir.path, 'folder.jpg'));
+      coverLinkCreated = true;
+    } on FileSystemException {
+      // Windows without Developer Mode/elevation may disallow symlinks.
+    }
+    final nestedTargetDir = Directory(
+      path.join(asmrDir.path, 'RealGroup', 'NestedWork'),
+    );
+    await nestedTargetDir.create(recursive: true);
+    await File(path.join(nestedTargetDir.path, 'folder.jpg'))
+        .writeAsBytes(_jpegBytes);
+    final intermediateGroupLinkPath = path.join(asmrDir.path, 'LinkedGroup');
+    var intermediateLinkCreated = false;
+    try {
+      await Link(symlinkWorkPath).create(validDir.path);
+      workLinkCreated = true;
+    } on FileSystemException {
+      // Windows without Developer Mode/elevation may disallow symlinks.
+    }
+    try {
+      await Link(intermediateGroupLinkPath)
+          .create(path.join(asmrDir.path, 'RealGroup'));
+      intermediateLinkCreated = true;
+    } on FileSystemException {
+      // Windows without Developer Mode/elevation may disallow symlinks.
+    }
+
+    final db = PhonarrDatabase.inMemory();
+    for (final record in <AsmrWorkRecord>[
+      AsmrWorkRecord(
+        externalId: 'Valid Work (JP)',
+        providerId: 'local',
+        title: 'Valid Work',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Valid Work',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'png-work',
+        providerId: 'local',
+        title: 'Png Work',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Png Work',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'missing-cover',
+        providerId: 'local',
+        title: 'Missing Cover',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Missing Cover',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'svg-cover',
+        providerId: 'local',
+        title: 'Svg Cover',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Svg Cover',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'oversized-cover',
+        providerId: 'local',
+        title: 'Oversized Cover',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Oversized',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'traversal-work',
+        providerId: 'local',
+        title: 'Traversal',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: '../outside',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'dup-id',
+        providerId: 'prov-a',
+        title: 'Dup A',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Shared A',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'dup-id',
+        providerId: 'prov-b',
+        title: 'Dup B',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Shared B',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'symlink-cover',
+        providerId: 'local',
+        title: 'Symlink Cover',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Symlink Cov',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'symlink-work',
+        providerId: 'local',
+        title: 'Symlink Work',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'Symlink Work',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'symlink-intermediate',
+        providerId: 'local',
+        title: 'Symlink Intermediate',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: 'LinkedGroup/NestedWork',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+      AsmrWorkRecord(
+        externalId: 'symlink-intermediate-trimmed',
+        providerId: 'local',
+        title: 'Symlink Intermediate Leading Space',
+        voiceActors: const <String>[],
+        tags: const <String>[],
+        isAdult: false,
+        relativePath: ' LinkedGroup/NestedWork',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+    ]) {
+      db.works.upsert(record);
+    }
+
+    final app = PhonarrApp.create(
+      config: PhonarrConfig(
+        configDir: path.join(tempDir.path, 'config'),
+        dataDir: path.join(tempDir.path, 'data'),
+        asmrDir: asmrDir.path,
+        doujinshiDir: doujinshiDir.path,
+        apiKey: 'phonarr-api-key-test',
+      ),
+      database: db,
+    );
+    addTearDown(app.close);
+
+    const authHeaders = <String, String>{'x-api-key': 'phonarr-api-key-test'};
+
+    // GET /api/v1/library populates coverUrl matching Inkarr convention.
+    final listResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8090/api/v1/library'),
+        headers: authHeaders,
+      ),
+    );
+    expect(listResp.statusCode, 200);
+    final items =
+        ((jsonDecode(await listResp.readAsString())
+                    as Map<String, Object?>)['items']
+                as List<Object?>)
+            .cast<Map<String, Object?>>();
+    final validItem = items.firstWhere(
+      (item) => item['externalId'] == 'Valid Work (JP)',
+    );
+    expect(
+      validItem['coverUrl'],
+      '/api/v1/library/${Uri.encodeComponent('Valid Work (JP)')}/cover?providerId=local',
+    );
+
+    // Auth required.
+    final unauthResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8090${validItem['coverUrl']}'),
+      ),
+    );
+    expect(unauthResp.statusCode, 401);
+
+    // Valid JPEG folder.jpg returns 200 with strict headers.
+    final validResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8090${validItem['coverUrl']}'),
+        headers: authHeaders,
+      ),
+    );
+    expect(validResp.statusCode, 200);
+    expect(validResp.headers['content-type'], 'image/jpeg');
+    expect(validResp.headers['x-content-type-options'], 'nosniff');
+    expect(
+      validResp.headers['content-security-policy'],
+      sandboxAssetContentSecurityPolicy,
+    );
+    expect(validResp.headers['cache-control'], 'private, no-store');
+    expect(await validResp.read().expand((c) => c).toList(), _jpegBytes);
+
+    // Magic-byte detection overrides .jpg extension.
+    final pngResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/png-work/cover?providerId=local',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(pngResp.statusCode, 200);
+    expect(pngResp.headers['content-type'], 'image/png');
+    expect(await pngResp.read().expand((c) => c).toList(), pngBytes);
+
+    // Missing folder.jpg (even when folder.png exists) returns 404.
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse(
+            'http://localhost:8090/api/v1/library/missing-cover/cover?providerId=local',
+          ),
+          headers: authHeaders,
+        ),
+      )).statusCode,
+      404,
+    );
+
+    // Unknown work returns 404.
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8090/api/v1/library/unknown/cover'),
+          headers: authHeaders,
+        ),
+      )).statusCode,
+      404,
+    );
+
+    // Non-image bytes in folder.jpg are rejected with 404.
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse(
+            'http://localhost:8090/api/v1/library/svg-cover/cover?providerId=local',
+          ),
+          headers: authHeaders,
+        ),
+      )).statusCode,
+      404,
+    );
+
+    // Oversized file fails closed with 400.
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse(
+            'http://localhost:8090/api/v1/library/oversized-cover/cover?providerId=local',
+          ),
+          headers: authHeaders,
+        ),
+      )).statusCode,
+      400,
+    );
+
+    // Traversal relativePath returns 403.
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse(
+            'http://localhost:8090/api/v1/library/traversal-work/cover?providerId=local',
+          ),
+          headers: authHeaders,
+        ),
+      )).statusCode,
+      403,
+    );
+
+    // Ambiguous externalId without providerId returns 409; with providerId resolves cleanly.
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8090/api/v1/library/dup-id/cover'),
+          headers: authHeaders,
+        ),
+      )).statusCode,
+      409,
+    );
+    final dupBResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8090/api/v1/library/dup-id/cover?providerId=prov-b',
+        ),
+        headers: authHeaders,
+      ),
+    );
+    expect(dupBResp.statusCode, 200);
+    expect(dupBResp.headers['content-type'], 'image/png');
+
+    // Symlinked cover and symlinked work dir return 403 when OS permits creating links.
+    if (coverLinkCreated) {
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse(
+              'http://localhost:8090/api/v1/library/symlink-cover/cover?providerId=local',
+            ),
+            headers: authHeaders,
+          ),
+        )).statusCode,
+        403,
+      );
+    }
+    if (workLinkCreated) {
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse(
+              'http://localhost:8090/api/v1/library/symlink-work/cover?providerId=local',
+            ),
+            headers: authHeaders,
+          ),
+        )).statusCode,
+        403,
+      );
+    }
+    if (intermediateLinkCreated) {
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse(
+              'http://localhost:8090/api/v1/library/symlink-intermediate/cover?providerId=local',
+            ),
+            headers: authHeaders,
+          ),
+        )).statusCode,
+        403,
+      );
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse(
+              'http://localhost:8090/api/v1/library/symlink-intermediate-trimmed/cover?providerId=local',
+            ),
+            headers: authHeaders,
+          ),
+        )).statusCode,
+        403,
+      );
+    }
+  });
 }

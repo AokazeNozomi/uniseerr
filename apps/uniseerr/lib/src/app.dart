@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 import 'clients/anilist_client.dart';
 import 'clients/oidc_client.dart';
@@ -11,6 +14,7 @@ import 'routes/admin_routes.dart';
 import 'routes/auth_routes.dart';
 import 'routes/discover_routes.dart';
 import 'routes/docs_routes.dart';
+import 'routes/extension_routes.dart';
 import 'routes/library_routes.dart';
 import 'routes/request_routes.dart';
 import 'routes/route_registry.dart';
@@ -22,6 +26,7 @@ import 'services/cover_store.dart';
 import 'services/discover_service.dart';
 import 'services/integration_service.dart';
 import 'services/library_sync_service.dart';
+import 'services/metadata_extension_service.dart';
 import 'services/portal_scheduler.dart';
 import 'services/request_service.dart';
 import 'services/watch_rule_service.dart';
@@ -67,6 +72,7 @@ class UniseerrApp {
     required this.transports,
     required this.authService,
     required this.integrationService,
+    required this.metadataExtensionService,
     required this.coverStore,
     required this.discoverService,
     required this.requestService,
@@ -81,6 +87,7 @@ class UniseerrApp {
     this.anilistClient,
     this.oidcClient,
     required this.ownsDatabase,
+    this.ownsMetadataExtensionService = true,
   });
 
   final UniseerrConfig config;
@@ -89,6 +96,7 @@ class UniseerrApp {
   final UniseerrTransports transports;
   final AuthService authService;
   final IntegrationService integrationService;
+  final MetadataExtensionService metadataExtensionService;
   final CoverStore coverStore;
   final DiscoverService discoverService;
   final RequestService requestService;
@@ -103,6 +111,7 @@ class UniseerrApp {
   final AniListClient? anilistClient;
   final OidcClient? oidcClient;
   final bool ownsDatabase;
+  final bool ownsMetadataExtensionService;
 
   /// Builds a fully wired [UniseerrApp] with strict security middleware,
   /// authenticated zero-CDN `/api-docs`, allowlisted `/swagger-ui/<file>`, and
@@ -117,11 +126,17 @@ class UniseerrApp {
     OidcClient? oidcClient,
     TmdbClient? tmdbClient,
     AniListClient? anilistClient,
+    MetadataExtensionService? metadataExtensionService,
     http.Client? internalHttpClient,
     http.Client? extrasInternalHttpClient,
     http.Client? publicCoverHttpClient,
     http.Client? notificationHttpClient,
     http.Client? oidcHttpClient,
+    http.Client? extensionRepoHttpClient,
+    http.Client? metadataHttpClient,
+    Directory? builtinProvidersDir,
+    ProviderPool? providerPool,
+    Duration? discoverExtensionTimeout,
     SecretRedactor? redactor,
     Logger? logger,
     String openApiPath = 'docs/api/openapi.yaml',
@@ -133,6 +148,7 @@ class UniseerrApp {
     final resolvedDatabase =
         database ?? UniseerrDatabase.open(config.databasePath);
     final ownedHttpClients = <http.Client>[];
+    MetadataExtensionService? resolvedMetadataExtensionService;
     CoverStore? coverStore;
     TmdbClient? resolvedTmdbClient;
     AniListClient? resolvedAniListClient;
@@ -179,12 +195,14 @@ class UniseerrApp {
         ownedHttpClients.add(resolvedOidcHttpClient);
       }
 
-      final needsPooledCatalog =
-          (tmdbClient == null &&
-              config.tmdbApiKey != null &&
-              config.tmdbApiKey!.isNotEmpty) ||
-          (anilistClient == null && config.anilistEnabled);
-      final pooledCatalogHttpClient = needsPooledCatalog
+      final hasLegacyCatalogOverride =
+          tmdbClient != null || anilistClient != null;
+      final pooledCatalogHttpClient =
+          hasLegacyCatalogOverride &&
+              ((tmdbClient == null &&
+                      config.tmdbApiKey != null &&
+                      config.tmdbApiKey!.isNotEmpty) ||
+                  (anilistClient == null && config.anilistEnabled))
           ? PublicHttpClient(
               httpsOnly: true,
               allowedHosts: const <String>{
@@ -239,7 +257,9 @@ class UniseerrApp {
 
       resolvedTmdbClient =
           tmdbClient ??
-          (config.tmdbApiKey != null && config.tmdbApiKey!.isNotEmpty
+          (hasLegacyCatalogOverride &&
+                  config.tmdbApiKey != null &&
+                  config.tmdbApiKey!.isNotEmpty
               ? TmdbClient(
                   apiKey: config.tmdbApiKey!,
                   httpClient: pooledCatalogHttpClient,
@@ -249,12 +269,26 @@ class UniseerrApp {
 
       resolvedAniListClient =
           anilistClient ??
-          (config.anilistEnabled
+          (hasLegacyCatalogOverride && config.anilistEnabled
               ? AniListClient(
                   httpClient: pooledCatalogHttpClient,
                   redactor: resolvedRedactor,
                 )
               : null);
+
+      resolvedMetadataExtensionService =
+          metadataExtensionService ??
+          MetadataExtensionService(
+            database: resolvedDatabase,
+            config: config,
+            builtinProvidersDir: builtinProvidersDir,
+            pool: providerPool,
+            publicHttpClient: extensionRepoHttpClient,
+            metadataHttpClient: metadataHttpClient,
+            redactor: resolvedRedactor,
+            logger: logger,
+            clock: clock,
+          );
 
       final authService = AuthService(
         database: resolvedDatabase,
@@ -281,6 +315,8 @@ class UniseerrApp {
         integrationService: integrationService,
         publicHttpClient: coverPublicClient,
         internalHttpClient: resolvedInternalHttpClient,
+        allowedCoverHostsProvider:
+            resolvedMetadataExtensionService.approvedCoverHosts,
         redactor: resolvedRedactor,
         logger: logger,
       );
@@ -290,11 +326,18 @@ class UniseerrApp {
         config: config,
         integrationService: integrationService,
         coverStore: coverStore,
+        metadataExtensionService: resolvedMetadataExtensionService,
         tmdbClient: resolvedTmdbClient,
         anilistClient: resolvedAniListClient,
+        extensionTimeout:
+            discoverExtensionTimeout ?? DiscoverService.defaultExtensionTimeout,
         redactor: resolvedRedactor,
         logger: logger,
       );
+      if (metadataExtensionService == null) {
+        resolvedMetadataExtensionService.onChanged =
+            discoverService.invalidateCache;
+      }
 
       final requestService = RequestService(
         database: resolvedDatabase,
@@ -395,6 +438,11 @@ class UniseerrApp {
         authService: authService,
         adminService: adminService,
       );
+      registerExtensionRoutes(
+        routeRegistry,
+        authService: authService,
+        metadataExtensionService: resolvedMetadataExtensionService,
+      );
       registerWebhookRoutes(routeRegistry, webhookService: webhookService);
 
       final fallbackHandler = createSpaFallbackHandler(
@@ -459,6 +507,7 @@ class UniseerrApp {
         transports: transports,
         authService: authService,
         integrationService: integrationService,
+        metadataExtensionService: resolvedMetadataExtensionService,
         coverStore: coverStore,
         discoverService: discoverService,
         requestService: requestService,
@@ -473,9 +522,13 @@ class UniseerrApp {
         anilistClient: anilistClient == null ? resolvedAniListClient : null,
         oidcClient: oidcClient == null ? resolvedOidcClient : null,
         ownsDatabase: ownsDatabase,
+        ownsMetadataExtensionService: metadataExtensionService == null,
       );
     } catch (_) {
       coverStore?.close();
+      if (metadataExtensionService == null) {
+        resolvedMetadataExtensionService?.close();
+      }
       if (tmdbClient == null) {
         resolvedTmdbClient?.close();
       }
@@ -498,6 +551,9 @@ class UniseerrApp {
   /// Releases owned resources cleanly.
   void close() {
     coverStore.close();
+    if (ownsMetadataExtensionService) {
+      metadataExtensionService.close();
+    }
     tmdbClient?.close();
     anilistClient?.close();
     oidcClient?.close();

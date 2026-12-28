@@ -152,53 +152,91 @@ final class LibraryService {
 
   /// Scans `DOUJINSHI_DIR` and `MANGA_DIR`, reconciles discovered works against
   /// existing rows by `relative_path` before falling back to `(provider_id,
-  /// external_id)`, upserts them into `manga_works`, and schedules a single
+  /// external_id)`, upserts them into `manga_works`, prunes stale `manga/`
+  /// container rows strictly superseded by nested works, and schedules a single
   /// debounced Komga scan when any work is indexed.
   Future<int> scanLibrary() async {
     final scannedWorks = await libraryScanner.scan();
-    for (final scanned in scannedWorks) {
-      final existingByPath = database.works.findByRelativePath(
-        scanned.relativePath,
-      );
-      final existing =
-          existingByPath ??
-          database.works.findByKey(scanned.providerId, scanned.externalId);
-      final resolvedProviderId =
-          existingByPath?.providerId ?? scanned.providerId;
-      final resolvedExternalId =
-          existingByPath?.externalId ?? scanned.externalId;
-      database.works.upsert(
-        MangaWorkRecord(
-          externalId: resolvedExternalId,
-          providerId: resolvedProviderId,
-          canonicalIds: <String, String>{
-            ...?existing?.canonicalIds,
-            ...scanned.canonicalIds,
-            resolvedProviderId: resolvedExternalId,
-          },
-          title: scanned.title,
-          subtitle: existing?.subtitle,
-          authors: scanned.authors ?? existing?.authors ?? const <String>[],
-          artists: scanned.artists ?? existing?.artists ?? const <String>[],
-          tags: scanned.tags ?? existing?.tags ?? const <String>[],
-          language: scanned.language ?? existing?.language,
-          isAdult:
-              scanned.isAdult ?? existing?.isAdult ?? scanned.defaultIsAdult,
-          relativePath: scanned.relativePath,
-          pageCount: scanned.pageCount,
-          chapterCount: scanned.chapterCount,
-          komgaBookId: existing?.komgaBookId,
-          komgaSeriesId: existing?.komgaSeriesId,
-          hydratedSource: existing?.hydratedSource,
-          hydratedExternalId: existing?.hydratedExternalId,
-          coverRef: existing?.coverRef,
-          updatedAt: formatSqliteUtcTimestamp(_now()),
-        ),
-      );
+    if (scannedWorks.isEmpty) {
+      return 0;
     }
-    if (scannedWorks.isNotEmpty) {
-      komgaNotifier.scheduleScan();
-    }
+    final scannedPaths = <String>{};
+    final containerPrefixes = <String>{};
+    final updatedAt = formatSqliteUtcTimestamp(_now());
+
+    database.manager.runInImmediateTransaction((sqliteDb) {
+      for (final scanned in scannedWorks) {
+        scannedPaths.add(scanned.relativePath);
+        if (scanned.relativePath.startsWith('manga/')) {
+          var slashIndex = scanned.relativePath.lastIndexOf('/');
+          while (slashIndex > 'manga'.length) {
+            containerPrefixes.add(
+              scanned.relativePath.substring(0, slashIndex),
+            );
+            slashIndex = scanned.relativePath.lastIndexOf('/', slashIndex - 1);
+          }
+        }
+        final existingByPath = database.works.findByRelativePath(
+          scanned.relativePath,
+        );
+        final existing =
+            existingByPath ??
+            database.works.findByKey(scanned.providerId, scanned.externalId);
+        final resolvedProviderId =
+            existingByPath?.providerId ?? scanned.providerId;
+        final resolvedExternalId =
+            existingByPath?.externalId ?? scanned.externalId;
+        database.works.upsert(
+          MangaWorkRecord(
+            externalId: resolvedExternalId,
+            providerId: resolvedProviderId,
+            canonicalIds: <String, String>{
+              ...?existing?.canonicalIds,
+              ...scanned.canonicalIds,
+              resolvedProviderId: resolvedExternalId,
+            },
+            title: scanned.title,
+            subtitle: existing?.subtitle,
+            authors: scanned.authors ?? existing?.authors ?? const <String>[],
+            artists: scanned.artists ?? existing?.artists ?? const <String>[],
+            tags: scanned.tags ?? existing?.tags ?? const <String>[],
+            language: scanned.language ?? existing?.language,
+            isAdult:
+                scanned.isAdult ?? existing?.isAdult ?? scanned.defaultIsAdult,
+            relativePath: scanned.relativePath,
+            pageCount: scanned.pageCount,
+            chapterCount: scanned.chapterCount,
+            komgaBookId: existing?.komgaBookId,
+            komgaSeriesId: existing?.komgaSeriesId,
+            hydratedSource: existing?.hydratedSource,
+            hydratedExternalId: existing?.hydratedExternalId,
+            coverRef: existing?.coverRef,
+            updatedAt: updatedAt,
+          ),
+        );
+      }
+
+      if (containerPrefixes.isNotEmpty) {
+        final existingMangaRows = sqliteDb.select(
+          'SELECT provider_id, external_id, relative_path FROM manga_works '
+          "WHERE relative_path LIKE 'manga/%';",
+        );
+        for (final row in existingMangaRows) {
+          final existingPath = row['relative_path'] as String;
+          if (!existingPath.startsWith('manga/') ||
+              scannedPaths.contains(existingPath) ||
+              !containerPrefixes.contains(existingPath)) {
+            continue;
+          }
+          sqliteDb.execute(
+            'DELETE FROM manga_works WHERE provider_id = ? AND external_id = ?;',
+            <Object?>[row['provider_id'], row['external_id']],
+          );
+        }
+      }
+    });
+
+    komgaNotifier.scheduleScan();
     return scannedWorks.length;
   }
 }

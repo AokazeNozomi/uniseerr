@@ -4,6 +4,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import '../domain/media_identity.dart';
 import 'auth_repository.dart';
 import 'library_repository.dart';
+import 'metadata_extension_repository.dart';
 import 'request_repository.dart';
 import 'service_instance_repository.dart';
 import 'settings_repository.dart';
@@ -31,6 +32,8 @@ class UniseerrDatabase {
     hasAdultRequestForMedia: requests.hasAdultRequestForMedia,
   );
   late final WatchRuleRepository watchRules = WatchRuleRepository(manager);
+  late final MetadataExtensionRepository metadataExtensions =
+      MetadataExtensionRepository(manager);
 
   static final List<DatabaseMigration> _migrations = <DatabaseMigration>[
     DatabaseMigration(
@@ -48,6 +51,11 @@ class UniseerrDatabase {
       description:
           'Add watch_rules.auto_request and watch_rule_matches dedup table',
       up: _migrateWatchRulesV3,
+    ),
+    DatabaseMigration(
+      version: 4,
+      description: 'Add metadata extension repositories, repo catalog index, installed extensions, and built-in tombstones',
+      up: _migrateMetadataExtensionsV4,
     ),
   ];
 
@@ -302,6 +310,80 @@ class UniseerrDatabase {
       ..execute(
         'CREATE INDEX idx_watch_rule_matches_seen ON watch_rule_matches(rule_id, seen_at);',
       );
+  }
+
+  static void _migrateMetadataExtensionsV4(Database database) {
+    database
+      ..execute('''
+        CREATE TABLE metadata_extension_repos (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          url TEXT NOT NULL UNIQUE,
+          enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+          last_synced_at TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      ''')
+      ..execute('''
+        CREATE TABLE metadata_repo_entries (
+          repo_id TEXT NOT NULL REFERENCES metadata_extension_repos(id) ON DELETE CASCADE,
+          extension_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          version TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          script_url TEXT NOT NULL,
+          sha256 TEXT NOT NULL DEFAULT '',
+          content_rating TEXT NOT NULL CHECK (content_rating IN ('safe', 'mixed', 'adult')),
+          languages_json TEXT NOT NULL,
+          media_json TEXT NOT NULL,
+          hosts_json TEXT NOT NULL,
+          covers_json TEXT NOT NULL,
+          manifest_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (repo_id, extension_id)
+        );
+      ''')
+      ..execute(
+        'CREATE INDEX idx_metadata_repo_entries_extension ON metadata_repo_entries(extension_id);',
+      )
+      ..execute('''
+        CREATE TABLE metadata_extensions (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          version TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          manifest_json TEXT NOT NULL,
+          source_repo_id TEXT REFERENCES metadata_extension_repos(id) ON DELETE SET NULL,
+          source_url TEXT,
+          script_path TEXT,
+          expected_sha256 TEXT NOT NULL,
+          approved_sha256 TEXT,
+          trusted_at TEXT,
+          is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1)),
+          enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+          show_in_discover INTEGER NOT NULL DEFAULT 0 CHECK (show_in_discover IN (0, 1)),
+          settings_json TEXT NOT NULL DEFAULT '{}',
+          content_rating TEXT NOT NULL CHECK (content_rating IN ('safe', 'mixed', 'adult')),
+          languages_json TEXT NOT NULL,
+          media_json TEXT NOT NULL,
+          hosts_json TEXT NOT NULL,
+          covers_json TEXT NOT NULL,
+          last_error TEXT,
+          installed_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      ''')
+      ..execute(
+        'CREATE INDEX idx_metadata_extensions_enabled_discover ON metadata_extensions(enabled, show_in_discover);',
+      )
+      ..execute('''
+        CREATE TABLE metadata_builtin_tombstones (
+          id TEXT PRIMARY KEY,
+          removed_at TEXT NOT NULL
+        );
+      ''');
   }
 
   /// Closes the underlying SQLite connection.
@@ -634,22 +716,28 @@ class UniseerrDatabase {
     required bool allowAdult,
     MediaType? mediaType,
     String? instanceId,
+    String? query,
   }) => library.countLibraryItems(
     allowAdult: allowAdult,
     mediaType: mediaType,
     instanceId: instanceId,
+    query: query,
   );
 
   List<LibraryItemRecord> listLibraryItems({
     required bool allowAdult,
     MediaType? mediaType,
     String? instanceId,
+    String? query,
+    String sort = 'recent',
     int limit = 100,
     int offset = 0,
   }) => library.listLibraryItems(
     allowAdult: allowAdult,
     mediaType: mediaType,
     instanceId: instanceId,
+    query: query,
+    sort: sort,
     limit: limit,
     offset: offset,
   );

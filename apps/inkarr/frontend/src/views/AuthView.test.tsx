@@ -25,6 +25,9 @@ describe('Auth gate', () => {
       if (url === '/api/v1/library?page=1&limit=50') {
         return jsonResponse({ items: [] });
       }
+      if (url === '/api/v1/queue' || url === '/api/v1/requests' || url === '/api/v1/extensions') {
+        return jsonResponse({ items: [] });
+      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -71,6 +74,9 @@ describe('Auth gate', () => {
         });
       }
       if (url === '/api/v1/library?page=1&limit=50') {
+        return jsonResponse({ items: [] });
+      }
+      if (url === '/api/v1/queue' || url === '/api/v1/requests' || url === '/api/v1/extensions') {
         return jsonResponse({ items: [] });
       }
       throw new Error(`Unexpected fetch: ${url}`);

@@ -1,18 +1,38 @@
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { PersonalApiKey } from '../../core/api/types';
 import { makeAuthStatus, renderWithAuth } from '../../test/renderWithAuth';
 import { AccountPage } from './AccountPage';
 
-describe('AccountPage API keys', () => {
+describe('AccountPage API keys and quota', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('manages personal API keys without bundled store login UI and reports clipboard failures', async () => {
+  it('shows quota meter, auto-approve badge, standalone copy, and ConfirmDialog on API key revoke', async () => {
     const user = userEvent.setup();
-    let keys = [{ id: 'k1', name: 'Existing Key', prefix: 'us_abc', createdAt: '2026-01-01T00:00:00Z' }];
-    const auth = makeAuthStatus({ id: 'u1', username: 'alice', role: 'user', allowAdult: true });
+    let keys: PersonalApiKey[] = [
+      {
+        id: 'k1',
+        name: 'Existing Key',
+        prefix: 'us_abc',
+        createdAt: '2026-01-01T00:00:00Z',
+        lastUsedAt: '2026-02-02T00:00:00Z',
+      },
+    ];
+    const baseAuth = makeAuthStatus({
+      id: 'u1',
+      username: 'alice',
+      role: 'user',
+      allowAdult: true,
+      autoApprove: true,
+      quotaLimit: 10,
+    });
+    const auth = {
+      ...baseAuth,
+      user: { ...baseAuth.user!, quotaUsed: 3 },
+    };
 
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -44,15 +64,18 @@ describe('AccountPage API keys', () => {
     renderWithAuth(<AccountPage />);
 
     expect(await screen.findByText('Existing Key')).toBeInTheDocument();
-    expect(screen.queryByText(/Personal provider session/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Purchased works/i)).not.toBeInTheDocument();
+    expect(screen.getByText('3 / 10')).toBeVisible();
+    expect(screen.getByText('Auto-Approve')).toBeVisible();
+    expect(screen.getByText(/Created /i)).toBeVisible();
+    expect(screen.getByText(/Last used /i)).toBeVisible();
+    expect(screen.queryByText(/Inkarr/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Phonarr/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
 
     await user.type(screen.getByPlaceholderText(/Key label/i), 'Home Assistant');
     await user.click(screen.getByRole('button', { name: 'Create Key' }));
     expect(await screen.findByText('us_new_full_secret_token')).toBeInTheDocument();
 
-    // Clipboard failure must toast error rather than claiming copied.
     const originalClipboard = navigator.clipboard;
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -72,14 +95,17 @@ describe('AccountPage API keys', () => {
     }
 
     await user.click(screen.getByRole('button', { name: 'Revoke Existing Key' }));
+    expect(await screen.findByRole('dialog', { name: 'Revoke API Key' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Revoke' }));
     expect(
       fetchMock.mock.calls.some(
-        ([url, init]) => String(url).endsWith('/api/v1/users/me/api-keys/k1') && init?.method === 'DELETE',
+        ([url, init]) =>
+          String(url).endsWith('/api/v1/users/me/api-keys/k1') && init?.method === 'DELETE',
       ),
     ).toBe(true);
   });
 
-  it('shows loading and error states with retry, disables revoke while pending, and clears revealed key when revoked', async () => {
+  it('shows loading and error states with retry, disables confirm while pending, and clears revealed key when revoked', async () => {
     const user = userEvent.setup();
     let shouldFail = true;
     let resolveDelete!: (response: Response) => void;
@@ -128,9 +154,10 @@ describe('AccountPage API keys', () => {
     await user.click(screen.getByRole('button', { name: 'Create Key' }));
     expect(await screen.findByText('us_tmp_revealed_secret')).toBeVisible();
 
-    const revokeButton = screen.getByRole('button', { name: 'Revoke Temp Key' });
-    await user.click(revokeButton);
-    expect(revokeButton).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Revoke Temp Key' }));
+    const confirmButton = await screen.findByRole('button', { name: 'Revoke' });
+    await user.click(confirmButton);
+    expect(confirmButton).toBeDisabled();
 
     keys = [];
     resolveDelete(new Response(null, { status: 204 }));

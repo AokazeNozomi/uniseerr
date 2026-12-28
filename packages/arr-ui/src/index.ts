@@ -14,7 +14,11 @@ export {
   type ArrIntegrationSummary,
   type RawSystemSummaryBase,
 } from './api';
-export { ArrAppShell, type ArrShellAuthStatus } from './AppShell';
+export {
+  ArrAppShell,
+  type ArrAppShellProps,
+  type ArrShellAuthStatus,
+} from './AppShell';
 export {
   ArrSettingsShell,
   type ArrSettingsPathItem,
@@ -23,6 +27,7 @@ export {
 export {
   isAbortError,
   useBusyIds,
+  useDebouncedValue,
   useLatestRequest,
   type BusyIdsController,
   type LatestRequestController,
@@ -31,9 +36,13 @@ export {
 export { ArrAuthView, type ArrAuthStatusLike } from './AuthView';
 export {
   ArrBrowseView,
+  type ArrBrowseViewProps,
   type ArrCatalogDetail,
   type ArrCatalogItem,
   type ArrCatalogProvider,
+  type BrowseAspect,
+  type BrowseSortMode,
+  type BrowseViewMode,
 } from './BrowseView';
 export { ArrExtensionsView, type ArrExtensionsViewProps } from './ExtensionsView';
 export { ExternalAuthScreen } from './ExternalAuthScreen';
@@ -46,12 +55,50 @@ export {
   parseBooleanSetting,
   requestJson,
 } from './http';
-export { Layout, type NavTab } from './Layout';
+export { Layout, type LayoutProps, type NavTab } from './Layout';
 export {
   ArrQueueView,
   type ArrCreateRequestInput,
   type ArrMediaRequest,
   type ArrQueueJob,
+  type ArrQueueViewProps,
   type ArrReleaseSearchResult,
+  type QueueTab,
 } from './QueueView';
-export { Badge, ErrorBanner, Modal, NoticeBanner, type BadgeTone } from './ui';
+export {
+  buildAppUrl,
+  parseAppLocation,
+  useAppRoute,
+  VALID_NAV_TABS,
+  type AppRouteState,
+  type ParsedAppLocation,
+} from './router';
+export {
+  SearchableSelect,
+  type SearchableSelectOption,
+  type SearchableSelectProps,
+} from './SearchableSelect';
+export {
+  ToastProvider,
+  useToast,
+  type ToastController,
+  type ToastInput,
+  type ToastItem,
+  type ToastTone,
+} from './Toast';
+export {
+  Badge,
+  ConfirmDialog,
+  ErrorBanner,
+  ImageLightbox,
+  Modal,
+  NoticeBanner,
+  SlideOverDrawer,
+  ToggleSwitch,
+  type AccentTheme,
+  type BadgeTone,
+  type ConfirmDialogProps,
+  type ImageLightboxProps,
+  type SlideOverDrawerProps,
+  type ToggleSwitchProps,
+} from './ui';

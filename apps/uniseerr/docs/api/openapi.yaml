@@ -27,6 +27,8 @@ tags:
     description: Automated watch rules with page caps and automatic adult revocation pausing.
   - name: Admin
     description: Global settings, service instance management, connection testing, and user permissions.
+  - name: Extensions
+    description: Removable QuickJS metadata extension repositories, SHA-256 Trust Gate, discovery pinning, and redacted settings.
   - name: Webhooks
     description: Instance-bound HMAC-SHA256 fulfillment webhook receiver.
 components:
@@ -351,6 +353,12 @@ paths:
         '204': { description: API key revoked }
         '403': { description: Interactive browser session required; API keys cannot manage API keys }
 
+  /api/v1/discover/providers:
+    get:
+      tags: [Discover]
+      summary: List safe public metadata for enabled, approved discovery providers respecting adult policy
+      responses:
+        '200': { description: Public discovery provider metadata list }
   /api/v1/discover:
     get:
       tags: [Discover]
@@ -362,8 +370,14 @@ paths:
         - name: page
           in: query
           schema: { type: integer, minimum: 1 }
+        - name: railOffset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: railLimit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 24, default: 6 }
       responses:
-        '200': { description: Discovery rails and items }
+        '200': { description: Discovery rails, items, failedProviders, providerCounts, and rail pagination metadata }
   /api/v1/discover/{mediaType}/{providerId}/{externalId}:
     get:
       tags: [Discover]
@@ -404,6 +418,7 @@ paths:
       parameters:
         - { name: mediaType, in: query, schema: { type: string } }
         - { name: providerId, in: query, schema: { type: string } }
+        - { name: rail, in: query, schema: { type: string } }
         - { name: query, in: query, schema: { type: string } }
         - { name: page, in: query, schema: { type: integer, minimum: 1 } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
@@ -553,6 +568,8 @@ paths:
       parameters:
         - { name: mediaType, in: query, schema: { type: string } }
         - { name: instanceId, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string }, description: Optional case-insensitive search substring (SQL LIKE wildcards escaped) }
+        - { name: sort, in: query, schema: { type: string, enum: [recent, title_asc, title_desc], default: recent } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
         - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
       responses:
@@ -829,6 +846,158 @@ paths:
         - { name: id, in: path, required: true, schema: { type: integer } }
       responses:
         '200': { description: Updated user profile }
+
+  /api/v1/extensions:
+    get:
+      tags: [Extensions]
+      summary: List installed metadata extensions, synced repo catalog entries, and repositories (admin only)
+      responses:
+        '200': { description: Metadata extension inventory with secret settings redacted }
+        '403': { description: Administrator privileges required }
+  /api/v1/extensions/repos:
+    get:
+      tags: [Extensions]
+      summary: List configured metadata extension repositories (admin only)
+      responses:
+        '200': { description: Repository list }
+        '403': { description: Administrator privileges required }
+    post:
+      tags: [Extensions]
+      summary: Add an HTTPS metadata extension repository URL (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, url]
+              properties:
+                id: { type: string }
+                name: { type: string }
+                url: { type: string, format: uri }
+                enabled: { type: boolean, default: true }
+      responses:
+        '201': { description: Repository created }
+        '400': { description: Invalid repository payload or disallowed URL }
+        '403': { description: Administrator privileges required }
+        '409': { description: Repository URL already exists }
+  /api/v1/extensions/repos/{id}/sync:
+    post:
+      tags: [Extensions]
+      summary: Fetch, validate, and atomically index up to 5000 metadata extensions from a repository (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Repository sync summary }
+        '400': { description: Invalid index or entry limit exceeded }
+        '403': { description: Administrator privileges required }
+        '404': { description: Repository not found }
+  /api/v1/extensions/repos/{id}:
+    delete:
+      tags: [Extensions]
+      summary: Delete a metadata extension repository and its indexed entries (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Repository deleted }
+        '403': { description: Administrator privileges required }
+        '404': { description: Repository not found }
+  /api/v1/extensions/install:
+    post:
+      tags: [Extensions]
+      summary: Install a metadata extension from a synced repository entry pending Trust Gate approval (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [extensionId]
+              properties:
+                repoId: { type: string }
+                extensionId: { type: string }
+      responses:
+        '201': { description: Extension installed in pending_approval state }
+        '400': { description: Invalid extension ID or ambiguous repo entry }
+        '403': { description: Administrator privileges required }
+        '404': { description: Repo entry not found }
+        '409': { description: Digest mismatch or built-in collision }
+  /api/v1/extensions/restore-builtins:
+    post:
+      tags: [Extensions]
+      summary: Clear built-in removal tombstones and re-seed missing bundled metadata extensions (admin only)
+      responses:
+        '200': { description: Restored extension IDs and current inventory }
+        '403': { description: Administrator privileges required }
+  /api/v1/extensions/{id}/approve:
+    post:
+      tags: [Extensions]
+      summary: Approve and enable an installed metadata extension via constant-time SHA-256 verification (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedSha256]
+              properties:
+                expectedSha256: { type: string, minLength: 64, maxLength: 64 }
+      responses:
+        '200': { description: Extension approved and enabled }
+        '400': { description: Invalid SHA-256 format }
+        '403': { description: Administrator privileges required }
+        '404': { description: Extension not found }
+        '409': { description: Digest mismatch or script altered on disk }
+  /api/v1/extensions/{id}:
+    patch:
+      tags: [Extensions]
+      summary: Toggle enabled or showInDiscover flags for an installed metadata extension (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: { type: boolean }
+                showInDiscover: { type: boolean }
+      responses:
+        '200': { description: Extension updated }
+        '403': { description: Administrator privileges required or extension not approved }
+        '404': { description: Extension not found }
+    delete:
+      tags: [Extensions]
+      summary: Remove an installed metadata extension (records tombstone for built-ins) (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Extension removed }
+        '403': { description: Administrator privileges required }
+        '404': { description: Extension not found }
+  /api/v1/extensions/{id}/settings:
+    get:
+      tags: [Extensions]
+      summary: Read redacted metadata extension settings schema and presence flags (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Redacted settings metadata }
+        '403': { description: Administrator privileges required }
+        '404': { description: Extension not found }
+    put:
+      tags: [Extensions]
+      summary: Validate and update metadata extension settings, returning redacted values (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Updated redacted settings metadata }
+        '400': { description: Invalid setting key or value }
+        '403': { description: Administrator privileges required }
+        '404': { description: Extension not found }
 
   /api/v1/webhooks/fulfillment/{instanceId}:
     post:

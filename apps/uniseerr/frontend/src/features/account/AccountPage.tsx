@@ -5,9 +5,24 @@ import { useAuth } from '../../app/AuthGate';
 import { apiFetch, ApiError } from '../../core/api/client';
 import type { CreatedApiKey, PersonalApiKey } from '../../core/api/types';
 import { Badge } from '../../core/ui/Badge';
+import { ConfirmDialog } from '../../core/ui/ConfirmDialog';
 import { LoadingState } from '../../core/ui/LoadingState';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { useToast } from '../../core/ui/ToastProvider';
+
+function formatTimestamp(raw?: string): string | null {
+  if (!raw) {
+    return null;
+  }
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+  return date.toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
 
 export function AccountPage() {
   const auth = useAuth();
@@ -16,6 +31,7 @@ export function AccountPage() {
 
   const [newKeyName, setNewKeyName] = useState('');
   const [revealedKey, setRevealedKey] = useState<{ id: string; key: string } | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<PersonalApiKey | null>(null);
 
   const apiKeysQuery = useQuery({
     queryKey: ['personal-api-keys'],
@@ -43,6 +59,7 @@ export function AccountPage() {
     mutationFn: (id: string) =>
       apiFetch(`/api/v1/users/me/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     onSuccess: async (_data, deletedId) => {
+      setRevokeTarget(null);
       setRevealedKey((previous) => (previous?.id === deletedId ? null : previous));
       pushToast('API key revoked', 'success');
       await queryClient.invalidateQueries({ queryKey: ['personal-api-keys'] });
@@ -53,39 +70,64 @@ export function AccountPage() {
   });
 
   const apiKeys = apiKeysQuery.data?.items ?? [];
+  const user = auth.user;
+  const quotaUsed = user?.quotaUsed ?? 0;
+  const quotaLimit = user?.quotaLimit ?? 0;
+  const isUnlimited = quotaLimit <= 0 || user?.role === 'admin';
+  const quotaPercent = isUnlimited
+    ? 0
+    : Math.max(0, Math.min(100, Math.round((quotaUsed / quotaLimit) * 100)));
+  const meterClass =
+    quotaPercent >= 100 ? 'bg-rose-500' : quotaPercent >= 80 ? 'bg-amber-400' : 'bg-sky-500';
 
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-white">Account &amp; API Keys</h1>
-        <p className="mt-1 text-sm text-slate-400">
-          View your UniSeerr profile and manage personal API keys. Content source accounts are
-          managed directly inside each extension in Inkarr or Phonarr.
-        </p>
-      </div>
+    <div className="space-y-6">
+      <h1 className="text-2xl font-bold tracking-tight text-white">Account</h1>
 
-      {auth.user ? (
-        <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800/90 bg-[#141c2f] p-6">
-          <div>
-            <h2 className="text-lg font-semibold text-white">
-              {auth.user.displayName || auth.user.username}
-            </h2>
-            <p className="mt-0.5 font-mono text-xs text-slate-400">@{auth.user.username}</p>
+      {user ? (
+        <section className="space-y-5 rounded-2xl border border-slate-800/90 bg-[#141c2f] p-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-lg font-semibold text-white">
+                {user.displayName || user.username}
+              </h2>
+              <p className="mt-0.5 font-mono text-xs text-slate-400">@{user.username}</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Badge tone={user.role === 'admin' ? 'sky' : 'neutral'}>
+                {user.role === 'admin' ? 'Admin' : 'User'}
+              </Badge>
+              <Badge tone={user.autoApprove || user.role === 'admin' ? 'sky' : 'neutral'}>
+                {user.autoApprove || user.role === 'admin' ? 'Auto-Approve' : 'Requires Approval'}
+              </Badge>
+              <Badge tone={auth.effectiveAllowAdult ? 'rose' : 'emerald'}>
+                {auth.effectiveAllowAdult ? '18+ Enabled' : 'SFW'}
+              </Badge>
+            </div>
           </div>
-          <div className="flex flex-wrap gap-2">
-            <Badge tone={auth.user.role === 'admin' ? 'indigo' : 'neutral'}>
-              {auth.user.role === 'admin' ? 'Admin' : 'User'}
-            </Badge>
-            <Badge tone={auth.effectiveAllowAdult ? 'rose' : 'emerald'}>
-              {auth.effectiveAllowAdult ? '18+ Enabled' : 'SFW'}
-            </Badge>
+
+          <div className="space-y-2 border-t border-slate-800 pt-4">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-300">Request Quota</span>
+              <span className="font-semibold text-slate-100">
+                {isUnlimited ? `${quotaUsed} used · Unlimited` : `${quotaUsed} / ${quotaLimit}`}
+              </span>
+            </div>
+            {!isUnlimited ? (
+              <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className={`h-full rounded-full transition-all ${meterClass}`}
+                  style={{ width: `${quotaPercent}%` }}
+                />
+              </div>
+            ) : null}
           </div>
         </section>
       ) : null}
 
       <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#141c2f] p-6">
         <div className="flex items-center gap-2">
-          <KeyRound className="h-5 w-5 text-indigo-300" />
+          <KeyRound className="h-5 w-5 text-sky-300" aria-hidden="true" />
           <h2 className="text-lg font-semibold text-white">Personal API Keys</h2>
         </div>
 
@@ -102,14 +144,14 @@ export function AccountPage() {
             value={newKeyName}
             onChange={(event) => setNewKeyName(event.target.value)}
             placeholder="Key label (e.g. Home Assistant)"
-            className="flex-1 rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+            className="flex-1 rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white transition focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
           />
           <button
             type="submit"
             disabled={createKeyMutation.isPending}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-60"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:opacity-60"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-4 w-4" aria-hidden="true" />
             Create Key
           </button>
         </form>
@@ -138,7 +180,7 @@ export function AccountPage() {
                 className="rounded-lg bg-emerald-600/30 p-2 text-emerald-100 hover:bg-emerald-600/50"
                 aria-label="Copy API key"
               >
-                <Copy className="h-4 w-4" />
+                <Copy className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -156,26 +198,59 @@ export function AccountPage() {
           <p className="text-sm text-slate-400">No personal API keys created yet.</p>
         ) : (
           <div className="divide-y divide-slate-800 rounded-xl border border-slate-800 bg-[#0b0f19]">
-            {apiKeys.map((apiKey) => (
-              <div key={apiKey.id} className="flex items-center justify-between gap-3 px-4 py-3 text-sm">
-                <div>
-                  <p className="font-medium text-white">{apiKey.name}</p>
-                  <p className="font-mono text-xs text-slate-400">{apiKey.prefix}…</p>
-                </div>
-                <button
-                  type="button"
-                  disabled={deleteKeyMutation.isPending}
-                  onClick={() => deleteKeyMutation.mutate(apiKey.id)}
-                  aria-label={`Revoke ${apiKey.name}`}
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300 disabled:opacity-50"
+            {apiKeys.map((apiKey) => {
+              const createdLabel = formatTimestamp(apiKey.createdAt);
+              const lastUsedLabel = formatTimestamp(apiKey.lastUsedAt);
+              return (
+                <div
+                  key={apiKey.id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm"
                 >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </div>
-            ))}
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-medium text-white">{apiKey.name}</p>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-400">
+                      <span className="font-mono">{apiKey.prefix}…</span>
+                      {createdLabel ? <span>Created {createdLabel}</span> : null}
+                      {lastUsedLabel ? <span>Last used {lastUsedLabel}</span> : null}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={deleteKeyMutation.isPending}
+                    onClick={() => setRevokeTarget(apiKey)}
+                    aria-label={`Revoke ${apiKey.name}`}
+                    className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-rose-300 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={revokeTarget !== null}
+        title="Revoke API Key"
+        description={
+          revokeTarget ? (
+            <span>
+              Revoke <strong className="text-white">{revokeTarget.name}</strong>? Any client using
+              this key will immediately lose access.
+            </span>
+          ) : null
+        }
+        confirmLabel="Revoke"
+        tone="danger"
+        busy={deleteKeyMutation.isPending}
+        onCancel={() => setRevokeTarget(null)}
+        onConfirm={() => {
+          if (revokeTarget) {
+            deleteKeyMutation.mutate(revokeTarget.id);
+          }
+        }}
+      />
     </div>
   );
 }

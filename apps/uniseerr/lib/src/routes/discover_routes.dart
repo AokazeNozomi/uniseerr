@@ -16,15 +16,36 @@ void registerDiscoverRoutes(
   required DiscoverService discoverService,
   required CoverStore coverStore,
 }) {
+  routes.get('/api/v1/discover/providers', (shelf.Request request) async {
+    final auth = authService.requireAuth(authRequestContextFromShelf(request));
+    final items = await discoverService.listProviders(
+      serverAllowAdult: auth.serverAllowAdult,
+      userAllowAdult: auth.user.allowAdult,
+    );
+    return jsonResponse(<String, Object?>{'items': items});
+  });
+
   routes.get('/api/v1/discover', (shelf.Request request) async {
     final auth = authService.requireAuth(authRequestContextFromShelf(request));
     final query = request.url.queryParameters;
     final page = _parsePage(query['page']);
+    final railOffset = _parseNonNegativeQueryInt(
+      query['railOffset'],
+      name: 'railOffset',
+      fallback: 0,
+    );
+    final railLimit = _parsePositiveQueryInt(
+      query['railLimit'],
+      name: 'railLimit',
+      fallback: DiscoverService.defaultRailLimit,
+    );
     final result = await discoverService.discover(
       filter: query['mediaType'] ?? 'all',
       serverAllowAdult: auth.serverAllowAdult,
       userAllowAdult: auth.user.allowAdult,
       page: page,
+      railOffset: railOffset,
+      railLimit: railLimit,
     );
     return jsonResponse(result);
   });
@@ -100,6 +121,7 @@ void registerDiscoverRoutes(
     final result = await discoverService.browseCatalog(
       mediaTypeFilter: query['mediaType'],
       providerId: query['providerId'],
+      rail: query['rail'],
       query: query['query'],
       page: _parsePage(query['page']),
       limit: limit.clamp(1, 100),
@@ -238,6 +260,23 @@ int _parsePositiveQueryInt(
   if (parsed == null || parsed < 1) {
     throw ValidationError(
       'Query parameter "$name" must be a positive integer.',
+    );
+  }
+  return parsed;
+}
+
+int _parseNonNegativeQueryInt(
+  String? rawValue, {
+  required String name,
+  required int fallback,
+}) {
+  if (rawValue == null || rawValue.trim().isEmpty) {
+    return fallback;
+  }
+  final parsed = int.tryParse(rawValue.trim());
+  if (parsed == null || parsed < 0) {
+    throw ValidationError(
+      'Query parameter "$name" must be a non-negative integer.',
     );
   }
   return parsed;
