@@ -1,8 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Modal, useToast } from '@uniseerr/arr-ui/primitives';
+import { formatActionError, Modal, useToast } from '@uniseerr/arr-ui/primitives';
 import { Flag, Loader2 } from 'lucide-react';
 import { useState } from 'react';
-import { ApiError } from '../../core/api/client';
 import { createIssue, ISSUE_TYPES, type IssueType } from '../../core/api/issues';
 import { queryKeys } from '../../core/api/queryKeys';
 import type { MediaDetail } from '../../core/api/types';
@@ -54,7 +53,7 @@ export function ReportIssueModal({
       await queryClient.invalidateQueries({ queryKey: queryKeys.issuesAll });
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to report issue.', 'error');
+      pushToast(formatActionError(error, 'Unable to report issue.'), 'error');
     },
   });
 

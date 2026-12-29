@@ -3,8 +3,12 @@ import { Ban, Search, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../../app/AuthGate';
-import { ApiError } from '../../core/api/client';
-import { ConfirmDialog, useDebouncedValue, useToast } from '@uniseerr/arr-ui/primitives';
+import {
+  ConfirmDialog,
+  formatActionError,
+  useDebouncedValue,
+  useToast,
+} from '@uniseerr/arr-ui/primitives';
 import {
   listBlocklistItems,
   removeBlocklistItem,
@@ -51,10 +55,7 @@ export function BlocklistSection() {
       await invalidateBlocklistMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to remove blocklist entry',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to remove blocklist entry'), 'error');
     },
   });
 

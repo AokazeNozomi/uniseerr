@@ -395,6 +395,7 @@ Future<List<int>> _readBoundedResponseBody(
     if (builder.length + chunk.length > maxResponseBytes) {
       throw UpstreamError(
         'Response exceeded maximum allowed size of $maxResponseBytes bytes.',
+        code: 'response_size_exceeded',
       );
     }
     builder.add(chunk);

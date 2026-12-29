@@ -1,7 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
-import { Modal } from '@uniseerr/arr-ui/primitives';
+import { formatActionError, Modal } from '@uniseerr/arr-ui/primitives';
 import { type RefObject } from 'react';
-import { ApiError } from '../../core/api/client';
 import { getInstanceOptions } from '../../core/api/instances';
 import { queryKeys } from '../../core/api/queryKeys';
 import type { ServiceInstance } from '../../core/api/types';
@@ -101,9 +100,7 @@ export function InstanceFormModal({
   );
 
   const fetchOptionsError = optionsQuery.isError
-    ? optionsQuery.error instanceof ApiError
-      ? optionsQuery.error.message
-      : 'Unable to fetch instance options.'
+    ? formatActionError(optionsQuery.error, 'Unable to fetch instance options.')
     : null;
 
   return (

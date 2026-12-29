@@ -1,10 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ConfirmDialog, useDebouncedValue, useToast } from '@uniseerr/arr-ui/primitives';
+import {
+  ConfirmDialog,
+  formatActionError,
+  useDebouncedState,
+  useToast,
+} from '@uniseerr/arr-ui/primitives';
 import { AlertCircle, RefreshCw, Search, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../app/AuthGate';
-import { ApiError } from '../../core/api/client';
 import {
   deleteIssue,
   ISSUE_TYPES,
@@ -31,6 +35,9 @@ const STATUS_TABS: readonly { id: IssueStatusTab; label: string }[] = [
   { id: 'resolved', label: 'Resolved' },
   { id: 'all', label: 'All' },
 ];
+
+const isTrimmedQueryEqual = (local: string, external: string) =>
+  local.trim() === external.trim();
 
 function parsePositivePage(raw: string | null): number {
   const parsed = raw ? Number.parseInt(raw, 10) : 1;
@@ -66,16 +73,15 @@ export function IssuesPage() {
   const urlQuery = searchParams.get('q') ?? '';
   const activeIssueId = searchParams.get('issue')?.trim() || null;
 
-  const [searchInput, setSearchInput] = useState(urlQuery);
-  const debouncedSearch = useDebouncedValue(searchInput, 150);
-  const effectiveSearch = searchInput.length === 0 ? '' : debouncedSearch;
-  const serverQuery = effectiveSearch.trim() || undefined;
+  const {
+    value: searchInput,
+    debouncedValue: debouncedSearch,
+    setValue: setSearchInput,
+    setImmediateValue: setImmediateSearch,
+  } = useDebouncedState(urlQuery, 150, { isEquivalent: isTrimmedQueryEqual });
+  const serverQuery = debouncedSearch.trim() || undefined;
   const effectiveOffset = (serverQuery ?? '') !== urlQuery.trim() ? 0 : offset;
   const [pendingDelete, setPendingDelete] = useState<MediaIssue | null>(null);
-
-  useEffect(() => {
-    setSearchInput(urlQuery);
-  }, [urlQuery]);
 
   useEffect(() => {
     if (debouncedSearch !== searchInput) {
@@ -131,10 +137,7 @@ export function IssuesPage() {
       ]);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to update issue status.',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to update issue status.'), 'error');
     },
   });
 
@@ -150,7 +153,7 @@ export function IssuesPage() {
       await queryClient.invalidateQueries({ queryKey: queryKeys.issuesAll });
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to delete issue.', 'error');
+      pushToast(formatActionError(error, 'Unable to delete issue.'), 'error');
     },
   });
 
@@ -184,7 +187,7 @@ export function IssuesPage() {
   const busy = statusMutation.isPending || deleteMutation.isPending;
 
   function clearFilters() {
-    setSearchInput('');
+    setImmediateSearch('');
     setSearchParams(new URLSearchParams(), { replace: true });
   }
 
@@ -269,7 +272,7 @@ export function IssuesPage() {
             <button
               type="button"
               onClick={() => {
-                setSearchInput('');
+                setImmediateSearch('');
                 updateParams((params) => {
                   params.delete('q');
                   params.delete('page');

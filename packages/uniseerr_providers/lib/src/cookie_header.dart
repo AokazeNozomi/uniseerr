@@ -1,18 +1,13 @@
-import 'package:http/http.dart' as http;
 import 'package:uniseerr_core/uniseerr_core.dart';
+
+export 'package:uniseerr_core/uniseerr_core.dart'
+    show extractSetCookieHeaders, splitSetCookieHeader;
 
 /// Minimum length required before an individual cookie value is added to
 /// secret-echo detection and log redaction.
 const int minIndividualCookieSecretLength = 8;
 
 final RegExp _httpTokenPattern = RegExp(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$");
-final RegExp _nextCookiePairPattern = RegExp(
-  r"^[ \t]*[A-Za-z0-9!#$%&'*+.^_`|~-]+=",
-);
-final RegExp _expiresWeekdayPrefixPattern = RegExp(
-  r';[ \t]*expires[ \t]*=[ \t]*(?:mon|tue|wed|thu|fri|sat|sun|[a-z]+day)[ \t]*$',
-  caseSensitive: false,
-);
 
 /// Returns `true` when [value] matches an RFC 9110 HTTP token.
 bool isValidHttpToken(String value) => _httpTokenPattern.hasMatch(value);
@@ -86,78 +81,4 @@ String? popCookieHeader(Map<String, String> headers) {
     return false;
   });
   return values.isEmpty ? null : values.join('; ');
-}
-
-/// Splits a comma-joined HTTP `Set-Cookie` header value into individual cookie
-/// strings without breaking quoted values or comma-containing `Expires=` dates.
-List<String> splitSetCookieHeader(String raw) {
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty) {
-    return const <String>[];
-  }
-  final result = <String>[];
-  var start = 0;
-  var inQuotes = false;
-  var escaped = false;
-  for (var index = 0; index < trimmed.length; index++) {
-    final code = trimmed.codeUnitAt(index);
-    if (inQuotes) {
-      if (escaped) {
-        escaped = false;
-      } else if (code == 0x5c /* \ */ ) {
-        escaped = true;
-      } else if (code == 0x22 /* " */ ) {
-        inQuotes = false;
-      }
-      continue;
-    }
-    if (code == 0x22 /* " */ ) {
-      inQuotes = true;
-      continue;
-    }
-    if (code != 0x2c /* , */ ) {
-      continue;
-    }
-    final beforeComma = trimmed.substring(start, index);
-    if (_expiresWeekdayPrefixPattern.hasMatch(beforeComma)) {
-      continue;
-    }
-    final afterComma = trimmed.substring(index + 1);
-    if (_nextCookiePairPattern.hasMatch(afterComma)) {
-      final candidate = beforeComma.trim();
-      if (candidate.isNotEmpty) {
-        result.add(candidate);
-      }
-      start = index + 1;
-    }
-  }
-  final tail = trimmed.substring(start).trim();
-  if (tail.isNotEmpty) {
-    result.add(tail);
-  }
-  return result;
-}
-
-/// Extracts individual `Set-Cookie` headers from [streamed], preserving raw
-/// multi-value headers when available and safely splitting comma-joined headers
-/// for non-[MultiHeaderStreamedResponse] clients.
-List<String> extractSetCookieHeaders(http.StreamedResponse streamed) {
-  if (streamed is MultiHeaderStreamedResponse) {
-    final rawValues = <String>[];
-    for (final entry in streamed.rawHeaders.entries) {
-      if (entry.key.toLowerCase() == 'set-cookie') {
-        rawValues.addAll(entry.value);
-      }
-    }
-    if (rawValues.isNotEmpty) {
-      return rawValues;
-    }
-  }
-  final values = <String>[];
-  for (final entry in streamed.headers.entries) {
-    if (entry.key.toLowerCase() == 'set-cookie' && entry.value.isNotEmpty) {
-      values.addAll(splitSetCookieHeader(entry.value));
-    }
-  }
-  return values;
 }

@@ -4361,5 +4361,76 @@ function* provider(operation, input) {
       );
       expect(await livePool.debugEngineIdsFor(extId), contains(extId));
     });
+
+    test('installFromRepo rejects a remote script exceeding maxScriptBytes without writing artifact or DB row', () async {
+      final oversizedId = 'oversized_script_ext';
+      final oversizedScript = _sampleExtensionScript(
+        id: oversizedId,
+        name: 'Oversized Script Ext',
+      );
+      final oversizedSha = _sha256(oversizedScript);
+      final scriptBytes = utf8.encode(oversizedScript);
+      expect(scriptBytes.length, greaterThan(120));
+
+      final database = UniseerrDatabase.inMemory();
+      addTearDown(database.close);
+      database.metadataExtensions.createRepo(
+        id: 'oversized-script-repo',
+        name: 'Oversized Script Repo',
+        url: 'https://repo.example.com/index.json',
+      );
+      database.metadataExtensions.replaceRepoEntries(
+        repoId: 'oversized-script-repo',
+        entries: <MetadataRepoEntryRecord>[
+          MetadataRepoEntryRecord(
+            repoId: 'oversized-script-repo',
+            extensionId: oversizedId,
+            name: 'Oversized Script Ext',
+            version: '1.0.0',
+            description: 'Exceeds maxScriptBytes',
+            scriptUrl: 'https://repo.example.com/$oversizedId.js',
+            sha256: oversizedSha,
+            contentRating: 'safe',
+            languages: const <String>['en'],
+            media: const <String>['movie'],
+            hosts: const <String>['api.ext.example.com'],
+            covers: const <String>['cdn.ext.example.com'],
+            manifest: const <String, Object?>{},
+            updatedAt: DateTime.utc(2026, 12, 29, 12, 0),
+          ),
+        ],
+      );
+
+      final service = MetadataExtensionService(
+        database: database,
+        config: UniseerrConfig(configDir: tempDir.path, anilistEnabled: false),
+        publicHttpClient: MockClient(
+          (request) async => http.Response.bytes(
+            scriptBytes,
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/javascript',
+            },
+          ),
+        ),
+        maxScriptBytes: 120,
+      );
+      addTearDown(service.close);
+
+      await expectLater(
+        () => service.installFromRepo(
+          repoId: 'oversized-script-repo',
+          extensionId: oversizedId,
+          allowAdult: false,
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+
+      final artifactFile = File(
+        path.join(service.extensionsDirectory.path, '$oversizedId.js'),
+      );
+      expect(await artifactFile.exists(), isFalse);
+      expect(database.metadataExtensions.getInstalledById(oversizedId), isNull);
+    });
   });
 }

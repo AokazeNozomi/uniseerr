@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -18,6 +18,7 @@ import {
   Badge,
   ErrorBanner,
   formatActionError,
+  runWithConcurrency,
   useBusyIds,
   useDebouncedValue,
   useToast,
@@ -87,7 +88,6 @@ export function LibraryView() {
 
   const debouncedQuery = useDebouncedValue(query, SEARCH_DEBOUNCE_MS);
   const { addBusyId, removeBusyId, isBusy } = useBusyIds();
-  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   const libraryQuery = useQuery({
     queryKey: arrQueryKeys.library,
@@ -327,12 +327,6 @@ export function LibraryView() {
   const allVisibleSelected = visibleKeys.length > 0 && selectedVisibleCount === visibleKeys.length;
   const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
 
-  useEffect(() => {
-    if (selectAllRef.current) {
-      selectAllRef.current.indeterminate = someVisibleSelected;
-    }
-  }, [someVisibleSelected]);
-
   const activeWork = useMemo(
     () =>
       activeWorkKey
@@ -352,10 +346,13 @@ export function LibraryView() {
 
   function toggleWorkSelected(key: string) {
     setSelectedKeys((current) => {
-      const next = new Set(current);
+      const next = new Set<string>();
+      for (const existingKey of current) {
+        if (validKeys.has(existingKey)) next.add(existingKey);
+      }
       if (next.has(key)) {
         next.delete(key);
-      } else {
+      } else if (validKeys.has(key)) {
         next.add(key);
       }
       return next;
@@ -364,8 +361,13 @@ export function LibraryView() {
 
   function toggleAllVisible() {
     setSelectedKeys((current) => {
-      const next = new Set(current);
-      if (allVisibleSelected) {
+      const next = new Set<string>();
+      for (const existingKey of current) {
+        if (validKeys.has(existingKey)) next.add(existingKey);
+      }
+      const allSelected =
+        visibleKeys.length > 0 && visibleKeys.every((key) => next.has(key));
+      if (allSelected) {
         for (const key of visibleKeys) next.delete(key);
       } else {
         for (const key of visibleKeys) next.add(key);
@@ -383,12 +385,10 @@ export function LibraryView() {
     for (const key of targetKeys) addBusyId(key);
 
     try {
-      const settled = await Promise.allSettled(
-        targets.map((work) =>
-          action === 'metadata'
-            ? api.hydrateLibraryWork(work.id, work.providerId)
-            : api.reinjectComicInfo(work.id, work.providerId),
-        ),
+      const settled = await runWithConcurrency(targets, 4, (work) =>
+        action === 'metadata'
+          ? api.hydrateLibraryWork(work.id, work.providerId)
+          : api.reinjectComicInfo(work.id, work.providerId),
       );
 
       let succeeded = 0;
@@ -608,7 +608,11 @@ export function LibraryView() {
               <tr>
                 <th className="w-10 px-4 py-2.5">
                   <input
-                    ref={selectAllRef}
+                    ref={(element) => {
+                      if (element) {
+                        element.indeterminate = someVisibleSelected;
+                      }
+                    }}
                     type="checkbox"
                     aria-label="Select all visible works"
                     checked={allVisibleSelected}

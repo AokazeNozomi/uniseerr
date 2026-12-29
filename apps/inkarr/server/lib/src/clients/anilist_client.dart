@@ -74,10 +74,11 @@ final class AniListMangaMetadata {
 /// Clean read-only AniList GraphQL client for manga search and metadata
 /// hydration. Uses [PublicHttpClient] pinned strictly to `graphql.anilist.co`.
 final class AniListClient {
-  AniListClient({http.Client? httpClient})
+  AniListClient({http.Client? httpClient, ProviderPool? providerPool})
     : _catalog = CatalogExtension(
         'anilist',
         'graphql.anilist.co',
+        pool: providerPool,
         client: httpClient,
       );
   final CatalogExtension _catalog;

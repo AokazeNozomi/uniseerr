@@ -558,7 +558,7 @@ final class OutboundHttpExecutor {
       normalizedHeaders[entry.key.toLowerCase()] = entry.value;
     }
 
-    final setCookieValues = _extractSetCookieHeaders(response);
+    final setCookieValues = extractSetCookieHeaders(response);
     return _OpenedHop(
       statusCode: response.statusCode,
       headers: normalizedHeaders,
@@ -594,21 +594,6 @@ final class OutboundHttpExecutor {
       }
     }
     return false;
-  }
-
-  List<String> _extractSetCookieHeaders(http.StreamedResponse response) {
-    if (response is MultiHeaderStreamedResponse) {
-      return response.rawHeaders['set-cookie'] ?? const <String>[];
-    }
-    final splitValues = response.headersSplitValues['set-cookie'];
-    if (splitValues != null && splitValues.isNotEmpty) {
-      return splitValues;
-    }
-    final raw = response.headers['set-cookie'];
-    if (raw == null || raw.isEmpty) {
-      return const <String>[];
-    }
-    return <String>[raw];
   }
 
   /// Releases owned HTTP clients. Idempotent.

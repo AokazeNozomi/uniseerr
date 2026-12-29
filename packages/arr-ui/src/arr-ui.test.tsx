@@ -8,14 +8,20 @@ import { ArrAppShell } from './AppShell';
 import { ArrSettingsShell } from './ArrSettingsShell';
 import { ArrAuthView } from './AuthView';
 import { ArrBrowseView } from './BrowseView';
+import { BrowseDetailModal } from './BrowseDetailModal';
 import { ExtensionSettingsModal } from './ExtensionSettingsModal';
+import { ExtensionTrustModal } from './ExtensionTrustModal';
 import { ApiError, isSafeHttpOrRelativeUrl, requestJson } from './http';
+import { runWithConcurrency, useDebouncedState } from './index';
 import { Layout } from './Layout';
+import * as primitives from './primitives';
 import { ProwlarrReleaseSearchPanel } from './ProwlarrReleaseSearchPanel';
 import { arrQueryKeys, resetArrSessionQueries } from './queries';
 import { ArrQueueView } from './QueueView';
+import { SearchableSelect } from './SearchableSelect';
 import { createMockArrApi, createTestQueryClient, renderWithProviders } from './test/renderWithProviders';
-import { Modal } from './ui';
+import { ToastProvider, useToast } from './Toast';
+import { ImageLightbox, Modal } from './ui';
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -1890,5 +1896,420 @@ describe('ArrSettingsShell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
     expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Slice 1C primitives and modals', () => {
+  it('exports formatActionError and useDebouncedState from primitives and keeps runWithConcurrency root-only', () => {
+    expect(typeof primitives.formatActionError).toBe('function');
+    expect(typeof primitives.useDebouncedState).toBe('function');
+    expect('runWithConcurrency' in primitives).toBe(false);
+    expect(typeof runWithConcurrency).toBe('function');
+  });
+
+  it('useDebouncedState syncs externalValue on first render, cancels pending timer, and supports setImmediateValue', () => {
+    vi.useFakeTimers();
+    const observedRenders: Array<{ external: string; value: string; debouncedValue: string }> = [];
+    let latestController!: ReturnType<typeof useDebouncedState<string>>;
+
+    function Harness({ external }: { external: string }) {
+      const controller = useDebouncedState(external, 200);
+      latestController = controller;
+      observedRenders.push({
+        external,
+        value: controller.value,
+        debouncedValue: controller.debouncedValue,
+      });
+      return (
+        <div>
+          <span data-testid="value">{controller.value}</span>
+          <span data-testid="debounced">{controller.debouncedValue}</span>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness external="alpha" />);
+    expect(screen.getByTestId('value')).toHaveTextContent('alpha');
+    expect(screen.getByTestId('debounced')).toHaveTextContent('alpha');
+
+    // Typing schedules debounce; clear-then-retype leaves only final value.
+    act(() => {
+      latestController.setValue('temp');
+    });
+    expect(screen.getByTestId('value')).toHaveTextContent('temp');
+    expect(screen.getByTestId('debounced')).toHaveTextContent('alpha');
+
+    act(() => {
+      latestController.setValue('');
+      latestController.setValue('beta');
+    });
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.getByTestId('value')).toHaveTextContent('beta');
+    expect(screen.getByTestId('debounced')).toHaveTextContent('beta');
+
+    // setImmediateValue updates both synchronously and cancels pending timer.
+    act(() => {
+      latestController.setValue('pending-stale');
+    });
+    act(() => {
+      latestController.setImmediateValue('immediate');
+    });
+    expect(screen.getByTestId('value')).toHaveTextContent('immediate');
+    expect(screen.getByTestId('debounced')).toHaveTextContent('immediate');
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(screen.getByTestId('debounced')).toHaveTextContent('immediate');
+
+    // Changing externalValue updates BOTH value and debouncedValue on the first render with zero stale frame and cancels pending timer.
+    act(() => {
+      latestController.setValue('will-cancel');
+    });
+    observedRenders.length = 0;
+    rerender(<Harness external="gamma" />);
+    expect(observedRenders.length).toBeGreaterThan(0);
+    expect(observedRenders[0]).toEqual({
+      external: 'gamma',
+      value: 'gamma',
+      debouncedValue: 'gamma',
+    });
+    expect(screen.getByTestId('value')).toHaveTextContent('gamma');
+    expect(screen.getByTestId('debounced')).toHaveTextContent('gamma');
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(screen.getByTestId('value')).toHaveTextContent('gamma');
+    expect(screen.getByTestId('debounced')).toHaveTextContent('gamma');
+  });
+
+  it('useDebouncedState respects isEquivalent when externalValue commits a trimmed match', () => {
+    vi.useFakeTimers();
+    let latestController!: ReturnType<typeof useDebouncedState<string>>;
+    const isTrimmedEqual = (local: string, external: string) => local.trim() === external.trim();
+
+    function Harness({ external }: { external: string }) {
+      const controller = useDebouncedState(external, 200, { isEquivalent: isTrimmedEqual });
+      latestController = controller;
+      return (
+        <div>
+          <span data-testid="value">{controller.value}</span>
+          <span data-testid="debounced">{controller.debouncedValue}</span>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness external="" />);
+
+    act(() => {
+      latestController.setValue('Star ');
+    });
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.getByTestId('value').textContent).toBe('Star ');
+    expect(screen.getByTestId('debounced').textContent).toBe('Star ');
+
+    // User continues typing while URL commits trimmed "Star".
+    act(() => {
+      latestController.setValue('Star W');
+    });
+    rerender(<Harness external="Star" />);
+
+    expect(screen.getByTestId('value').textContent).toBe('Star W');
+    expect(screen.getByTestId('debounced').textContent).toBe('Star ');
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.getByTestId('value').textContent).toBe('Star W');
+    expect(screen.getByTestId('debounced').textContent).toBe('Star W');
+
+    // A non-equivalent external jump syncs both synchronously and cancels pending timers.
+    act(() => {
+      latestController.setValue('Pending Cancel');
+    });
+    rerender(<Harness external="Other" />);
+    expect(screen.getByTestId('value').textContent).toBe('Other');
+    expect(screen.getByTestId('debounced').textContent).toBe('Other');
+
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(screen.getByTestId('value').textContent).toBe('Other');
+    expect(screen.getByTestId('debounced').textContent).toBe('Other');
+  });
+
+  it('runWithConcurrency caps active workers, preserves order, settles rejections, and handles empty arrays', async () => {
+    await expect(runWithConcurrency([], 4, async () => 'x')).resolves.toEqual([]);
+
+    let active = 0;
+    let maxActive = 0;
+    const resolvers: Array<() => void> = [];
+    const items = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    const promise = runWithConcurrency(items, 4, (item) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      return new Promise<string>((resolve, reject) => {
+        resolvers[item] = () => {
+          active -= 1;
+          if (item === 2) {
+            reject(new Error('boom-2'));
+          } else {
+            resolve(`ok-${item}`);
+          }
+        };
+      });
+    });
+
+    await Promise.resolve();
+    expect(maxActive).toBe(4);
+    expect(active).toBe(4);
+
+    // Resolve out of order to confirm input ordering is preserved.
+    resolvers[3]();
+    await Promise.resolve();
+    await Promise.resolve();
+    resolvers[0]();
+    resolvers[2]();
+    resolvers[1]();
+    await Promise.resolve();
+    await Promise.resolve();
+    for (let i = 4; i < items.length; i += 1) {
+      await waitFor(() => expect(resolvers[i]).toBeDefined());
+      resolvers[i]();
+    }
+
+    const results = await promise;
+    expect(maxActive).toBe(4);
+    expect(results).toHaveLength(8);
+    expect(results[0]).toEqual({ status: 'fulfilled', value: 'ok-0' });
+    expect(results[2].status).toBe('rejected');
+    expect((results[2] as PromiseRejectedResult).reason).toBeInstanceOf(Error);
+    expect(results[7]).toEqual({ status: 'fulfilled', value: 'ok-7' });
+  });
+
+  it('ImageLightbox clamps active index cleanly when images shrink', () => {
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <ImageLightbox
+        images={[
+          { src: '/1.png', alt: 'First' },
+          { src: '/2.png', alt: 'Second' },
+          { src: '/3.png', alt: 'Third' },
+        ]}
+        initialIndex={0}
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(screen.getByRole('img', { name: 'Third' })).toBeInTheDocument();
+    expect(screen.getByText('3 / 3')).toBeInTheDocument();
+
+    rerender(
+      <ImageLightbox
+        images={[
+          { src: '/1.png', alt: 'First' },
+          { src: '/2.png', alt: 'Second' },
+        ]}
+        initialIndex={0}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'Second' })).toBeInTheDocument();
+    expect(screen.getByText('2 / 2')).toBeInTheDocument();
+  });
+
+  it('Toast always mounts separate polite and assertive live regions and clears evicted timers past cap of 5', () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(window, 'clearTimeout');
+    let toastApi!: ReturnType<typeof useToast>;
+
+    function Harness() {
+      toastApi = useToast();
+      return <div>Content</div>;
+    }
+
+    const { container } = render(
+      <ToastProvider defaultDurationMs={5000}>
+        <Harness />
+      </ToastProvider>,
+    );
+
+    const politeRegion = container.querySelector('[aria-live="polite"]');
+    const assertiveRegion = container.querySelector('[aria-live="assertive"]');
+    expect(politeRegion).not.toBeNull();
+    expect(assertiveRegion).not.toBeNull();
+
+    act(() => {
+      toastApi.info('Toast 1');
+      toastApi.info('Toast 2');
+      toastApi.info('Toast 3');
+      toastApi.info('Toast 4');
+      toastApi.error('Error 5');
+    });
+
+    expect(politeRegion?.querySelector('[role="alert"]')).toBeNull();
+    expect(assertiveRegion?.querySelector('[role="alert"]')).toHaveTextContent('Error 5');
+
+    const clearsBeforeEviction = clearTimeoutSpy.mock.calls.length;
+    act(() => {
+      toastApi.info('Toast 6');
+    });
+
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeEviction);
+    expect(screen.queryByText('Toast 1')).not.toBeInTheDocument();
+    expect(screen.getByText('Toast 6')).toBeInTheDocument();
+  });
+
+  it('SearchableSelect closes on Tab and external blur, stays open on null relatedTarget, and clamps activeIndex when options shrink', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <div>
+        <button type="button">Outside</button>
+        <SearchableSelect
+          ariaLabel="Source"
+          value="opt-4"
+          onChange={onChange}
+          options={[
+            { value: 'opt-1', label: 'One' },
+            { value: 'opt-2', label: 'Two' },
+            { value: 'opt-3', label: 'Three' },
+            { value: 'opt-4', label: 'Four' },
+          ]}
+        />
+      </div>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Source' });
+    fireEvent.click(trigger);
+    const combobox = screen.getByRole('combobox', { name: 'Search Source' });
+    expect(combobox).toHaveAttribute('aria-activedescendant', expect.stringContaining('-opt-3'));
+
+    // Shrinking options resets/clamps activeIndex instead of pointing past the end.
+    rerender(
+      <div>
+        <button type="button">Outside</button>
+        <SearchableSelect
+          ariaLabel="Source"
+          value="opt-4"
+          onChange={onChange}
+          options={[
+            { value: 'opt-1', label: 'One' },
+            { value: 'opt-2', label: 'Two' },
+          ]}
+        />
+      </div>,
+    );
+    expect(combobox).toHaveAttribute('aria-activedescendant', expect.stringContaining('-opt-0'));
+
+    // Blur with relatedTarget: null keeps dropdown open.
+    fireEvent.blur(combobox, { relatedTarget: null });
+    expect(screen.getByRole('listbox', { name: 'Source' })).toBeInTheDocument();
+
+    // Blur with external relatedTarget closes dropdown.
+    const outsideButton = screen.getByRole('button', { name: 'Outside' });
+    fireEvent.blur(combobox, { relatedTarget: outsideButton });
+    expect(screen.queryByRole('listbox', { name: 'Source' })).not.toBeInTheDocument();
+
+    // Tab closes dropdown without calling preventDefault.
+    fireEvent.click(trigger);
+    const reopenedCombobox = screen.getByRole('combobox', { name: 'Search Source' });
+    const tabEvent = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    act(() => {
+      reopenedCombobox.dispatchEvent(tabEvent);
+    });
+    expect(tabEvent.defaultPrevented).toBe(false);
+    expect(screen.queryByRole('listbox', { name: 'Source' })).not.toBeInTheDocument();
+  });
+
+  it('locks ExtensionTrustModal and BrowseDetailModal dismissal while busy/requesting', () => {
+    const onCloseTrust = vi.fn();
+    const { unmount } = render(
+      <ExtensionTrustModal
+        bundle={{
+          id: 'ext-lock',
+          repoId: 'repo-1',
+          name: 'Locked Bundle',
+          version: '1.0.0',
+          sha256: 'a'.repeat(32),
+          trustStatus: 'pending_approval',
+          bundleUrl: 'https://example.org/lock.px',
+          installed: true,
+          enabled: false,
+          capabilities: [],
+        }}
+        trustGateName="TrustGate"
+        statusLabel="Pending"
+        hasEcosystems={false}
+        busy
+        onApprove={vi.fn()}
+        onDisable={vi.fn()}
+        onClose={onCloseTrust}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Close modal' })).toBeDisabled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onCloseTrust).not.toHaveBeenCalled();
+    unmount();
+
+    const onCloseDetail = vi.fn();
+    const { rerender } = render(
+      <BrowseDetailModal
+        selectedItem={{
+          providerId: 'ext-1',
+          externalId: 'item-1',
+          title: 'Detail Item',
+          contentRating: 'safe',
+        }}
+        detail={{
+          providerId: 'ext-1',
+          externalId: 'item-1',
+          title: 'Detail Item',
+          contentRating: 'safe',
+        }}
+        coverUrl={null}
+        loadingDetail={false}
+        detailError={null}
+        requesting
+        isMetadataOnly={false}
+        onClose={onCloseDetail}
+        onDownload={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Close modal' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeDisabled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onCloseDetail).not.toHaveBeenCalled();
+
+    rerender(
+      <BrowseDetailModal
+        selectedItem={{
+          providerId: 'ext-1',
+          externalId: 'item-1',
+          title: 'Detail Item',
+          contentRating: 'safe',
+        }}
+        detail={null}
+        coverUrl={null}
+        loadingDetail={false}
+        detailError="Failed"
+        requesting
+        isMetadataOnly={false}
+        onClose={onCloseDetail}
+        onDownload={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Close modal' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeDisabled();
   });
 });

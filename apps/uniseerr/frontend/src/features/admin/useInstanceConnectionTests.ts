@@ -1,7 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useToast } from '@uniseerr/arr-ui/primitives';
+import { formatActionError, useToast } from '@uniseerr/arr-ui/primitives';
 import { useState } from 'react';
-import { ApiError } from '../../core/api/client';
 import { testInstance } from '../../core/api/instances';
 import { queryKeys } from '../../core/api/queryKeys';
 import type { ServiceInstance } from '../../core/api/types';
@@ -36,7 +35,7 @@ export function useInstanceConnectionTests() {
       setLiveResults((previous) => ({ ...previous, [instance.id]: outcome }));
       return outcome;
     } catch (error) {
-      const message = error instanceof ApiError ? error.message : 'Connection test failed';
+      const message = formatActionError(error, 'Connection test failed');
       const outcome = { ok: false, message };
       setLiveResults((previous) => ({ ...previous, [instance.id]: outcome }));
       return outcome;

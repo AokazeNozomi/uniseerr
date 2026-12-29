@@ -1,7 +1,11 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { makeAuthStatus, renderWithAuth } from '../../test/renderWithAuth';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { ToastProvider } from '@uniseerr/arr-ui/primitives';
+import { AuthGate } from '../../app/AuthGate';
+import { createTestQueryClient, makeAuthStatus, renderWithAuth } from '../../test/renderWithAuth';
 import { IssuesPage } from './IssuesPage';
 
 describe('IssuesPage', () => {
@@ -653,5 +657,205 @@ describe('IssuesPage', () => {
     expect(requestedUrls.some((url) => url.includes('q=Needle') && url.includes('offset=100'))).toBe(
       false,
     );
+  });
+
+  it('never dispatches a fetch for the old q when clearing then retyping within 150ms', async () => {
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.includes('/api/v1/issues')) {
+        requestedUrls.push(url);
+        const parsed = new URL(url, 'http://localhost');
+        const q = parsed.searchParams.get('q');
+        return Response.json({
+          items: [
+            {
+              id: q ? `iss-${q}` : 'iss-all',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '1',
+              title: q ? `Issue ${q}` : 'All Issues',
+              isAdult: false,
+              issueType: 'audio',
+              status: 'open',
+              commentCount: 0,
+              createdAt: '2026-12-29T10:00:00Z',
+              updatedAt: '2026-12-29T10:00:00Z',
+            },
+          ],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/issues?q=Old']}>
+            <AuthGate>
+              <IssuesPage />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Issue Old')).toBeVisible();
+    requestedUrls.length = 0;
+
+    const input = screen.getByLabelText('Filter issues');
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.change(input, { target: { value: 'New' } });
+
+    expect(await screen.findByText('Issue New')).toBeVisible();
+    expect(requestedUrls.some((url) => url.includes('q=Old'))).toBe(false);
+    expect(requestedUrls.some((url) => !url.includes('q='))).toBe(false);
+    expect(requestedUrls.some((url) => url.includes('q=New'))).toBe(true);
+  });
+
+  it('fetches the new q immediately on Back/Forward URL change with zero transient fetch for the old q', async () => {
+    let nav!: ReturnType<typeof useNavigate>;
+    function NavProbe() {
+      nav = useNavigate();
+      return null;
+    }
+
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.includes('/api/v1/issues')) {
+        requestedUrls.push(url);
+        const parsed = new URL(url, 'http://localhost');
+        const q = parsed.searchParams.get('q') ?? 'none';
+        return Response.json({
+          items: [
+            {
+              id: `iss-${q}`,
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '1',
+              title: `Issue ${q}`,
+              isAdult: false,
+              issueType: 'audio',
+              status: 'open',
+              commentCount: 0,
+              createdAt: '2026-12-29T10:00:00Z',
+              updatedAt: '2026-12-29T10:00:00Z',
+            },
+          ],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/issues?q=First&page=2']}>
+            <AuthGate>
+              <IssuesPage />
+              <NavProbe />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Issue First')).toBeVisible();
+    requestedUrls.length = 0;
+
+    act(() => {
+      nav('/issues?q=Second');
+    });
+
+    expect(await screen.findByText('Issue Second')).toBeVisible();
+    expect(requestedUrls.some((url) => url.includes('q=First'))).toBe(false);
+    expect(requestedUrls[0]).toContain('q=Second');
+  });
+
+  it('preserves trailing space in search input after debounced trimmed URL sync', async () => {
+    const user = userEvent.setup();
+    const { useLocation } = await import('react-router-dom');
+
+    function SearchProbe() {
+      const location = useLocation();
+      return <div data-testid="issues-search">{location.search}</div>;
+    }
+
+    const requestedQueries: Array<string | null> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.includes('/api/v1/issues')) {
+        const parsed = new URL(url, 'http://localhost');
+        requestedQueries.push(parsed.searchParams.get('q'));
+        return Response.json({
+          items: [
+            {
+              id: 'iss-star',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '1',
+              title: 'Star Wars',
+              isAdult: false,
+              issueType: 'audio',
+              status: 'open',
+              commentCount: 0,
+              createdAt: '2026-12-29T10:00:00Z',
+              updatedAt: '2026-12-29T10:00:00Z',
+            },
+          ],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/issues']}>
+            <AuthGate>
+              <IssuesPage />
+              <SearchProbe />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Star Wars')).toBeVisible();
+    const input = screen.getByLabelText('Filter issues');
+    await user.type(input, 'Star ');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('issues-search')).toHaveTextContent('?q=Star');
+    });
+    expect(input).toHaveValue('Star ');
+
+    await user.type(input, 'Wars');
+    expect(input).toHaveValue('Star Wars');
+    await waitFor(() => {
+      expect(requestedQueries).toContain('Star Wars');
+    });
   });
 });

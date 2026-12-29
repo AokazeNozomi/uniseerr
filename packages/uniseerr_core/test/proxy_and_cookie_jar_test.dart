@@ -475,6 +475,55 @@ void main() {
         ),
       );
     });
+
+    test('sendWithResolvedHosts fails closed on non-public target or proxy addresses', () async {
+      var connected = false;
+      final client = ConfiguredProxyHttpClient(
+        proxyUri: Uri.parse('http://proxy.example.com:8888'),
+        allowPrivateProxyHost: false,
+        socketConnector: (address, port, {timeout}) async {
+          connected = true;
+          throw const SocketException('must not connect');
+        },
+      );
+      addTearDown(client.close);
+
+      for (final badTarget in <String>[
+        '10.0.0.5',
+        '127.0.0.1',
+        '::ffff:127.0.0.1',
+      ]) {
+        await expectLater(
+          client.sendWithResolvedHosts(
+            http.Request('GET', Uri.parse('http://example.com/ok')),
+            targetAddresses: <InternetAddress>[InternetAddress(badTarget)],
+            proxyAddresses: <InternetAddress>[InternetAddress('93.184.216.34')],
+          ),
+          throwsA(isA<ForbiddenError>()),
+          reason: 'Expected target address "$badTarget" to be rejected',
+        );
+      }
+
+      for (final badProxy in <String>[
+        '10.0.0.5',
+        '127.0.0.1',
+        '::ffff:10.0.0.5',
+      ]) {
+        await expectLater(
+          client.sendWithResolvedHosts(
+            http.Request('GET', Uri.parse('http://example.com/ok')),
+            targetAddresses: <InternetAddress>[
+              InternetAddress('93.184.216.34'),
+            ],
+            proxyAddresses: <InternetAddress>[InternetAddress(badProxy)],
+          ),
+          throwsA(isA<ForbiddenError>()),
+          reason: 'Expected proxy address "$badProxy" to be rejected',
+        );
+      }
+
+      expect(connected, isFalse);
+    });
   });
 
   group('OutboundHttpExecutor allowPrivateProxyHost', () {

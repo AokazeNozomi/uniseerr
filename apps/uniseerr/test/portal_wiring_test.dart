@@ -588,4 +588,64 @@ void main() {
       expect(availableBlockedDetail['availabilityStatus'], 'available');
     },
   );
+
+  test('OpenAPI ServiceInstance and /api/v1/instances schemas declare 4K, Scryer default, and defaultTags fields', () async {
+    final spec = (await File(
+      'docs/api/openapi.yaml',
+    ).readAsString()).replaceAll('\r\n', '\n');
+
+    String sectionBetween(String startMarker, String endMarker) {
+      final start = spec.indexOf(startMarker);
+      expect(start, greaterThanOrEqualTo(0), reason: 'Missing $startMarker');
+      final end = spec.indexOf(endMarker, start + startMarker.length);
+      expect(end, greaterThan(start), reason: 'Missing $endMarker');
+      return spec.substring(start, end);
+    }
+
+    final serviceInstanceSchema = sectionBetween(
+      '    ServiceInstance:\n',
+      '    AppSettings:\n',
+    );
+    final postInstancesSection = sectionBetween(
+      '  /api/v1/instances:\n',
+      '  /api/v1/instances/{id}:\n',
+    );
+    final patchInstancesSection = sectionBetween(
+      '  /api/v1/instances/{id}:\n',
+      '    delete:\n',
+    );
+
+    for (final (label, block) in <(String, String)>[
+      ('ServiceInstance schema', serviceInstanceSchema),
+      ('POST /api/v1/instances', postInstancesSection),
+      ('PATCH /api/v1/instances/{id}', patchInstancesSection),
+    ]) {
+      for (final field in const <String>[
+        'is4k',
+        'defaultScryerQualityProfileId',
+        'defaultScryerLibraryId',
+        'defaultTags',
+      ]) {
+        expect(
+          RegExp('^\\s+$field:', multiLine: true).hasMatch(block),
+          isTrue,
+          reason: '$label must declare $field',
+        );
+      }
+    }
+
+    for (final clearField in const <String>[
+      'clearDefaultScryerQualityProfileId',
+      'clearDefaultScryerLibraryId',
+    ]) {
+      expect(
+        RegExp(
+          '^\\s+$clearField:',
+          multiLine: true,
+        ).hasMatch(patchInstancesSection),
+        isTrue,
+        reason: 'PATCH /api/v1/instances/{id} must declare $clearField',
+      );
+    }
+  });
 }

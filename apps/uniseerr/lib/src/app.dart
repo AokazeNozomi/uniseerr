@@ -116,6 +116,7 @@ class UniseerrApp {
   final OidcClient? oidcClient;
   final bool ownsDatabase;
   final bool ownsMetadataExtensionService;
+  bool _closed = false;
 
   /// Builds a fully wired [UniseerrApp] with strict security middleware,
   /// declarative auth routing, authenticated zero-CDN `/api-docs`, allowlisted
@@ -368,7 +369,6 @@ class UniseerrApp {
         config: config,
         authService: authService,
         integrationService: integrationService,
-        coverStore: coverStore,
         discoverService: discoverService,
         redactor: resolvedRedactor,
         clock: clock,
@@ -499,8 +499,22 @@ class UniseerrApp {
     }
   }
 
-  /// Releases owned resources cleanly.
+  /// Stops background scheduling, waits for in-flight ticks, and closes
+  /// owned resources idempotently.
+  Future<void> dispose() async {
+    if (_closed) {
+      return;
+    }
+    await portalScheduler.stop();
+    close();
+  }
+
+  /// Releases owned resources cleanly and idempotently.
   void close() {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
     unawaited(portalScheduler.stop());
     coverStore.close();
     if (ownsMetadataExtensionService) {

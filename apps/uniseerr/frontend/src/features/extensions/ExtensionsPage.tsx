@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ConfirmDialog,
+  formatActionError,
   useDebouncedValue,
   useToast,
   type SearchableSelectOption,
@@ -9,7 +10,6 @@ import { FolderGit2, Puzzle, RefreshCw, RotateCcw } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../app/AuthGate';
-import { ApiError } from '../../core/api/client';
 import {
   approveExtension,
   getExtensions,
@@ -360,7 +360,7 @@ export function ExtensionsPage() {
       await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
-      const message = error instanceof ApiError ? error.message : 'Unable to install extension.';
+      const message = formatActionError(error, 'Unable to install extension.');
       setTrustError(message);
       pushToast(message, 'error');
     },
@@ -376,7 +376,7 @@ export function ExtensionsPage() {
       await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
-      const message = error instanceof ApiError ? error.message : 'Approval failed.';
+      const message = formatActionError(error, 'Approval failed.');
       setTrustError(message);
       pushToast(message, 'error');
       void invalidateExtensionMutation(queryClient);
@@ -395,10 +395,7 @@ export function ExtensionsPage() {
       await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to update extension.',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to update extension.'), 'error');
       void invalidateExtensionMutation(queryClient);
     },
   });
@@ -412,10 +409,7 @@ export function ExtensionsPage() {
       await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to remove extension.',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to remove extension.'), 'error');
     },
   });
 
@@ -432,10 +426,7 @@ export function ExtensionsPage() {
       await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to restore built-in extensions.',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to restore built-in extensions.'), 'error');
     },
   });
 

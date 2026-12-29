@@ -2442,4 +2442,134 @@ Future<void> main() async {
     expect(persisted.subtitlesError, contains('[REDACTED]'));
     expect(persisted.subtitlesError, isNot(contains(leakSecret)));
   });
+
+  test('PhonarrApp.create rolls back owned DB without closing caller DB on mid-construction failure', () async {
+    final callerDb = PhonarrDatabase.inMemory();
+    addTearDown(callerDb.close);
+
+    expect(
+      () => PhonarrApp.create(
+        config: PhonarrConfig(
+          configDir: path.join(tempDir.path, 'fail_cfg'),
+          dataDir: path.join(tempDir.path, 'fail_data'),
+          asmrDir: path.join(tempDir.path, 'fail_data', 'media', 'asmr'),
+          doujinshiDir: path.join(tempDir.path, 'fail_data', 'doujinshi'),
+          apiKey: 'phonarr-api-key-test',
+          runnerUrl: 'http://runner.internal:8091',
+          runnerToken: 'runner-token',
+          prowlarrUrl: 'ftp://invalid.example',
+          prowlarrApiKey: 'key',
+        ),
+        database: callerDb,
+      ),
+      throwsA(isA<ArgumentError>()),
+    );
+    expect(callerDb.manager.database.select('SELECT 1 AS ok').single['ok'], 1);
+
+    final ownedConfig = PhonarrConfig(
+      configDir: path.join(tempDir.path, 'owned_fail_cfg'),
+      dataDir: path.join(tempDir.path, 'owned_fail_data'),
+      asmrDir: path.join(tempDir.path, 'owned_fail_data', 'media', 'asmr'),
+      doujinshiDir: path.join(tempDir.path, 'owned_fail_data', 'doujinshi'),
+      apiKey: 'phonarr-api-key-test',
+      runnerUrl: 'http://runner.internal:8091',
+      runnerToken: 'runner-token',
+      prowlarrUrl: 'ftp://invalid.example',
+      prowlarrApiKey: 'key',
+    );
+    expect(
+      () => PhonarrApp.create(config: ownedConfig),
+      throwsA(isA<ArgumentError>()),
+    );
+    final dbFile = File(ownedConfig.databasePath);
+    expect(dbFile.existsSync(), isTrue);
+    // Confirm SQLite handle was closed cleanly (deletable on Windows).
+    dbFile.deleteSync();
+    expect(dbFile.existsSync(), isFalse);
+  });
+
+  test('ExtrasService rejects oversized extra files and CBZ exports with bounded reads', () async {
+    final asmrDir = Directory(path.join(tempDir.path, 'extras_asmr'));
+    final doujinshiDir = Directory(path.join(tempDir.path, 'extras_doujin'));
+    final extrasDir = Directory(
+      path.join(asmrDir.path, '[RJ09999999] Bounded', '_extras'),
+    );
+    await extrasDir.create(recursive: true);
+
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+    db.works.upsert(
+      const AsmrWorkRecord(
+        externalId: 'RJ09999999',
+        providerId: 'retail',
+        workCode: 'RJ09999999',
+        title: 'Bounded',
+        voiceActors: <String>[],
+        tags: <String>[],
+        relativePath: '[RJ09999999] Bounded',
+        trackCount: 0,
+        hasScripts: false,
+        hasExtras: true,
+        extrasCount: 2,
+        isAdult: false,
+        updatedAt: fixedTimestamp,
+      ),
+    );
+
+    final twelveBytes = <int>[..._jpegBytes, 1, 2, 3, 4];
+    await File(path.join(extrasDir.path, '01.jpg')).writeAsBytes(twelveBytes);
+    await File(path.join(extrasDir.path, '02.jpg')).writeAsBytes(twelveBytes);
+
+    final singleLimited = ExtrasService(
+      asmrDirectory: asmrDir,
+      doujinshiDirectory: doujinshiDir,
+      database: db,
+      maxSingleExtraBytes: 10,
+      maxCbzTotalBytes: 30,
+    );
+    await expectLater(
+      singleLimited.readExtraFile('RJ09999999', '01.jpg', providerId: 'retail'),
+      throwsA(
+        isA<ValidationError>().having(
+          (e) => e.message,
+          'message',
+          'Extra file exceeds maximum allowed size of 10 bytes.',
+        ),
+      ),
+    );
+    await expectLater(
+      singleLimited.buildExtrasCbzBytes('RJ09999999', providerId: 'retail'),
+      throwsA(
+        isA<ValidationError>().having(
+          (e) => e.message,
+          'message',
+          'Extra file exceeds maximum allowed size of 10 bytes.',
+        ),
+      ),
+    );
+
+    final totalLimited = ExtrasService(
+      asmrDirectory: asmrDir,
+      doujinshiDirectory: doujinshiDir,
+      database: db,
+      maxSingleExtraBytes: 12,
+      maxCbzTotalBytes: 20,
+    );
+    final singleServed = await totalLimited.readExtraFile(
+      'RJ09999999',
+      '01.jpg',
+      providerId: 'retail',
+    );
+    expect(singleServed.bytes, twelveBytes);
+    await expectLater(
+      totalLimited.buildExtrasCbzBytes('RJ09999999', providerId: 'retail'),
+      throwsA(
+        isA<ValidationError>().having(
+          (e) => e.message,
+          'message',
+          'Extras CBZ export exceeds maximum total size of 20 bytes.',
+        ),
+      ),
+    );
+  });
 }

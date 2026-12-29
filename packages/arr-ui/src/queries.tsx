@@ -10,7 +10,9 @@ import type {
   ArrExtensionBundle,
   ArrExtensionRepo,
 } from './api';
-import { ApiError } from './http';
+import { formatActionError } from './primitives/http';
+
+export { formatActionError };
 
 export const QUEUE_POLL_INTERVAL_MS = 3000;
 
@@ -91,14 +93,36 @@ export function buildQueuedKeys(
   return keys;
 }
 
-export function formatActionError(caught: unknown, fallback: string): string {
-  if (caught instanceof ApiError) {
-    return caught.message;
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  if (items.length === 0) {
+    return [];
   }
-  if (caught instanceof Error && caught.message.trim()) {
-    return caught.message;
-  }
-  return fallback;
+  const normalizedLimit = Math.min(items.length, Math.max(1, Math.floor(limit)));
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  let nextIndex = 0;
+
+  const runners = Array.from({ length: normalizedLimit }, async () => {
+    while (true) {
+      const currentIndex = nextIndex;
+      if (currentIndex >= items.length) {
+        return;
+      }
+      nextIndex += 1;
+      try {
+        const value = await worker(items[currentIndex], currentIndex);
+        results[currentIndex] = { status: 'fulfilled', value };
+      } catch (reason) {
+        results[currentIndex] = { status: 'rejected', reason };
+      }
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
 }
 
 export interface ArrQueryApi {

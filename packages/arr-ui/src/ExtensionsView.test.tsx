@@ -8,8 +8,8 @@ import {
 } from './api';
 import { ArrExtensionsView } from './ExtensionsView';
 import { ApiError } from './http';
-import type { ArrQueryApi } from './queries';
-import { createMockArrApi, renderWithProviders } from './test/renderWithProviders';
+import { arrQueryKeys, type ArrQueryApi } from './queries';
+import { createMockArrApi, createTestQueryClient, renderWithProviders } from './test/renderWithProviders';
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -799,6 +799,100 @@ describe('ArrExtensionsView', () => {
     expect(await screen.findByText('Removed repository "Repo A".')).toBeInTheDocument();
     expect(await screen.findByText('Bundle B')).toBeInTheDocument();
     expect(getExtensions).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidates instead of writing [updated] when extensions cache is undefined during approve or disable', async () => {
+    const bundleA: ArrExtensionBundle = {
+      id: 'ext-a',
+      repoId: 'repo-1',
+      name: 'Bundle A',
+      version: '1.0.0',
+      sha256: '1111111111111111',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/a.px',
+      installed: true,
+      enabled: false,
+      capabilities: [],
+    };
+    const bundleB: ArrExtensionBundle = {
+      id: 'ext-b',
+      repoId: 'repo-1',
+      name: 'Bundle B',
+      version: '1.0.0',
+      sha256: '2222222222222222',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/b.px',
+      installed: true,
+      enabled: false,
+      capabilities: [],
+    };
+    const approvedA: ArrExtensionBundle = { ...bundleA, trustStatus: 'approved', enabled: true };
+    const disabledB: ArrExtensionBundle = { ...bundleB, trustStatus: 'disabled', enabled: false };
+
+    let resolveApprove!: (value: ArrExtensionBundle) => void;
+    let resolveDisable!: (value: ArrExtensionBundle) => void;
+
+    const queryClient = createTestQueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const setQueryDataSpy = vi.spyOn(queryClient, 'setQueryData');
+
+    const getExtensions = vi
+      .fn<() => Promise<ArrExtensionBundle[]>>()
+      .mockResolvedValueOnce([bundleA, bundleB])
+      .mockResolvedValueOnce([approvedA, bundleB])
+      .mockResolvedValue([approvedA, disabledB]);
+
+    const api = createMockExtensionsApi({
+      getExtensions,
+      approveExtension: vi.fn(
+        () =>
+          new Promise<ArrExtensionBundle>((resolve) => {
+            resolveApprove = resolve;
+          }),
+      ),
+      disableExtension: vi.fn(
+        () =>
+          new Promise<ArrExtensionBundle>((resolve) => {
+            resolveDisable = resolve;
+          }),
+      ),
+    });
+
+    renderWithProviders(
+      <ArrExtensionsView runnerName="phonarr-runner" trustGateName="TrustGate" />,
+      { api, queryClient, initialEntries: ['/extensions'] },
+    );
+
+    const reviewButtons = await screen.findAllByRole('button', { name: 'Review Trust Gate' });
+    fireEvent.click(reviewButtons[0]);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(api.approveExtension).toHaveBeenCalledTimes(1));
+
+    queryClient.removeQueries({ queryKey: arrQueryKeys.extensions });
+    setQueryDataSpy.mockClear();
+    invalidateSpy.mockClear();
+
+    resolveApprove(approvedA);
+    await waitFor(() =>
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: arrQueryKeys.extensions }),
+    );
+    expect(setQueryDataSpy).not.toHaveBeenCalledWith(arrQueryKeys.extensions, [approvedA]);
+    expect(await screen.findByText('Bundle B')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Disable' }));
+    await waitFor(() => expect(api.disableExtension).toHaveBeenCalledTimes(1));
+
+    queryClient.removeQueries({ queryKey: arrQueryKeys.extensions });
+    setQueryDataSpy.mockClear();
+    invalidateSpy.mockClear();
+
+    resolveDisable(disabledB);
+    await waitFor(() =>
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: arrQueryKeys.extensions }),
+    );
+    expect(setQueryDataSpy).not.toHaveBeenCalledWith(arrQueryKeys.extensions, [disabledB]);
+    expect(await screen.findByText('Bundle A')).toBeInTheDocument();
   });
 });
 

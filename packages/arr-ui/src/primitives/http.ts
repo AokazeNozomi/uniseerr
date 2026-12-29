@@ -149,6 +149,16 @@ export async function requestJson<T>(
   return JSON.parse(rawBody) as T;
 }
 
+export function formatActionError(caught: unknown, fallback: string): string {
+  if (caught instanceof ApiError) {
+    return caught.message;
+  }
+  if (caught instanceof Error && caught.message.trim()) {
+    return caught.message;
+  }
+  return fallback;
+}
+
 export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   const baseUrl = options.baseUrl ? options.baseUrl.replace(/\/+$/, '') : '';
   return {

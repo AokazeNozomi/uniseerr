@@ -2790,4 +2790,174 @@ Future<void> main() async {
       'plain-2',
     );
   });
+
+  test('GET /api/v1/requests escapes backslash/percent/underscore literals and isolates q search across users', () async {
+    final now = DateTime.utc(2026, 12, 29, 10, 0);
+    final database = UniseerrDatabase.inMemory()
+      ..settings.set('allowAdultContent', 'true');
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
+      database: database,
+      clock: () => now,
+    );
+    addTearDown(app.close);
+
+    final admin = database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      allowAdult: true,
+      now: now,
+    );
+    final alice = database.users.createUser(
+      username: 'alice',
+      displayName: 'Alice',
+      role: UserRole.user,
+      allowAdult: false,
+      now: now,
+    );
+    final bob = database.users.createUser(
+      username: 'bob',
+      displayName: 'Bob',
+      role: UserRole.user,
+      allowAdult: false,
+      now: now,
+    );
+    final adminKey =
+        app.authService.createPersonalApiKey(user: admin, name: 'a')['key']
+            as String;
+    final aliceKey =
+        app.authService.createPersonalApiKey(user: alice, name: 'al')['key']
+            as String;
+
+    database.requests
+      ..createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'lit-backslash',
+        ),
+        title: r'Path\Literal Film',
+        isAdult: false,
+        requestedByUserId: alice.id,
+        status: RequestStatus.pending,
+        now: now,
+      )
+      ..createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'lit-percent',
+        ),
+        title: 'Rate 100% Film',
+        isAdult: false,
+        requestedByUserId: alice.id,
+        status: RequestStatus.pending,
+        now: now.add(const Duration(minutes: 1)),
+      )
+      ..createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'lit-underscore',
+        ),
+        title: 'Word_Join Film',
+        isAdult: false,
+        requestedByUserId: alice.id,
+        status: RequestStatus.pending,
+        now: now.add(const Duration(minutes: 2)),
+      )
+      ..createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'lit-decoy',
+        ),
+        title: 'PathLiteral Rate 100X WordXJoin Film',
+        isAdult: false,
+        requestedByUserId: alice.id,
+        status: RequestStatus.pending,
+        now: now.add(const Duration(minutes: 3)),
+      )
+      ..createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'bobprov',
+          externalId: 'bob-secret-ext',
+        ),
+        title: 'Bob Confidential Title',
+        isAdult: false,
+        requestedByUserId: bob.id,
+        status: RequestStatus.pending,
+        now: now.add(const Duration(minutes: 4)),
+      );
+
+    for (final (needle, expectedExtId) in const <(String, String)>[
+      (r'\', 'lit-backslash'),
+      ('%', 'lit-percent'),
+      ('_', 'lit-underscore'),
+    ]) {
+      final resp = await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse(
+            'http://localhost:8080/api/v1/requests?q=${Uri.encodeQueryComponent(needle)}',
+          ),
+          headers: <String, String>{'x-api-key': aliceKey},
+        ),
+      );
+      expect(resp.statusCode, 200);
+      final page =
+          jsonDecode(await resp.readAsString()) as Map<String, Object?>;
+      expect(
+        page['total'],
+        1,
+        reason: 'Expected literal match only for "$needle"',
+      );
+      expect(
+        ((page['items'] as List).single as Map<String, Object?>)['externalId'],
+        expectedExtId,
+      );
+    }
+
+    // Cross-user RBAC isolation: Alice cannot discover Bob's request via q=.
+    for (final term in const <String>[
+      'Bob Confidential',
+      'bobprov',
+      'bob-secret-ext',
+    ]) {
+      final aliceResp = await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse(
+            'http://localhost:8080/api/v1/requests?q=${Uri.encodeQueryComponent(term)}',
+          ),
+          headers: <String, String>{'x-api-key': aliceKey},
+        ),
+      );
+      expect(aliceResp.statusCode, 200);
+      final alicePage =
+          jsonDecode(await aliceResp.readAsString()) as Map<String, Object?>;
+      expect(
+        alicePage['total'],
+        0,
+        reason: 'Alice must not see Bob request matching "$term"',
+      );
+      expect(alicePage['items'], isEmpty);
+    }
+
+    // Admin can still search Bob's request.
+    final adminResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8080/api/v1/requests?q=${Uri.encodeQueryComponent('Bob Confidential')}',
+        ),
+        headers: <String, String>{'x-api-key': adminKey},
+      ),
+    );
+    expect(adminResp.statusCode, 200);
+    final adminPage =
+        jsonDecode(await adminResp.readAsString()) as Map<String, Object?>;
+    expect(adminPage['total'], 1);
+  });
 }

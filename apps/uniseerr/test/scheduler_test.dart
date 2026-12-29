@@ -124,4 +124,65 @@ void main() {
     );
     expect(response.statusCode, 404);
   });
+
+  test('UniseerrApp.dispose awaits in-flight scheduler tick before closing database and is idempotent', () async {
+    final firstSyncStarted = Completer<void>();
+    final releaseFirstSync = Completer<void>();
+    var syncCalls = 0;
+
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(
+        configDir: tempDir.path,
+        anilistEnabled: false,
+        librarySyncIntervalMinutes: 0,
+        requestPollIntervalSeconds: 0,
+      ),
+      internalHttpClient: MockClient((request) async {
+        syncCalls += 1;
+        if (!firstSyncStarted.isCompleted) {
+          firstSyncStarted.complete();
+        }
+        await releaseFirstSync.future;
+        return http.Response('{"Items":[]}', 200);
+      }),
+    );
+    addTearDown(app.close);
+
+    app.database.instances.createInstance(
+      id: 'jellyfin-dispose',
+      kind: ServiceInstanceKind.jellyfin,
+      name: 'Jellyfin',
+      baseUrl: 'http://jellyfin:8096',
+      apiKey: 'jf-key',
+    );
+    app.portalScheduler.start();
+
+    final tickFuture = app.portalScheduler.runLibrarySyncTick();
+    await firstSyncStarted.future;
+    expect(syncCalls, 1);
+
+    var disposeFinished = false;
+    final disposeFuture = app.dispose().then((_) {
+      disposeFinished = true;
+    });
+    expect(disposeFinished, isFalse);
+    // Owned DB must stay open until the in-flight tick completes.
+    expect(app.database.instances.listInstances(), hasLength(1));
+
+    releaseFirstSync.complete();
+    await tickFuture;
+    await disposeFuture;
+    expect(disposeFinished, isTrue);
+
+    // Owned DB is now closed after dispose completes.
+    expect(
+      () => app.database.instances.listInstances(),
+      throwsA(isA<Object>()),
+    );
+
+    // Calling dispose() and close() repeatedly must be safely idempotent.
+    await app.dispose();
+    app.close();
+    await app.dispose();
+  });
 }

@@ -276,7 +276,23 @@ final class ConfiguredProxyHttpClient extends http.BaseClient {
     required List<InternetAddress> targetAddresses,
     List<InternetAddress>? proxyAddresses,
     DateTime? deadline,
-  }) {
+  }) async {
+    for (final address in targetAddresses) {
+      if (!isPublicIpAddress(address)) {
+        throw const ForbiddenError(
+          'Outbound connection to non-public target address is blocked.',
+        );
+      }
+    }
+    if (!allowPrivateProxyHost && proxyAddresses != null) {
+      for (final address in proxyAddresses) {
+        if (!isPublicIpAddress(address)) {
+          throw const ForbiddenError(
+            'Outbound connection to non-public proxy address is blocked.',
+          );
+        }
+      }
+    }
     return _sendInternal(
       request,
       targetAlreadyValidated: targetAddresses.isNotEmpty,

@@ -19,6 +19,7 @@ import 'package:uniseerr_core/src/security/secret_redactor.dart';
 import 'package:uniseerr_core/src/security/service_http_client.dart';
 import 'package:uniseerr_core/src/security/shelf_security_middleware.dart';
 import 'package:uniseerr_core/src/security/url_policy.dart';
+import 'package:uniseerr_core/uniseerr_core.dart' show readFileBytesBounded;
 
 import 'test_support.dart';
 
@@ -1872,6 +1873,27 @@ void main() {
       expect(
         client.mapHttpError(415, 'unsupported archive'),
         isA<UnsupportedMediaTypeError>(),
+      );
+    });
+  });
+
+  group('readFileBytesBounded', () {
+    test('returns exact bytes within bound, null over bound, and throws on non-positive maxBytes', () async {
+      final tempDir = createPackageTestTempDir('read_bounded_');
+      final file = File('${tempDir.path}/sample.bin');
+      const payload = <int>[10, 20, 30, 40, 50];
+      file.writeAsBytesSync(payload);
+
+      expect(await readFileBytesBounded(file, maxBytes: 10), payload);
+      expect(await readFileBytesBounded(file, maxBytes: 5), payload);
+      expect(await readFileBytesBounded(file, maxBytes: 4), isNull);
+      await expectLater(
+        readFileBytesBounded(file, maxBytes: 0),
+        throwsArgumentError,
+      );
+      await expectLater(
+        readFileBytesBounded(file, maxBytes: -1),
+        throwsArgumentError,
       );
     });
   });

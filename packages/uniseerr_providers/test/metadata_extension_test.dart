@@ -515,7 +515,13 @@ function* provider(operation, input) {
       );
       await expectLater(
         smallHost.invoke('test'),
-        throwsA(isA<UpstreamError>()),
+        throwsA(
+          isA<UpstreamError>().having(
+            (error) => error.code,
+            'code',
+            'response_size_exceeded',
+          ),
+        ),
       );
     });
   });

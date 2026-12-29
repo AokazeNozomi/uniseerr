@@ -1,8 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ToggleSwitch, useToast } from '@uniseerr/arr-ui/primitives';
+import { formatActionError, ToggleSwitch, useToast } from '@uniseerr/arr-ui/primitives';
 import { Loader2, RotateCcw, Save } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
-import { ApiError } from '../../core/api/client';
 import { invalidateAdultPolicy, invalidateCatalogQueries } from '../../core/api/invalidate';
 import { queryKeys } from '../../core/api/queryKeys';
 import { getSettings, updateSettings, type UpdateSettingsInput } from '../../core/api/settings';
@@ -116,7 +115,7 @@ export function GeneralSettingsSection() {
       }
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to save settings', 'error');
+      pushToast(formatActionError(error, 'Unable to save settings'), 'error');
     },
   });
 

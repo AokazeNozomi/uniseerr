@@ -1,8 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Modal, useToast } from '@uniseerr/arr-ui/primitives';
+import { formatActionError, Modal, useToast } from '@uniseerr/arr-ui/primitives';
 import { Loader2, Save } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { ApiError } from '../../core/api/client';
 import {
   getExtensionSettings,
   REDACTED_SETTING_PLACEHOLDER,
@@ -86,11 +85,20 @@ export function ExtensionSettingsModal({
       nextUseProxy: boolean | null;
       shouldUpdateProxy: boolean;
     }) => {
+      let settingsSaved = false;
       if (fields.length > 0) {
         await updateExtensionSettings(extensionId, payload);
+        settingsSaved = true;
       }
       if (shouldUpdateProxy) {
-        await updateExtension(extensionId, { useProxy: nextUseProxy });
+        try {
+          await updateExtension(extensionId, { useProxy: nextUseProxy });
+        } catch (error) {
+          if (settingsSaved) {
+            await invalidateExtensionMutation(queryClient, extensionId);
+          }
+          throw error;
+        }
       }
     },
     onSuccess: async (_data, variables) => {
@@ -99,9 +107,7 @@ export function ExtensionSettingsModal({
       onClose();
     },
     onError: (error) => {
-      setFormError(
-        error instanceof ApiError ? error.message : 'Unable to save extension settings.',
-      );
+      setFormError(formatActionError(error, 'Unable to save extension settings.'));
     },
   });
 

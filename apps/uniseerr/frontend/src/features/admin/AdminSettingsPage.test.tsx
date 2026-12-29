@@ -151,7 +151,8 @@ describe('AdminSettingsPage Instances & Users', () => {
     expect(await screen.findByText('Adult Content Policy')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'API Docs' })).toHaveAttribute('href', '/api-docs');
 
-    await user.click(screen.getByRole('tab', { name: 'Service Instances' }));
+    const settingsNav = screen.getByRole('navigation', { name: 'Settings sections' });
+    await user.click(within(settingsNav).getByRole('link', { name: 'Service Instances' }));
     expect(await screen.findByText('Primary Inkarr')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Acquisition' })).toBeVisible();
     expect(screen.getByRole('heading', { name: 'Media Servers' })).toBeVisible();
@@ -220,7 +221,7 @@ describe('AdminSettingsPage Instances & Users', () => {
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
 
     // Users tab supports search, quotaUsed / quotaLimit, Enabled toggle, and per-row saving state.
-    await user.click(screen.getByRole('tab', { name: 'Users & Quotas' }));
+    await user.click(within(settingsNav).getByRole('link', { name: 'Users & Quotas' }));
     expect(await screen.findByText('bob')).toBeInTheDocument();
     expect(screen.getByText('2 /')).toBeVisible();
 
@@ -265,9 +266,10 @@ describe('AdminSettingsPage Instances & Users', () => {
 
     renderSettings('/settings/instances');
     expect(await screen.findByText('No service instances configured')).toBeVisible();
-    expect(screen.getByRole('tab', { name: 'Service Instances' })).toHaveAttribute(
-      'aria-selected',
-      'true',
+    const settingsNav = screen.getByRole('navigation', { name: 'Settings sections' });
+    expect(within(settingsNav).getByRole('link', { name: 'Service Instances' })).toHaveAttribute(
+      'aria-current',
+      'page',
     );
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/api/v1/settings'))).toBe(
       false,
@@ -485,9 +487,10 @@ describe('AdminSettingsPage Instances & Users', () => {
 
     renderSettings('/settings/overrides');
     expect(await screen.findByText('Anime 4K Route')).toBeVisible();
-    expect(screen.getByRole('tab', { name: 'Override Rules' })).toHaveAttribute(
-      'aria-selected',
-      'true',
+    const settingsNav = screen.getByRole('navigation', { name: 'Settings sections' });
+    expect(within(settingsNav).getByRole('link', { name: 'Override Rules' })).toHaveAttribute(
+      'aria-current',
+      'page',
     );
 
     // Toggle rule enabled state

@@ -1,7 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { ApiError } from '../../core/api/client';
 import {
   addExtensionRepo,
   deleteExtensionRepo,
@@ -9,7 +8,7 @@ import {
 } from '../../core/api/extensions';
 import { invalidateExtensionMutation } from '../../core/api/invalidate';
 import type { ExtensionRepo } from '../../core/api/types';
-import { ConfirmDialog, Modal, useToast } from '@uniseerr/arr-ui/primitives';
+import { ConfirmDialog, formatActionError, Modal, useToast } from '@uniseerr/arr-ui/primitives';
 import { Badge } from '../../core/ui/Badge';
 
 function formatSyncTime(value: string | undefined): string {
@@ -68,7 +67,7 @@ export function ExtensionReposModal({
       await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
-      setAddError(error instanceof ApiError ? error.message : 'Unable to add repository.');
+      setAddError(formatActionError(error, 'Unable to add repository.'));
     },
   });
 
@@ -86,7 +85,7 @@ export function ExtensionReposModal({
       await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Repository sync failed.', 'error');
+      pushToast(formatActionError(error, 'Repository sync failed.'), 'error');
     },
     onSettled: (_data, _error, repoId) => {
       setSyncingIds((current) => {
@@ -109,10 +108,7 @@ export function ExtensionReposModal({
       await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to delete repository.',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to delete repository.'), 'error');
     },
   });
 
@@ -132,7 +128,12 @@ export function ExtensionReposModal({
         open={open}
         title="Extension Repositories"
         onClose={onClose}
-        dismissible={!pendingDelete}
+        dismissible={
+          !pendingDelete &&
+          !addMutation.isPending &&
+          !syncMutation.isPending &&
+          !deleteMutation.isPending
+        }
         maxWidthClass="max-w-2xl"
       >
         <div className="space-y-4">

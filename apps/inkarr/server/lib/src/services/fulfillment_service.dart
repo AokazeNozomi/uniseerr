@@ -354,9 +354,11 @@ final class FulfillmentService {
         final cached = await coverCacheService.getOrComputeCachedCover(
           token,
           () async {
-            final bytes = await folderCover!.readAsBytes();
-            if (bytes.length > coverCacheService.maxCoverBytes ||
-                detectRasterImage(bytes) == null) {
+            final bytes = await readFileBytesBounded(
+              folderCover!,
+              maxBytes: coverCacheService.maxCoverBytes,
+            );
+            if (bytes == null || detectRasterImage(bytes) == null) {
               return null;
             }
             return bytes;

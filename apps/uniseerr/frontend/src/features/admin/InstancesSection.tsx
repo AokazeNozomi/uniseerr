@@ -1,8 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ConfirmDialog, useDebouncedValue, useToast } from '@uniseerr/arr-ui/primitives';
+import {
+  ConfirmDialog,
+  formatActionError,
+  useDebouncedValue,
+  useToast,
+} from '@uniseerr/arr-ui/primitives';
 import { Loader2, PlugZap, Plus, RefreshCw, Search, Server, X } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
-import { ApiError } from '../../core/api/client';
 import {
   createInstance,
   deleteInstance,
@@ -192,10 +196,7 @@ export function InstancesSection() {
       await invalidateInstanceMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof Error && error.message ? error.message : 'Unable to save instance',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to save instance'), 'error');
     },
   });
 
@@ -211,7 +212,7 @@ export function InstancesSection() {
       await invalidateInstanceMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to remove instance', 'error');
+      pushToast(formatActionError(error, 'Unable to remove instance'), 'error');
     },
   });
 
@@ -237,10 +238,7 @@ export function InstancesSection() {
       ]);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Media server sync failed',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Media server sync failed'), 'error');
     },
   });
 

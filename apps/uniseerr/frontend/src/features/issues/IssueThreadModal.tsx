@@ -1,9 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { formatTimestamp, Modal, useToast } from '@uniseerr/arr-ui/primitives';
+import {
+  formatActionError,
+  formatTimestamp,
+  Modal,
+  useToast,
+} from '@uniseerr/arr-ui/primitives';
 import { Send } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { ApiError } from '../../core/api/client';
 import { addIssueComment, getIssue, issueTypeLabel, type MediaIssue } from '../../core/api/issues';
 import { queryKeys } from '../../core/api/queryKeys';
 import { buildMediaDetailPath, mediaDomainLabel } from '../../core/api/types';
@@ -47,7 +51,7 @@ export function IssueThreadModal({
       ]);
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to post comment.', 'error');
+      pushToast(formatActionError(error, 'Unable to post comment.'), 'error');
     },
   });
 

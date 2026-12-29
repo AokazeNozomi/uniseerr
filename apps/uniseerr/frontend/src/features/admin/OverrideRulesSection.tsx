@@ -1,9 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ConfirmDialog, useToast } from '@uniseerr/arr-ui/primitives';
+import { ConfirmDialog, formatActionError, useToast } from '@uniseerr/arr-ui/primitives';
 import { Plus, Route as RouteIcon } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useAuth } from '../../app/AuthGate';
-import { ApiError } from '../../core/api/client';
 import { listInstances } from '../../core/api/instances';
 import {
   createOverrideRule,
@@ -106,7 +105,7 @@ export function OverrideRulesSection() {
       await queryClient.invalidateQueries({ queryKey: queryKeys.adminOverrideRules });
     },
     onError: (error) => {
-      const message = error instanceof ApiError ? error.message : 'Unable to save override rule';
+      const message = formatActionError(error, 'Unable to save override rule');
       setFormError(message);
       pushToast(message, 'error');
     },
@@ -122,10 +121,7 @@ export function OverrideRulesSection() {
       await queryClient.invalidateQueries({ queryKey: queryKeys.adminOverrideRules });
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to update override rule',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to update override rule'), 'error');
     },
     onSettled: (_data, _error, variables) => {
       setTogglingIds((prev) => {
@@ -144,10 +140,7 @@ export function OverrideRulesSection() {
       await queryClient.invalidateQueries({ queryKey: queryKeys.adminOverrideRules });
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to delete override rule',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to delete override rule'), 'error');
     },
   });
 

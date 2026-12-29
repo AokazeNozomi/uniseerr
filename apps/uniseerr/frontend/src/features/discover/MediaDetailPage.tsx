@@ -1,12 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useToast } from '@uniseerr/arr-ui/primitives';
+import { formatActionError, useToast } from '@uniseerr/arr-ui/primitives';
 import { ArrowLeft } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../../app/AuthGate';
 import { addBlocklistItem, removeBlocklistItem } from '../../core/api/blocklist';
 import { getMediaDetail } from '../../core/api/catalog';
-import { ApiError } from '../../core/api/client';
 import {
   invalidateBlocklistMutation,
   invalidateRequestMutation,
@@ -144,10 +143,7 @@ function MediaDetailView({
       await invalidateRequestMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(
-        error instanceof ApiError ? error.message : 'Unable to request translation.',
-        'error',
-      );
+      pushToast(formatActionError(error, 'Unable to request translation.'), 'error');
     },
   });
 
@@ -234,7 +230,7 @@ function MediaDetailView({
       await invalidateRequestMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to submit request.', 'error');
+      pushToast(formatActionError(error, 'Unable to submit request.'), 'error');
     },
   });
 
@@ -272,7 +268,7 @@ function MediaDetailView({
       await invalidateBlocklistMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to update blocklist.', 'error');
+      pushToast(formatActionError(error, 'Unable to update blocklist.'), 'error');
     },
   });
 

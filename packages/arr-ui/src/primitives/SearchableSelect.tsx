@@ -131,6 +131,24 @@ export function SearchableSelect({
 
   useEffect(() => {
     if (!open) return;
+    setActiveIndex((current) => {
+      if (
+        current >= 0 &&
+        current < filteredOptions.length &&
+        !filteredOptions[current]?.disabled
+      ) {
+        return current;
+      }
+      const selectedIdx = filteredOptions.findIndex(
+        (option) => option.value === value && !option.disabled,
+      );
+      if (selectedIdx >= 0) return selectedIdx;
+      return filteredOptions.findIndex((option) => !option.disabled);
+    });
+  }, [open, filteredOptions, value]);
+
+  useEffect(() => {
+    if (!open) return;
     const handleMouseDown = (event: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setOpen(false);
@@ -162,6 +180,11 @@ export function SearchableSelect({
   }
 
   function handleSearchKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Tab') {
+      setOpen(false);
+      setQuery('');
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -193,7 +216,21 @@ export function SearchableSelect({
       : undefined;
 
   return (
-    <div ref={containerRef} className={`relative ${className}`}>
+    <div
+      ref={containerRef}
+      className={`relative ${className}`}
+      onBlur={(event) => {
+        if (
+          open &&
+          event.relatedTarget &&
+          containerRef.current &&
+          !containerRef.current.contains(event.relatedTarget as Node)
+        ) {
+          setOpen(false);
+          setQuery('');
+        }
+      }}
+    >
       <div className="relative flex items-center">
         <button
           ref={triggerRef}

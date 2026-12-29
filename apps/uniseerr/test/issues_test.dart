@@ -966,4 +966,177 @@ void main() {
       'needle-iss-42',
     );
   });
+
+  test('GET /api/v1/issues escapes backslash/percent/underscore literals and isolates q search across users', () async {
+    final fixedNow = DateTime.utc(2026, 12, 29, 10, 0);
+    final database = UniseerrDatabase.inMemory()
+      ..settings.set('allowAdultContent', 'true');
+    final hasher = FakePasswordHasher();
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
+      database: database,
+      passwordHasher: hasher,
+      clock: () => fixedNow,
+    );
+    addTearDown(app.close);
+
+    final passwordHash = await hasher.hash('Password123!');
+    database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      passwordHash: passwordHash,
+      allowAdult: true,
+      now: fixedNow,
+    );
+    final alice = database.users.createUser(
+      username: 'alice',
+      displayName: 'Alice',
+      passwordHash: passwordHash,
+      allowAdult: false,
+      now: fixedNow,
+    );
+    final bob = database.users.createUser(
+      username: 'bob',
+      displayName: 'Bob',
+      passwordHash: passwordHash,
+      allowAdult: false,
+      now: fixedNow,
+    );
+    final adminCookie = await _login(
+      app,
+      username: 'admin',
+      password: 'Password123!',
+    );
+    final aliceCookie = await _login(
+      app,
+      username: 'alice',
+      password: 'Password123!',
+    );
+
+    database.issues
+      ..createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'iss-backslash',
+        ),
+        title: r'Path\Literal Issue',
+        isAdult: false,
+        issueType: IssueType.audio,
+        createdByUserId: alice.id,
+        message: 'Check backslash',
+        now: fixedNow,
+      )
+      ..createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'iss-percent',
+        ),
+        title: 'Rate 100% Issue',
+        isAdult: false,
+        issueType: IssueType.video,
+        createdByUserId: alice.id,
+        message: 'Check percent',
+        now: fixedNow.add(const Duration(minutes: 1)),
+      )
+      ..createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'iss-underscore',
+        ),
+        title: 'Word_Join Issue',
+        isAdult: false,
+        issueType: IssueType.subtitles,
+        createdByUserId: alice.id,
+        message: 'Check underscore',
+        now: fixedNow.add(const Duration(minutes: 2)),
+      )
+      ..createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'iss-decoy',
+        ),
+        title: 'PathLiteral Rate 100X WordXJoin Issue',
+        isAdult: false,
+        issueType: IssueType.other,
+        createdByUserId: alice.id,
+        message: 'Plain decoy message',
+        now: fixedNow.add(const Duration(minutes: 3)),
+      )
+      ..createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'bob-private-iss',
+        ),
+        title: 'Bob Private Issue Title',
+        isAdult: false,
+        issueType: IssueType.audio,
+        createdByUserId: bob.id,
+        message: 'Bob secret comment phrase',
+        now: fixedNow.add(const Duration(minutes: 4)),
+      );
+
+    for (final (needle, expectedExtId) in const <(String, String)>[
+      (r'\', 'iss-backslash'),
+      ('%', 'iss-percent'),
+      ('_', 'iss-underscore'),
+    ]) {
+      final resp = await _sendJson(
+        app,
+        'GET',
+        '/api/v1/issues?q=${Uri.encodeQueryComponent(needle)}',
+        cookie: aliceCookie,
+      );
+      expect(resp.statusCode, 200);
+      final page =
+          jsonDecode(await resp.readAsString()) as Map<String, Object?>;
+      expect(
+        page['total'],
+        1,
+        reason: 'Expected literal match only for "$needle"',
+      );
+      expect(
+        ((page['items'] as List).single as Map<String, Object?>)['externalId'],
+        expectedExtId,
+      );
+    }
+
+    // Cross-user RBAC isolation: Alice cannot match Bob's issue title or comment.
+    for (final term in const <String>[
+      'Bob Private Issue Title',
+      'Bob secret comment phrase',
+    ]) {
+      final aliceResp = await _sendJson(
+        app,
+        'GET',
+        '/api/v1/issues?q=${Uri.encodeQueryComponent(term)}',
+        cookie: aliceCookie,
+      );
+      expect(aliceResp.statusCode, 200);
+      final alicePage =
+          jsonDecode(await aliceResp.readAsString()) as Map<String, Object?>;
+      expect(
+        alicePage['total'],
+        0,
+        reason: 'Alice must not see Bob issue matching "$term"',
+      );
+      expect(alicePage['items'], isEmpty);
+    }
+
+    // Admin can search Bob's issue by comment message.
+    final adminResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?q=${Uri.encodeQueryComponent('Bob secret comment phrase')}',
+      cookie: adminCookie,
+    );
+    expect(adminResp.statusCode, 200);
+    final adminPage =
+        jsonDecode(await adminResp.readAsString()) as Map<String, Object?>;
+    expect(adminPage['total'], 1);
+  });
 }

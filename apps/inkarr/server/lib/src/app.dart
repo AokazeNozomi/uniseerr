@@ -41,6 +41,7 @@ final class InkarrApp {
     required this.libraryService,
     required this.metadataHydrator,
     required this.komgaNotifier,
+    required this._integrations,
     required this.keigoSubClient,
     required this.webhookDispatcher,
     required this.prowlarrClient,
@@ -90,6 +91,13 @@ final class InkarrApp {
     final ownsProviderPool = providerPool == null;
     final resolvedProviderPool = providerPool ?? ProviderPool();
 
+    AniListClient? aniListClient;
+    RunnerRpcClient? runnerClient;
+    KomgaNotifier? komgaNotifier;
+    ArrServerIntegrations? integrations;
+    ExtensionService? extensionService;
+    CoverCacheService? coverCacheService;
+
     try {
       final mangaDirectory = Directory(config.mangaDir);
       final doujinshiDirectory = Directory(config.doujinshiDir);
@@ -97,16 +105,19 @@ final class InkarrApp {
       final extensionsDirectory = Directory(config.extensionsDirectory);
       final coversDirectory = Directory(config.coversDirectory);
 
-      final aniListClient = AniListClient(httpClient: aniListHttpClient);
+      aniListClient = AniListClient(
+        httpClient: aniListHttpClient,
+        providerPool: resolvedProviderPool,
+      );
 
-      final runnerClient = RunnerRpcClient(
+      runnerClient = RunnerRpcClient(
         baseUrl: config.runnerUrl,
         token: config.runnerToken,
         httpClient: runnerHttpClient,
         redactor: effectiveRedactor,
       );
 
-      final komgaNotifier = KomgaNotifier(
+      komgaNotifier = KomgaNotifier(
         baseUrl: config.komgaUrl,
         apiKey: config.komgaApiKey,
         username: config.komgaUsername,
@@ -117,7 +128,7 @@ final class InkarrApp {
         logger: effectiveLogger,
       );
 
-      final integrations = ArrServerIntegrations.create(
+      integrations = ArrServerIntegrations.create(
         config: config,
         authRepository: effectiveDatabase.auth,
         dataDirectory: dataDirectory,
@@ -143,7 +154,7 @@ final class InkarrApp {
       final remotePathMapper = integrations.remotePathMapper;
       final authService = integrations.authService;
 
-      final extensionService = ExtensionService(
+      extensionService = ExtensionService(
         database: effectiveDatabase,
         extensionsDirectory: extensionsDirectory,
         runnerClient: runnerClient,
@@ -152,10 +163,10 @@ final class InkarrApp {
         clock: clock,
       );
 
-      final coverCacheService = CoverCacheService(
+      coverCacheService = CoverCacheService(
         coversDirectory: coversDirectory,
         fetchRunnerMedia: (request) async =>
-            base64Decode((await runnerClient.fetchMedia(request)).base64Bytes),
+            base64Decode((await runnerClient!.fetchMedia(request)).base64Bytes),
         directCoverHostsResolver: () =>
             ProviderExtension.coverHosts(pool: resolvedProviderPool),
         publicHttpClient: coverHttpClient,
@@ -296,6 +307,7 @@ final class InkarrApp {
         libraryService: libraryService,
         metadataHydrator: metadataHydrator,
         komgaNotifier: komgaNotifier,
+        integrations: integrations,
         keigoSubClient: keigoSubClient,
         webhookDispatcher: webhookDispatcher,
         prowlarrClient: prowlarrClient,
@@ -310,6 +322,12 @@ final class InkarrApp {
         ownsProviderPool: ownsProviderPool,
       );
     } catch (_) {
+      komgaNotifier?.dispose();
+      aniListClient?.close();
+      runnerClient?.close();
+      integrations?.close();
+      extensionService?.close();
+      coverCacheService?.close();
       if (ownsProviderPool) {
         resolvedProviderPool.close();
       }
@@ -332,6 +350,7 @@ final class InkarrApp {
   final LibraryService libraryService;
   final MetadataHydrator metadataHydrator;
   final KomgaNotifier komgaNotifier;
+  final ArrServerIntegrations _integrations;
   final KeigoSubClient keigoSubClient;
   final WebhookDispatcher webhookDispatcher;
   final ProwlarrClient? prowlarrClient;
@@ -350,13 +369,9 @@ final class InkarrApp {
     await chapterMonitorService.stop();
     await jobWorker.stop();
     komgaNotifier.dispose();
-    keigoSubClient.close();
     aniListClient.close();
     runnerClient.close();
-    webhookDispatcher.close();
-    prowlarrClient?.close();
-    sabnzbdClient?.close();
-    qbittorrentClient?.close();
+    _integrations.close();
     extensionService.close();
     coverCacheService.close();
     if (ownsProviderPool) {

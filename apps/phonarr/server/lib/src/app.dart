@@ -38,6 +38,7 @@ final class PhonarrApp {
     required this.libraryPromotionService,
     required this.extrasService,
     required this.jellyfinNotifier,
+    required this._integrations,
     required this.keigoSubClient,
     required this.webhookDispatcher,
     required this.prowlarrClient,
@@ -77,194 +78,214 @@ final class PhonarrApp {
     final effectiveRedactor = redactor ?? SecretRedactor();
     config.registerSecrets(effectiveRedactor);
     final effectiveLogger = logger ?? Logger('phonarr');
+    final ownsDatabase = database == null;
     final effectiveDatabase =
         database ?? PhonarrDatabase.open(config.databasePath, clock: clock);
 
-    final asmrDirectory = Directory(config.asmrDir);
-    final doujinshiDirectory = Directory(config.doujinshiDir);
-    final dataDirectory = Directory(config.dataDir);
-    final extensionsDirectory = Directory(config.extensionsDirectory);
-    final coversDirectory = Directory(config.coversDirectory);
+    RunnerRpcClient? runnerClient;
+    JellyfinNotifier? jellyfinNotifier;
+    ArrServerIntegrations? integrations;
+    ExtensionService? extensionService;
+    CoverCacheService? coverCacheService;
 
-    final runnerClient = RunnerRpcClient(
-      baseUrl: config.runnerUrl,
-      token: config.runnerToken,
-      httpClient: runnerHttpClient,
-      redactor: effectiveRedactor,
-    );
+    try {
+      final asmrDirectory = Directory(config.asmrDir);
+      final doujinshiDirectory = Directory(config.doujinshiDir);
+      final dataDirectory = Directory(config.dataDir);
+      final extensionsDirectory = Directory(config.extensionsDirectory);
+      final coversDirectory = Directory(config.coversDirectory);
 
-    final jellyfinNotifier = JellyfinNotifier(
-      baseUrl: config.jellyfinUrl,
-      apiKey: config.jellyfinApiKey,
-      libraryId: config.jellyfinAsmrLibraryId,
-      httpClient: jellyfinHttpClient,
-      redactor: effectiveRedactor,
-      logger: effectiveLogger,
-    );
+      runnerClient = RunnerRpcClient(
+        baseUrl: config.runnerUrl,
+        token: config.runnerToken,
+        httpClient: runnerHttpClient,
+        redactor: effectiveRedactor,
+      );
 
-    final integrations = ArrServerIntegrations.create(
-      config: config,
-      authRepository: effectiveDatabase.auth,
-      dataDirectory: dataDirectory,
-      sessionCookieName: 'phonarr_session',
-      webhookLoggerName: 'phonarr.webhook',
-      redactor: effectiveRedactor,
-      passwordHasher: passwordHasher,
-      rateLimiter: rateLimiter,
-      keigoSubHttpClient: keigoSubHttpClient,
-      prowlarrHttpClient: prowlarrHttpClient,
-      sabnzbdHttpClient: sabnzbdHttpClient,
-      qbittorrentHttpClient: qbittorrentHttpClient,
-      webhookHttpClient: webhookHttpClient,
-      directHostResolver: directHostResolver,
-      webhookLogger: logger,
-      clock: clock,
-    );
-    final keigoSubClient = integrations.keigoSubClient;
-    final webhookDispatcher = integrations.webhookDispatcher;
-    final prowlarrClient = integrations.prowlarrClient;
-    final sabnzbdClient = integrations.sabnzbdClient;
-    final qbittorrentClient = integrations.qbittorrentClient;
-    final remotePathMapper = integrations.remotePathMapper;
-    final authService = integrations.authService;
+      jellyfinNotifier = JellyfinNotifier(
+        baseUrl: config.jellyfinUrl,
+        apiKey: config.jellyfinApiKey,
+        libraryId: config.jellyfinAsmrLibraryId,
+        httpClient: jellyfinHttpClient,
+        redactor: effectiveRedactor,
+        logger: effectiveLogger,
+      );
 
-    final extensionService = ExtensionService(
-      database: effectiveDatabase,
-      extensionsDirectory: extensionsDirectory,
-      runnerClient: runnerClient,
-      publicHttpClient: extensionHttpClient,
-      secretRedactor: effectiveRedactor,
-      clock: clock,
-    );
+      integrations = ArrServerIntegrations.create(
+        config: config,
+        authRepository: effectiveDatabase.auth,
+        dataDirectory: dataDirectory,
+        sessionCookieName: 'phonarr_session',
+        webhookLoggerName: 'phonarr.webhook',
+        redactor: effectiveRedactor,
+        passwordHasher: passwordHasher,
+        rateLimiter: rateLimiter,
+        keigoSubHttpClient: keigoSubHttpClient,
+        prowlarrHttpClient: prowlarrHttpClient,
+        sabnzbdHttpClient: sabnzbdHttpClient,
+        qbittorrentHttpClient: qbittorrentHttpClient,
+        webhookHttpClient: webhookHttpClient,
+        directHostResolver: directHostResolver,
+        webhookLogger: logger,
+        clock: clock,
+      );
+      final keigoSubClient = integrations.keigoSubClient;
+      final webhookDispatcher = integrations.webhookDispatcher;
+      final prowlarrClient = integrations.prowlarrClient;
+      final sabnzbdClient = integrations.sabnzbdClient;
+      final qbittorrentClient = integrations.qbittorrentClient;
+      final remotePathMapper = integrations.remotePathMapper;
+      final authService = integrations.authService;
 
-    final coverCacheService = CoverCacheService(
-      coversDirectory: coversDirectory,
-      fetchRunnerMedia: (request) async =>
-          base64Decode((await runnerClient.fetchMedia(request)).base64Bytes),
-      publicHttpClient: coverHttpClient,
-      redactor: effectiveRedactor,
-    );
+      extensionService = ExtensionService(
+        database: effectiveDatabase,
+        extensionsDirectory: extensionsDirectory,
+        runnerClient: runnerClient,
+        publicHttpClient: extensionHttpClient,
+        secretRedactor: effectiveRedactor,
+        clock: clock,
+      );
 
-    final audioProcessor = AudioProcessor(commandRunner: commandRunner);
+      coverCacheService = CoverCacheService(
+        coversDirectory: coversDirectory,
+        fetchRunnerMedia: (request) async =>
+            base64Decode((await runnerClient!.fetchMedia(request)).base64Bytes),
+        publicHttpClient: coverHttpClient,
+        redactor: effectiveRedactor,
+      );
 
-    final asmrImporter = AsmrImporter(
-      asmrDirectory: asmrDirectory,
-      audioProcessor: audioProcessor,
-    );
+      final audioProcessor = AudioProcessor(commandRunner: commandRunner);
 
-    final libraryPromotionService = LibraryPromotionService(
-      database: effectiveDatabase,
-      asmrImporter: asmrImporter,
-      jellyfinNotifier: jellyfinNotifier,
-      keigoSubClient: keigoSubClient,
-      redactor: effectiveRedactor,
-      logger: effectiveLogger,
-      clock: clock,
-    );
+      final asmrImporter = AsmrImporter(
+        asmrDirectory: asmrDirectory,
+        audioProcessor: audioProcessor,
+      );
 
-    final extrasService = ExtrasService(
-      asmrDirectory: asmrDirectory,
-      doujinshiDirectory: doujinshiDirectory,
-      database: effectiveDatabase,
-    );
+      final libraryPromotionService = LibraryPromotionService(
+        database: effectiveDatabase,
+        asmrImporter: asmrImporter,
+        jellyfinNotifier: jellyfinNotifier,
+        keigoSubClient: keigoSubClient,
+        redactor: effectiveRedactor,
+        logger: effectiveLogger,
+        clock: clock,
+      );
 
-    final fulfillmentService = FulfillmentService(
-      database: effectiveDatabase,
-      asmrDirectory: asmrDirectory,
-      extensionService: extensionService,
-      runnerClient: runnerClient,
-      coverCacheService: coverCacheService,
-      prowlarrClient: prowlarrClient,
-      libraryPromotionService: libraryPromotionService,
-      extrasService: extrasService,
-      jellyfinNotifier: jellyfinNotifier,
-      keigoSubClient: keigoSubClient,
-      webhookDispatcher: webhookDispatcher,
-      redactor: effectiveRedactor,
-      clock: clock,
-    );
+      final extrasService = ExtrasService(
+        asmrDirectory: asmrDirectory,
+        doujinshiDirectory: doujinshiDirectory,
+        database: effectiveDatabase,
+      );
 
-    final jobWorker = JobWorker(
-      database: effectiveDatabase,
-      dataDirectory: dataDirectory,
-      extensionService: extensionService,
-      runnerClient: runnerClient,
-      libraryPromotionService: libraryPromotionService,
-      webhookDispatcher: webhookDispatcher,
-      prowlarrClient: prowlarrClient,
-      sabnzbdClient: sabnzbdClient,
-      qbittorrentClient: qbittorrentClient,
-      remotePathMapper: remotePathMapper,
-      redactor: effectiveRedactor,
-      logger: effectiveLogger,
-      clock: clock,
-    );
+      final fulfillmentService = FulfillmentService(
+        database: effectiveDatabase,
+        asmrDirectory: asmrDirectory,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        coverCacheService: coverCacheService,
+        prowlarrClient: prowlarrClient,
+        libraryPromotionService: libraryPromotionService,
+        extrasService: extrasService,
+        jellyfinNotifier: jellyfinNotifier,
+        keigoSubClient: keigoSubClient,
+        webhookDispatcher: webhookDispatcher,
+        redactor: effectiveRedactor,
+        clock: clock,
+      );
 
-    final router = Router(
-      notFoundHandler: createSpaFallbackHandler(
+      final jobWorker = JobWorker(
+        database: effectiveDatabase,
+        dataDirectory: dataDirectory,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        libraryPromotionService: libraryPromotionService,
+        webhookDispatcher: webhookDispatcher,
+        prowlarrClient: prowlarrClient,
+        sabnzbdClient: sabnzbdClient,
+        qbittorrentClient: qbittorrentClient,
+        remotePathMapper: remotePathMapper,
+        redactor: effectiveRedactor,
+        logger: effectiveLogger,
+        clock: clock,
+      );
+
+      final router = Router(
+        notFoundHandler: createSpaFallbackHandler(
+          staticDirectory: config.staticDir,
+        ),
+      );
+      final registry = RouteRegistry(
+        router: router,
+        authService: authService,
+        principalContextKey: 'phonarr.principal',
+      );
+
+      registerArrSystemDocsRoutes(
+        appName: 'Phonarr',
+        registry: registry,
+        systemStatusProvider: () async =>
+            (await fulfillmentService.getSystemStatus()).toJson(),
+        summaryProvider: config.toRedactedSummary,
         staticDirectory: config.staticDir,
-      ),
-    );
-    final registry = RouteRegistry(
-      router: router,
-      authService: authService,
-      principalContextKey: 'phonarr.principal',
-    );
+        openApiYamlOverride: openApiYamlOverride,
+        openApiSpecPath: openApiSpecPath,
+      );
+      registerAuthRoutes(registry, authService);
+      registerFulfillmentRoutes(
+        registry: registry,
+        fulfillmentService: fulfillmentService,
+        coverCacheService: coverCacheService,
+        extrasService: extrasService,
+      );
+      registerExtensionAndSettingsRoutes(
+        registry: registry,
+        fulfillmentService: fulfillmentService,
+        extensionService: extensionService,
+      );
 
-    registerArrSystemDocsRoutes(
-      appName: 'Phonarr',
-      registry: registry,
-      systemStatusProvider: () async =>
-          (await fulfillmentService.getSystemStatus()).toJson(),
-      summaryProvider: config.toRedactedSummary,
-      staticDirectory: config.staticDir,
-      openApiYamlOverride: openApiYamlOverride,
-      openApiSpecPath: openApiSpecPath,
-    );
-    registerAuthRoutes(registry, authService);
-    registerFulfillmentRoutes(
-      registry: registry,
-      fulfillmentService: fulfillmentService,
-      coverCacheService: coverCacheService,
-      extrasService: extrasService,
-    );
-    registerExtensionAndSettingsRoutes(
-      registry: registry,
-      fulfillmentService: fulfillmentService,
-      extensionService: extensionService,
-    );
+      final handler = createArrShelfPipeline(
+        config: config,
+        routerHandler: router.call,
+        redactor: effectiveRedactor,
+        logger: effectiveLogger,
+        directHostResolver: directHostResolver,
+      );
 
-    final handler = createArrShelfPipeline(
-      config: config,
-      routerHandler: router.call,
-      redactor: effectiveRedactor,
-      logger: effectiveLogger,
-      directHostResolver: directHostResolver,
-    );
-
-    return PhonarrApp._(
-      config: config,
-      database: effectiveDatabase,
-      redactor: effectiveRedactor,
-      authService: authService,
-      extensionService: extensionService,
-      runnerClient: runnerClient,
-      coverCacheService: coverCacheService,
-      audioProcessor: audioProcessor,
-      asmrImporter: asmrImporter,
-      libraryPromotionService: libraryPromotionService,
-      extrasService: extrasService,
-      jellyfinNotifier: jellyfinNotifier,
-      keigoSubClient: keigoSubClient,
-      webhookDispatcher: webhookDispatcher,
-      prowlarrClient: prowlarrClient,
-      sabnzbdClient: sabnzbdClient,
-      qbittorrentClient: qbittorrentClient,
-      fulfillmentService: fulfillmentService,
-      jobWorker: jobWorker,
-      registeredRoutes: registry.routes,
-      handler: handler,
-    );
+      return PhonarrApp._(
+        config: config,
+        database: effectiveDatabase,
+        redactor: effectiveRedactor,
+        authService: authService,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        coverCacheService: coverCacheService,
+        audioProcessor: audioProcessor,
+        asmrImporter: asmrImporter,
+        libraryPromotionService: libraryPromotionService,
+        extrasService: extrasService,
+        jellyfinNotifier: jellyfinNotifier,
+        integrations: integrations,
+        keigoSubClient: keigoSubClient,
+        webhookDispatcher: webhookDispatcher,
+        prowlarrClient: prowlarrClient,
+        sabnzbdClient: sabnzbdClient,
+        qbittorrentClient: qbittorrentClient,
+        fulfillmentService: fulfillmentService,
+        jobWorker: jobWorker,
+        registeredRoutes: registry.routes,
+        handler: handler,
+      );
+    } catch (_) {
+      jellyfinNotifier?.dispose();
+      runnerClient?.close();
+      integrations?.close();
+      extensionService?.close();
+      coverCacheService?.close();
+      if (ownsDatabase) {
+        effectiveDatabase.close();
+      }
+      rethrow;
+    }
   }
 
   final PhonarrConfig config;
@@ -279,6 +300,7 @@ final class PhonarrApp {
   final LibraryPromotionService libraryPromotionService;
   final ExtrasService extrasService;
   final JellyfinNotifier jellyfinNotifier;
+  final ArrServerIntegrations _integrations;
   final KeigoSubClient keigoSubClient;
   final WebhookDispatcher webhookDispatcher;
   final ProwlarrClient? prowlarrClient;
@@ -293,12 +315,8 @@ final class PhonarrApp {
   Future<void> close() async {
     await jobWorker.stop();
     jellyfinNotifier.dispose();
-    keigoSubClient.close();
     runnerClient.close();
-    webhookDispatcher.close();
-    prowlarrClient?.close();
-    sabnzbdClient?.close();
-    qbittorrentClient?.close();
+    _integrations.close();
     extensionService.close();
     coverCacheService.close();
     database.close();

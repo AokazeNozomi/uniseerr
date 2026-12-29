@@ -20,8 +20,9 @@ import { ApiError } from '../core/api/client';
 import { queryKeys } from '../core/api/queryKeys';
 import { fetchActiveRequestCount } from '../core/api/requests';
 import {
+  formatActionError,
   SearchableSelect,
-  useDebouncedValue,
+  useDebouncedState,
   useToast,
   type SearchableSelectOption,
 } from '@uniseerr/arr-ui/primitives';
@@ -44,6 +45,9 @@ const PRIMARY_NAV_ITEMS: NavEntry[] = [
   { to: '/account', label: 'Account', icon: UserCircle2 },
   { to: '/settings', label: 'Settings', icon: Settings, adminOnly: true },
 ];
+
+const isTrimmedQueryEqual = (local: string, external: string) =>
+  local.trim() === external.trim();
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const auth = useAuth();
@@ -92,21 +96,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const urlQuery = location.pathname === '/' ? searchParams.get('q') ?? '' : '';
   const urlProvider = location.pathname === '/' ? searchParams.get('provider') ?? '' : '';
 
-  const [searchInput, setSearchInput] = useState(urlQuery);
+  const {
+    value: searchInput,
+    debouncedValue: debouncedSearch,
+    setValue: setSearchInput,
+    setImmediateValue: setImmediateSearch,
+  } = useDebouncedState(location.pathname === '/' ? urlQuery : '', 150, {
+    isEquivalent: isTrimmedQueryEqual,
+  });
   const editedPathnameRef = useRef<string | null>(null);
-  const debouncedSearch = useDebouncedValue(searchInput, 150);
+  const prevPathnameRef = useRef(location.pathname);
 
   useEffect(() => {
+    const pathnameChanged = prevPathnameRef.current !== location.pathname;
+    prevPathnameRef.current = location.pathname;
     if (location.pathname !== '/') {
       editedPathnameRef.current = null;
-      setSearchInput('');
+      if (pathnameChanged) {
+        setImmediateSearch('');
+      }
       return;
     }
     if (editedPathnameRef.current !== '/') {
       editedPathnameRef.current = null;
-      setSearchInput(urlQuery);
+      if (pathnameChanged && (searchInput !== urlQuery || debouncedSearch !== urlQuery)) {
+        setImmediateSearch(urlQuery);
+      }
     }
-  }, [location.pathname, urlQuery]);
+  }, [debouncedSearch, location.pathname, searchInput, setImmediateSearch, urlQuery]);
 
   useEffect(() => {
     if (
@@ -179,7 +196,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       await logoutLocal();
     } catch (error) {
       if (!(error instanceof ApiError && error.status === 401)) {
-        pushToast(error instanceof Error ? error.message : 'Sign out failed', 'error');
+        pushToast(formatActionError(error, 'Sign out failed'), 'error');
         return;
       }
     }
@@ -327,7 +344,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   type="button"
                   onClick={() => {
                     editedPathnameRef.current = location.pathname === '/' ? '/' : null;
-                    setSearchInput('');
+                    setImmediateSearch('');
                   }}
                   aria-label="Clear global search"
                   className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:text-white"

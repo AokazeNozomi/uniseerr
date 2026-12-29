@@ -19,6 +19,8 @@ export 'src/security/concurrency_gate.dart';
 export 'src/security/constant_time.dart';
 export 'src/security/extension_cookie_jar.dart';
 export 'src/security/host_pacer.dart';
+export 'src/security/http_io_helpers.dart'
+    show extractSetCookieHeaders, splitSetCookieHeader;
 export 'src/security/ip_policy.dart';
 export 'src/security/proxy_http_client.dart';
 export 'src/security/proxy_trust.dart';

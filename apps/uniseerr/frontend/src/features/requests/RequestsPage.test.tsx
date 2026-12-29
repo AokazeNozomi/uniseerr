@@ -1,7 +1,11 @@
-import { screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { makeAuthStatus, renderWithAuth } from '../../test/renderWithAuth';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { ToastProvider } from '@uniseerr/arr-ui/primitives';
+import { AuthGate } from '../../app/AuthGate';
+import { createTestQueryClient, makeAuthStatus, renderWithAuth } from '../../test/renderWithAuth';
 import { RequestsPage } from './RequestsPage';
 
 describe('RequestsPage', () => {
@@ -857,5 +861,320 @@ describe('RequestsPage', () => {
     expect(requestedUrls.some((url) => url.includes('q=Needle') && url.includes('offset=100'))).toBe(
       false,
     );
+  });
+
+  it('never dispatches a fetch for the old q when clearing then retyping within 150ms', async () => {
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.includes('/api/v1/requests')) {
+        requestedUrls.push(url);
+        const parsed = new URL(url, 'http://localhost');
+        const q = parsed.searchParams.get('q');
+        return Response.json({
+          items: [
+            {
+              id: q ? `req-${q}` : 'req-all',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '1',
+              title: q ? `Match ${q}` : 'All Requests',
+              status: 'available',
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/requests?q=Old']}>
+            <AuthGate>
+              <RequestsPage />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Match Old')).toBeVisible();
+    requestedUrls.length = 0;
+
+    const input = screen.getByLabelText('Filter requests');
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.change(input, { target: { value: 'New' } });
+
+    expect(await screen.findByText('Match New')).toBeVisible();
+    expect(requestedUrls.some((url) => url.includes('q=Old'))).toBe(false);
+    expect(requestedUrls.some((url) => !url.includes('q='))).toBe(false);
+    expect(requestedUrls.some((url) => url.includes('q=New'))).toBe(true);
+  });
+
+  it('fetches the new q immediately on Back/Forward URL change with zero transient fetch for the old q', async () => {
+    let nav!: ReturnType<typeof useNavigate>;
+    function NavProbe() {
+      nav = useNavigate();
+      return null;
+    }
+
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.includes('/api/v1/requests')) {
+        requestedUrls.push(url);
+        const parsed = new URL(url, 'http://localhost');
+        const q = parsed.searchParams.get('q') ?? 'none';
+        return Response.json({
+          items: [
+            {
+              id: `req-${q}`,
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '1',
+              title: `Match ${q}`,
+              status: 'available',
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/requests?q=First&page=2']}>
+            <AuthGate>
+              <RequestsPage />
+              <NavProbe />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Match First')).toBeVisible();
+    requestedUrls.length = 0;
+
+    act(() => {
+      nav('/requests?q=Second');
+    });
+
+    expect(await screen.findByText('Match Second')).toBeVisible();
+    expect(requestedUrls.some((url) => url.includes('q=First'))).toBe(false);
+    expect(requestedUrls[0]).toContain('q=Second');
+  });
+
+  it('displays and preserves unavailable or deleted targetInstanceId in EditRequestModal', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/instances')) {
+        return Response.json({
+          items: [
+            {
+              id: 'rad-active',
+              name: 'Radarr Active',
+              kind: 'radarr',
+              baseUrl: 'http://radarr:7878',
+              enabled: true,
+              isDefault: true,
+              apiKeySet: true,
+              webhookSecretSet: false,
+            },
+            {
+              id: 'rad-disabled',
+              name: 'Legacy Radarr',
+              kind: 'radarr',
+              baseUrl: 'http://radarr-old:7878',
+              enabled: false,
+              isDefault: false,
+              apiKeySet: true,
+              webhookSecretSet: false,
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/v1/requests/') && init?.method === 'PATCH') {
+        patchBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ ok: true });
+      }
+      if (url.endsWith('/api/v1/requests')) {
+        return Response.json({
+          items: [
+            {
+              id: 'req-disabled-target',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '901',
+              title: 'Disabled Target Film',
+              status: 'pending',
+              targetInstanceId: 'rad-disabled',
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+            {
+              id: 'req-missing-target',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '902',
+              title: 'Deleted Target Film',
+              status: 'pending',
+              targetInstanceId: 'rad-deleted-99',
+              createdAt: '2026-01-02T00:00:00Z',
+            },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderWithAuth(<RequestsPage />);
+    expect(await screen.findByText('Disabled Target Film')).toBeVisible();
+
+    const editButtons = screen.getAllByRole('button', { name: 'Edit' });
+    await user.click(editButtons[0]!);
+    const disabledSelect = screen.getByLabelText('Target Instance');
+    expect(disabledSelect).toHaveValue('rad-disabled');
+    expect(screen.getByRole('option', { name: 'Legacy Radarr (radarr, unavailable)' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(patchBodies[0]).toMatchObject({ targetInstanceId: 'rad-disabled' });
+
+    await user.click(screen.getAllByRole('button', { name: 'Edit' })[1]!);
+    const missingSelect = screen.getByLabelText('Target Instance');
+    expect(missingSelect).toHaveValue('rad-deleted-99');
+    expect(screen.getByRole('option', { name: 'rad-deleted-99 (unavailable)' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]).toMatchObject({ targetInstanceId: 'rad-deleted-99' });
+  });
+
+  it('surfaces non-ApiError Error messages in toast on request mutation failure', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/instances')) {
+        return Response.json({ items: [] });
+      }
+      if (url.endsWith('/api/v1/requests/req-err/approve') && init?.method === 'POST') {
+        throw new Error('Network connection reset');
+      }
+      if (url.endsWith('/api/v1/requests')) {
+        return Response.json({
+          items: [
+            {
+              id: 'req-err',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '777',
+              title: 'Failing Approve Film',
+              status: 'pending',
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderWithAuth(<RequestsPage />);
+    expect(await screen.findByText('Failing Approve Film')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Approve' }));
+
+    expect(await screen.findByText('Network connection reset')).toBeVisible();
+  });
+
+  it('preserves trailing space in search input after debounced trimmed URL sync', async () => {
+    const user = userEvent.setup();
+    const { useLocation } = await import('react-router-dom');
+
+    function SearchProbe() {
+      const location = useLocation();
+      return <div data-testid="requests-search">{location.search}</div>;
+    }
+
+    const requestedQueries: Array<string | null> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.includes('/api/v1/requests')) {
+        const parsed = new URL(url, 'http://localhost');
+        requestedQueries.push(parsed.searchParams.get('q'));
+        return Response.json({
+          items: [
+            {
+              id: 'req-star',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '1',
+              title: 'Star Wars',
+              status: 'available',
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/requests']}>
+            <AuthGate>
+              <RequestsPage />
+              <SearchProbe />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Star Wars')).toBeVisible();
+    const input = screen.getByLabelText('Filter requests');
+    await user.type(input, 'Star ');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('requests-search')).toHaveTextContent('?q=Star');
+    });
+    expect(input).toHaveValue('Star ');
+
+    await user.type(input, 'Wars');
+    expect(input).toHaveValue('Star Wars');
+    await waitFor(() => {
+      expect(requestedQueries).toContain('Star Wars');
+    });
   });
 });

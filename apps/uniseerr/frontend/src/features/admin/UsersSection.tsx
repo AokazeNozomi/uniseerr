@@ -2,12 +2,16 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, Search, Users, X } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { useAuth } from '../../app/AuthGate';
-import { ApiError } from '../../core/api/client';
 import { invalidateAdultPolicy } from '../../core/api/invalidate';
 import { queryKeys } from '../../core/api/queryKeys';
 import type { UserProfile, UserRole } from '../../core/api/types';
 import { listUsers, updateUser } from '../../core/api/users';
-import { ToggleSwitch, useDebouncedValue, useToast } from '@uniseerr/arr-ui/primitives';
+import {
+  formatActionError,
+  ToggleSwitch,
+  useDebouncedValue,
+  useToast,
+} from '@uniseerr/arr-ui/primitives';
 import { EmptyState } from '../../core/ui/EmptyState';
 import { LoadingState } from '../../core/ui/LoadingState';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
@@ -69,7 +73,7 @@ export function UsersSection() {
       if ('quotaLimit' in variables.patch && variables.patch.quotaLimit !== undefined) {
         failedQuotaDraftsRef.current[variables.id] = String(variables.patch.quotaLimit);
       }
-      pushToast(error instanceof ApiError ? error.message : 'Unable to update user', 'error');
+      pushToast(formatActionError(error, 'Unable to update user'), 'error');
     },
     onSettled: (_data, _error, variables) => {
       submittingUserIdsRef.current.delete(variables.id);

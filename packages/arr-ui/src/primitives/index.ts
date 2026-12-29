@@ -1,10 +1,18 @@
 export { Badge, type BadgeProps, type BadgeSize, type BadgeTone } from './Badge';
 export { ErrorBanner, NoticeBanner, type AccentTheme } from './Banners';
 export { ConfirmDialog, type ConfirmDialogProps } from './ConfirmDialog';
-export { useBusyIds, useDebouncedValue, type BusyIdsController } from './hooks';
+export {
+  useBusyIds,
+  useDebouncedState,
+  useDebouncedValue,
+  type BusyIdsController,
+  type DebouncedStateController,
+  type UseDebouncedStateOptions,
+} from './hooks';
 export {
   ApiError,
   createApiClient,
+  formatActionError,
   formatBytes,
   formatShortSha,
   formatTimestamp,

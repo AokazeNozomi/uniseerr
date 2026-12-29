@@ -46,6 +46,13 @@ export function EditRequestModal({
     );
   });
 
+  const hasPreservedTargetInstance =
+    targetInstanceId.length > 0 &&
+    !eligibleInstances.some((instance) => instance.id === targetInstanceId);
+  const preservedInstance = hasPreservedTargetInstance
+    ? (instances.find((instance) => instance.id === targetInstanceId) ?? null)
+    : null;
+
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
     const trimmedTarget = targetInstanceId.trim();
@@ -96,6 +103,13 @@ export function EditRequestModal({
               className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
             >
               <option value="">Default instance</option>
+              {hasPreservedTargetInstance ? (
+                <option value={targetInstanceId}>
+                  {preservedInstance
+                    ? `${preservedInstance.name} (${preservedInstance.kind}, unavailable)`
+                    : `${targetInstanceId} (unavailable)`}
+                </option>
+              ) : null}
               {eligibleInstances.map((instance) => (
                 <option key={instance.id} value={instance.id}>
                   {instance.name} ({instance.kind})

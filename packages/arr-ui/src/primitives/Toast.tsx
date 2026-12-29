@@ -76,34 +76,54 @@ export function ToastProvider({
   defaultDurationMs?: number;
 }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastsRef = useRef<ToastItem[]>([]);
   const sequenceRef = useRef(0);
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  const dismissToast = useCallback((id: string) => {
+  const clearTimer = useCallback((id: string) => {
     const timer = timersRef.current.get(id);
     if (timer !== undefined) {
       window.clearTimeout(timer);
       timersRef.current.delete(id);
     }
-    setToasts((current) => current.filter((item) => item.id !== id));
   }, []);
+
+  const dismissToast = useCallback(
+    (id: string) => {
+      clearTimer(id);
+      const next = toastsRef.current.filter((item) => item.id !== id);
+      toastsRef.current = next;
+      setToasts(next);
+    },
+    [clearTimer],
+  );
 
   const enqueueToast = useCallback(
     ({ tone = 'info', message, durationMs }: ToastInput): string => {
       sequenceRef.current += 1;
       const id = `toast-${sequenceRef.current}`;
-      setToasts((current) => [...current.slice(-4), { id, tone, message }]);
+      const current = toastsRef.current;
+      const keepStart = Math.max(0, current.length - 4);
+      const evicted = current.slice(0, keepStart);
+      for (const item of evicted) {
+        clearTimer(item.id);
+      }
+      const next = [...current.slice(-4), { id, tone, message }];
+      toastsRef.current = next;
+      setToasts(next);
       const ttl = durationMs ?? defaultDurationMs;
       if (ttl > 0) {
         const timer = window.setTimeout(() => {
           timersRef.current.delete(id);
-          setToasts((current) => current.filter((item) => item.id !== id));
+          const remaining = toastsRef.current.filter((item) => item.id !== id);
+          toastsRef.current = remaining;
+          setToasts(remaining);
         }, ttl);
         timersRef.current.set(id, timer);
       }
       return id;
     },
-    [defaultDurationMs],
+    [clearTimer, defaultDurationMs],
   );
 
   const pushToast = useCallback(
@@ -142,36 +162,43 @@ export function ToastProvider({
     [dismissToast, enqueueToast, pushToast],
   );
 
+  const statusToasts = toasts.filter((toast) => toast.tone !== 'error');
+  const errorToasts = toasts.filter((toast) => toast.tone === 'error');
+
+  function renderToast(toast: ToastItem) {
+    return (
+      <div
+        key={toast.id}
+        role={toast.tone === 'error' ? 'alert' : 'status'}
+        className={`pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm shadow-xl ${TOAST_STYLES[toast.tone]}`}
+      >
+        <div className="mt-0.5">
+          <ToastIcon tone={toast.tone} />
+        </div>
+        <p className="min-w-0 flex-1 leading-snug">{toast.message}</p>
+        <button
+          type="button"
+          onClick={() => dismissToast(toast.id)}
+          aria-label="Dismiss notification"
+          className="rounded p-0.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+        >
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
+
   return (
     <ToastContext.Provider value={controller}>
       {children}
-      {toasts.length > 0 ? (
-        <div
-          aria-live="polite"
-          className="pointer-events-none fixed right-4 bottom-4 z-[70] flex w-full max-w-sm flex-col gap-2"
-        >
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              role={toast.tone === 'error' ? 'alert' : 'status'}
-              className={`pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm shadow-xl ${TOAST_STYLES[toast.tone]}`}
-            >
-              <div className="mt-0.5">
-                <ToastIcon tone={toast.tone} />
-              </div>
-              <p className="min-w-0 flex-1 leading-snug">{toast.message}</p>
-              <button
-                type="button"
-                onClick={() => dismissToast(toast.id)}
-                aria-label="Dismiss notification"
-                className="rounded p-0.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ))}
+      <div className="pointer-events-none fixed right-4 bottom-4 z-[70] flex w-full max-w-sm flex-col gap-2">
+        <div aria-live="polite" className="flex flex-col gap-2">
+          {statusToasts.map(renderToast)}
         </div>
-      ) : null}
+        <div aria-live="assertive" className="flex flex-col gap-2">
+          {errorToasts.map(renderToast)}
+        </div>
+      </div>
     </ToastContext.Provider>
   );
 }

@@ -68,75 +68,88 @@ final class ArrServerIntegrations {
     Logger? webhookLogger,
     DateTime Function()? clock,
   }) {
-    final keigoSubClient = KeigoSubClient(
-      baseUrl: config.keigosubUrl,
-      apiKey: config.keigosubApiKey,
-      httpClient: keigoSubHttpClient,
-      redactor: redactor,
-    );
-    final webhookDispatcher = WebhookDispatcher(
-      webhookUrl: config.webhookUrl,
-      webhookSecret: config.webhookSecret,
-      instanceId: config.webhookInstanceId,
-      httpClient: webhookHttpClient,
-      redactor: redactor,
-      logger: webhookLogger ?? Logger(webhookLoggerName),
-      clock: clock,
-    );
-    final prowlarrClient =
-        config.prowlarrUrl != null && config.prowlarrApiKey != null
-        ? ProwlarrClient(
-            baseUrl: config.prowlarrUrl!,
-            apiKey: config.prowlarrApiKey!,
-            httpClient: prowlarrHttpClient,
-            redactor: redactor,
-          )
-        : null;
-    final sabnzbdClient =
-        config.sabnzbdUrl != null && config.sabnzbdApiKey != null
-        ? SabnzbdClient(
-            baseUrl: config.sabnzbdUrl!,
-            apiKey: config.sabnzbdApiKey!,
-            httpClient: sabnzbdHttpClient,
-            redactor: redactor,
-          )
-        : null;
-    final qbittorrentClient =
-        config.qbittorrentUrl != null &&
-            config.qbittorrentUsername != null &&
-            config.qbittorrentPassword != null
-        ? QbittorrentClient(
-            baseUrl: config.qbittorrentUrl!,
-            username: config.qbittorrentUsername!,
-            password: config.qbittorrentPassword!,
-            httpClient: qbittorrentHttpClient,
-            redactor: redactor,
-          )
-        : null;
-    final remotePathMapper = config.remotePathMappings.isNotEmpty
-        ? RemotePathMapper(
-            mappings: config.remotePathMappings,
-            allowedLocalRoot: dataDirectory,
-          )
-        : null;
-    final authService = AuthService(
-      config: config,
-      authRepository: authRepository,
-      sessionCookieName: sessionCookieName,
-      passwordHasher: passwordHasher,
-      rateLimiter: rateLimiter,
-      directHostResolver: directHostResolver,
-      clock: clock,
-    );
-    return ArrServerIntegrations(
-      keigoSubClient: keigoSubClient,
-      webhookDispatcher: webhookDispatcher,
-      prowlarrClient: prowlarrClient,
-      sabnzbdClient: sabnzbdClient,
-      qbittorrentClient: qbittorrentClient,
-      remotePathMapper: remotePathMapper,
-      authService: authService,
-    );
+    KeigoSubClient? keigoSubClient;
+    WebhookDispatcher? webhookDispatcher;
+    ProwlarrClient? prowlarrClient;
+    SabnzbdClient? sabnzbdClient;
+    QbittorrentClient? qbittorrentClient;
+    try {
+      keigoSubClient = KeigoSubClient(
+        baseUrl: config.keigosubUrl,
+        apiKey: config.keigosubApiKey,
+        httpClient: keigoSubHttpClient,
+        redactor: redactor,
+      );
+      webhookDispatcher = WebhookDispatcher(
+        webhookUrl: config.webhookUrl,
+        webhookSecret: config.webhookSecret,
+        instanceId: config.webhookInstanceId,
+        httpClient: webhookHttpClient,
+        redactor: redactor,
+        logger: webhookLogger ?? Logger(webhookLoggerName),
+        clock: clock,
+      );
+      prowlarrClient =
+          config.prowlarrUrl != null && config.prowlarrApiKey != null
+          ? ProwlarrClient(
+              baseUrl: config.prowlarrUrl!,
+              apiKey: config.prowlarrApiKey!,
+              httpClient: prowlarrHttpClient,
+              redactor: redactor,
+            )
+          : null;
+      sabnzbdClient = config.sabnzbdUrl != null && config.sabnzbdApiKey != null
+          ? SabnzbdClient(
+              baseUrl: config.sabnzbdUrl!,
+              apiKey: config.sabnzbdApiKey!,
+              httpClient: sabnzbdHttpClient,
+              redactor: redactor,
+            )
+          : null;
+      qbittorrentClient =
+          config.qbittorrentUrl != null &&
+              config.qbittorrentUsername != null &&
+              config.qbittorrentPassword != null
+          ? QbittorrentClient(
+              baseUrl: config.qbittorrentUrl!,
+              username: config.qbittorrentUsername!,
+              password: config.qbittorrentPassword!,
+              httpClient: qbittorrentHttpClient,
+              redactor: redactor,
+            )
+          : null;
+      final remotePathMapper = config.remotePathMappings.isNotEmpty
+          ? RemotePathMapper(
+              mappings: config.remotePathMappings,
+              allowedLocalRoot: dataDirectory,
+            )
+          : null;
+      final authService = AuthService(
+        config: config,
+        authRepository: authRepository,
+        sessionCookieName: sessionCookieName,
+        passwordHasher: passwordHasher,
+        rateLimiter: rateLimiter,
+        directHostResolver: directHostResolver,
+        clock: clock,
+      );
+      return ArrServerIntegrations(
+        keigoSubClient: keigoSubClient,
+        webhookDispatcher: webhookDispatcher,
+        prowlarrClient: prowlarrClient,
+        sabnzbdClient: sabnzbdClient,
+        qbittorrentClient: qbittorrentClient,
+        remotePathMapper: remotePathMapper,
+        authService: authService,
+      );
+    } catch (_) {
+      keigoSubClient?.close();
+      webhookDispatcher?.close();
+      prowlarrClient?.close();
+      sabnzbdClient?.close();
+      qbittorrentClient?.close();
+      rethrow;
+    }
   }
 
   final KeigoSubClient keigoSubClient;

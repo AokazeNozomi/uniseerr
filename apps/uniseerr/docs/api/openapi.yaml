@@ -181,12 +181,18 @@ components:
         publicUrl: { type: string }
         enabled: { type: boolean }
         isDefault: { type: boolean }
+        is4k: { type: boolean }
         isAdult: { type: boolean }
         mediaTypes:
           type: array
           items: { type: string, enum: [movie, tv, anime, manga, audio] }
         defaultRootFolder: { type: string }
         defaultQualityProfileId: { type: integer }
+        defaultScryerQualityProfileId: { type: string }
+        defaultScryerLibraryId: { type: string }
+        defaultTags:
+          type: array
+          items: { type: string }
         apiKeySet: { type: boolean }
         webhookSecretSet: { type: boolean }
         lastTestStatus: { type: string, enum: [ok, error] }
@@ -841,8 +847,14 @@ paths:
                   items: { type: string, enum: [movie, tv, anime, manga, audio] }
                 defaultRootFolder: { type: string }
                 defaultQualityProfileId: { type: integer }
+                defaultScryerQualityProfileId: { type: string }
+                defaultScryerLibraryId: { type: string }
+                defaultTags:
+                  type: array
+                  items: { type: string }
                 isAdult: { type: boolean }
                 isDefault: { type: boolean }
+                is4k: { type: boolean }
                 enabled: { type: boolean }
       responses:
         '201': { description: Service instance created }
@@ -874,8 +886,16 @@ paths:
                 clearDefaultRootFolder: { type: boolean }
                 defaultQualityProfileId: { type: integer }
                 clearDefaultQualityProfileId: { type: boolean }
+                defaultScryerQualityProfileId: { type: string }
+                clearDefaultScryerQualityProfileId: { type: boolean }
+                defaultScryerLibraryId: { type: string }
+                clearDefaultScryerLibraryId: { type: boolean }
+                defaultTags:
+                  type: array
+                  items: { type: string }
                 isAdult: { type: boolean }
                 isDefault: { type: boolean }
+                is4k: { type: boolean }
                 enabled: { type: boolean }
       responses:
         '200': { description: Service instance updated }

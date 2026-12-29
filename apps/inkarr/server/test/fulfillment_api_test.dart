@@ -9,6 +9,7 @@ import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 import 'test_support.dart';
 
@@ -1519,4 +1520,160 @@ Future<void> main() async {
       }
     },
   );
+
+  test('AniListClient and InkarrApp forward injected ProviderPool', () async {
+    final closedPool = ProviderPool()..close();
+    final client = AniListClient(
+      httpClient: MockClient((_) async => http.Response('{}', 200)),
+      providerPool: closedPool,
+    );
+    addTearDown(client.close);
+
+    await expectLater(
+      client.searchManga(query: 'test'),
+      throwsA(isA<StateError>()),
+    );
+
+    final db = InkarrDatabase.inMemory();
+    final app = InkarrApp.create(
+      config: InkarrConfig(
+        configDir: path.join(tempDir.path, 'pool_cfg'),
+        dataDir: path.join(tempDir.path, 'pool_data'),
+        mangaDir: path.join(tempDir.path, 'pool_data', 'media', 'manga'),
+        doujinshiDir: path.join(tempDir.path, 'pool_data', 'doujinshi'),
+        apiKey: 'inkarr-api-key-test',
+      ),
+      database: db,
+      providerPool: closedPool,
+      aniListHttpClient: MockClient((_) async => http.Response('{}', 200)),
+    );
+    addTearDown(app.close);
+
+    await expectLater(
+      app.aniListClient.searchManga(query: 'test'),
+      throwsA(isA<StateError>()),
+    );
+  });
+
+  test('InkarrApp.create rolls back owned resources without closing caller DB or pool', () async {
+    final callerDb = InkarrDatabase.inMemory();
+    addTearDown(callerDb.close);
+    final callerPool = ProviderPool();
+    addTearDown(callerPool.close);
+
+    expect(
+      () => InkarrApp.create(
+        config: InkarrConfig(
+          configDir: path.join(tempDir.path, 'fail_cfg'),
+          dataDir: path.join(tempDir.path, 'fail_data'),
+          mangaDir: path.join(tempDir.path, 'fail_data', 'media', 'manga'),
+          doujinshiDir: path.join(tempDir.path, 'fail_data', 'doujinshi'),
+          apiKey: 'inkarr-api-key-test',
+          prowlarrUrl: 'ftp://invalid.example',
+          prowlarrApiKey: 'key',
+        ),
+        database: callerDb,
+        providerPool: callerPool,
+      ),
+      throwsA(isA<ArgumentError>()),
+    );
+    expect(callerPool.isClosed, isFalse);
+    expect(callerDb.manager.database.select('SELECT 1 AS ok').single['ok'], 1);
+
+    final ownedConfigDir = path.join(tempDir.path, 'owned_fail_cfg');
+    final ownedConfig = InkarrConfig(
+      configDir: ownedConfigDir,
+      dataDir: path.join(tempDir.path, 'owned_fail_data'),
+      mangaDir: path.join(tempDir.path, 'owned_fail_data', 'media', 'manga'),
+      doujinshiDir: path.join(tempDir.path, 'owned_fail_data', 'doujinshi'),
+      apiKey: 'inkarr-api-key-test',
+      prowlarrUrl: 'ftp://invalid.example',
+      prowlarrApiKey: 'key',
+    );
+    expect(
+      () => InkarrApp.create(config: ownedConfig),
+      throwsA(isA<ArgumentError>()),
+    );
+    final dbFile = File(ownedConfig.databasePath);
+    expect(dbFile.existsSync(), isTrue);
+    // Confirm SQLite handle was closed cleanly (deletable on Windows).
+    dbFile.deleteSync();
+    expect(dbFile.existsSync(), isFalse);
+  });
+
+  test('getLibraryCover rejects oversized folder cover and serves cover within maxCoverBytes', () async {
+    final mangaDir = Directory(
+      path.join(tempDir.path, 'cover_data', 'media', 'manga'),
+    );
+    final doujinshiDir = Directory(
+      path.join(tempDir.path, 'cover_data', 'doujinshi'),
+    );
+    final workDir = Directory(path.join(mangaDir.path, 'Bounded Work'));
+    await workDir.create(recursive: true);
+
+    final db = InkarrDatabase.inMemory();
+    final app = InkarrApp.create(
+      config: InkarrConfig(
+        configDir: path.join(tempDir.path, 'cover_cfg'),
+        dataDir: path.join(tempDir.path, 'cover_data'),
+        mangaDir: mangaDir.path,
+        doujinshiDir: doujinshiDir.path,
+        apiKey: 'inkarr-api-key-test',
+      ),
+      database: db,
+    );
+    addTearDown(app.close);
+
+    db.works.upsert(
+      const MangaWorkRecord(
+        externalId: 'bounded-1',
+        providerId: 'local',
+        canonicalIds: <String, String>{},
+        title: 'Bounded Work',
+        authors: <String>[],
+        artists: <String>[],
+        tags: <String>[],
+        isAdult: false,
+        relativePath: 'manga/Bounded Work',
+        pageCount: 0,
+        chapterCount: 0,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      ),
+    );
+
+    final smallCache = CoverCacheService(
+      coversDirectory: Directory(path.join(tempDir.path, 'small_covers')),
+      fetchRunnerMedia: (_) async => throw StateError('unexpected'),
+      maxCoverBytes: 12,
+    );
+    addTearDown(smallCache.close);
+
+    final service = FulfillmentService(
+      database: db,
+      extensionService: app.extensionService,
+      runnerClient: app.runnerClient,
+      aniListClient: app.aniListClient,
+      coverCacheService: smallCache,
+      prowlarrClient: app.prowlarrClient,
+      libraryService: app.libraryService,
+      metadataHydrator: app.metadataHydrator,
+      webhookDispatcher: app.webhookDispatcher,
+    );
+
+    final coverFile = File(path.join(workDir.path, 'cover.jpg'));
+    final oversizedBytes = <int>[..._jpegBytes, ...List<int>.filled(8, 0)];
+    await coverFile.writeAsBytes(oversizedBytes);
+    await expectLater(
+      service.getLibraryCover('bounded-1', providerId: 'local'),
+      throwsA(isA<NotFoundError>()),
+    );
+
+    final exactBytes = <int>[..._jpegBytes, ...List<int>.filled(4, 0)];
+    await coverFile.writeAsBytes(exactBytes);
+    final served = await service.getLibraryCover(
+      'bounded-1',
+      providerId: 'local',
+    );
+    expect(served.bytes, exactBytes);
+  });
 }

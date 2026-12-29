@@ -7,10 +7,14 @@ import {
   listPersonalApiKeys,
   revokePersonalApiKey,
 } from '../../core/api/auth';
-import { ApiError } from '../../core/api/client';
 import { queryKeys } from '../../core/api/queryKeys';
 import type { PersonalApiKey } from '../../core/api/types';
-import { ConfirmDialog, formatTimestamp, useToast } from '@uniseerr/arr-ui/primitives';
+import {
+  ConfirmDialog,
+  formatActionError,
+  formatTimestamp,
+  useToast,
+} from '@uniseerr/arr-ui/primitives';
 import { Badge } from '../../core/ui/Badge';
 import { LoadingState } from '../../core/ui/LoadingState';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
@@ -38,7 +42,7 @@ export function AccountPage() {
       await queryClient.invalidateQueries({ queryKey: queryKeys.personalApiKeys });
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Failed to create API key', 'error');
+      pushToast(formatActionError(error, 'Failed to create API key'), 'error');
     },
   });
 
@@ -51,7 +55,7 @@ export function AccountPage() {
       await queryClient.invalidateQueries({ queryKey: queryKeys.personalApiKeys });
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Failed to revoke API key', 'error');
+      pushToast(formatActionError(error, 'Failed to revoke API key'), 'error');
     },
   });
 

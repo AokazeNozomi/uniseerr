@@ -4,21 +4,19 @@ import '../config/uniseerr_config.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'auth_service.dart';
-import 'cover_store.dart';
 import 'discover_service.dart';
 import 'integration_service.dart';
 import 'portal_serializers.dart';
 
 /// Coordinates administrator operations across settings, service instances,
-/// user permissions/quotas, cover-cache ratcheting, and discovery cache
-/// invalidation so HTTP routes never touch storage directly.
+/// user permissions/quotas, and discovery cache invalidation so HTTP routes
+/// never touch storage directly.
 class AdminService {
   AdminService({
     required this.database,
     required this.config,
     required this.authService,
     required this.integrationService,
-    required this.coverStore,
     required this.discoverService,
     required this.redactor,
     DateTime Function()? clock,
@@ -28,7 +26,6 @@ class AdminService {
   final UniseerrConfig config;
   final AuthService authService;
   final IntegrationService integrationService;
-  final CoverStore coverStore;
   final DiscoverService discoverService;
   final SecretRedactor redactor;
   final DateTime Function() _clock;

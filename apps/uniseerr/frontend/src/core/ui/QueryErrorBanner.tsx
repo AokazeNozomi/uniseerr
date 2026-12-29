@@ -1,5 +1,5 @@
+import { formatActionError } from '@uniseerr/arr-ui/primitives';
 import { AlertTriangle } from 'lucide-react';
-import { ApiError } from '../api/client';
 
 export function QueryErrorBanner({
   error,
@@ -10,12 +10,7 @@ export function QueryErrorBanner({
   fallbackMessage: string;
   onRetry: () => void;
 }) {
-  const message =
-    error instanceof ApiError
-      ? error.message
-      : error instanceof Error && error.message
-        ? error.message
-        : fallbackMessage;
+  const message = formatActionError(error, fallbackMessage);
 
   return (
     <div

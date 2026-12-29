@@ -1243,4 +1243,187 @@ describe('ExtensionsPage', () => {
     ).settings;
     expect(submittedSettings?.sessionCookie).not.toBeNull();
   });
+
+  it('invalidates extension cache when settings save succeeds and proxy update fails', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/extensions') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          items: [
+            makeInstalledExtension({
+              id: 'split-ext',
+              name: 'Split Ext',
+              isBuiltin: false,
+              jpProxyPolicy: 'preferred',
+              useProxy: null,
+              effectiveUseProxy: false,
+              proxyConfigured: true,
+              settingsSchema: [
+                { key: 'region', label: 'Region', type: 'string', secret: false, required: false },
+              ],
+              settings: [
+                {
+                  key: 'region',
+                  label: 'Region',
+                  type: 'string',
+                  secret: false,
+                  required: false,
+                  hasValue: true,
+                  usesEnvFallback: false,
+                  value: 'JP',
+                },
+              ],
+            }),
+          ],
+          available: [],
+          repos: [],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/split-ext/settings') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          extensionId: 'split-ext',
+          fields: [
+            {
+              key: 'region',
+              label: 'Region',
+              type: 'string',
+              secret: false,
+              required: false,
+              hasValue: true,
+              usesEnvFallback: false,
+              value: 'JP',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/split-ext/settings') && init?.method === 'PUT') {
+        return Response.json({ extensionId: 'split-ext', fields: [] });
+      }
+      if (url.endsWith('/api/v1/extensions/split-ext') && init?.method === 'PATCH') {
+        return Response.json(
+          { error: { code: 'upstream_error', message: 'Proxy update failed' } },
+          { status: 500 },
+        );
+      }
+      return Response.json({ ok: true });
+    });
+
+    const { queryClient } = renderExtensionsPage();
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    await user.click(await screen.findByRole('button', { name: 'Settings for Split Ext' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.selectOptions(within(dialog).getByLabelText('VPN Proxy Routing'), 'proxy');
+    await user.click(within(dialog).getByRole('button', { name: 'Save Settings' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Proxy update failed');
+    await waitFor(() => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['extensions'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['extension-settings', 'split-ext'] });
+    });
+  });
+
+  it('blocks dismissing ExtensionReposModal while add or sync mutation is pending', async () => {
+    const user = userEvent.setup();
+    let resolveAdd!: (response: Response) => void;
+    let resolveSync!: (response: Response) => void;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/extensions') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          items: [makeInstalledExtension()],
+          available: [],
+          repos: [
+            {
+              id: 'repo-1',
+              name: 'My Repo',
+              url: 'https://example.org/repo.json',
+              enabled: true,
+              entryCount: 1,
+              createdAt: '2026-01-01T00:00:00Z',
+              updatedAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/repos') && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveAdd = resolve;
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/repos/repo-1/sync') && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveSync = resolve;
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderExtensionsPage();
+    await user.click(await screen.findByRole('button', { name: /^Repos\b/i }));
+    const dialog = await screen.findByRole('dialog', { name: 'Extension Repositories' });
+
+    // Pending add blocks Escape, close button, and backdrop click.
+    await user.click(within(dialog).getByRole('button', { name: 'Add Repo' }));
+    await user.type(within(dialog).getByLabelText('Index URL'), 'https://example.org/new.json');
+    await user.click(within(dialog).getByRole('button', { name: 'Save Repository' }));
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: 'Extension Repositories' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Close modal' })).toBeDisabled();
+    const addBackdrop = dialog.parentElement!;
+    await user.click(addBackdrop);
+    expect(screen.getByRole('dialog', { name: 'Extension Repositories' })).toBeInTheDocument();
+
+    resolveAdd(
+      Response.json(
+        {
+          id: 'repo-2',
+          name: 'New Repo',
+          url: 'https://example.org/new.json',
+          enabled: true,
+          entryCount: 0,
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+        { status: 201 },
+      ),
+    );
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: 'Close modal' })).toBeEnabled(),
+    );
+
+    // Pending sync blocks Escape, close button, and backdrop click.
+    await user.click(within(dialog).getByRole('button', { name: 'Sync' }));
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: 'Extension Repositories' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Close modal' })).toBeDisabled();
+    await user.click(dialog.parentElement!);
+    expect(screen.getByRole('dialog', { name: 'Extension Repositories' })).toBeInTheDocument();
+
+    resolveSync(
+      Response.json({
+        repo: {
+          id: 'repo-1',
+          name: 'My Repo',
+          url: 'https://example.org/repo.json',
+          enabled: true,
+          entryCount: 1,
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+        synced: 1,
+      }),
+    );
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: 'Close modal' })).toBeEnabled(),
+    );
+  });
 });

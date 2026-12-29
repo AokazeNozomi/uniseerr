@@ -85,8 +85,7 @@ Future<void> main() async {
     shuttingDown = true;
     logger.info('Received ${signal.name}, shutting down gracefully.');
     await server.close(force: false);
-    await app.portalScheduler.stop();
-    app.close();
+    await app.dispose();
     exit(0);
   }
 

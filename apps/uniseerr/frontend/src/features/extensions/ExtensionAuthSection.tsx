@@ -1,8 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useToast } from '@uniseerr/arr-ui/primitives';
+import { formatActionError, useToast } from '@uniseerr/arr-ui/primitives';
 import { Loader2, LogIn, LogOut } from 'lucide-react';
 import { useState } from 'react';
-import { ApiError } from '../../core/api/client';
 import { loginExtension, logoutExtension } from '../../core/api/extensions';
 import { invalidateExtensionMutation } from '../../core/api/invalidate';
 import type { ExtensionAuthLoginInfo } from '../../core/api/types';
@@ -58,7 +57,7 @@ export function ExtensionAuthSection({
     },
     onError: (error) => {
       setAuthChallenge(false);
-      setAuthError(error instanceof ApiError ? error.message : 'Unable to sign in.');
+      setAuthError(formatActionError(error, 'Unable to sign in.'));
     },
   });
 
@@ -74,7 +73,7 @@ export function ExtensionAuthSection({
       await invalidateExtensionMutation(queryClient, extensionId);
     },
     onError: (error) => {
-      setAuthError(error instanceof ApiError ? error.message : 'Unable to sign out.');
+      setAuthError(formatActionError(error, 'Unable to sign out.'));
     },
   });
 

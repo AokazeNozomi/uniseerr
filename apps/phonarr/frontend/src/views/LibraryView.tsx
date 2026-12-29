@@ -21,6 +21,7 @@ import {
   Badge,
   ErrorBanner,
   formatActionError,
+  runWithConcurrency,
   useBusyIds,
   useDebouncedValue,
   useToast,
@@ -236,8 +237,8 @@ export function LibraryView() {
     for (const key of targetKeys) workActionsBusy.addBusyId(key);
 
     try {
-      const settled = await Promise.allSettled(
-        targets.map((work) => api.generateSubtitles(work.id, work.providerId)),
+      const settled = await runWithConcurrency(targets, 4, (work) =>
+        api.generateSubtitles(work.id, work.providerId),
       );
       const statusUpdates = new Map<string, KeigoSubStatus>();
       const failedKeys = new Set<string>();
@@ -291,15 +292,13 @@ export function LibraryView() {
     for (const key of targetKeys) workActionsBusy.addBusyId(key);
 
     try {
-      const settled = await Promise.allSettled(
-        targets.map((work) => {
-          const nextMode: 'en-only' | 'bilingual' =
-            work.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
-          return api
-            .setLrcMode(work.id, nextMode, work.providerId)
-            .then((result) => result.lrcMode ?? nextMode);
-        }),
-      );
+      const settled = await runWithConcurrency(targets, 4, (work) => {
+        const nextMode: 'en-only' | 'bilingual' =
+          work.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
+        return api
+          .setLrcMode(work.id, nextMode, work.providerId)
+          .then((result) => result.lrcMode ?? nextMode);
+      });
       const modeUpdates = new Map<string, LibraryWork['lrcMode']>();
       const failedKeys = new Set<string>();
       settled.forEach((outcome, index) => {
@@ -404,10 +403,13 @@ export function LibraryView() {
 
   function toggleWorkSelected(key: string) {
     setSelectedKeys((current) => {
-      const next = new Set(current);
+      const next = new Set<string>();
+      for (const existingKey of current) {
+        if (validKeys.has(existingKey)) next.add(existingKey);
+      }
       if (next.has(key)) {
         next.delete(key);
-      } else {
+      } else if (validKeys.has(key)) {
         next.add(key);
       }
       return next;
@@ -457,21 +459,27 @@ export function LibraryView() {
     });
   }, [normalizedQuery, ratingFilter, sortColumn, sortDirection, statusFilter, subtitleFilter, works]);
 
+  const visibleKeys = useMemo(() => visibleWorks.map(workKey), [visibleWorks]);
+  const selectedVisibleCount = useMemo(
+    () => visibleKeys.filter((key) => effectiveSelectedKeys.has(key)).length,
+    [effectiveSelectedKeys, visibleKeys],
+  );
   const allVisibleSelected =
-    visibleWorks.length > 0 &&
-    visibleWorks.every((work) => effectiveSelectedKeys.has(workKey(work)));
+    visibleKeys.length > 0 && selectedVisibleCount === visibleKeys.length;
+  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
 
   function toggleSelectAllVisible() {
     setSelectedKeys((current) => {
-      const next = new Set(current);
-      if (allVisibleSelected) {
-        for (const work of visibleWorks) {
-          next.delete(workKey(work));
-        }
+      const next = new Set<string>();
+      for (const existingKey of current) {
+        if (validKeys.has(existingKey)) next.add(existingKey);
+      }
+      const allSelected =
+        visibleKeys.length > 0 && visibleKeys.every((key) => next.has(key));
+      if (allSelected) {
+        for (const key of visibleKeys) next.delete(key);
       } else {
-        for (const work of visibleWorks) {
-          next.add(workKey(work));
-        }
+        for (const key of visibleKeys) next.add(key);
       }
       return next;
     });
@@ -678,6 +686,11 @@ export function LibraryView() {
               <tr>
                 <th className="w-10 px-3 py-2.5">
                   <input
+                    ref={(element) => {
+                      if (element) {
+                        element.indeterminate = someVisibleSelected;
+                      }
+                    }}
                     type="checkbox"
                     aria-label="Select all visible works"
                     checked={allVisibleSelected}

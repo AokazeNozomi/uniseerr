@@ -75,6 +75,7 @@ export function BrowseDetailModal({
         title={detail?.title ?? selectedItem.title}
         subtitle={displaySubtitle}
         onClose={onClose}
+        dismissible={!requesting}
         maxWidthClass="max-w-2xl"
       >
         {loadingDetail ? (
@@ -139,8 +140,9 @@ export function BrowseDetailModal({
             <div className="flex justify-end gap-2 border-t border-[#1F2638] pt-4">
               <button
                 type="button"
+                disabled={requesting}
                 onClick={onClose}
-                className="rounded-lg border border-[#263049] bg-[#141926] px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-[#1C2336]"
+                className="rounded-lg border border-[#263049] bg-[#141926] px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-[#1C2336] disabled:opacity-50"
               >
                 Close
               </button>
@@ -171,8 +173,9 @@ export function BrowseDetailModal({
             <div className="flex justify-end border-t border-[#1F2638] pt-4">
               <button
                 type="button"
+                disabled={requesting}
                 onClick={onClose}
-                className="rounded-lg border border-[#263049] bg-[#141926] px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-[#1C2336]"
+                className="rounded-lg border border-[#263049] bg-[#141926] px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-[#1C2336] disabled:opacity-50"
               >
                 Close
               </button>

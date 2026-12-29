@@ -187,6 +187,32 @@ void main() {
     expect(violations, isEmpty);
   });
 
+  test('arr_server never imports or exports arr_runner', () {
+    final serverFiles = <File>[
+      File(
+        path.join(repoRoot.path, 'packages/uniseerr_core/lib/arr_server.dart'),
+      ),
+      ..._listFiles(
+        Directory(
+          path.join(repoRoot.path, 'packages/uniseerr_core/lib/src/arr_server'),
+        ),
+        include: (filePath) => filePath.endsWith('.dart'),
+      ),
+    ];
+    final violations = <String>[];
+    for (final file in serverFiles) {
+      for (final uri in _extractDirectives(file.readAsStringSync())) {
+        if (uri == 'arr_runner.dart' ||
+            uri.endsWith('/arr_runner.dart') ||
+            uri.startsWith('arr_runner/') ||
+            uri.contains('/arr_runner/')) {
+          violations.add('${_relativeTo(repoRoot, file)} -> $uri');
+        }
+      }
+    }
+    expect(violations, isEmpty);
+  });
+
   test('server and portal packages keep forbidden dependencies isolated', () {
     final rules = <({String dir, List<String> forbiddenSubstrings})>[
       (

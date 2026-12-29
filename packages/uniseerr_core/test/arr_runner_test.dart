@@ -9,8 +9,17 @@ import 'package:http/testing.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/arr_runner.dart';
-import 'package:uniseerr_core/arr_server.dart' show ArrRunnerRpcTransport;
+import 'package:uniseerr_core/arr_server.dart'
+    show
+        ArrRunnerRpcTransport,
+        ArrServerConfig,
+        ArrServerIntegrations,
+        AuthMode,
+        AuthRepository,
+        RemotePathMapping;
 import 'package:uniseerr_core/uniseerr_core.dart';
+
+import 'test_support.dart';
 
 void main() {
   group('host_policy & url_policy IPv6 and port handling', () {
@@ -601,6 +610,34 @@ void main() {
         'session=abc123; prefs=dark',
       );
     });
+
+    test('OutboundHttpExecutor preserves comma-Expires multi-cookie Set-Cookie header on plain StreamedResponse', () async {
+      final jar = ExtensionCookieJar();
+      const joinedSetCookie =
+          'session=abc123; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/, '
+          'prefs=dark; Expires=Thu, 22 Oct 2099 07:28:00 GMT; Path=/';
+      final executor = OutboundHttpExecutor(
+        directClient: _CallbackClient(
+          (_) async => http.StreamedResponse(
+            http.ByteStream.fromBytes(utf8.encode('ok')),
+            200,
+            headers: const <String, String>{'set-cookie': joinedSetCookie},
+          ),
+        ),
+      );
+      addTearDown(executor.close);
+      await executor.execute(
+        url: 'https://example.com/cookies',
+        allowedHosts: const <String>['example.com'],
+        jpProxyPolicy: JpProxyPolicy.never,
+        maxBytes: 1024,
+        cookieJar: jar,
+      );
+      expect(
+        jar.headerForHost('example.com', isHttps: true),
+        'session=abc123; prefs=dark',
+      );
+    });
   });
 
   group('ArrRunnerRpcServer & AsyncSerialQueue', () {
@@ -1174,6 +1211,47 @@ void main() {
       );
     });
   });
+
+  group('ArrServerIntegrations.create rollback', () {
+    test('closes earlier owned clients when a later client URL is invalid', () {
+      final trackedClients = <_TrackingHttpClient>[];
+      final config = _TestArrServerConfig(
+        keigosubUrl: 'https://keigosub.example.com',
+        keigosubApiKey: 'ks-key',
+        webhookUrl: 'https://webhook.example.com/hook',
+        webhookSecret: 'wh-secret',
+        prowlarrUrl: 'ftp://invalid-prowlarr.example.com',
+        prowlarrApiKey: 'pr-key',
+      );
+      final tempDir = createPackageTestTempDir('arr_rollback_');
+      final dbManager = SqliteDatabaseManager.open(':memory:');
+      addTearDown(dbManager.close);
+      HttpOverrides.runZoned(
+        () {
+          expect(
+            () => ArrServerIntegrations.create(
+              config: config,
+              authRepository: AuthRepository(dbManager),
+              dataDirectory: tempDir,
+              sessionCookieName: 'test_session',
+              webhookLoggerName: 'test.webhook',
+              redactor: SecretRedactor(),
+            ),
+            throwsArgumentError,
+          );
+        },
+        createHttpClient: (_) {
+          final client = _TrackingHttpClient();
+          trackedClients.add(client);
+          return client;
+        },
+      );
+      expect(trackedClients, hasLength(2));
+      for (final client in trackedClients) {
+        expect(client.closed, isTrue);
+      }
+    });
+  });
 }
 
 final class _ZipSpec {
@@ -1334,4 +1412,100 @@ final class _OversizedLengthInputStream extends InputStream {
     materialized = true;
     throw StateError('Must not materialize bytes when length exceeds quota.');
   }
+}
+
+final class _TestArrServerConfig implements ArrServerConfig {
+  _TestArrServerConfig({
+    this.keigosubUrl,
+    this.keigosubApiKey,
+    this.prowlarrUrl,
+    this.prowlarrApiKey,
+    this.webhookUrl,
+    this.webhookSecret,
+  });
+
+  @override
+  final AuthMode authMode = AuthMode.local;
+
+  @override
+  final String? apiKey = null;
+
+  @override
+  final String? publicBaseUrl = null;
+
+  @override
+  final TrustedProxyPolicy trustedProxyPolicy = TrustedProxyPolicy.parse(null);
+
+  @override
+  final bool hasValidTrustedProxyPolicy = true;
+
+  @override
+  final String? keigosubUrl;
+
+  @override
+  final String? keigosubApiKey;
+
+  @override
+  final String? prowlarrUrl;
+
+  @override
+  final String? prowlarrApiKey;
+
+  @override
+  final String? sabnzbdUrl = null;
+
+  @override
+  final String? sabnzbdApiKey = null;
+
+  @override
+  final String? qbittorrentUrl = null;
+
+  @override
+  final String? qbittorrentUsername = null;
+
+  @override
+  final String? qbittorrentPassword = null;
+
+  @override
+  final List<RemotePathMapping> remotePathMappings =
+      const <RemotePathMapping>[];
+
+  @override
+  final String? webhookUrl;
+
+  @override
+  final String? webhookSecret;
+
+  @override
+  final String webhookInstanceId = 'test-instance';
+
+  @override
+  final String? staticDir = null;
+}
+
+final class _TrackingHttpClient implements HttpClient {
+  bool closed = false;
+
+  @override
+  bool autoUncompress = true;
+
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  Duration idleTimeout = const Duration(seconds: 15);
+
+  @override
+  String? userAgent;
+
+  @override
+  set findProxy(String Function(Uri url)? f) {}
+
+  @override
+  void close({bool force = false}) {
+    closed = true;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

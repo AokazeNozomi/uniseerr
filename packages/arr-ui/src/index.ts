@@ -29,7 +29,14 @@ export {
   parseBooleanSetting,
   requestJson,
 } from './http';
-export { useBusyIds, useDebouncedValue, type BusyIdsController } from './primitives/hooks';
+export {
+  useBusyIds,
+  useDebouncedState,
+  useDebouncedValue,
+  type BusyIdsController,
+  type DebouncedStateController,
+  type UseDebouncedStateOptions,
+} from './primitives/hooks';
 export { RouteErrorBoundary, type RouteErrorBoundaryProps } from './primitives/RouteErrorBoundary';
 export {
   ArrApiProvider,
@@ -40,6 +47,7 @@ export {
   formatActionError,
   isTerminalStatus,
   resetArrSessionQueries,
+  runWithConcurrency,
   TERMINAL_STATUSES,
   useArrApi,
   useArrAuthStatus,

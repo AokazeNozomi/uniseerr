@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as path;
 
@@ -292,6 +293,25 @@ Future<void> deleteDirectoryBestEffort(Directory directory) async {
   } on FileSystemException {
     // Best-effort cleanup.
   }
+}
+
+/// Reads up to [maxBytes] from [file] incrementally, returning `null` and
+/// stopping immediately if the file exceeds [maxBytes].
+Future<Uint8List?> readFileBytesBounded(
+  File file, {
+  required int maxBytes,
+}) async {
+  if (maxBytes <= 0) {
+    throw ArgumentError.value(maxBytes, 'maxBytes', 'Must be > 0.');
+  }
+  final builder = BytesBuilder(copy: false);
+  await for (final chunk in file.openRead()) {
+    if (builder.length + chunk.length > maxBytes) {
+      return null;
+    }
+    builder.add(chunk);
+  }
+  return builder.takeBytes();
 }
 
 String _formatOctalMode(int mode) => mode.toRadixString(8).padLeft(4, '0');

@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../test/http_fixtures';
@@ -553,5 +553,220 @@ describe('LibraryView', () => {
       'src',
       '/api/v1/library/shared-id/extras/page1.jpg?providerId=prov-beta',
     );
+  });
+
+  it('sets indeterminate on select-all checkbox when partially selected and caps bulk action concurrency at <= 4', async () => {
+    const user = userEvent.setup();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
+
+    const items = Array.from({ length: 6 }, (_, index) => ({
+      externalId: `p-bulk-${index + 1}`,
+      providerId: 'prov-a',
+      title: `Audio Bulk ${index + 1}`,
+      capabilitiesState: { trackCount: 2, extrasCount: 0, lrcMode: 'en-only', subtitlesStatus: 'none' },
+    }));
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=200') {
+        return jsonResponse({ items });
+      }
+      if (url.includes('/actions/generate_subtitles') && init?.method === 'POST') {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        return new Promise<Response>((resolve) => {
+          resolvers.push(() => {
+            inFlight -= 1;
+            resolve(jsonResponse({ ok: true, message: 'Queued', data: { status: 'queued' } }));
+          });
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderLibraryView();
+    await screen.findByText('Audio Bulk 1');
+
+    const selectAll = screen.getByRole('checkbox', {
+      name: 'Select all visible works',
+    }) as HTMLInputElement;
+    expect(selectAll.indeterminate).toBe(false);
+
+    await user.click(screen.getByRole('checkbox', { name: 'Select Audio Bulk 1' }));
+    expect(selectAll.indeterminate).toBe(true);
+    expect(selectAll.checked).toBe(false);
+
+    await user.click(selectAll);
+    expect(selectAll.indeterminate).toBe(false);
+    expect(selectAll.checked).toBe(true);
+
+    await user.click(
+      within(screen.getByRole('region', { name: 'Bulk actions' })).getByRole('button', {
+        name: 'Generate Subtitles',
+      }),
+    );
+
+    await waitFor(() => expect(resolvers.length).toBe(4));
+    expect(maxInFlight).toBe(4);
+    let completed = 0;
+    while (completed < items.length) {
+      const next = resolvers.shift();
+      if (!next) {
+        await waitFor(() => expect(resolvers.length).toBeGreaterThan(0));
+        continue;
+      }
+      next();
+      completed += 1;
+      expect(inFlight).toBeLessThanOrEqual(4);
+      if (completed + resolvers.length < items.length) {
+        await waitFor(() => expect(resolvers.length).toBeGreaterThan(0));
+      }
+    }
+
+    expect(await screen.findByText('Queued subtitles for 6 works.')).toBeInTheDocument();
+    expect(maxInFlight).toBe(4);
+  });
+
+  it('prunes deleted work keys from selection state when toggling another work after refetch', async () => {
+    const user = userEvent.setup();
+    let includeRemoved = true;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=200') {
+        return jsonResponse({
+          items: includeRemoved
+            ? [
+                {
+                  externalId: 'keep-1',
+                  providerId: 'prov-a',
+                  title: 'Kept Work',
+                  capabilitiesState: { trackCount: 1, extrasCount: 0 },
+                },
+                {
+                  externalId: 'gone-2',
+                  providerId: 'prov-a',
+                  title: 'Removed Work',
+                  capabilitiesState: { trackCount: 1, extrasCount: 0 },
+                },
+              ]
+            : [
+                {
+                  externalId: 'keep-1',
+                  providerId: 'prov-a',
+                  title: 'Kept Work',
+                  capabilitiesState: { trackCount: 1, extrasCount: 0 },
+                },
+              ],
+        });
+      }
+      if (url === '/api/v1/library/scan' && init?.method === 'POST') {
+        return jsonResponse({ ok: true, scannedWorks: includeRemoved ? 2 : 1 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderLibraryView();
+    await screen.findByText('Removed Work');
+    await user.click(screen.getByRole('checkbox', { name: 'Select Removed Work' }));
+    expect(
+      within(screen.getByRole('region', { name: 'Bulk actions' })).getByText('1 selected'),
+    ).toBeInTheDocument();
+
+    includeRemoved = false;
+    await user.click(screen.getByRole('button', { name: 'Rescan' }));
+    await waitFor(() => expect(screen.queryByText('Removed Work')).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole('checkbox', { name: 'Select Kept Work' }));
+    expect(
+      within(screen.getByRole('region', { name: 'Bulk actions' })).getByText('1 selected'),
+    ).toBeInTheDocument();
+
+    includeRemoved = true;
+    await user.click(screen.getByRole('button', { name: 'Rescan' }));
+    expect(await screen.findByRole('checkbox', { name: 'Select Removed Work' })).not.toBeChecked();
+  });
+
+  it('keeps both rows checked when two checkbox clicks are batched in one act', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=200') {
+        return jsonResponse({
+          items: [
+            {
+              externalId: 'batch-1',
+              providerId: 'prov-a',
+              title: 'Batch One',
+              capabilitiesState: { trackCount: 1, extrasCount: 0 },
+            },
+            {
+              externalId: 'batch-2',
+              providerId: 'prov-a',
+              title: 'Batch Two',
+              capabilitiesState: { trackCount: 1, extrasCount: 0 },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderLibraryView();
+    const cb1 = await screen.findByRole('checkbox', { name: 'Select Batch One' });
+    const cb2 = screen.getByRole('checkbox', { name: 'Select Batch Two' });
+
+    act(() => {
+      fireEvent.click(cb1);
+      fireEvent.click(cb2);
+    });
+
+    expect(cb1).toBeChecked();
+    expect(cb2).toBeChecked();
+  });
+
+  it('preserves indeterminate state on select-all checkbox after Table -> Grid -> Table remount', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=200') {
+        return jsonResponse({
+          items: [
+            {
+              externalId: 'ind-1',
+              providerId: 'prov-a',
+              title: 'Indeterminate One',
+              capabilitiesState: { trackCount: 1, extrasCount: 0 },
+            },
+            {
+              externalId: 'ind-2',
+              providerId: 'prov-a',
+              title: 'Indeterminate Two',
+              capabilitiesState: { trackCount: 1, extrasCount: 0 },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderLibraryView();
+    await screen.findByText('Indeterminate One');
+
+    await user.click(screen.getByRole('checkbox', { name: 'Select Indeterminate One' }));
+    const initialSelectAll = screen.getByRole('checkbox', {
+      name: 'Select all visible works',
+    }) as HTMLInputElement;
+    expect(initialSelectAll.indeterminate).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'Grid view' }));
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Table view' }));
+    const remountedSelectAll = screen.getByRole('checkbox', {
+      name: 'Select all visible works',
+    }) as HTMLInputElement;
+    expect(remountedSelectAll.indeterminate).toBe(true);
   });
 });

@@ -43,11 +43,19 @@ function ImageLightboxPanel({
   const backdropMouseDownRef = useRef(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const hasMultiple = images.length > 1;
-  const activeImage = images[index];
+  const activeIndex =
+    images.length === 0 ? 0 : Math.min(Math.max(0, index), images.length - 1);
+  const activeImage = images[activeIndex];
 
   useEffect(() => {
     setIndex(safeInitial);
   }, [safeInitial]);
+
+  useEffect(() => {
+    if (images.length > 0 && index >= images.length) {
+      setIndex(images.length - 1);
+    }
+  }, [images.length, index]);
 
   useDialogFocusTrap({
     panelRef,
@@ -57,10 +65,16 @@ function ImageLightboxPanel({
       if (!hasMultiple) return;
       if (event.key === 'ArrowLeft') {
         event.preventDefault();
-        setIndex((current) => (current - 1 + images.length) % images.length);
+        setIndex((current) => {
+          const safeCurrent = Math.min(Math.max(0, current), images.length - 1);
+          return (safeCurrent - 1 + images.length) % images.length;
+        });
       } else if (event.key === 'ArrowRight') {
         event.preventDefault();
-        setIndex((current) => (current + 1) % images.length);
+        setIndex((current) => {
+          const safeCurrent = Math.min(Math.max(0, current), images.length - 1);
+          return (safeCurrent + 1) % images.length;
+        });
       }
     },
   });
@@ -95,7 +109,7 @@ function ImageLightboxPanel({
           <div className="flex min-w-0 items-center gap-2">
             {hasMultiple ? (
               <span className="shrink-0 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-slate-200 tabular-nums">
-                {index + 1} / {images.length}
+                {activeIndex + 1} / {images.length}
               </span>
             ) : null}
             {activeImage.title ? (
@@ -118,7 +132,12 @@ function ImageLightboxPanel({
           {hasMultiple ? (
             <button
               type="button"
-              onClick={() => setIndex((current) => (current - 1 + images.length) % images.length)}
+              onClick={() =>
+                setIndex((current) => {
+                  const safeCurrent = Math.min(Math.max(0, current), images.length - 1);
+                  return (safeCurrent - 1 + images.length) % images.length;
+                })
+              }
               aria-label="Previous image"
               className="rounded-full bg-black/60 p-2 text-slate-200 transition hover:bg-slate-800 hover:text-white"
             >
@@ -135,7 +154,12 @@ function ImageLightboxPanel({
           {hasMultiple ? (
             <button
               type="button"
-              onClick={() => setIndex((current) => (current + 1) % images.length)}
+              onClick={() =>
+                setIndex((current) => {
+                  const safeCurrent = Math.min(Math.max(0, current), images.length - 1);
+                  return (safeCurrent + 1) % images.length;
+                })
+              }
               aria-label="Next image"
               className="rounded-full bg-black/60 p-2 text-slate-200 transition hover:bg-slate-800 hover:text-white"
             >

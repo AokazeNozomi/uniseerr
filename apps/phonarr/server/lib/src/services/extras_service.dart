@@ -166,8 +166,11 @@ final class ExtrasService {
         'Extra file exceeds maximum allowed size of $maxSingleExtraBytes bytes.',
       );
     }
-    final bytes = await file.readAsBytes();
-    if (bytes.length > maxSingleExtraBytes) {
+    final bytes = await readFileBytesBounded(
+      file,
+      maxBytes: maxSingleExtraBytes,
+    );
+    if (bytes == null) {
       throw ValidationError(
         'Extra file exceeds maximum allowed size of $maxSingleExtraBytes bytes.',
       );
@@ -246,18 +249,22 @@ final class ExtrasService {
             'Extra file exceeds maximum allowed size of $singleLimit bytes.',
           );
         }
-        if (stat.size > totalLimit - totalBytes) {
+        final remainingLimit = totalLimit - totalBytes;
+        if (remainingLimit <= 0 || stat.size > remainingLimit) {
           throw ValidationError(
             'Extras CBZ export exceeds maximum total size of $totalLimit bytes.',
           );
         }
-        final bytes = await file.readAsBytes();
-        if (bytes.length > singleLimit) {
-          throw ValidationError(
-            'Extra file exceeds maximum allowed size of $singleLimit bytes.',
-          );
-        }
-        if (bytes.length > totalLimit - totalBytes) {
+        final readLimit = singleLimit < remainingLimit
+            ? singleLimit
+            : remainingLimit;
+        final bytes = await readFileBytesBounded(file, maxBytes: readLimit);
+        if (bytes == null) {
+          if (singleLimit <= remainingLimit) {
+            throw ValidationError(
+              'Extra file exceeds maximum allowed size of $singleLimit bytes.',
+            );
+          }
           throw ValidationError(
             'Extras CBZ export exceeds maximum total size of $totalLimit bytes.',
           );

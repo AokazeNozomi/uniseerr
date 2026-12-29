@@ -39,15 +39,17 @@ export function AdminSettingsLayout() {
         </div>
       </div>
 
-      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3" role="tablist">
+      <nav
+        aria-label="Settings sections"
+        className="flex flex-wrap gap-2 border-b border-slate-800 pb-3"
+      >
         {SETTINGS_TABS.map((tab) => {
           const isActive = location.pathname === tab.to;
           return (
             <NavLink
               key={tab.to}
               to={tab.to}
-              role="tab"
-              aria-selected={isActive}
+              aria-current={isActive ? 'page' : undefined}
               className={`rounded-xl px-4 py-2 text-sm font-medium transition ${
                 isActive
                   ? 'bg-sky-600 text-white'
@@ -58,7 +60,7 @@ export function AdminSettingsLayout() {
             </NavLink>
           );
         })}
-      </div>
+      </nav>
 
       <Outlet />
     </div>

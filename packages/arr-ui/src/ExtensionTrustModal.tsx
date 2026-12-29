@@ -53,6 +53,7 @@ export function ExtensionTrustModal({
       title={`${trustGateName} — ${bundle.name}`}
       subtitle={`Version ${normalizeVersion(bundle.version)} · Status: ${statusLabel}`}
       onClose={onClose}
+      dismissible={!busy}
       maxWidthClass="max-w-xl"
     >
       <div className="space-y-4">
