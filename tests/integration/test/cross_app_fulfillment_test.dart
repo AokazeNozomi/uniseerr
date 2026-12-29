@@ -343,6 +343,12 @@ void main() {
         webhookInstanceId: phonarrInstanceId,
       ),
       clock: () => now,
+      commandRunner: (executable, arguments) async {
+        if (executable == 'ffmpeg') {
+          await File(arguments.last).writeAsBytes(const <int>[1, 2, 3]);
+        }
+        return ProcessResult(0, 0, '', '');
+      },
       keigoSubHttpClient: MockClient((request) async {
         final body = (jsonDecode(request.body) as Map).cast<String, Object?>();
         phonarrKeigoCalls.add(body);
