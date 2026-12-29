@@ -282,4 +282,54 @@ describe('SettingsView', () => {
     expect(toggle).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
   });
+
+  it('persists chapterMonitorIntervalDays and autoMonitorManga with default off', async () => {
+    const user = userEvent.setup();
+    let savedBody: unknown = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/system/summary') {
+        return jsonResponse({
+          configDir: '/config',
+          dataDir: '/data',
+          mangaDir: '/data/media/manga',
+          doujinshiDir: '/data/doujinshi',
+        });
+      }
+      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+        return jsonResponse({ settings: {} });
+      }
+      if (url === '/api/v1/settings' && init?.method === 'PUT') {
+        savedBody = JSON.parse(String(init.body));
+        return jsonResponse(savedBody);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { container } = render(<SettingsView />);
+
+    const cadence = await screen.findByLabelText('Chapter Monitor Cadence');
+    const autoMonitor = screen.getByRole('switch', {
+      name: 'Auto-monitor new multi-chapter manga',
+    });
+    expect(cadence).toHaveValue('7');
+    expect(autoMonitor).toHaveAttribute('aria-checked', 'false');
+    expect(container.textContent).not.toMatch(/hydrat/i);
+
+    await user.selectOptions(cadence, '14');
+    await user.click(autoMonitor);
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+    await waitFor(() => {
+      expect(savedBody).toEqual({
+        settings: {
+          chapterMonitorIntervalDays: '14',
+          autoMonitorManga: 'true',
+        },
+      });
+    });
+    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+  });
 });

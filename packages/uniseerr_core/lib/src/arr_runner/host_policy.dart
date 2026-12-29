@@ -1,8 +1,6 @@
-import 'dart:async';
 import 'dart:io';
 
 import '../errors/domain_errors.dart';
-import '../security/public_http_client.dart';
 import '../security/url_policy.dart';
 
 export '../files/path_safety.dart'
@@ -11,6 +9,8 @@ export '../files/path_safety.dart'
         isUnsupportedUnixFileMode,
         validateStrictFilename,
         validateStrictRelativePath;
+export '../security/proxy_http_client.dart'
+    show assertPublicHostResolution, formatProxyAuthority;
 export '../security/url_policy.dart'
     show
         canonicalizeAllowedHosts,
@@ -68,64 +68,6 @@ Uri validateAllowedPublicHttpUrl(
   return parsed;
 }
 
-/// Resolves [host] via DNS (or parses an IP literal) and fails closed if any
-/// resulting address is non-public or if [host] is single-label or reserved.
-///
-/// Returns the verified list of resolved [InternetAddress] instances.
-Future<List<InternetAddress>> assertPublicHostResolution(
-  String host, {
-  DnsLookup? dnsLookup,
-  Duration timeout = const Duration(seconds: 10),
-  String label = 'Outbound host',
-}) async {
-  var normalized = host.trim();
-  if (normalized.isEmpty ||
-      containsControlCharacters(normalized) ||
-      _whitespacePattern.hasMatch(normalized)) {
-    throw ForbiddenError('$label "$host" is invalid.');
-  }
-  if (normalized.startsWith('[') && normalized.endsWith(']')) {
-    normalized = normalized.substring(1, normalized.length - 1);
-  }
-  final literalAddress = parseIpAddress(normalized);
-  if (literalAddress != null) {
-    if (!isPublicIpAddress(literalAddress)) {
-      throw ForbiddenError('$label "$host" is blocked: non-public IP address.');
-    }
-    return <InternetAddress>[unwrapIpv4MappedAddress(literalAddress)];
-  }
-  if (isReservedOrSingleLabelDomain(normalized)) {
-    throw ForbiddenError(
-      '$label "$host" is blocked by internal domain policy.',
-    );
-  }
-
-  final resolver = dnsLookup ?? InternetAddress.lookup;
-  final List<InternetAddress> addresses;
-  try {
-    addresses = await resolver(normalized).timeout(timeout);
-  } on TimeoutException {
-    throw const UpstreamError('Outbound DNS lookup timed out.');
-  } on SocketException catch (error) {
-    throw ForbiddenError(
-      'DNS resolution failed for "$normalized": ${error.message}',
-    );
-  }
-  if (addresses.isEmpty) {
-    throw ForbiddenError('DNS resolution returned no addresses for "$host".');
-  }
-  final unwrapped = <InternetAddress>[];
-  for (final address in addresses) {
-    if (!isPublicIpAddress(address)) {
-      throw ForbiddenError(
-        '$label "$host" resolved to a non-public IP address.',
-      );
-    }
-    unwrapped.add(unwrapIpv4MappedAddress(address));
-  }
-  return unwrapped;
-}
-
 /// Validates an identifier used for staged artifacts or extension metadata.
 String validateSafeIdentifier(String rawId, {required String fieldName}) {
   final value = rawId.trim();
@@ -180,17 +122,6 @@ Uri validateProxyUri(String rawProxyUrl) {
     );
   }
   return parsed;
-}
-
-/// Formats a `host:port` authority from a validated proxy [Uri].
-String formatProxyAuthority(Uri proxyUri) {
-  final port = proxyUri.hasPort
-      ? proxyUri.port
-      : (proxyUri.scheme.toLowerCase() == 'https' ? 443 : 80);
-  final host = proxyUri.host.contains(':')
-      ? '[${proxyUri.host}]'
-      : proxyUri.host;
-  return '$host:$port';
 }
 
 /// Converts a decoded JSON map into a `Map<String, Object?>` recursively,

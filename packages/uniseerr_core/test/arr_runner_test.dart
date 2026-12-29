@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/arr_runner.dart';
+import 'package:uniseerr_core/arr_server.dart' show ArrRunnerRpcTransport;
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 void main() {
@@ -1078,6 +1079,98 @@ void main() {
       });
     },
   );
+
+  group('ArrRunnerRpcTransport Retry-After propagation', () {
+    test('parses delta-seconds, HTTP-date, past date, and clamps huge values on 429', () async {
+      var headersToSend = const <String, String>{};
+      final transport = ArrRunnerRpcTransport(
+        baseUrl: 'http://runner.internal:8080',
+        token: 'runner-secret',
+        serviceName: 'test-runner',
+        maxResponseBytes: 1024 * 1024,
+        httpClient: _CallbackClient(
+          (_) async => http.StreamedResponse(
+            Stream<List<int>>.value(
+              utf8.encode(
+                '{"error":{"code":"rate_limited","message":"slow down"}}',
+              ),
+            ),
+            429,
+            headers: headersToSend,
+          ),
+        ),
+      );
+      addTearDown(transport.close);
+
+      headersToSend = const <String, String>{'Retry-After': '7200'};
+      await expectLater(
+        transport.postJson(const <String>['rpc', 'v1', 'ping'], const {}),
+        throwsA(
+          isA<RateLimitError>().having(
+            (error) => error.retryAfter,
+            'retryAfter',
+            const Duration(hours: 2),
+          ),
+        ),
+      );
+
+      final futureDate = DateTime.now().toUtc().add(
+        const Duration(seconds: 3600),
+      );
+      headersToSend = <String, String>{
+        'retry-after': HttpDate.format(futureDate),
+      };
+      await expectLater(
+        transport.deleteArtifact('ext_1'),
+        throwsA(
+          isA<RateLimitError>().having(
+            (error) => error.retryAfter?.inSeconds,
+            'retryAfter.inSeconds',
+            inInclusiveRange(3540, 3605),
+          ),
+        ),
+      );
+
+      final pastDate = DateTime.now().toUtc().subtract(
+        const Duration(minutes: 5),
+      );
+      headersToSend = <String, String>{
+        'retry-after': HttpDate.format(pastDate),
+      };
+      expect(
+        (transport.mapError(
+          429,
+          '{}',
+          headers: headersToSend,
+        ) as RateLimitError).retryAfter,
+        Duration.zero,
+      );
+
+      final hugeFile = File(
+        '${Directory.current.path}/.dart_tool/test_tmp/retry_after_unused.bin',
+      );
+      headersToSend = const <String, String>{
+        'retry-after': '999999999999999999999',
+      };
+      await expectLater(
+        transport.streamMediaToFile(
+          const RunnerFetchMediaRequest(
+            url: 'https://cdn.example.com/item.bin',
+            allowedHosts: <String>['cdn.example.com'],
+            maxBytes: 1024,
+          ),
+          hugeFile,
+        ),
+        throwsA(
+          isA<RateLimitError>().having(
+            (error) => error.retryAfter,
+            'retryAfter',
+            const Duration(hours: 24),
+          ),
+        ),
+      );
+    });
+  });
 }
 
 final class _ZipSpec {

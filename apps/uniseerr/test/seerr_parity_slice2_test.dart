@@ -614,6 +614,9 @@ function* provider(operation, input) {
                 tagCalls.add('sonarr:${request.method}');
                 return http.Response('[{"id":22,"label":"KeigoSub"}]', 200);
               }
+              if (urlPath == '/api/v3/series' && request.method == 'GET') {
+                return http.Response('[]', 200);
+              }
               if (urlPath == '/api/v3/series' && request.method == 'POST') {
                 sonarrBodies.add(
                   jsonDecode(request.body) as Map<String, Object?>,
@@ -626,6 +629,21 @@ function* provider(operation, input) {
             }
             if (host == 'scryer' && urlPath == '/graphql') {
               final body = jsonDecode(request.body) as Map<String, Object?>;
+              final query = body['query'] as String? ?? '';
+              if (query.contains('titles(')) {
+                return http.Response(
+                  jsonEncode(<String, Object?>{
+                    'data': <String, Object?>{
+                      'titles': <String, Object?>{
+                        'hasMore': false,
+                        'totalCount': 0,
+                        'items': const <Map<String, Object?>>[],
+                      },
+                    },
+                  }),
+                  200,
+                );
+              }
               final vars = body['variables'] as Map<String, Object?>;
               scryerInputs.add(vars['input']! as Map<String, Object?>);
               return http.Response(

@@ -1,4 +1,5 @@
 import 'package:meta/meta.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'arr_v3_client.dart';
 
@@ -87,5 +88,70 @@ class RadarrClient extends ArrV3Client {
       },
     );
     return RadarrMovie.fromJson(requireArrObject(decoded, serviceName));
+  }
+
+  /// Adds [tagLabel] to an existing movie matched by [movieId] or [tmdbId],
+  /// preserving all other movie fields. Skips the `PUT` when the tag is
+  /// already present.
+  Future<void> addTagToMovie({
+    int? movieId,
+    int? tmdbId,
+    required String tagLabel,
+  }) async {
+    if (movieId == null && tmdbId == null) {
+      throw const ValidationError(
+        'Radarr addTagToMovie requires movieId or tmdbId.',
+      );
+    }
+    final decoded = await client.sendJson(
+      'GET',
+      '/api/v3/movie',
+      headers: headers,
+    );
+    final movies = requireArrObjectList(decoded, serviceName);
+    Map<String, Object?>? match;
+    if (movieId != null) {
+      for (final entry in movies) {
+        if (entry['id'] == movieId) {
+          match = entry;
+          break;
+        }
+      }
+    }
+    if (match == null && tmdbId != null) {
+      for (final entry in movies) {
+        if (entry['tmdbId'] == tmdbId) {
+          match = entry;
+          break;
+        }
+      }
+    }
+    if (match == null) {
+      throw const NotFoundError('Radarr movie was not found for tag update.');
+    }
+    final id = match['id'];
+    if (id is! int || id <= 0) {
+      throw const UpstreamError(
+        'Radarr movie payload is missing a valid integer id.',
+      );
+    }
+    final tagId = await ensureTag(tagLabel);
+    final rawTags = match['tags'];
+    final tags = <int>[
+      if (rawTags is List)
+        for (final entry in rawTags)
+          if (entry is int) entry,
+    ];
+    if (tags.contains(tagId)) {
+      return;
+    }
+    tags.add(tagId);
+    final updatedPayload = <String, Object?>{...match, 'tags': tags};
+    await client.sendJson(
+      'PUT',
+      '/api/v3/movie/$id',
+      headers: headers,
+      body: updatedPayload,
+    );
   }
 }

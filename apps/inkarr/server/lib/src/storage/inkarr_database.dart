@@ -129,6 +129,36 @@ final List<DatabaseMigration> inkarrMigrations = <DatabaseMigration>[
       );
     },
   ),
+  DatabaseMigration(
+    version: 5,
+    description: 'Add ongoing chapter monitoring columns to manga_works and translate_requested to fulfillment_requests',
+    up: (Database database) {
+      database
+        ..execute(
+          'ALTER TABLE manga_works '
+          'ADD COLUMN monitored INTEGER NOT NULL DEFAULT 0 CHECK (monitored IN (0, 1));',
+        )
+        ..execute('ALTER TABLE manga_works ADD COLUMN series_status TEXT;')
+        ..execute(
+          'ALTER TABLE manga_works ADD COLUMN last_chapter_check_at TEXT;',
+        )
+        ..execute(
+          'ALTER TABLE manga_works ADD COLUMN next_chapter_check_at TEXT;',
+        )
+        ..execute(
+          'ALTER TABLE manga_works '
+          'ADD COLUMN consecutive_no_update_checks INTEGER NOT NULL DEFAULT 0;',
+        )
+        ..execute(
+          'ALTER TABLE manga_works '
+          "ADD COLUMN downloaded_chapters_json TEXT NOT NULL DEFAULT '[]';",
+        )
+        ..execute(
+          'ALTER TABLE fulfillment_requests '
+          'ADD COLUMN translate_requested INTEGER NOT NULL DEFAULT 0 CHECK (translate_requested IN (0, 1));',
+        );
+    },
+  ),
 ];
 
 /// Cohesive persistence facade over `Inkarr.db` exposing typed repositories.
@@ -650,8 +680,10 @@ final class MangaWorkRepository {
       '  authors_json, artists_json, tags_json, language, is_adult, '
       '  relative_path, page_count, chapter_count, komga_book_id, '
       '  komga_series_id, hydrated_source, hydrated_external_id, cover_ref, '
-      '  updated_at'
-      ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      '  monitored, series_status, last_chapter_check_at, '
+      '  next_chapter_check_at, consecutive_no_update_checks, '
+      '  downloaded_chapters_json, updated_at'
+      ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(provider_id, external_id) DO UPDATE SET '
       '  canonical_ids_json = excluded.canonical_ids_json, '
       '  title = excluded.title, '
@@ -689,9 +721,177 @@ final class MangaWorkRepository {
         work.hydratedSource,
         work.hydratedExternalId,
         work.coverRef,
+        work.monitored ? 1 : 0,
+        work.seriesStatus,
+        work.lastChapterCheckAt,
+        work.nextChapterCheckAt,
+        work.consecutiveNoUpdateChecks,
+        jsonEncode(work.downloadedChapterIds),
         work.updatedAt,
       ],
     );
+  }
+
+  /// Lists monitored works due for chapter checks ordered oldest-first (`NULL`
+  /// `next_chapter_check_at` entries come first), optionally excluding
+  /// [excludeProviderIds] before applying [limit].
+  List<MangaWorkRecord> listDueMonitoredWorks({
+    required String nowIso,
+    int limit = 10,
+    Set<String> excludeProviderIds = const <String>{},
+  }) {
+    final safeLimit = limit < 1 ? 1 : limit;
+    final excluded = excludeProviderIds.toList(growable: false);
+    final exclusionClause = excluded.isEmpty
+        ? ''
+        : '  AND provider_id NOT IN (${List<String>.filled(excluded.length, '?').join(', ')}) ';
+    final rows = _manager.database.select(
+      'SELECT * FROM manga_works '
+      'WHERE monitored = 1 '
+      '  AND (next_chapter_check_at IS NULL OR next_chapter_check_at <= ?) '
+      '$exclusionClause'
+      'ORDER BY next_chapter_check_at ASC '
+      'LIMIT ?;',
+      <Object?>[nowIso, ...excluded, safeLimit],
+    );
+    return rows.map(_mapWork).toList(growable: false);
+  }
+
+  /// Returns `true` if `(providerId, externalId)` already has an active
+  /// fulfillment request (`queued`, `downloading`, `importing`, or
+  /// `processing`).
+  bool hasActiveRequestForWork({
+    required String providerId,
+    required String externalId,
+  }) {
+    final rows = _manager.database.select(
+      'SELECT 1 FROM fulfillment_requests '
+      'WHERE provider_id = ? AND external_id = ? '
+      "  AND status IN ('queued', 'downloading', 'importing', 'processing') "
+      'LIMIT 1;',
+      <Object?>[providerId, externalId],
+    );
+    return rows.isNotEmpty;
+  }
+
+  /// Updates monitoring flag and next scheduled check timestamp for a work.
+  MangaWorkRecord? updateMonitoringState({
+    required String providerId,
+    required String externalId,
+    required bool monitored,
+    required String? nextChapterCheckAt,
+    String? seriesStatus,
+    bool resetBackoff = false,
+    String? updatedAt,
+  }) {
+    final setClauses = <String>[
+      'monitored = ?',
+      'next_chapter_check_at = ?',
+      if (seriesStatus != null) 'series_status = ?',
+      if (resetBackoff) 'consecutive_no_update_checks = 0',
+      if (updatedAt != null) 'updated_at = ?',
+    ];
+    final args = <Object?>[
+      monitored ? 1 : 0,
+      nextChapterCheckAt,
+      ?seriesStatus,
+      ?updatedAt,
+      providerId,
+      externalId,
+    ];
+    _manager.database.execute(
+      'UPDATE manga_works SET ${setClauses.join(', ')} '
+      'WHERE provider_id = ? AND external_id = ?;',
+      args,
+    );
+    return findByKey(providerId, externalId);
+  }
+
+  /// Persists the outcome and backoff schedule of a completed chapter check.
+  MangaWorkRecord? recordChapterCheckResult({
+    required String providerId,
+    required String externalId,
+    required String lastChapterCheckAt,
+    required String? nextChapterCheckAt,
+    required int consecutiveNoUpdateChecks,
+    bool? monitored,
+    String? seriesStatus,
+  }) {
+    final setClauses = <String>[
+      'last_chapter_check_at = ?',
+      'next_chapter_check_at = ?',
+      'consecutive_no_update_checks = ?',
+      if (monitored != null) 'monitored = ?',
+      if (seriesStatus != null) 'series_status = ?',
+    ];
+    final args = <Object?>[
+      lastChapterCheckAt,
+      nextChapterCheckAt,
+      consecutiveNoUpdateChecks,
+      if (monitored != null) (monitored ? 1 : 0),
+      ?seriesStatus,
+      providerId,
+      externalId,
+    ];
+    _manager.database.execute(
+      'UPDATE manga_works SET ${setClauses.join(', ')} '
+      'WHERE provider_id = ? AND external_id = ?;',
+      args,
+    );
+    return findByKey(providerId, externalId);
+  }
+
+  /// Atomically merges [chapterKeys] into `downloaded_chapters_json` and
+  /// optionally updates `series_status`.
+  MangaWorkRecord? mergeDownloadedChapters({
+    required String providerId,
+    required String externalId,
+    required Iterable<String> chapterKeys,
+    String? seriesStatus,
+    String? updatedAt,
+  }) {
+    return _manager.runInImmediateTransaction((database) {
+      final rows = database.select(
+        'SELECT downloaded_chapters_json FROM manga_works '
+        'WHERE provider_id = ? AND external_id = ? LIMIT 1;',
+        <Object?>[providerId, externalId],
+      );
+      if (rows.isEmpty) {
+        return null;
+      }
+      final existing = _decodeStringList(
+        rows.first['downloaded_chapters_json'] as String,
+      );
+      final merged = <String>{...existing};
+      for (final rawKey in chapterKeys) {
+        final trimmed = rawKey.trim();
+        if (trimmed.isNotEmpty) {
+          merged.add(trimmed);
+        }
+      }
+      final setClauses = <String>[
+        'downloaded_chapters_json = ?',
+        if (seriesStatus != null) 'series_status = ?',
+        if (updatedAt != null) 'updated_at = ?',
+      ];
+      final args = <Object?>[
+        jsonEncode(merged.toList(growable: false)),
+        ?seriesStatus,
+        ?updatedAt,
+        providerId,
+        externalId,
+      ];
+      database.execute(
+        'UPDATE manga_works SET ${setClauses.join(', ')} '
+        'WHERE provider_id = ? AND external_id = ?;',
+        args,
+      );
+      final updatedRows = database.select(
+        'SELECT * FROM manga_works WHERE provider_id = ? AND external_id = ? LIMIT 1;',
+        <Object?>[providerId, externalId],
+      );
+      return updatedRows.isEmpty ? null : _mapWork(updatedRows.first);
+    });
   }
 
   List<MangaWorkRecord> list({int limit = 50, int offset = 0}) {
@@ -758,6 +958,14 @@ final class MangaWorkRepository {
     hydratedSource: row['hydrated_source'] as String?,
     hydratedExternalId: row['hydrated_external_id'] as String?,
     coverRef: row['cover_ref'] as String?,
+    monitored: (row['monitored'] as int) != 0,
+    seriesStatus: row['series_status'] as String?,
+    lastChapterCheckAt: row['last_chapter_check_at'] as String?,
+    nextChapterCheckAt: row['next_chapter_check_at'] as String?,
+    consecutiveNoUpdateChecks: row['consecutive_no_update_checks'] as int,
+    downloadedChapterIds: _decodeStringList(
+      row['downloaded_chapters_json'] as String,
+    ),
     updatedAt: row['updated_at'] as String,
   );
 }

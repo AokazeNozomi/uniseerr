@@ -14,7 +14,7 @@ Removing a built-in extension deletes its row and records a tombstone in `metada
 
 ## Repository Index JSON Format
 
-Add HTTPS repository URLs in **Extensions → Repos**. UniSeerr fetches the index through DNS-pinned `PublicHttpClient` (blocking private, loopback, link-local, and CGNAT destinations), caps responses at 8 MiB and 5,000 entries, and commits each sync in a single SQLite transaction.
+Add HTTPS repository URLs in **Extensions → Repos**. The display `name` is optional — when omitted, UniSeerr derives a fallback name from the URL and replaces it with the index JSON's `name` after an automatic initial sync (returning `synced` and, if the initial fetch fails, keeping the repo row with `syncError`). UniSeerr fetches the index through DNS-pinned `PublicHttpClient` (blocking private, loopback, link-local, and CGNAT destinations), caps responses at 8 MiB and 5,000 entries, and commits each sync in a single SQLite transaction.
 
 ```json
 {
@@ -67,3 +67,9 @@ Each `.js` bundle exports a manifest describing allowed hosts, cover hosts, medi
 
 - `GET /api/v1/discover/providers` returns safe public metadata for enabled, approved extensions (omitting `adult` extensions and `adultOnly` rails when `effectiveAllowAdult` is `false`, and never exposing secrets, digests, URLs, or host allowlists).
 - `GET /api/v1/discover` supports `railOffset` and `railLimit` (default `6`, max `24`), executes up to `4` extensions concurrently with a `6s` per-extension timeout, and reports partial failures in `failedProviders` alongside `providerCounts`, `totalRails`, and `hasMoreRails`.
+
+## 18+ Extension Gating, Sign-In & Egress Proxy
+
+- **Adult gating:** Installed extensions and repository entries with `contentRating: "adult"` are hidden and rejected across list, sync, install, approve, update, auth, and settings endpoints when `effectiveAllowAdult` is `false`.
+- **Account sign-in & cookie fallback:** Extensions declaring `manifest.auth.login` expose `POST /api/v1/extensions/{id}/auth/login` and `POST /api/v1/extensions/{id}/auth/logout`, storing only the resulting session cookie header (never raw passwords). If sign-in returns `422` (for example, when an interactive challenge is required), administrators can paste a `cookie_header` secret setting directly in **Extensions → Settings**.
+- **Per-extension `JP_PROXY_URL` override:** When `JP_PROXY_URL` is configured on UniSeerr, extensions declaring `jpProxyPolicy` (`never`, `preferred`, `always`) follow that policy by default; `PATCH /api/v1/extensions/{id}` accepts `useProxy: true | false | null` (`true` = always proxy, `false` = direct, `null` = manifest default).

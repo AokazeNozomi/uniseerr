@@ -52,6 +52,7 @@ final class MetadataExtensionService {
     ProviderPool? pool,
     http.Client? publicHttpClient,
     this._metadataHttpClient,
+    this._proxyHttpClient,
     SecretRedactor? redactor,
     Logger? logger,
     DateTime Function()? clock,
@@ -83,10 +84,29 @@ final class MetadataExtensionService {
   static const int defaultMaxRepoResponseBytes = 8 * 1024 * 1024;
   static const int defaultMaxRepoEntries = 5000;
   static const int defaultMaxScriptBytes = 2 * 1024 * 1024;
+  static const int _minCookieSecretLength = 8;
   static const String redactedSettingPlaceholder = '[REDACTED]';
 
   static final RegExp _safeIdPattern = RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$');
   static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
+  static final RegExp _controlCharStripPattern = RegExp(r'[\x00-\x1F\x7F]');
+  static const Set<String> _genericRepoSegments = <String>{
+    'index',
+    'manifest',
+    'repo',
+    'repository',
+    'catalog',
+    'extensions',
+    'extension',
+    'metadata',
+    'api',
+    'raw',
+    'main',
+    'master',
+    'v1',
+    'v2',
+    'v3',
+  };
   static final Map<String, _CachedBuiltinBundle> _builtinCache =
       <String, _CachedBuiltinBundle>{};
 
@@ -99,6 +119,7 @@ final class MetadataExtensionService {
   final http.Client _publicHttpClient;
   final bool _ownsPublicHttpClient;
   final http.Client? _metadataHttpClient;
+  final http.Client? _proxyHttpClient;
   final SecretRedactor redactor;
   final Logger _logger;
   final DateTime Function() _clock;
@@ -258,18 +279,29 @@ final class MetadataExtensionService {
   // ---------------------------------------------------------------------------
 
   /// Returns installed extensions, synced repo catalog entries, and configured
-  /// repositories with all secret setting values redacted.
-  Future<Map<String, Object?>> listAll() async {
+  /// repositories with all secret setting values redacted, filtered by
+  /// [allowAdult].
+  Future<Map<String, Object?>> listAll({required bool allowAdult}) async {
     await ensureSeeded();
-    final repos = database.metadataExtensions.listRepos();
+    final repos = database.metadataExtensions.listRepos(allowAdult: allowAdult);
     final repoNames = <String, String>{
       for (final repo in repos) repo.id: repo.name,
     };
-    final installed = database.metadataExtensions.listInstalled();
+    final allInstalled = database.metadataExtensions.listInstalled();
+    final installed = allowAdult
+        ? allInstalled
+        : allInstalled
+              .where((record) => record.contentRating != 'adult')
+              .toList(growable: false);
     final installedById = <String, MetadataExtensionRecord>{
       for (final record in installed) record.id: record,
     };
-    final entries = database.metadataExtensions.listRepoEntries();
+    final allEntries = database.metadataExtensions.listRepoEntries();
+    final entries = allowAdult
+        ? allEntries
+        : allEntries
+              .where((entry) => entry.contentRating != 'adult')
+              .toList(growable: false);
     return <String, Object?>{
       'items': installed.map(serializeExtension).toList(growable: false),
       'available': entries
@@ -285,11 +317,14 @@ final class MetadataExtensionService {
     };
   }
 
-  /// Returns all configured metadata extension repositories.
-  Future<List<Map<String, Object?>>> listRepositories() async {
+  /// Returns all configured metadata extension repositories with entry counts
+  /// filtered by [allowAdult].
+  Future<List<Map<String, Object?>>> listRepositories({
+    required bool allowAdult,
+  }) async {
     await ensureSeeded();
     return database.metadataExtensions
-        .listRepos()
+        .listRepos(allowAdult: allowAdult)
         .map((repo) => repo.toJson())
         .toList(growable: false);
   }
@@ -317,6 +352,14 @@ final class MetadataExtensionService {
         : manifest.settings
               .map((field) => field.toJson())
               .toList(growable: false);
+    final jpProxyPolicy = manifest?.jpProxyPolicy ?? 'never';
+    final proxyConfigured = config.jpProxyUri != null;
+    final effectiveUseProxy =
+        record.useProxy ??
+        (manifest != null &&
+            (manifest.jpProxyPolicy == 'always' ||
+                (manifest.jpProxyPolicy == 'preferred' && proxyConfigured)));
+    final authLogin = manifest?.authLogin;
     return <String, Object?>{
       'id': record.id,
       'name': record.name,
@@ -334,6 +377,31 @@ final class MetadataExtensionService {
       'isApproved': record.isApproved,
       'enabled': record.enabled,
       'showInDiscover': record.showInDiscover,
+      'jpProxyPolicy': jpProxyPolicy,
+      'useProxy': record.useProxy,
+      'effectiveUseProxy': effectiveUseProxy,
+      'proxyConfigured': proxyConfigured,
+      if (authLogin != null)
+        'authLogin': <String, Object?>{
+          'label': authLogin.label,
+          if (authLogin.description != null)
+            'description': authLogin.description,
+          'fields': authLogin.fields
+              .map(
+                (field) => <String, Object?>{
+                  'key': field.key,
+                  'label': field.label,
+                  'type': field.type,
+                  'required': field.required,
+                },
+              )
+              .toList(growable: false),
+          'sessionCookieSettingKey': authLogin.sessionCookieSettingKey,
+          'signedIn': _hasSettingValue(
+            record,
+            authLogin.sessionCookieSettingKey,
+          ),
+        },
       'configured': isConfigured(record),
       'contentRating': record.contentRating,
       'languages': record.languages,
@@ -382,44 +450,99 @@ final class MetadataExtensionService {
   // Repositories
   // ---------------------------------------------------------------------------
 
-  /// Registers a new HTTPS metadata extension repository URL.
+  /// Registers a new HTTPS metadata extension repository URL and immediately
+  /// attempts to sync its index.
+  ///
+  /// When [name] is omitted or blank, a fallback name is derived from [url]
+  /// and replaced by the index JSON's declared name when present. If the
+  /// initial sync fails, the saved repository row is kept with `lastError`
+  /// populated and `syncError` included in the returned payload.
   Future<Map<String, Object?>> addRepository({
-    required String name,
+    String? name,
     required String url,
     bool enabled = true,
     String? id,
+    required bool allowAdult,
   }) async {
     await ensureSeeded();
-    final trimmedName = name.trim();
-    if (trimmedName.isEmpty || trimmedName.length > 120) {
-      throw const ValidationError(
-        'Repository name must be between 1 and 120 characters.',
-      );
-    }
     final validatedUri = validateStrictPublicHttpUrl(url, httpsOnly: httpsOnly);
     if (validatedUri == null) {
       throw const ValidationError(
         'Repository url must be a valid public HTTPS URL.',
       );
     }
+    final explicitName = name?.trim() ?? '';
+    final hasExplicitName = explicitName.isNotEmpty;
+    if (hasExplicitName &&
+        (explicitName.length > 120 ||
+            containsControlCharacters(explicitName))) {
+      throw const ValidationError(
+        'Repository name must be between 1 and 120 characters with no control characters.',
+      );
+    }
+    final initialName = hasExplicitName
+        ? explicitName
+        : _deriveRepoNameFromUrl(validatedUri);
     final repoId = (id != null && id.trim().isNotEmpty)
         ? id.trim().toLowerCase()
         : sha256Hex(validatedUri.toString()).substring(0, 16);
     _validateSafeId(repoId, label: 'repository id');
     final created = database.metadataExtensions.createRepo(
       id: repoId,
-      name: trimmedName,
+      name: initialName,
       url: validatedUri.toString(),
       enabled: enabled,
       now: _now(),
     );
-    return created.toJson();
+    try {
+      final syncResult = await syncRepository(
+        created.id,
+        overwriteNameFromIndex: !hasExplicitName,
+        allowAdult: allowAdult,
+      );
+      final syncedRepo = syncResult['repo']! as Map<String, Object?>;
+      return <String, Object?>{
+        ...syncedRepo,
+        'synced': syncResult['synced'] as int? ?? 0,
+      };
+    } on DomainError catch (error) {
+      final failedRepo =
+          database.metadataExtensions.getRepoById(
+            created.id,
+            allowAdult: allowAdult,
+          ) ??
+          created;
+      return <String, Object?>{
+        ...failedRepo.toJson(),
+        'synced': 0,
+        'syncError': _safeErrorSummary(error.message),
+      };
+    } on Object catch (error) {
+      final failedRepo =
+          database.metadataExtensions.getRepoById(
+            created.id,
+            allowAdult: allowAdult,
+          ) ??
+          created;
+      return <String, Object?>{
+        ...failedRepo.toJson(),
+        'synced': 0,
+        'syncError': _safeErrorSummary(error.toString()),
+      };
+    }
   }
 
   /// Fetches, validates, and atomically indexes up to [maxRepoEntries]
   /// metadata extensions from repository [repoId] in a single SQLite
   /// transaction.
-  Future<Map<String, Object?>> syncRepository(String repoId) async {
+  ///
+  /// All valid entries are persisted in SQLite, while returned `repo.entryCount`
+  /// and `synced` are filtered by [allowAdult].
+  Future<Map<String, Object?>> syncRepository(
+    String repoId, {
+    bool overwriteNameFromIndex = false,
+    required bool allowAdult,
+  }) async {
     await ensureSeeded();
     final repo = database.metadataExtensions.getRepoById(repoId);
     if (repo == null) {
@@ -520,15 +643,35 @@ final class MetadataExtensionService {
           ),
         );
       }
+      final detectedName = _extractRepoNameFromIndex(decoded);
+      final shouldUpdateName =
+          detectedName != null &&
+          detectedName != repo.name &&
+          overwriteNameFromIndex;
       database.metadataExtensions.replaceRepoEntries(
         repoId: repoId,
         entries: validatedEntries,
         now: now,
       );
-      final updated = database.metadataExtensions.getRepoById(repoId)!;
+      if (shouldUpdateName) {
+        database.metadataExtensions.updateRepoName(
+          repoId,
+          detectedName,
+          now: now,
+        );
+      }
+      final updated = database.metadataExtensions.getRepoById(
+        repoId,
+        allowAdult: allowAdult,
+      )!;
+      final visibleCount = allowAdult
+          ? validatedEntries.length
+          : validatedEntries
+                .where((entry) => entry.contentRating != 'adult')
+                .length;
       return <String, Object?>{
         'repo': updated.toJson(),
-        'synced': validatedEntries.length,
+        'synced': visibleCount,
       };
     } on DomainError catch (error) {
       database.metadataExtensions.setRepoError(
@@ -569,6 +712,7 @@ final class MetadataExtensionService {
   Future<Map<String, Object?>> installFromRepo({
     String? repoId,
     required String extensionId,
+    required bool allowAdult,
   }) async {
     await ensureSeeded();
     final normalizedId = extensionId.trim().toLowerCase();
@@ -577,21 +721,38 @@ final class MetadataExtensionService {
       final existing = database.metadataExtensions.getInstalledById(
         normalizedId,
       );
+      if (existing != null) {
+        _requireAdultPolicyAllowed(
+          allowAdult: allowAdult,
+          contentRating: existing.contentRating,
+        );
+      }
       if (existing != null && existing.isBuiltin) {
         throw ConflictError(
           'Cannot overwrite built-in extension "$normalizedId". Remove it first if you intend to replace it.',
         );
       }
       final trimmedRepoId = repoId?.trim();
-      final matches = database.metadataExtensions.findRepoEntriesByExtensionId(
-        normalizedId,
-        repoId: trimmedRepoId != null && trimmedRepoId.isNotEmpty
-            ? trimmedRepoId
-            : null,
-      );
-      if (matches.isEmpty) {
+      final hasRepoFilter = trimmedRepoId != null && trimmedRepoId.isNotEmpty;
+      final rawMatches = database.metadataExtensions
+          .findRepoEntriesByExtensionId(
+            normalizedId,
+            repoId: hasRepoFilter ? trimmedRepoId : null,
+          );
+      if (rawMatches.isEmpty) {
         throw NotFoundError(
           'Extension "$normalizedId" was not found in synced repositories.',
+        );
+      }
+      final matches = (!allowAdult && !hasRepoFilter)
+          ? rawMatches
+                .where((entry) => entry.contentRating != 'adult')
+                .toList(growable: false)
+          : rawMatches;
+      if (matches.isEmpty) {
+        throw const ForbiddenError(
+          'Adult content is disabled for this account.',
+          code: 'adult_policy_denied',
         );
       }
       if (matches.length > 1) {
@@ -600,6 +761,10 @@ final class MetadataExtensionService {
         );
       }
       final entry = matches.single;
+      _requireAdultPolicyAllowed(
+        allowAdult: allowAdult,
+        contentRating: entry.contentRating,
+      );
       final validatedUrl = validateStrictPublicHttpUrl(
         entry.scriptUrl,
         httpsOnly: httpsOnly,
@@ -635,6 +800,10 @@ final class MetadataExtensionService {
           'Extension script manifest ID "${manifest.id}" does not match "$normalizedId".',
         );
       }
+      _requireAdultPolicyAllowed(
+        allowAdult: allowAdult,
+        contentRating: manifest.contentRating,
+      );
 
       await extensionsDirectory.create(recursive: true);
       final fileName = '$normalizedId.js';
@@ -681,18 +850,23 @@ final class MetadataExtensionService {
   Future<Map<String, Object?>> approveExtension(
     String extensionId, {
     required String expectedSha256,
+    required bool allowAdult,
   }) async {
     await ensureSeeded();
     final normalizedId = extensionId.trim().toLowerCase();
     _validateSafeId(normalizedId, label: 'extension id');
-    final normalizedExpected = expectedSha256.trim().toLowerCase();
-    if (!_sha256HexPattern.hasMatch(normalizedExpected)) {
-      throw const ValidationError(
-        'expectedSha256 must be a 64-character hex SHA-256 digest.',
-      );
-    }
     return _runSerialized(normalizedId, () async {
       final record = _requireInstalled(normalizedId);
+      _requireAdultPolicyAllowed(
+        allowAdult: allowAdult,
+        contentRating: record.contentRating,
+      );
+      final normalizedExpected = expectedSha256.trim().toLowerCase();
+      if (!_sha256HexPattern.hasMatch(normalizedExpected)) {
+        throw const ValidationError(
+          'expectedSha256 must be a 64-character hex SHA-256 digest.',
+        );
+      }
       if (!constantTimeEqualsString(
         normalizedExpected,
         record.expectedSha256,
@@ -732,17 +906,25 @@ final class MetadataExtensionService {
     });
   }
 
-  /// Updates `enabled` and/or `showInDiscover` flags for [extensionId].
+  /// Updates `enabled`, `showInDiscover`, and/or `useProxy` flags for
+  /// [extensionId].
   Future<Map<String, Object?>> updateExtension(
     String extensionId, {
     bool? enabled,
     bool? showInDiscover,
+    bool? useProxy,
+    bool clearUseProxy = false,
+    required bool allowAdult,
   }) async {
     await ensureSeeded();
     final normalizedId = extensionId.trim().toLowerCase();
     _validateSafeId(normalizedId, label: 'extension id');
     return _runSerialized(normalizedId, () async {
       final record = _requireInstalled(normalizedId);
+      _requireAdultPolicyAllowed(
+        allowAdult: allowAdult,
+        contentRating: record.contentRating,
+      );
       if ((enabled == true || showInDiscover == true) && !record.isApproved) {
         throw ForbiddenError(
           'Extension "$normalizedId" must pass Trust Gate approval before enabling or showing in Discover.',
@@ -752,6 +934,8 @@ final class MetadataExtensionService {
         normalizedId,
         enabled: enabled,
         showInDiscover: showInDiscover,
+        useProxy: useProxy,
+        clearUseProxy: clearUseProxy,
         expectedSha256: record.expectedSha256,
         matchApprovedSha256: true,
         approvedSha256: record.approvedSha256,
@@ -764,11 +948,18 @@ final class MetadataExtensionService {
   }
 
   /// Returns redacted per-extension settings metadata for [extensionId].
-  Future<Map<String, Object?>> getExtensionSettings(String extensionId) async {
+  Future<Map<String, Object?>> getExtensionSettings(
+    String extensionId, {
+    required bool allowAdult,
+  }) async {
     await ensureSeeded();
     final normalizedId = extensionId.trim().toLowerCase();
     _validateSafeId(normalizedId, label: 'extension id');
     final record = _requireInstalled(normalizedId);
+    _requireAdultPolicyAllowed(
+      allowAdult: allowAdult,
+      contentRating: record.contentRating,
+    );
     final manifest = _tryParseManifest(record);
     return <String, Object?>{
       'extensionId': record.id,
@@ -781,13 +972,18 @@ final class MetadataExtensionService {
   /// [_pool], and returns redacted settings.
   Future<Map<String, Object?>> updateExtensionSettings(
     String extensionId,
-    Map<String, Object?> rawBody,
-  ) async {
+    Map<String, Object?> rawBody, {
+    required bool allowAdult,
+  }) async {
     await ensureSeeded();
     final normalizedId = extensionId.trim().toLowerCase();
     _validateSafeId(normalizedId, label: 'extension id');
     return _runSerialized(normalizedId, () async {
       final record = _requireInstalled(normalizedId);
+      _requireAdultPolicyAllowed(
+        allowAdult: allowAdult,
+        contentRating: record.contentRating,
+      );
       final manifest = _parseManifest(record);
       final updates =
           rawBody.length == 1 &&
@@ -832,8 +1028,12 @@ final class MetadataExtensionService {
               'Setting "${field.key}" contains invalid control characters.',
             );
           }
+          if (field.inject?.kind == 'cookie_header') {
+            _registerCookieHeaderSecrets(rawValue);
+          } else {
+            redactor.register(rawValue);
+          }
           nextSettings[field.key] = rawValue;
-          redactor.register(rawValue);
           continue;
         }
         switch (field.type) {
@@ -882,15 +1082,151 @@ final class MetadataExtensionService {
     });
   }
 
-  /// Removes [extensionId], evicting it from [_pool], deleting non-builtin
-  /// script files, and tombstoning built-in extensions so they do not re-seed
-  /// across restarts.
-  Future<void> removeExtension(String extensionId) async {
+  /// Executes an extension's declared `manifest.auth.login` flow in Dart,
+  /// storing only the resulting session cookie header on success.
+  Future<Map<String, Object?>> loginExtension(
+    String extensionId,
+    Map<String, Object?> rawBody, {
+    required bool allowAdult,
+  }) async {
     await ensureSeeded();
     final normalizedId = extensionId.trim().toLowerCase();
     _validateSafeId(normalizedId, label: 'extension id');
     return _runSerialized(normalizedId, () async {
       final record = _requireInstalled(normalizedId);
+      _requireAdultPolicyAllowed(
+        allowAdult: allowAdult,
+        contentRating: record.contentRating,
+      );
+      final manifest = _parseManifest(record);
+      final loginSpec = manifest.authLogin;
+      if (loginSpec == null) {
+        throw ValidationError(
+          'Extension "$normalizedId" does not support account sign-in.',
+        );
+      }
+      final rawCredentials =
+          rawBody.length == 1 &&
+              rawBody.containsKey('credentials') &&
+              rawBody['credentials'] is Map
+          ? Map<String, Object?>.from(rawBody['credentials'] as Map)
+          : rawBody;
+      final fieldsByKey = <String, MetadataAuthFieldSpec>{
+        for (final field in loginSpec.fields) field.key: field,
+      };
+      final credentials = <String, String>{};
+      for (final entry in rawCredentials.entries) {
+        if (!fieldsByKey.containsKey(entry.key)) {
+          throw ValidationError(
+            'Unknown login field "${entry.key}" for extension "$normalizedId".',
+          );
+        }
+        final value = entry.value;
+        if (value is! String) {
+          throw ValidationError('Login field "${entry.key}" must be a string.');
+        }
+        credentials[entry.key] = value;
+      }
+      for (final field in loginSpec.fields) {
+        final value = credentials[field.key];
+        final isBlank =
+            value == null ||
+            value.isEmpty ||
+            (field.type == 'text' && value.trim().isEmpty);
+        if (field.required && isBlank) {
+          throw ValidationError('Missing required login field "${field.key}".');
+        }
+        if (field.type == 'secret' && value != null && value.isNotEmpty) {
+          redactor.register(value);
+        }
+      }
+
+      final host = await getHost(normalizedId);
+      final MetadataLoginResult result;
+      try {
+        result = await host.invokeLogin(credentials: credentials);
+      } finally {
+        host.close();
+      }
+      if (result.ok && result.cookieHeader != null) {
+        _registerCookieHeaderSecrets(result.cookieHeader!);
+        final nextSettings = Map<String, Object?>.from(record.settings)
+          ..[loginSpec.sessionCookieSettingKey] = result.cookieHeader!;
+        final updated = database.metadataExtensions.updateSettings(
+          normalizedId,
+          nextSettings,
+          now: _now(),
+        );
+        _pool.evict(normalizedId);
+        onChanged?.call();
+        return <String, Object?>{
+          'ok': true,
+          if (result.accountLabel != null) 'accountLabel': result.accountLabel,
+          'fields': _serializeRedactedSettingFields(updated, manifest),
+        };
+      }
+      return <String, Object?>{
+        'ok': false,
+        'challenge': result.challenge,
+        'message': _safeErrorSummary(result.message ?? 'Sign-in failed.'),
+      };
+    });
+  }
+
+  /// Clears the stored session cookie for an extension declaring
+  /// `manifest.auth.login`.
+  Future<Map<String, Object?>> logoutExtension(
+    String extensionId, {
+    required bool allowAdult,
+  }) async {
+    await ensureSeeded();
+    final normalizedId = extensionId.trim().toLowerCase();
+    _validateSafeId(normalizedId, label: 'extension id');
+    return _runSerialized(normalizedId, () async {
+      final record = _requireInstalled(normalizedId);
+      _requireAdultPolicyAllowed(
+        allowAdult: allowAdult,
+        contentRating: record.contentRating,
+      );
+      final manifest = _parseManifest(record);
+      final loginSpec = manifest.authLogin;
+      if (loginSpec == null) {
+        throw ValidationError(
+          'Extension "$normalizedId" does not support account sign-in.',
+        );
+      }
+      final nextSettings = Map<String, Object?>.from(record.settings)
+        ..remove(loginSpec.sessionCookieSettingKey);
+      final updated = database.metadataExtensions.updateSettings(
+        normalizedId,
+        nextSettings,
+        now: _now(),
+      );
+      _pool.evict(normalizedId);
+      onChanged?.call();
+      return <String, Object?>{
+        'ok': true,
+        'fields': _serializeRedactedSettingFields(updated, manifest),
+      };
+    });
+  }
+
+  /// Removes [extensionId], evicting it from [_pool], deleting non-builtin
+  /// script files, and tombstoning built-in extensions so they do not re-seed
+  /// across restarts.
+  Future<void> removeExtension(
+    String extensionId, {
+    required bool allowAdult,
+  }) async {
+    await ensureSeeded();
+    final normalizedId = extensionId.trim().toLowerCase();
+    _validateSafeId(normalizedId, label: 'extension id');
+    return _runSerialized(normalizedId, () async {
+      final record = _requireInstalled(normalizedId);
+      _requireAdultPolicyAllowed(
+        allowAdult: allowAdult,
+        contentRating: record.contentRating,
+      );
       _pool.evict(normalizedId);
       if (!record.isBuiltin &&
           record.scriptPath != null &&
@@ -907,14 +1243,21 @@ final class MetadataExtensionService {
   }
 
   /// Clears built-in tombstones and re-seeds any missing bundled built-in
-  /// extensions.
-  Future<Map<String, Object?>> restoreBuiltins() async {
+  /// extensions, filtering returned `items` by [allowAdult].
+  Future<Map<String, Object?>> restoreBuiltins({
+    required bool allowAdult,
+  }) async {
     database.metadataExtensions.clearBuiltinTombstones();
     _seeded = false;
     final restored = await _seedBuiltins();
     _seeded = true;
     onChanged?.call();
-    final installed = database.metadataExtensions.listInstalled();
+    final allInstalled = database.metadataExtensions.listInstalled();
+    final installed = allowAdult
+        ? allInstalled
+        : allInstalled
+              .where((record) => record.contentRating != 'adult')
+              .toList(growable: false);
     return <String, Object?>{
       'restored': restored,
       'items': installed.map(serializeExtension).toList(growable: false),
@@ -1092,6 +1435,10 @@ final class MetadataExtensionService {
       manifest: manifest,
       pool: _pool,
       client: _metadataHttpClient,
+      proxyClient: _proxyHttpClient,
+      jpProxyUri: config.jpProxyUri,
+      allowPrivateProxyHost: true,
+      useProxyOverride: record.useProxy,
       settings: effectiveSettings,
       redactor: redactor,
     );
@@ -1142,10 +1489,39 @@ final class MetadataExtensionService {
         }
         final value = record.settings[field.key];
         if (value is String && value.isNotEmpty) {
-          redactor.register(value);
+          if (field.inject?.kind == 'cookie_header') {
+            redactor.register(value);
+            try {
+              final pairs = parseCookieHeaderPairs(value);
+              for (final pairValue in pairs.values) {
+                if (pairValue.length >= _minCookieSecretLength) {
+                  redactor.register(pairValue);
+                }
+              }
+            } on ValidationError {
+              // Ignore malformed legacy stored cookie headers during startup.
+            }
+          } else {
+            redactor.register(value);
+          }
         }
       }
     }
+  }
+
+  void _registerCookieHeaderSecrets(String rawCookieHeader) {
+    final pairs = parseCookieHeaderPairs(rawCookieHeader);
+    redactor.register(rawCookieHeader);
+    for (final pairValue in pairs.values) {
+      if (pairValue.length >= _minCookieSecretLength) {
+        redactor.register(pairValue);
+      }
+    }
+  }
+
+  static bool _hasSettingValue(MetadataExtensionRecord record, String key) {
+    final value = record.settings[key];
+    return value is String ? value.trim().isNotEmpty : value != null;
   }
 
   Map<String, Object?> _preserveSafeSettingsOnUpgrade(
@@ -1377,6 +1753,61 @@ final class MetadataExtensionService {
     return validated;
   }
 
+  String _deriveRepoNameFromUrl(Uri uri) {
+    final segments = uri.pathSegments;
+    for (var i = segments.length - 1; i >= 0; i--) {
+      var segment = segments[i].trim();
+      if (segment.isEmpty) {
+        continue;
+      }
+      if (segment.toLowerCase().endsWith('.json')) {
+        segment = segment.substring(0, segment.length - 5).trim();
+      }
+      if (segment.isEmpty ||
+          _genericRepoSegments.contains(segment.toLowerCase())) {
+        continue;
+      }
+      final sanitized = _sanitizeDerivedRepoName(segment);
+      if (sanitized != null) {
+        return sanitized;
+      }
+    }
+    return _sanitizeDerivedRepoName(uri.host) ?? 'Repository';
+  }
+
+  String? _sanitizeDerivedRepoName(String raw) {
+    final cleaned = raw.replaceAll(_controlCharStripPattern, '').trim();
+    if (cleaned.isEmpty) {
+      return null;
+    }
+    return cleaned.length <= 120 ? cleaned : cleaned.substring(0, 120);
+  }
+
+  String? _extractRepoNameFromIndex(Object? decoded) {
+    if (decoded is! Map) {
+      return null;
+    }
+    final repository = decoded['repository'];
+    final candidates = <Object?>[
+      decoded['name'],
+      decoded['repositoryName'],
+      decoded['title'],
+      repository is Map ? repository['name'] : null,
+    ];
+    for (final candidate in candidates) {
+      if (candidate is! String) {
+        continue;
+      }
+      final trimmed = candidate.trim();
+      if (trimmed.isNotEmpty &&
+          trimmed.length <= 120 &&
+          !containsControlCharacters(trimmed)) {
+        return trimmed;
+      }
+    }
+    return null;
+  }
+
   List<Object?> _extractRepoEntryList(Object? decoded) {
     if (decoded is List<Object?>) {
       return decoded;
@@ -1401,6 +1832,18 @@ final class MetadataExtensionService {
       throw NotFoundError('Metadata extension "$id" was not found.');
     }
     return record;
+  }
+
+  static void _requireAdultPolicyAllowed({
+    required bool allowAdult,
+    required String contentRating,
+  }) {
+    if (!allowAdult && contentRating == 'adult') {
+      throw const ForbiddenError(
+        'Adult content is disabled for this account.',
+        code: 'adult_policy_denied',
+      );
+    }
   }
 
   MetadataExtensionManifest _parseManifest(MetadataExtensionRecord record) {

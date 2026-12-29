@@ -10,20 +10,26 @@ import 'clients/oidc_client.dart';
 import 'config/uniseerr_config.dart';
 import 'routes/admin_routes.dart';
 import 'routes/auth_routes.dart';
+import 'routes/blocklist_routes.dart';
 import 'routes/discover_routes.dart';
 import 'routes/docs_routes.dart';
 import 'routes/extension_routes.dart';
+import 'routes/issue_routes.dart';
 import 'routes/library_routes.dart';
+import 'routes/override_rule_routes.dart';
 import 'routes/request_routes.dart';
 import 'routes/route_registry.dart';
 import 'routes/webhook_routes.dart';
 import 'services/admin_service.dart';
 import 'services/auth_service.dart';
+import 'services/blocklist_service.dart';
 import 'services/cover_store.dart';
 import 'services/discover_service.dart';
 import 'services/integration_service.dart';
+import 'services/issue_service.dart';
 import 'services/library_sync_service.dart';
 import 'services/metadata_extension_service.dart';
+import 'services/override_rule_service.dart';
 import 'services/portal_scheduler.dart';
 import 'services/request_service.dart';
 import 'services/webhook_service.dart';
@@ -68,6 +74,9 @@ class UniseerrApp {
     required this.coverStore,
     required this.discoverService,
     required this.requestService,
+    required this.issueService,
+    required this.overrideRuleService,
+    required this.blocklistService,
     required this.librarySyncService,
     required this.portalScheduler,
     required this.webhookService,
@@ -89,6 +98,9 @@ class UniseerrApp {
   final CoverStore coverStore;
   final DiscoverService discoverService;
   final RequestService requestService;
+  final IssueService issueService;
+  final OverrideRuleService overrideRuleService;
+  final BlocklistService blocklistService;
   final LibrarySyncService librarySyncService;
   final PortalScheduler portalScheduler;
   final WebhookService webhookService;
@@ -248,12 +260,24 @@ class UniseerrApp {
         logger: logger,
       );
 
+      final overrideRuleService = OverrideRuleService(
+        database: resolvedDatabase,
+        clock: clock,
+      );
+
+      final blocklistService = BlocklistService(
+        database: resolvedDatabase,
+        coverStore: coverStore,
+        clock: clock,
+      );
+
       final discoverService = DiscoverService(
         database: resolvedDatabase,
         config: config,
         integrationService: integrationService,
         coverStore: coverStore,
         metadataExtensionService: resolvedMetadataExtensionService,
+        blocklistService: blocklistService,
         extensionTimeout:
             discoverExtensionTimeout ?? DiscoverService.defaultExtensionTimeout,
         redactor: resolvedRedactor,
@@ -269,10 +293,19 @@ class UniseerrApp {
         config: config,
         integrationService: integrationService,
         coverStore: coverStore,
+        overrideRuleService: overrideRuleService,
+        blocklistService: blocklistService,
         httpClient: resolvedInternalHttpClient,
         notificationHttpClient: resolvedNotificationClient,
         redactor: resolvedRedactor,
         logger: logger,
+        clock: clock,
+      );
+
+      final issueService = IssueService(
+        database: resolvedDatabase,
+        coverStore: coverStore,
+        requestService: requestService,
         clock: clock,
       );
 
@@ -333,6 +366,21 @@ class UniseerrApp {
         routeRegistry,
         authService: authService,
         requestService: requestService,
+      );
+      registerIssueRoutes(
+        routeRegistry,
+        authService: authService,
+        issueService: issueService,
+      );
+      registerOverrideRuleRoutes(
+        routeRegistry,
+        authService: authService,
+        overrideRuleService: overrideRuleService,
+      );
+      registerBlocklistRoutes(
+        routeRegistry,
+        authService: authService,
+        blocklistService: blocklistService,
       );
       registerLibraryRoutes(
         routeRegistry,
@@ -417,6 +465,9 @@ class UniseerrApp {
         coverStore: coverStore,
         discoverService: discoverService,
         requestService: requestService,
+        issueService: issueService,
+        overrideRuleService: overrideRuleService,
+        blocklistService: blocklistService,
         librarySyncService: librarySyncService,
         portalScheduler: portalScheduler,
         webhookService: webhookService,

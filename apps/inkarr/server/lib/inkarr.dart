@@ -18,6 +18,8 @@ export 'src/pipeline/comicinfo_builder.dart';
 export 'src/pipeline/library_scanner.dart';
 export 'src/routes/extension_settings_routes.dart';
 export 'src/routes/fulfillment_routes.dart';
+export 'src/services/chapter_monitor_service.dart';
+export 'src/services/extension_fulfillment_runner.dart';
 export 'src/services/extension_service.dart';
 export 'src/services/fulfillment_service.dart';
 export 'src/services/job_worker.dart';

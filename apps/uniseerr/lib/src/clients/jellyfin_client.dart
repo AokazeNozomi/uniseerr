@@ -10,6 +10,8 @@ final class JellyfinItem {
     required this.name,
     required this.type,
     this.productionYear,
+    this.parentId,
+    this.indexNumber,
     Map<String, String> providerIds = const <String, String>{},
     required this.playbackUrl,
   }) : providerIds = Map<String, String>.unmodifiable(providerIds);
@@ -18,6 +20,8 @@ final class JellyfinItem {
   final String name;
   final String type;
   final int? productionYear;
+  final String? parentId;
+  final int? indexNumber;
   final Map<String, String> providerIds;
   final String playbackUrl;
 }
@@ -68,9 +72,10 @@ class JellyfinClient {
     throw const UpstreamError('Expected JSON object from Jellyfin.');
   }
 
-  /// Lists Movies and Series with external `ProviderIds` for ownership sync.
+  /// Lists Movies, Series, and Seasons with `ProviderIds`, `ParentId`, and
+  /// `IndexNumber` for single-sweep ownership sync.
   Future<List<JellyfinItem>> listItems({
-    List<String> includeItemTypes = const <String>['Movie', 'Series'],
+    List<String> includeItemTypes = const <String>['Movie', 'Series', 'Season'],
     int startIndex = 0,
     int limit = 500,
   }) async {
@@ -80,7 +85,7 @@ class JellyfinClient {
       headers: _headers,
       queryParameters: <String, Object?>{
         'Recursive': 'true',
-        'Fields': 'ProviderIds',
+        'Fields': 'ProviderIds,ParentId,IndexNumber',
         'IncludeItemTypes': includeItemTypes.join(','),
         'StartIndex': startIndex,
         'Limit': limit,
@@ -105,12 +110,19 @@ class JellyfinClient {
           }
         }
       }
+      final rawParentId = row['ParentId'];
+      final parentId = rawParentId is String && rawParentId.trim().isNotEmpty
+          ? rawParentId.trim()
+          : null;
+      final rawIndexNumber = row['IndexNumber'];
       items.add(
         JellyfinItem(
           id: id,
           name: (row['Name'] as String?) ?? '',
           type: (row['Type'] as String?) ?? '',
           productionYear: row['ProductionYear'] as int?,
+          parentId: parentId,
+          indexNumber: rawIndexNumber is int ? rawIndexNumber : null,
           providerIds: providerIds,
           playbackUrl: buildDetailsUrl(id),
         ),

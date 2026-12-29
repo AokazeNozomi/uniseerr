@@ -62,6 +62,7 @@ final class DownloadImportRunner {
   })
   maybeAutoHydrateAniList;
   final Future<void> Function({
+    String? remoteRequestId,
     required FulfillmentRequestPayload request,
     required MangaWorkRecord workRecord,
     required File lastCbzFile,
@@ -456,6 +457,7 @@ final class DownloadImportRunner {
     }
     if (maybeSubmitKeigoSub != null) {
       await maybeSubmitKeigoSub!(
+        remoteRequestId: remoteRequestId,
         request: request,
         workRecord: lastResult.workRecord,
         lastCbzFile: lastResult.cbzFile,
@@ -540,6 +542,7 @@ final class DownloadImportRunner {
     }
     if (maybeSubmitKeigoSub != null) {
       await maybeSubmitKeigoSub!(
+        remoteRequestId: remoteRequestId,
         request: request,
         workRecord: result.workRecord,
         lastCbzFile: result.cbzFile,

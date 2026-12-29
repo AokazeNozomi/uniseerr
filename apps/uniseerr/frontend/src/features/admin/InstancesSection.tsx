@@ -3,6 +3,7 @@ import { Loader2, PlugZap, Plus, RefreshCw, Search, Server, X } from 'lucide-rea
 import { useMemo, useRef, useState } from 'react';
 import { apiFetch, ApiError } from '../../core/api/client';
 import type {
+  InstanceOptions,
   InstanceTestResult,
   LibrarySyncSummary,
   ServiceInstance,
@@ -56,8 +57,32 @@ const EMPTY_FORM: InstanceFormValues = {
   clearWebhookSecret: false,
   enabled: true,
   isDefault: false,
+  is4k: false,
   isAdult: false,
+  defaultRootFolder: '',
+  defaultQualityProfileId: '',
+  defaultScryerQualityProfileId: '',
+  defaultScryerLibraryId: '',
+  defaultTags: '',
 };
+
+const POSITIVE_INTEGER_PATTERN = /^[1-9]\d*$/;
+
+function parsePositiveQualityProfileId(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!POSITIVE_INTEGER_PATTERN.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function parseTagsCsv(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
 
 export function InstancesSection() {
   const queryClient = useQueryClient();
@@ -79,6 +104,10 @@ export function InstancesSection() {
     passed: number;
     failed: number;
   } | null>(null);
+  const [fetchedOptions, setFetchedOptions] = useState<InstanceOptions | null>(null);
+  const [fetchingOptions, setFetchingOptions] = useState(false);
+  const [fetchOptionsError, setFetchOptionsError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const apiKeyInput = useRef<HTMLInputElement>(null);
   const activeEditingIdRef = useRef<string | null>(null);
@@ -92,6 +121,9 @@ export function InstancesSection() {
     activeEditingIdRef.current = null;
     setEditing(null);
     setValues(EMPTY_FORM);
+    setFetchedOptions(null);
+    setFetchOptionsError(null);
+    setFormError(null);
     setFormOpen(false);
   };
 
@@ -99,12 +131,18 @@ export function InstancesSection() {
     activeEditingIdRef.current = null;
     setEditing(null);
     setValues(EMPTY_FORM);
+    setFetchedOptions(null);
+    setFetchOptionsError(null);
+    setFormError(null);
     setFormOpen(true);
   };
 
   const loadForEdit = (instance: ServiceInstance) => {
     activeEditingIdRef.current = instance.id;
     setEditing(instance);
+    setFetchedOptions(null);
+    setFetchOptionsError(null);
+    setFormError(null);
     setValues({
       name: instance.name,
       kind: instance.kind,
@@ -116,10 +154,46 @@ export function InstancesSection() {
       clearWebhookSecret: false,
       enabled: instance.enabled,
       isDefault: instance.isDefault,
+      is4k: instance.is4k ?? false,
       isAdult: instance.isAdult ?? false,
+      defaultRootFolder: instance.defaultRootFolder ?? '',
+      defaultQualityProfileId:
+        instance.defaultQualityProfileId !== undefined
+          ? String(instance.defaultQualityProfileId)
+          : '',
+      defaultScryerQualityProfileId: instance.defaultScryerQualityProfileId ?? '',
+      defaultScryerLibraryId: instance.defaultScryerLibraryId ?? '',
+      defaultTags: (instance.defaultTags ?? []).join(', '),
     });
     setFormOpen(true);
   };
+
+  async function handleFetchOptions() {
+    if (!editing) {
+      return;
+    }
+    const targetId = editing.id;
+    setFetchingOptions(true);
+    setFetchOptionsError(null);
+    try {
+      const options = await apiFetch<InstanceOptions>(
+        `/api/v1/instances/${encodeURIComponent(targetId)}/options`,
+      );
+      if (activeEditingIdRef.current === targetId) {
+        setFetchedOptions(options);
+      }
+    } catch (error) {
+      if (activeEditingIdRef.current === targetId) {
+        setFetchOptionsError(
+          error instanceof ApiError ? error.message : 'Unable to fetch instance options.',
+        );
+      }
+    } finally {
+      if (activeEditingIdRef.current === targetId) {
+        setFetchingOptions(false);
+      }
+    }
+  }
 
   const originChanged = Boolean(
     editing &&
@@ -138,13 +212,52 @@ export function InstancesSection() {
     }) => {
       const trimmedPublicUrl = snapshot.publicUrl.trim();
       if (target) {
+        const parsedTags = parseTagsCsv(snapshot.defaultTags);
         const payload: ServiceInstanceUpdateInput = {
           name: snapshot.name.trim(),
           baseUrl: snapshot.baseUrl.trim(),
           enabled: snapshot.enabled,
           isDefault: snapshot.isDefault,
+          is4k: snapshot.is4k,
           isAdult: snapshot.isAdult,
         };
+        if (snapshot.kind === 'scryer') {
+          const trimmedLib = snapshot.defaultScryerLibraryId.trim();
+          const trimmedQp = snapshot.defaultScryerQualityProfileId.trim();
+          if (trimmedLib.length > 0) {
+            payload.defaultScryerLibraryId = trimmedLib;
+          } else if (target.defaultScryerLibraryId) {
+            payload.clearDefaultScryerLibraryId = true;
+          }
+          if (trimmedQp.length > 0) {
+            payload.defaultScryerQualityProfileId = trimmedQp;
+          } else if (target.defaultScryerQualityProfileId) {
+            payload.clearDefaultScryerQualityProfileId = true;
+          }
+          payload.defaultTags = parsedTags;
+        } else if (
+          snapshot.kind === 'radarr' ||
+          snapshot.kind === 'sonarr' ||
+          snapshot.kind === 'whisparr'
+        ) {
+          const trimmedRoot = snapshot.defaultRootFolder.trim();
+          const trimmedQp = snapshot.defaultQualityProfileId.trim();
+          if (trimmedRoot.length > 0) {
+            payload.defaultRootFolder = trimmedRoot;
+          } else if (target.defaultRootFolder) {
+            payload.clearDefaultRootFolder = true;
+          }
+          if (trimmedQp.length > 0) {
+            const parsedQp = parsePositiveQualityProfileId(trimmedQp);
+            if (parsedQp === null) {
+              throw new Error('Default Quality Profile ID must be a positive integer.');
+            }
+            payload.defaultQualityProfileId = parsedQp;
+          } else if (target.defaultQualityProfileId !== undefined) {
+            payload.clearDefaultQualityProfileId = true;
+          }
+          payload.defaultTags = parsedTags;
+        }
         if (trimmedPublicUrl.length > 0) {
           payload.publicUrl = trimmedPublicUrl;
         } else if (target.publicUrl) {
@@ -172,6 +285,7 @@ export function InstancesSection() {
         baseUrl: snapshot.baseUrl.trim(),
         enabled: snapshot.enabled,
         isDefault: snapshot.isDefault,
+        is4k: snapshot.is4k,
         isAdult: snapshot.isAdult,
       };
       if (trimmedPublicUrl.length > 0) {
@@ -558,15 +672,47 @@ export function InstancesSection() {
         dismissible={!saveMutation.isPending}
         maxWidthClass="max-w-2xl"
       >
+        {formError ? (
+          <p
+            role="alert"
+            className="mb-3 rounded-xl border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200"
+          >
+            {formError}
+          </p>
+        ) : null}
         <InstanceForm
           editing={editing}
           values={values}
           originChanged={originChanged}
           isPending={saveMutation.isPending}
           apiKeyInputRef={apiKeyInput}
-          onChange={(patch) => setValues((previous) => ({ ...previous, ...patch }))}
+          fetchedOptions={fetchedOptions}
+          fetchingOptions={fetchingOptions}
+          fetchOptionsError={fetchOptionsError}
+          onFetchOptions={() => void handleFetchOptions()}
+          onChange={(patch) => {
+            if ('defaultQualityProfileId' in patch || 'kind' in patch) {
+              setFormError(null);
+            }
+            setValues((previous) => ({ ...previous, ...patch }));
+          }}
           onCancelEdit={resetForm}
-          onSubmit={() => saveMutation.mutate({ target: editing, snapshot: values })}
+          onSubmit={() => {
+            const supportsNumericQp =
+              values.kind === 'radarr' ||
+              values.kind === 'sonarr' ||
+              values.kind === 'whisparr';
+            if (
+              supportsNumericQp &&
+              values.defaultQualityProfileId.trim().length > 0 &&
+              parsePositiveQualityProfileId(values.defaultQualityProfileId) === null
+            ) {
+              setFormError('Default Quality Profile ID must be a positive integer.');
+              return;
+            }
+            setFormError(null);
+            saveMutation.mutate({ target: editing, snapshot: values });
+          }}
         />
       </ModalDialog>
 

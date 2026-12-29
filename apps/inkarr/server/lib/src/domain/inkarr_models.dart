@@ -127,6 +127,101 @@ final class InstalledExtension {
   };
 }
 
+/// Allowed values (in days) for the `chapterMonitorIntervalDays` runtime setting.
+const Set<int> allowedChapterMonitorIntervalDays = <int>{0, 3, 7, 14, 30};
+
+/// Default cadence (in days) for background ongoing-manga chapter checks.
+const int defaultChapterMonitorIntervalDays = 7;
+
+/// Parses `chapterMonitorIntervalDays` from a raw string setting, defaulting to
+/// [defaultChapterMonitorIntervalDays] when unset or unrecognized.
+int parseChapterMonitorIntervalDays(String? raw) {
+  final trimmed = raw?.trim();
+  if (trimmed == null || trimmed.isEmpty) {
+    return defaultChapterMonitorIntervalDays;
+  }
+  final parsed = int.tryParse(trimmed);
+  if (parsed == null || !allowedChapterMonitorIntervalDays.contains(parsed)) {
+    return defaultChapterMonitorIntervalDays;
+  }
+  return parsed;
+}
+
+/// Normalizes a numeric chapter number into a stable dedup key (e.g. `1.0` ->
+/// `num:1`, `12.5` -> `num:12.5`).
+String normalizeChapterNumberKey(num chapterNumber) {
+  final asDouble = chapterNumber.toDouble();
+  if (!asDouble.isFinite) {
+    return 'num:$chapterNumber';
+  }
+  if (asDouble == asDouble.truncateToDouble()) {
+    return 'num:${asDouble.toInt()}';
+  }
+  var formatted = asDouble.toString();
+  if (formatted.contains('.')) {
+    while (formatted.endsWith('0')) {
+      formatted = formatted.substring(0, formatted.length - 1);
+    }
+    if (formatted.endsWith('.')) {
+      formatted = formatted.substring(0, formatted.length - 1);
+    }
+  }
+  return 'num:$formatted';
+}
+
+/// Extracts a normalized lowercase publication status (such as `ongoing`,
+/// `completed`, or `cancelled`) from extension item detail/context metadata.
+String? extractSeriesStatusFromDetail(
+  FulfillmentCatalogDetail detail,
+  Map<String, Object?> context,
+) {
+  for (final source in <Map<String, Object?>>[context, detail.metrics]) {
+    for (final key in const <String>[
+      'status',
+      'seriesStatus',
+      'publicationStatus',
+    ]) {
+      final raw = source[key];
+      if (raw is String && raw.trim().isNotEmpty) {
+        return raw.trim().toLowerCase();
+      }
+    }
+  }
+  for (final tag in detail.tags) {
+    final normalized = tag.trim().toLowerCase();
+    if (normalized == 'completed' ||
+        normalized == 'cancelled' ||
+        normalized == 'canceled' ||
+        normalized == 'finished') {
+      return normalized;
+    }
+    if (normalized.startsWith('status:')) {
+      final suffix = normalized.substring('status:'.length).trim();
+      if (suffix.isNotEmpty) {
+        return suffix;
+      }
+    }
+  }
+  return null;
+}
+
+/// Returns `true` when [status] indicates a finished or cancelled series that
+/// should stop automatic ongoing chapter monitoring.
+bool isTerminalSeriesStatus(String? status) {
+  if (status == null) {
+    return false;
+  }
+  switch (status.trim().toLowerCase()) {
+    case 'completed':
+    case 'cancelled':
+    case 'canceled':
+    case 'finished':
+      return true;
+    default:
+      return false;
+  }
+}
+
 /// Promoted manga, comic, or doujinshi library record.
 @immutable
 final class MangaWorkRecord {
@@ -149,6 +244,12 @@ final class MangaWorkRecord {
     this.hydratedSource,
     this.hydratedExternalId,
     this.coverRef,
+    this.monitored = false,
+    this.seriesStatus,
+    this.lastChapterCheckAt,
+    this.nextChapterCheckAt,
+    this.consecutiveNoUpdateChecks = 0,
+    this.downloadedChapterIds = const <String>[],
     required this.updatedAt,
   });
 
@@ -170,6 +271,12 @@ final class MangaWorkRecord {
   final String? hydratedSource;
   final String? hydratedExternalId;
   final String? coverRef;
+  final bool monitored;
+  final String? seriesStatus;
+  final String? lastChapterCheckAt;
+  final String? nextChapterCheckAt;
+  final int consecutiveNoUpdateChecks;
+  final List<String> downloadedChapterIds;
   final String updatedAt;
 
   MangaWorkRecord copyWith({
@@ -189,6 +296,12 @@ final class MangaWorkRecord {
     String? hydratedSource,
     String? hydratedExternalId,
     String? coverRef,
+    bool? monitored,
+    String? seriesStatus,
+    String? lastChapterCheckAt,
+    String? nextChapterCheckAt,
+    int? consecutiveNoUpdateChecks,
+    List<String>? downloadedChapterIds,
     String? updatedAt,
   }) => MangaWorkRecord(
     externalId: externalId,
@@ -209,6 +322,13 @@ final class MangaWorkRecord {
     hydratedSource: hydratedSource ?? this.hydratedSource,
     hydratedExternalId: hydratedExternalId ?? this.hydratedExternalId,
     coverRef: coverRef ?? this.coverRef,
+    monitored: monitored ?? this.monitored,
+    seriesStatus: seriesStatus ?? this.seriesStatus,
+    lastChapterCheckAt: lastChapterCheckAt ?? this.lastChapterCheckAt,
+    nextChapterCheckAt: nextChapterCheckAt ?? this.nextChapterCheckAt,
+    consecutiveNoUpdateChecks:
+        consecutiveNoUpdateChecks ?? this.consecutiveNoUpdateChecks,
+    downloadedChapterIds: downloadedChapterIds ?? this.downloadedChapterIds,
     updatedAt: updatedAt ?? this.updatedAt,
   );
 
@@ -256,6 +376,12 @@ final class MangaWorkRecord {
         if (hydratedSource != null) 'hydratedSource': hydratedSource,
         if (hydratedExternalId != null)
           'hydratedExternalId': hydratedExternalId,
+        'monitored': monitored,
+        if (seriesStatus != null) 'seriesStatus': seriesStatus,
+        if (lastChapterCheckAt != null)
+          'lastChapterCheckAt': lastChapterCheckAt,
+        if (nextChapterCheckAt != null)
+          'nextChapterCheckAt': nextChapterCheckAt,
         ...extraCapabilitiesState,
       },
       updatedAt: updatedAt,
@@ -281,6 +407,12 @@ final class MangaWorkRecord {
     if (hydratedSource != null) 'hydratedSource': hydratedSource,
     if (hydratedExternalId != null) 'hydratedExternalId': hydratedExternalId,
     if (coverRef != null) 'coverRef': coverRef,
+    'monitored': monitored,
+    if (seriesStatus != null) 'seriesStatus': seriesStatus,
+    if (lastChapterCheckAt != null) 'lastChapterCheckAt': lastChapterCheckAt,
+    if (nextChapterCheckAt != null) 'nextChapterCheckAt': nextChapterCheckAt,
+    'consecutiveNoUpdateChecks': consecutiveNoUpdateChecks,
+    'downloadedChapterIds': downloadedChapterIds,
     'updatedAt': updatedAt,
   };
 }

@@ -393,6 +393,15 @@ final class JobWorker {
         ? request.providerId!.trim()
         : 'local';
 
+    if (request.translate && request.options['translateOnly'] == true) {
+      await _handleTranslateOnlyRequest(
+        remoteRequestId: remoteRequestId,
+        providerId: providerId,
+        request: request,
+      );
+      return;
+    }
+
     if (request.releaseOverride != null) {
       if (prowlarrClient == null) {
         throw const TerminalJobError(
@@ -575,6 +584,155 @@ final class JobWorker {
     } finally {
       await _deleteDirectoryBestEffort(workTempDir);
     }
+  }
+
+  Future<void> _handleTranslateOnlyRequest({
+    required String remoteRequestId,
+    required String providerId,
+    required FulfillmentRequestPayload request,
+  }) async {
+    final existingWork = database.works.resolveWork(
+      request.externalId,
+      providerId: request.providerId,
+    );
+    if (existingWork != null) {
+      final keigoSubClient = libraryPromotionService.keigoSubClient;
+      if (!keigoSubClient.isConfigured) {
+        throw const TerminalJobError(
+          'Translation requested, but KeigoSub is not configured.',
+        );
+      }
+      final targetPath = resolvePathWithinRoot(
+        libraryPromotionService.asmrImporter.asmrDirectory,
+        existingWork.relativePath,
+      );
+      final targetType = await FileSystemEntity.type(
+        targetPath,
+        followLinks: false,
+      );
+      if (targetType == FileSystemEntityType.link) {
+        throw const ForbiddenError(
+          'Refusing to submit symlinked library target to KeigoSub.',
+        );
+      }
+      final scriptsDir = Directory(path.join(targetPath, '_scripts'));
+      final scriptsDirType = await FileSystemEntity.type(
+        scriptsDir.path,
+        followLinks: false,
+      );
+      if (scriptsDirType == FileSystemEntityType.link) {
+        throw const ForbiddenError(
+          'Refusing to read symlinked _scripts directory.',
+        );
+      }
+      final scriptPaths = <String>[];
+      if (scriptsDirType == FileSystemEntityType.directory) {
+        await for (final entity in scriptsDir.list(followLinks: false)) {
+          final entityType = await FileSystemEntity.type(
+            entity.path,
+            followLinks: false,
+          );
+          if (entityType == FileSystemEntityType.link) {
+            throw const ForbiddenError(
+              'Refusing to submit symlinked script file.',
+            );
+          }
+          if (entityType == FileSystemEntityType.file) {
+            scriptPaths.add(entity.path);
+          }
+        }
+        scriptPaths.sort();
+      }
+      final effectiveLrcMode = resolveLrcMode(
+        request.options['lrcMode'],
+        fallback: database.settings.getDefaultLrcMode(),
+      );
+      final KeigoSubJobResult result;
+      try {
+        result = await keigoSubClient.submitJob(
+          externalId: existingWork.workCode ?? existingWork.externalId,
+          targetPath: targetPath,
+          title: existingWork.title,
+          groupName: existingWork.circle,
+          castNames: existingWork.voiceActors,
+          scriptPaths: scriptPaths,
+          source: 'phonarr',
+          sourceLanguage: request.options['sourceLanguage'] is String
+              ? request.options['sourceLanguage'] as String
+              : null,
+          targetLanguage: request.options['targetLanguage'] is String
+              ? request.options['targetLanguage'] as String
+              : null,
+          lrcMode: effectiveLrcMode,
+        );
+      } on DomainError catch (error) {
+        final safeMessage = _redactor.redactString(error.message);
+        database.works.updateSubtitleState(
+          providerId: existingWork.providerId,
+          externalId: existingWork.externalId,
+          subtitlesStatus: 'error',
+          subtitlesError: safeMessage,
+        );
+        throw TerminalJobError(safeMessage);
+      }
+      database.works.updateSubtitleState(
+        providerId: existingWork.providerId,
+        externalId: existingWork.externalId,
+        lrcMode: effectiveLrcMode,
+        subtitlesStatus: result.status,
+        clearSubtitlesError: true,
+      );
+      await _updateAndNotify(
+        remoteRequestId: remoteRequestId,
+        status: 'completed',
+        progressPercent: 100,
+        stage: 'translated',
+        message: 'Submitted to KeigoSub for translation.',
+        libraryExternalId: existingWork.externalId,
+        isAdult: existingWork.isAdult,
+      );
+      return;
+    }
+
+    const activeStatuses = <String>{
+      'queued',
+      'downloading',
+      'importing',
+      'processing',
+    };
+    FulfillmentRequestRecord? target;
+    final rawTargetId = request.options['targetRemoteRequestId'];
+    if (rawTargetId is String && rawTargetId.trim().isNotEmpty) {
+      final candidate = database.requests.findById(rawTargetId.trim());
+      if (candidate != null &&
+          candidate.remoteRequestId != remoteRequestId &&
+          activeStatuses.contains(candidate.status)) {
+        target = candidate;
+      }
+    }
+    target ??= database.requests.findActiveByMedia(
+      providerId: providerId,
+      externalId: request.externalId,
+      excludeRemoteRequestId: remoteRequestId,
+    );
+    if (target != null && target.remoteRequestId != remoteRequestId) {
+      database.requests.markTranslateRequested(target.remoteRequestId);
+      await _updateAndNotify(
+        remoteRequestId: remoteRequestId,
+        status: 'completed',
+        progressPercent: 100,
+        stage: 'attached',
+        message:
+            'Translation attached to active job ${target.remoteRequestId}.',
+        isAdult: request.isAdult || target.isAdult,
+      );
+      return;
+    }
+
+    throw TerminalJobError(
+      'Work "${request.title}" is not in the library or active queue yet; '
+      'cannot submit translation-only request.',
+    );
   }
 
   Future<
@@ -869,6 +1027,9 @@ final class JobWorker {
       }
     }
 
+    final translateNeeded =
+        request.translate ||
+        database.requests.isTranslateRequested(remoteRequestId);
     final result = await _transcodeGate.run<AsmrImportResult?>(() async {
       if (_isRequestInactive(remoteRequestId)) {
         return null;
@@ -893,7 +1054,7 @@ final class JobWorker {
               ? request.options['targetLanguage'] as String
               : null,
           lrcMode: effectiveLrcMode,
-          requestTranslation: request.translate,
+          requestTranslation: translateNeeded,
         ),
       );
     });

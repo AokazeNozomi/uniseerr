@@ -11,7 +11,9 @@ export 'src/openapi/route_coverage.dart';
 export 'src/security/argon2_ffi.dart';
 export 'src/security/concurrency_gate.dart';
 export 'src/security/constant_time.dart';
+export 'src/security/extension_cookie_jar.dart';
 export 'src/security/host_pacer.dart';
+export 'src/security/proxy_http_client.dart';
 export 'src/security/proxy_trust.dart';
 export 'src/security/public_http_client.dart'
     hide
@@ -19,6 +21,7 @@ export 'src/security/public_http_client.dart'
         applyManagedRequestHeaders,
         createPinnedSocketConnection,
         discardResponseStream,
+        enforceResponseLimits,
         extractHttpHeaders,
         readBoundedResponseBytes,
         resolveHttpRedirect;

@@ -55,6 +55,11 @@ class UniseerrDatabase {
       description: 'Add metadata extension repositories, repo catalog index, installed extensions, and built-in tombstones',
       up: _migrateMetadataExtensionsV4,
     ),
+    DatabaseMigration(
+      version: 5,
+      description: 'Add metadata_extensions.use_proxy, override_rules, blocklist_items, media_issues, and media_issue_comments',
+      up: _migrateParityAndProxyV5,
+    ),
   ];
 
   /// Opens or creates the SQLite database at [filePath] and runs migrations.
@@ -382,6 +387,82 @@ class UniseerrDatabase {
           removed_at TEXT NOT NULL
         );
       ''');
+  }
+
+  static void _migrateParityAndProxyV5(Database database) {
+    database
+      ..execute('''
+        ALTER TABLE metadata_extensions
+          ADD COLUMN use_proxy INTEGER CHECK (use_proxy IS NULL OR use_proxy IN (0, 1));
+      ''')
+      ..execute('''
+        CREATE TABLE override_rules (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          priority INTEGER NOT NULL DEFAULT 100,
+          enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+          conditions_json TEXT NOT NULL,
+          actions_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      ''')
+      ..execute(
+        'CREATE INDEX idx_override_rules_priority ON override_rules(priority, id);',
+      )
+      ..execute('''
+        CREATE TABLE blocklist_items (
+          media_type TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          external_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_adult INTEGER NOT NULL DEFAULT 0 CHECK (is_adult IN (0, 1)),
+          reason TEXT,
+          blocked_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (media_type, provider_id, external_id)
+        );
+      ''')
+      ..execute(
+        'CREATE INDEX idx_blocklist_adult_created ON blocklist_items(is_adult, created_at);',
+      )
+      ..execute('''
+        CREATE TABLE media_issues (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          media_type TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          external_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_adult INTEGER NOT NULL DEFAULT 0 CHECK (is_adult IN (0, 1)),
+          issue_type TEXT NOT NULL CHECK (issue_type IN ('video', 'audio', 'subtitles', 'other')),
+          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+          problem_season INTEGER,
+          problem_episode INTEGER,
+          created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          resolved_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          resolved_at TEXT
+        );
+      ''')
+      ..execute(
+        'CREATE INDEX idx_media_issues_status_adult_updated ON media_issues(status, is_adult, updated_at);',
+      )
+      ..execute(
+        'CREATE INDEX idx_media_issues_identity ON media_issues(media_type, provider_id, external_id);',
+      )
+      ..execute('''
+        CREATE TABLE media_issue_comments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          issue_id INTEGER NOT NULL REFERENCES media_issues(id) ON DELETE CASCADE,
+          user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          message TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      ''')
+      ..execute(
+        'CREATE INDEX idx_media_issue_comments_issue_created ON media_issue_comments(issue_id, created_at);',
+      );
   }
 
   /// Closes the underlying SQLite connection.
@@ -846,6 +927,11 @@ class UniseerrDatabase {
   void ratchetInstanceAdultData(String instanceId, {DateTime? now}) =>
       requests.ratchetInstanceAdultData(instanceId, now: now);
 
+  List<MediaRequestRecord> listActiveRequestsForMedia(
+    CanonicalMediaId mediaId, {
+    required bool allowAdult,
+  }) => requests.listActiveRequestsForMedia(mediaId, allowAdult: allowAdult);
+
   List<MediaRequestRecord> listActiveMediaRequests() =>
       requests.listActiveMediaRequests();
 
@@ -894,6 +980,7 @@ class UniseerrDatabase {
     required bool Function(MediaRequestRecord current) predicate,
     RequestStatus? status,
     String? fulfillmentInstanceId,
+    bool clearFulfillmentInstanceId = false,
     String? remoteRequestId,
     double? progressPercent,
     String? stage,
@@ -901,12 +988,16 @@ class UniseerrDatabase {
     bool clearMessage = false,
     String? error,
     bool clearError = false,
+    Map<String, Object?>? options,
+    Map<String, Object?> Function(MediaRequestRecord current)? optionsTransform,
+    bool ratchetAdult = false,
     DateTime? now,
   }) => requests.transitionIfAccepted(
     requestId,
     predicate: predicate,
     status: status,
     fulfillmentInstanceId: fulfillmentInstanceId,
+    clearFulfillmentInstanceId: clearFulfillmentInstanceId,
     remoteRequestId: remoteRequestId,
     progressPercent: progressPercent,
     stage: stage,
@@ -914,6 +1005,9 @@ class UniseerrDatabase {
     clearMessage: clearMessage,
     error: error,
     clearError: clearError,
+    options: options,
+    optionsTransform: optionsTransform,
+    ratchetAdult: ratchetAdult,
     now: now,
   );
 

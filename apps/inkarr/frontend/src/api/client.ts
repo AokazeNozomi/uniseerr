@@ -9,6 +9,8 @@ import {
 } from '@uniseerr/arr-ui';
 import type {
   ActionResult,
+  ChapterCheckSummary,
+  ChapterSingleCheckResult,
   HydrationStatus,
   InkarrSettings,
   IntegrationSummary,
@@ -126,6 +128,14 @@ function mapLibraryItem(raw: RawLibraryItem): LibraryWork {
         ? `/api/v1/catalog/cover/${encodeURIComponent(raw.coverRef.trim())}`
         : null),
     tags,
+    monitored: Boolean(cap.monitored),
+    seriesStatus: hasNonEmptyString(cap.seriesStatus) ? cap.seriesStatus : null,
+    lastChapterCheckAt: hasNonEmptyString(cap.lastChapterCheckAt)
+      ? cap.lastChapterCheckAt
+      : null,
+    nextChapterCheckAt: hasNonEmptyString(cap.nextChapterCheckAt)
+      ? cap.nextChapterCheckAt
+      : null,
     updatedAt: raw.updatedAt ?? null,
   };
 }
@@ -169,6 +179,14 @@ function buildIntegrations(summary: RawInkarrSystemSummary): IntegrationSummary[
   return [...common.slice(0, webhookIndex), komga, ...common.slice(webhookIndex)];
 }
 
+const ALLOWED_MONITOR_INTERVAL_DAYS = new Set([0, 3, 7, 14, 30]);
+
+function parseMonitorIntervalDays(raw: string | undefined): number {
+  if (!raw) return 7;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return ALLOWED_MONITOR_INTERVAL_DAYS.has(parsed) ? parsed : 7;
+}
+
 function mapSettings(
   summary: RawInkarrSystemSummary,
   settings: Record<string, string>,
@@ -177,6 +195,8 @@ function mapSettings(
     mangaPath: summary.mangaDir ?? '/data/media/manga',
     doujinshiPath: summary.doujinshiDir ?? '/data/doujinshi',
     autoHydrateAniList: parseBooleanSetting(settings.autoHydrateAniList, true),
+    chapterMonitorIntervalDays: parseMonitorIntervalDays(settings.chapterMonitorIntervalDays),
+    autoMonitorManga: parseBooleanSetting(settings.autoMonitorManga, false),
     integrations: buildIntegrations(summary),
   };
 }
@@ -185,6 +205,12 @@ function serializeSettingsInput(input: UpdateSettingsInput): Record<string, stri
   const serialized: Record<string, string> = {};
   if (input.autoHydrateAniList !== undefined) {
     serialized.autoHydrateAniList = String(input.autoHydrateAniList);
+  }
+  if (input.chapterMonitorIntervalDays !== undefined) {
+    serialized.chapterMonitorIntervalDays = String(input.chapterMonitorIntervalDays);
+  }
+  if (input.autoMonitorManga !== undefined) {
+    serialized.autoMonitorManga = String(input.autoMonitorManga);
   }
   return serialized;
 }
@@ -278,6 +304,43 @@ export const api = {
       status: typeof raw.data?.status === 'string' ? raw.data.status : null,
       data: raw.data,
     };
+  },
+
+  async setWorkMonitoring(
+    workId: string,
+    monitored: boolean,
+    providerId?: string,
+  ): Promise<LibraryWork> {
+    const query = providerId ? `?providerId=${encodeURIComponent(providerId)}` : '';
+    const raw = await requestJson<RawLibraryItem>(
+      `/api/v1/library/${encodeURIComponent(workId)}/monitoring${query}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ monitored }),
+      },
+    );
+    return mapLibraryItem(raw);
+  },
+
+  async checkWorkUpdates(
+    workId: string,
+    providerId?: string,
+  ): Promise<ChapterSingleCheckResult> {
+    const query = providerId ? `?providerId=${encodeURIComponent(providerId)}` : '';
+    return requestJson<ChapterSingleCheckResult>(
+      `/api/v1/library/${encodeURIComponent(workId)}/check-updates${query}`,
+      {
+        method: 'POST',
+        body: '{}',
+      },
+    );
+  },
+
+  async checkDueUpdates(): Promise<ChapterCheckSummary> {
+    return requestJson<ChapterCheckSummary>('/api/v1/library/check-updates', {
+      method: 'POST',
+      body: '{}',
+    });
   },
 
   async getSettings(): Promise<InkarrSettings> {

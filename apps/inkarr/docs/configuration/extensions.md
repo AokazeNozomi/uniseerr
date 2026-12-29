@@ -26,7 +26,7 @@ Default `inkarr-runner` container images omit the JVM to keep image size and att
 
 Every installed or updated extension bundle passes through `UnisourceTrustGate` before it can execute:
 
-1. Add a repository in **Extensions** with its name, index URL, and ecosystem (`POST /api/v1/extensions/repos`).
+1. Add a repository in **Extensions** with its index URL and ecosystem (`POST /api/v1/extensions/repos`). The repository `name` is optional — when omitted, Inkarr derives a fallback name from the URL and performs an automatic initial sync (returning `synced` and, on failure, `syncError` while keeping the repository row).
 2. Sync the repository (`POST /api/v1/extensions/repos/{repoId}/sync`) and install a bundle (`POST /api/v1/extensions/{extensionId}/install`).
 3. New bundles enter **`pending_approval`**; updated bundles whose SHA-256 digest differs from the previously approved hash enter **`digest_changed`** and fail closed.
 4. Open **Review Trust Gate** to inspect:

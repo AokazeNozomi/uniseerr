@@ -237,6 +237,10 @@ void main() {
       final raw = sqlite3.open(dbPath);
       try {
         raw
+          ..execute('DROP TABLE IF EXISTS media_issue_comments;')
+          ..execute('DROP TABLE IF EXISTS media_issues;')
+          ..execute('DROP TABLE IF EXISTS blocklist_items;')
+          ..execute('DROP TABLE IF EXISTS override_rules;')
           ..execute('DROP TABLE IF EXISTS metadata_builtin_tombstones;')
           ..execute('DROP TABLE IF EXISTS metadata_extensions;')
           ..execute('DROP TABLE IF EXISTS metadata_repo_entries;')
@@ -247,7 +251,7 @@ void main() {
       }
 
       final upgradedDb = UniseerrDatabase.open(dbPath);
-      expect(upgradedDb.manager.schemaVersion, 4);
+      expect(upgradedDb.manager.schemaVersion, 5);
       expect(
         upgradedDb.listLibraryItems(allowAdult: true).map((item) => item.title),
         <String>['Preserved Movie'],
@@ -2988,6 +2992,1228 @@ function* provider(operation, input) {
       expect(capturedQueries.single['genre'], 'Sci-Fi');
       expect(capturedQueries.single['allowAdult'], 'false');
       expect(capturedQueries.single['isAdult'], 'false');
+    });
+  });
+
+  group('Optional auto-detected repo name and auto-sync on add', () {
+    test('auto-detects name from index JSON fields in priority order and auto-syncs entries on add', () async {
+      final payloads = <String, Map<String, Object?>>{
+        '/p1/index.json': <String, Object?>{
+          'name': 'Priority Name',
+          'repositoryName': 'Fallback RepoName',
+          'title': 'Fallback Title',
+          'repository': const <String, Object?>{'name': 'Nested Name'},
+          'extensions': <Map<String, Object?>>[
+            _repoEntryJson(
+              id: 'ext_p1',
+              name: 'Ext P1',
+              scriptUrl: 'https://repo.example.com/p1/ext_p1.js',
+            ),
+          ],
+        },
+        '/p2/index.json': <String, Object?>{
+          'name': '   ',
+          'repositoryName': 'From RepositoryName',
+          'title': 'Fallback Title',
+          'repository': const <String, Object?>{'name': 'Nested Name'},
+          'extensions': <Map<String, Object?>>[
+            _repoEntryJson(
+              id: 'ext_p2',
+              name: 'Ext P2',
+              scriptUrl: 'https://repo.example.com/p2/ext_p2.js',
+            ),
+          ],
+        },
+        '/p3/index.json': <String, Object?>{
+          'title': 'From Title',
+          'repository': const <String, Object?>{'name': 'Nested Name'},
+          'extensions': <Map<String, Object?>>[
+            _repoEntryJson(
+              id: 'ext_p3',
+              name: 'Ext P3',
+              scriptUrl: 'https://repo.example.com/p3/ext_p3.js',
+            ),
+          ],
+        },
+        '/p4/index.json': <String, Object?>{
+          'name': 'bad\ncontrol',
+          'repository': const <String, Object?>{'name': 'From Nested Name'},
+          'extensions': <Map<String, Object?>>[
+            _repoEntryJson(
+              id: 'ext_p4',
+              name: 'Ext P4',
+              scriptUrl: 'https://repo.example.com/p4/ext_p4.js',
+            ),
+          ],
+        },
+        '/p5/index.json': <String, Object?>{
+          'name': 'x' * 121,
+          'repositoryName': 'Short Valid Name',
+          'extensions': <Map<String, Object?>>[],
+        },
+      };
+
+      final repoClient = MockClient((request) async {
+        final payload = payloads[request.url.path];
+        if (payload == null) {
+          return http.Response('not found', 404);
+        }
+        return http.Response(jsonEncode(payload), 200);
+      });
+
+      final fixture = _createApp(
+        configDir: tempDir,
+        extensionRepoHttpClient: repoClient,
+      );
+
+      final cases = <(String, Object?, String, int)>[
+        ('https://repo.example.com/p1/index.json', null, 'Priority Name', 1),
+        (
+          'https://repo.example.com/p2/index.json',
+          '   ',
+          'From RepositoryName',
+          1,
+        ),
+        ('https://repo.example.com/p3/index.json', null, 'From Title', 1),
+        ('https://repo.example.com/p4/index.json', null, 'From Nested Name', 1),
+        ('https://repo.example.com/p5/index.json', null, 'Short Valid Name', 0),
+      ];
+
+      for (final (url, providedName, expectedName, expectedSynced) in cases) {
+        final body = <String, Object?>{'url': url};
+        if (providedName != null) {
+          body['name'] = providedName;
+        }
+        final response = await _send(
+          fixture.app,
+          'POST',
+          '/api/v1/extensions/repos',
+          apiKey: fixture.adminKey,
+          body: body,
+        );
+        expect(response.statusCode, 201, reason: 'Failed for $url');
+        final json =
+            jsonDecode(await response.readAsString()) as Map<String, Object?>;
+        expect(json['name'], expectedName, reason: 'Wrong name for $url');
+        expect(json['synced'], expectedSynced);
+        expect(json['entryCount'], expectedSynced);
+        expect(json.containsKey('syncError'), isFalse);
+        expect(json['lastSyncedAt'], isNotNull);
+      }
+
+      // Non-string non-null name is still rejected with 400.
+      final badType = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/repos',
+        apiKey: fixture.adminKey,
+        body: const <String, Object?>{
+          'name': 123,
+          'url': 'https://repo.example.com/p1/index.json',
+        },
+      );
+      expect(badType.statusCode, 400);
+    });
+
+    test('falls back to URL-derived name when index omits name and upgrades on later manual sync', () async {
+      var includeName = false;
+      final repoClient = MockClient((request) async {
+        if (request.url.path == '/uniseerr-extensions/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              if (includeName) 'name': 'UniSeerr Official Catalog',
+              'extensions': <Map<String, Object?>>[
+                _repoEntryJson(
+                  id: 'ext_fallback',
+                  name: 'Fallback Ext',
+                  scriptUrl: 'https://aokazenozomi.github.io/uniseerr-extensions/ext_fallback.js',
+                ),
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          jsonEncode(<Map<String, Object?>>[
+            _repoEntryJson(
+              id: 'ext_host',
+              name: 'Host Ext',
+              scriptUrl: 'https://custom-catalog.example.com/ext_host.js',
+            ),
+          ]),
+          200,
+        );
+      });
+
+      final fixture = _createApp(
+        configDir: tempDir,
+        extensionRepoHttpClient: repoClient,
+      );
+
+      final pathDerived = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/repos',
+        apiKey: fixture.adminKey,
+        body: const <String, Object?>{
+          'url':
+              'https://aokazenozomi.github.io/uniseerr-extensions/index.json',
+        },
+      );
+      expect(pathDerived.statusCode, 201);
+      final pathJson =
+          jsonDecode(await pathDerived.readAsString()) as Map<String, Object?>;
+      expect(pathJson['name'], 'uniseerr-extensions');
+      expect(pathJson['synced'], 1);
+
+      // Subsequent manual sync does NOT overwrite stored repo name (even if it matches fallback).
+      includeName = true;
+      final resync = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/repos/${pathJson['id']}/sync',
+        apiKey: fixture.adminKey,
+      );
+      expect(resync.statusCode, 200);
+      final resyncJson =
+          jsonDecode(await resync.readAsString()) as Map<String, Object?>;
+      final resyncRepo = resyncJson['repo']! as Map<String, Object?>;
+      expect(resyncRepo['name'], 'uniseerr-extensions');
+
+      // Generic filename at root falls back to host.
+      final hostDerived = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/repos',
+        apiKey: fixture.adminKey,
+        body: const <String, Object?>{
+          'url': 'https://custom-catalog.example.com/index.json',
+        },
+      );
+      expect(hostDerived.statusCode, 201);
+      final hostJson =
+          jsonDecode(await hostDerived.readAsString()) as Map<String, Object?>;
+      expect(hostJson['name'], 'custom-catalog.example.com');
+      expect(hostJson['synced'], 1);
+    });
+
+    test(
+      'preserves explicit user-supplied name across auto-sync and manual sync',
+      () async {
+        final repoClient = MockClient((request) async {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'name': 'Upstream Index Name',
+              'extensions': <Map<String, Object?>>[
+                _repoEntryJson(
+                  id: 'ext_explicit',
+                  name: 'Explicit Ext',
+                  scriptUrl: 'https://repo.example.com/ext_explicit.js',
+                ),
+              ],
+            }),
+            200,
+          );
+        });
+
+        final fixture = _createApp(
+          configDir: tempDir,
+          extensionRepoHttpClient: repoClient,
+        );
+
+        final addResp = await _send(
+          fixture.app,
+          'POST',
+          '/api/v1/extensions/repos',
+          apiKey: fixture.adminKey,
+          body: const <String, Object?>{
+            'name': 'My Custom Label',
+            'url': 'https://repo.example.com/uniseerr-extensions/index.json',
+          },
+        );
+        expect(addResp.statusCode, 201);
+        final added =
+            jsonDecode(await addResp.readAsString()) as Map<String, Object?>;
+        expect(added['name'], 'My Custom Label');
+        expect(added['synced'], 1);
+
+        final syncResp = await _send(
+          fixture.app,
+          'POST',
+          '/api/v1/extensions/repos/${added['id']}/sync',
+          apiKey: fixture.adminKey,
+        );
+        expect(syncResp.statusCode, 200);
+        final synced =
+            jsonDecode(await syncResp.readAsString()) as Map<String, Object?>;
+        final syncedRepo = synced['repo']! as Map<String, Object?>;
+        expect(syncedRepo['name'], 'My Custom Label');
+      },
+    );
+
+    test('returns 201 preserving repo with lastError, synced 0, and syncError when auto-sync fails', () async {
+      final repoClient = MockClient((request) async {
+        return http.Response('upstream exploded', 502);
+      });
+
+      final fixture = _createApp(
+        configDir: tempDir,
+        extensionRepoHttpClient: repoClient,
+      );
+
+      final addResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/repos',
+        apiKey: fixture.adminKey,
+        body: const <String, Object?>{
+          'url': 'https://repo.example.com/my-feed/index.json',
+        },
+      );
+      expect(addResp.statusCode, 201);
+      final json =
+          jsonDecode(await addResp.readAsString()) as Map<String, Object?>;
+      expect(json['name'], 'my-feed');
+      expect(json['url'], 'https://repo.example.com/my-feed/index.json');
+      expect(json['synced'], 0);
+      expect(json['syncError'], contains('HTTP 502'));
+      expect(json['lastError'], contains('HTTP 502'));
+
+      // Repo stays persisted so the user can retry Sync later.
+      final stored = fixture.app.database.metadataExtensions.getRepoById(
+        json['id']! as String,
+      );
+      expect(stored, isNotNull);
+      expect(stored!.lastError, contains('HTTP 502'));
+    });
+  });
+
+  group('Adult content policy hiding for 18+ extensions', () {
+    test('hides adult installed extensions and repo entries when server or user disables adult content, masks counts, denies direct mutations with 403 adult_policy_denied, blocks spoofed manifests, and restores when re-enabled', () async {
+      final safeScript = _sampleExtensionScript(
+        id: 'safe_ext',
+        name: 'Safe Ext',
+        contentRating: 'safe',
+        hosts: const <String>['api.safe.example.com'],
+        covers: const <String>['cdn.safe.example.com'],
+      );
+      final adultScript = _sampleExtensionScript(
+        id: 'adult_ext',
+        name: 'Adult Ext',
+        contentRating: 'adult',
+        hosts: const <String>['api.adult.example.com'],
+        covers: const <String>['cdn.adult.example.com'],
+        settings: const <Map<String, Object?>>[
+          <String, Object?>{
+            'key': 'apiKey',
+            'label': 'API Key',
+            'type': 'secret',
+            'secret': true,
+          },
+        ],
+      );
+      final spoofedScript = _sampleExtensionScript(
+        id: 'spoofed_adult',
+        name: 'Spoofed Adult',
+        contentRating: 'adult',
+        hosts: const <String>['api.spoofed.example.com'],
+        covers: const <String>['cdn.spoofed.example.com'],
+      );
+
+      final safeSha = _sha256(safeScript);
+      final adultSha = _sha256(adultScript);
+      final spoofedSha = _sha256(spoofedScript);
+
+      final repoClient = MockClient((request) async {
+        if (request.url.path == '/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'name': 'Mixed Catalog Repo',
+              'extensions': <Map<String, Object?>>[
+                _repoEntryJson(
+                  id: 'safe_ext',
+                  name: 'Safe Ext',
+                  contentRating: 'safe',
+                  scriptUrl: 'https://repo.example.com/safe_ext.js',
+                  sha256: safeSha,
+                  hosts: const <String>['api.safe.example.com'],
+                  covers: const <String>['cdn.safe.example.com'],
+                ),
+                _repoEntryJson(
+                  id: 'adult_ext',
+                  name: 'Adult Ext',
+                  contentRating: 'adult',
+                  scriptUrl: 'https://repo.example.com/adult_ext.js',
+                  sha256: adultSha,
+                  hosts: const <String>['api.adult.example.com'],
+                  covers: const <String>['cdn.adult.example.com'],
+                ),
+                _repoEntryJson(
+                  id: 'spoofed_adult',
+                  name: 'Spoofed Adult',
+                  contentRating: 'safe',
+                  scriptUrl: 'https://repo.example.com/spoofed_adult.js',
+                  sha256: spoofedSha,
+                  hosts: const <String>['api.spoofed.example.com'],
+                  covers: const <String>['cdn.spoofed.example.com'],
+                ),
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/safe_ext.js') {
+          return http.Response(safeScript, 200);
+        }
+        if (request.url.path == '/adult_ext.js') {
+          return http.Response(adultScript, 200);
+        }
+        if (request.url.path == '/spoofed_adult.js') {
+          return http.Response(spoofedScript, 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final fixture = _createApp(
+        configDir: tempDir,
+        allowAdultContent: true,
+        extensionRepoHttpClient: repoClient,
+      );
+
+      // Admin starts with allowAdult=true: add repo, install & approve adult_ext.
+      final addRepoResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/repos',
+        apiKey: fixture.adminKey,
+        body: const <String, Object?>{
+          'url': 'https://repo.example.com/index.json',
+        },
+      );
+      expect(addRepoResp.statusCode, 201);
+      final addedRepo =
+          jsonDecode(await addRepoResp.readAsString()) as Map<String, Object?>;
+      final repoId = addedRepo['id']! as String;
+      expect(addedRepo['entryCount'], 3);
+      expect(addedRepo['synced'], 3);
+
+      final installAdultResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/install',
+        apiKey: fixture.adminKey,
+        body: <String, Object?>{'repoId': repoId, 'extensionId': 'adult_ext'},
+      );
+      expect(installAdultResp.statusCode, 201);
+
+      final approveAdultResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/adult_ext/approve',
+        apiKey: fixture.adminKey,
+        body: <String, Object?>{'expectedSha256': adultSha},
+      );
+      expect(approveAdultResp.statusCode, 200);
+
+      // Case 1: Server-level allowAdultContent = false.
+      fixture.app.database.setSetting('allowAdultContent', 'false');
+
+      final listWhenServerOff = jsonDecode(
+        await (await _send(
+          fixture.app,
+          'GET',
+          '/api/v1/extensions',
+          apiKey: fixture.adminKey,
+        )).readAsString(),
+      ) as Map<String, Object?>;
+      final itemsServerOff = (listWhenServerOff['items']! as List<Object?>)
+          .cast<Map<String, Object?>>();
+      final availableServerOff =
+          (listWhenServerOff['available']! as List<Object?>)
+              .cast<Map<String, Object?>>();
+      final reposServerOff = (listWhenServerOff['repos']! as List<Object?>)
+          .cast<Map<String, Object?>>();
+
+      expect(
+        itemsServerOff.map((item) => item['id']),
+        isNot(contains('adult_ext')),
+      );
+      expect(
+        availableServerOff.map((entry) => entry['id']),
+        isNot(contains('adult_ext')),
+      );
+      expect(
+        availableServerOff.map((entry) => entry['id']),
+        containsAll(<String>['safe_ext', 'spoofed_adult']),
+      );
+      expect(reposServerOff.single['entryCount'], 2);
+
+      // GET /api/v1/extensions/repos masks hidden adult entry count.
+      final reposOnlyResp = jsonDecode(
+        await (await _send(
+          fixture.app,
+          'GET',
+          '/api/v1/extensions/repos',
+          apiKey: fixture.adminKey,
+        )).readAsString(),
+      ) as Map<String, Object?>;
+      expect(
+        ((reposOnlyResp['items']! as List<Object?>).single
+            as Map<String, Object?>)['entryCount'],
+        2,
+      );
+
+      // Sync still indexes all entries in SQLite, while masking response counts.
+      final syncOffResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/repos/$repoId/sync',
+        apiKey: fixture.adminKey,
+      );
+      expect(syncOffResp.statusCode, 200);
+      final syncOffJson =
+          jsonDecode(await syncOffResp.readAsString()) as Map<String, Object?>;
+      expect(syncOffJson['synced'], 2);
+      expect((syncOffJson['repo']! as Map<String, Object?>)['entryCount'], 2);
+      expect(
+        fixture.app.database.metadataExtensions.listRepoEntries(repoId: repoId),
+        hasLength(3),
+      );
+
+      // Direct routes targeting adult_ext or spoofed_adult must fail closed with 403 adult_policy_denied.
+      for (final (method, targetPath, body) in <(String, String, Object?)>[
+        (
+          'POST',
+          '/api/v1/extensions/install',
+          <String, Object?>{'repoId': repoId, 'extensionId': 'adult_ext'},
+        ),
+        (
+          'POST',
+          '/api/v1/extensions/adult_ext/approve',
+          <String, Object?>{'expectedSha256': adultSha},
+        ),
+        (
+          'PATCH',
+          '/api/v1/extensions/adult_ext',
+          const <String, Object?>{'enabled': false},
+        ),
+        ('GET', '/api/v1/extensions/adult_ext/settings', null),
+        (
+          'PUT',
+          '/api/v1/extensions/adult_ext/settings',
+          const <String, Object?>{'apiKey': 'should-not-save'},
+        ),
+        ('DELETE', '/api/v1/extensions/adult_ext', null),
+      ]) {
+        final resp = await _send(
+          fixture.app,
+          method,
+          targetPath,
+          apiKey: fixture.adminKey,
+          body: body,
+        );
+        expect(
+          resp.statusCode,
+          403,
+          reason: 'Expected 403 for $method $targetPath when adult disabled',
+        );
+        final err =
+            (jsonDecode(await resp.readAsString())
+                    as Map<String, Object?>)['error']!
+                as Map<String, Object?>;
+        expect(
+          err['code'],
+          'adult_policy_denied',
+          reason:
+              'Expected adult_policy_denied for $method $targetPath when adult disabled',
+        );
+      }
+
+      // Spoofed repo entry labeled 'safe' whose script manifest declares 'adult'
+      // must be rejected BEFORE writing script file or DB row.
+      final spoofedResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/install',
+        apiKey: fixture.adminKey,
+        body: <String, Object?>{
+          'repoId': repoId,
+          'extensionId': 'spoofed_adult',
+        },
+      );
+      expect(spoofedResp.statusCode, 403);
+      final spoofedErr =
+          (jsonDecode(await spoofedResp.readAsString())
+                  as Map<String, Object?>)['error']!
+              as Map<String, Object?>;
+      expect(spoofedErr['code'], 'adult_policy_denied');
+      expect(
+        fixture.app.database.metadataExtensions.getInstalledById(
+          'spoofed_adult',
+        ),
+        isNull,
+      );
+      expect(
+        File(path.join(tempDir.path, 'extensions', 'spoofed_adult.js'))
+            .existsSync(),
+        isFalse,
+      );
+
+      // Re-add a second repo with adult entries while disabled: response must mask counts.
+      final addSecondRepoResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/repos',
+        apiKey: fixture.adminKey,
+        body: const <String, Object?>{
+          'url': 'https://repo.example.com/index.json?copy=2',
+        },
+      );
+      expect(addSecondRepoResp.statusCode, 201);
+      final secondRepoJson = jsonDecode(
+        await addSecondRepoResp.readAsString(),
+      ) as Map<String, Object?>;
+      expect(secondRepoJson['entryCount'], 2);
+      expect(secondRepoJson['synced'], 2);
+
+      // Case 2: Server allowAdultContent = true, but admin user's allowAdult = false.
+      fixture.app.database.setSetting('allowAdultContent', 'true');
+      final adminUser = fixture.app.database.getUserByUsername('admin')!;
+      fixture.app.database.updateUser(adminUser.id, allowAdult: false);
+
+      final listWhenUserOff = jsonDecode(
+        await (await _send(
+          fixture.app,
+          'GET',
+          '/api/v1/extensions',
+          apiKey: fixture.adminKey,
+        )).readAsString(),
+      ) as Map<String, Object?>;
+      final itemsUserOff = (listWhenUserOff['items']! as List<Object?>)
+          .cast<Map<String, Object?>>();
+      expect(
+        itemsUserOff.map((item) => item['id']),
+        isNot(contains('adult_ext')),
+      );
+
+      // Re-enable admin user's allowAdult: installed adult extension & entries reappear untouched.
+      fixture.app.database.updateUser(adminUser.id, allowAdult: true);
+
+      final listRestored = jsonDecode(
+        await (await _send(
+          fixture.app,
+          'GET',
+          '/api/v1/extensions',
+          apiKey: fixture.adminKey,
+        )).readAsString(),
+      ) as Map<String, Object?>;
+      final itemsRestored = (listRestored['items']! as List<Object?>)
+          .cast<Map<String, Object?>>();
+      final availableRestored = (listRestored['available']! as List<Object?>)
+          .cast<Map<String, Object?>>();
+      final reposRestored = (listRestored['repos']! as List<Object?>)
+          .cast<Map<String, Object?>>();
+
+      final restoredAdult = itemsRestored.firstWhere(
+        (item) => item['id'] == 'adult_ext',
+      );
+      expect(restoredAdult['status'], 'approved');
+      expect(restoredAdult['enabled'], isTrue);
+      expect(
+        availableRestored.map((entry) => entry['id']),
+        contains('adult_ext'),
+      );
+      expect(
+        reposRestored.firstWhere((r) => r['id'] == repoId)['entryCount'],
+        3,
+      );
+    });
+  });
+
+  group('JP proxy routing override, cookie_header validation, and generic auth login/logout', () {
+    String authExtensionScript({
+      required String id,
+      String jpProxyPolicy = 'preferred',
+      String contentRating = 'mixed',
+      List<String> hosts = const <String>['api.portal.example.com'],
+    }) {
+      final manifest = <String, Object?>{
+        'id': id,
+        'name': 'Portal Source',
+        'version': '1.0.0',
+        'description': 'Generic extension supporting proxy routing and login.',
+        'apps': const <String>['uniseerr'],
+        'hosts': hosts,
+        'covers': const <String>['cdn.portal.example.com'],
+        'media': const <String>['audio'],
+        'contentRating': contentRating,
+        'jpProxyPolicy': jpProxyPolicy,
+        'languages': const <String>['ja'],
+        'rails': const <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'featured',
+            'label': 'Featured',
+            'mediaType': 'audio',
+          },
+        ],
+        'settings': <Map<String, Object?>>[
+          <String, Object?>{
+            'key': 'sessionCookie',
+            'label': 'Session Cookie',
+            'type': 'secret',
+            'secret': true,
+            'required': false,
+            'inject': <String, Object?>{
+              'kind': 'cookie_header',
+              'name': 'cookie',
+              'hosts': hosts,
+            },
+          },
+        ],
+        'auth': <String, Object?>{
+          'login': <String, Object?>{
+            'label': 'Portal Account',
+            'description': 'Sign in with your portal credentials.',
+            'operation': 'login',
+            'fields': const <Map<String, Object?>>[
+              <String, Object?>{
+                'key': 'username',
+                'label': 'Username',
+                'type': 'text',
+                'required': true,
+              },
+              <String, Object?>{
+                'key': 'password',
+                'label': 'Password',
+                'type': 'secret',
+                'required': true,
+              },
+            ],
+            'sessionCookieSettingKey': 'sessionCookie',
+            'sessionHosts': hosts,
+          },
+        },
+      };
+      final hostLiteral = jsonEncode(hosts.first);
+      return '''
+function* provider(operation, input) {
+  if (operation === 'manifest') {
+    return ${jsonEncode(manifest)};
+  }
+  if (operation === 'login') {
+    const response = yield {
+      host: $hostLiteral,
+      method: 'POST',
+      path: '/account/login',
+      form: {
+        user: { '\$authField': 'username' },
+        pass: { '\$authField': 'password' },
+      },
+    };
+    const body = JSON.parse(response.body);
+    if (body.challenge) {
+      return { ok: false, challenge: true, message: 'Verification challenge required.' };
+    }
+    if (!body.ok) {
+      return { ok: false, message: body.message || 'Invalid credentials.' };
+    }
+    return { ok: true, accountLabel: body.accountLabel };
+  }
+  const response = yield {
+    host: $hostLiteral,
+    method: 'GET',
+    path: '/' + operation,
+  };
+  return JSON.parse(response.body);
+}
+''';
+    }
+
+    test('supports useProxy PATCH (true/false/null), AdultPolicy, cookie_header validation & startup redaction, and auth login/logout', () async {
+      final safeScript = authExtensionScript(id: 'portal_ext');
+      final safeSha = _sha256(safeScript);
+      final adultScript = authExtensionScript(
+        id: 'adult_portal',
+        contentRating: 'adult',
+        hosts: const <String>['adult.portal.example.com'],
+      );
+      final adultSha = _sha256(adultScript);
+
+      final repoClient = MockClient((request) async {
+        if (request.url.path == '/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                _repoEntryJson(
+                  id: 'portal_ext',
+                  name: 'Portal Source',
+                  scriptUrl: 'https://repo.example.com/portal_ext.js',
+                  sha256: safeSha,
+                  hosts: const <String>['api.portal.example.com'],
+                  covers: const <String>['cdn.portal.example.com'],
+                  media: const <String>['audio'],
+                  contentRating: 'mixed',
+                ),
+                _repoEntryJson(
+                  id: 'adult_portal',
+                  name: 'Adult Portal',
+                  scriptUrl: 'https://repo.example.com/adult_portal.js',
+                  sha256: adultSha,
+                  hosts: const <String>['adult.portal.example.com'],
+                  covers: const <String>['cdn.portal.example.com'],
+                  media: const <String>['audio'],
+                  contentRating: 'adult',
+                ),
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/portal_ext.js') {
+          return http.Response(safeScript, 200);
+        }
+        if (request.url.path == '/adult_portal.js') {
+          return http.Response(adultScript, 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final directCalls = <String>[];
+      final proxyCalls = <String>[];
+      var loginMode = 'ok';
+
+      Future<http.Response> handleUpstream(
+        http.Request request,
+        List<String> log,
+      ) async {
+        log.add('${request.method} ${request.url.path}');
+        if (request.url.path == '/account/login') {
+          if (loginMode == 'challenge') {
+            return http.Response(
+              jsonEncode(<String, Object?>{'ok': false, 'challenge': true}),
+              200,
+              headers: const <String, String>{
+                'content-type': 'application/json',
+              },
+            );
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'ok': true,
+              'accountLabel': 'reader_one',
+            }),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json',
+              'set-cookie':
+                  'sid=session_token_987654321; Path=/; HttpOnly; Secure',
+            },
+          );
+        }
+        return http.Response(
+          jsonEncode(<String, Object?>{'items': <Object?>[]}),
+          200,
+          headers: const <String, String>{'content-type': 'application/json'},
+        );
+      }
+
+      final directClient = MockClient(
+        (request) => handleUpstream(request, directCalls),
+      );
+      final proxyClient = MockClient(
+        (request) => handleUpstream(request, proxyCalls),
+      );
+
+      final dbPath = path.join(tempDir.path, 'UniSeerr.db');
+      final db = UniseerrDatabase.open(dbPath);
+      addTearDown(db.close);
+      db.setSetting('allowAdultContent', 'true');
+      final config = UniseerrConfig(
+        configDir: tempDir.path,
+        allowAdultContent: true,
+        jpProxyUri: Uri.parse('http://proxyuser:secretpass@jp-proxy:8888'),
+      );
+      final redactor = SecretRedactor();
+      config.registerSecrets(redactor);
+      final pool = ProviderPool(workers: 1);
+      addTearDown(pool.close);
+
+      final extService = MetadataExtensionService(
+        database: db,
+        config: config,
+        pool: pool,
+        publicHttpClient: repoClient,
+        metadataHttpClient: directClient,
+        proxyHttpClient: proxyClient,
+        redactor: redactor,
+      );
+      addTearDown(extService.close);
+      final app = UniseerrApp.create(
+        config: config,
+        database: db,
+        metadataExtensionService: extService,
+        providerPool: pool,
+        clock: () => DateTime.utc(2026, 12, 29, 12, 0),
+      );
+      addTearDown(app.close);
+      final admin = db.createInitialAdmin(
+        username: 'admin',
+        displayName: 'Admin',
+        allowAdult: true,
+      );
+      final adminKey =
+          app.authService.createPersonalApiKey(
+                user: admin,
+                name: 'admin',
+              )['key']!
+              as String;
+
+      // Sync, install, and approve both extensions.
+      final repoResp = await _send(
+        app,
+        'POST',
+        '/api/v1/extensions/repos',
+        apiKey: adminKey,
+        body: const <String, Object?>{
+          'name': 'Portal Repo',
+          'url': 'https://repo.example.com/index.json',
+        },
+      );
+      expect(repoResp.statusCode, 201);
+      final repoId =
+          (jsonDecode(await repoResp.readAsString())
+                  as Map<String, Object?>)['id']!
+              as String;
+
+      for (final (id, sha) in <(String, String)>[
+        ('portal_ext', safeSha),
+        ('adult_portal', adultSha),
+      ]) {
+        expect(
+          (await _send(
+            app,
+            'POST',
+            '/api/v1/extensions/install',
+            apiKey: adminKey,
+            body: <String, Object?>{'repoId': repoId, 'extensionId': id},
+          )).statusCode,
+          201,
+        );
+        expect(
+          (await _send(
+            app,
+            'POST',
+            '/api/v1/extensions/$id/approve',
+            apiKey: adminKey,
+            body: <String, Object?>{'expectedSha256': sha},
+          )).statusCode,
+          200,
+        );
+      }
+
+      // Check serialized proxy + authLogin metadata.
+      final listJson = jsonDecode(
+        await (await _send(
+          app,
+          'GET',
+          '/api/v1/extensions',
+          apiKey: adminKey,
+        )).readAsString(),
+      ) as Map<String, Object?>;
+      final portalItem = (listJson['items']! as List<Object?>)
+          .cast<Map<String, Object?>>()
+          .firstWhere((item) => item['id'] == 'portal_ext');
+      expect(portalItem['jpProxyPolicy'], 'preferred');
+      expect(portalItem['useProxy'], isNull);
+      expect(portalItem['effectiveUseProxy'], isTrue);
+      expect(portalItem['proxyConfigured'], isTrue);
+      final authLogin = portalItem['authLogin']! as Map<String, Object?>;
+      expect(authLogin['label'], 'Portal Account');
+      expect(authLogin['sessionCookieSettingKey'], 'sessionCookie');
+      expect(authLogin['signedIn'], isFalse);
+
+      // Invalid useProxy type rejected.
+      final badProxyResp = await _send(
+        app,
+        'PATCH',
+        '/api/v1/extensions/portal_ext',
+        apiKey: adminKey,
+        body: const <String, Object?>{'useProxy': 'yes'},
+      );
+      expect(badProxyResp.statusCode, 400);
+
+      // Set useProxy = false -> effectiveUseProxy becomes false (direct).
+      final directResp = await _send(
+        app,
+        'PATCH',
+        '/api/v1/extensions/portal_ext',
+        apiKey: adminKey,
+        body: const <String, Object?>{'useProxy': false},
+      );
+      expect(directResp.statusCode, 200);
+      final directJson =
+          jsonDecode(await directResp.readAsString()) as Map<String, Object?>;
+      expect(directJson['useProxy'], isFalse);
+      expect(directJson['effectiveUseProxy'], isFalse);
+
+      // Reset useProxy = null -> reverts to manifest default (preferred + configured => true).
+      final resetResp = await _send(
+        app,
+        'PATCH',
+        '/api/v1/extensions/portal_ext',
+        apiKey: adminKey,
+        body: const <String, Object?>{'useProxy': null},
+      );
+      expect(resetResp.statusCode, 200);
+      final resetJson =
+          jsonDecode(await resetResp.readAsString()) as Map<String, Object?>;
+      expect(resetJson['useProxy'], isNull);
+      expect(resetJson['effectiveUseProxy'], isTrue);
+
+      // cookie_header validation rejects malformed header.
+      final badCookieResp = await _send(
+        app,
+        'PUT',
+        '/api/v1/extensions/portal_ext/settings',
+        apiKey: adminKey,
+        body: const <String, Object?>{'sessionCookie': 'not-a-valid-cookie'},
+      );
+      expect(badCookieResp.statusCode, 400);
+
+      // Valid login validation rejects unknown / missing / non-string fields.
+      expect(
+        (await _send(
+          app,
+          'POST',
+          '/api/v1/extensions/portal_ext/auth/login',
+          apiKey: adminKey,
+          body: const <String, Object?>{'username': 'u'},
+        )).statusCode,
+        400,
+      );
+      expect(
+        (await _send(
+          app,
+          'POST',
+          '/api/v1/extensions/portal_ext/auth/login',
+          apiKey: adminKey,
+          body: const <String, Object?>{
+            'username': 'u',
+            'password': 'p',
+            'extra': 'x',
+          },
+        )).statusCode,
+        400,
+      );
+      expect(
+        (await _send(
+          app,
+          'POST',
+          '/api/v1/extensions/portal_ext/auth/login',
+          apiKey: adminKey,
+          body: const <String, Object?>{'username': 123, 'password': 'p'},
+        )).statusCode,
+        400,
+      );
+
+      // 422 challenge failure does NOT save cookie.
+      loginMode = 'challenge';
+      final challengeResp = await _send(
+        app,
+        'POST',
+        '/api/v1/extensions/portal_ext/auth/login',
+        apiKey: adminKey,
+        body: const <String, Object?>{
+          'username': 'reader',
+          'password': 'pw-secret-value-1',
+        },
+      );
+      expect(challengeResp.statusCode, 422);
+      final challengeJson = jsonDecode(
+        await challengeResp.readAsString(),
+      ) as Map<String, Object?>;
+      expect(challengeJson['ok'], isFalse);
+      expect(challengeJson['challenge'], isTrue);
+      expect(challengeJson['message'], contains('challenge'));
+      expect(
+        db.metadataExtensions
+            .getInstalledById('portal_ext')!
+            .settings['sessionCookie'],
+        isNull,
+      );
+      expect(proxyCalls, contains('POST /account/login'));
+      expect(directCalls, isEmpty);
+
+      // Successful login stores cookie, registers cookie value >= 8 chars, and returns redacted fields.
+      loginMode = 'ok';
+      final loginResp = await _send(
+        app,
+        'POST',
+        '/api/v1/extensions/portal_ext/auth/login',
+        apiKey: adminKey,
+        body: const <String, Object?>{
+          'username': 'reader',
+          'password': 'pw-secret-value-2',
+        },
+      );
+      expect(loginResp.statusCode, 200);
+      final loginBody = await loginResp.readAsString();
+      expect(loginBody, isNot(contains('session_token_987654321')));
+      expect(loginBody, isNot(contains('pw-secret-value-2')));
+      final loginJson = jsonDecode(loginBody) as Map<String, Object?>;
+      expect(loginJson['ok'], isTrue);
+      expect(loginJson['accountLabel'], 'reader_one');
+      expect(
+        redactor.redactString('leak session_token_987654321'),
+        'leak [REDACTED]',
+      );
+      expect(
+        db.metadataExtensions
+            .getInstalledById('portal_ext')!
+            .settings['sessionCookie'],
+        'sid=session_token_987654321',
+      );
+
+      // Startup secret registration redacts persisted cookie values >= 8 chars.
+      final startupRedactor = SecretRedactor();
+      final reloadedService = MetadataExtensionService(
+        database: db,
+        config: config,
+        pool: pool,
+        publicHttpClient: repoClient,
+        redactor: startupRedactor,
+      );
+      addTearDown(reloadedService.close);
+      expect(
+        startupRedactor.redactString('leak session_token_987654321'),
+        'leak [REDACTED]',
+      );
+
+      // AdultPolicy denies PATCH useProxy, auth/login, and auth/logout for adult extension when adult disabled.
+      db.updateUser(admin.id, allowAdult: false);
+      expect(
+        (await _send(
+          app,
+          'PATCH',
+          '/api/v1/extensions/adult_portal',
+          apiKey: adminKey,
+          body: const <String, Object?>{'useProxy': false},
+        )).statusCode,
+        403,
+      );
+      expect(
+        (await _send(
+          app,
+          'POST',
+          '/api/v1/extensions/adult_portal/auth/login',
+          apiKey: adminKey,
+          body: const <String, Object?>{'username': 'u', 'password': 'p'},
+        )).statusCode,
+        403,
+      );
+      expect(
+        (await _send(
+          app,
+          'POST',
+          '/api/v1/extensions/adult_portal/auth/logout',
+          apiKey: adminKey,
+        )).statusCode,
+        403,
+      );
+      db.updateUser(admin.id, allowAdult: true);
+
+      // Logout clears the session cookie.
+      final logoutResp = await _send(
+        app,
+        'POST',
+        '/api/v1/extensions/portal_ext/auth/logout',
+        apiKey: adminKey,
+      );
+      expect(logoutResp.statusCode, 200);
+      expect(
+        db.metadataExtensions
+            .getInstalledById('portal_ext')!
+            .settings['sessionCookie'],
+        isNull,
+      );
+    });
+
+    test('POST /api/v1/extensions/restore-builtins hides adult extensions when allowAdult is false', () async {
+      final db = UniseerrDatabase.inMemory();
+      db.setSetting('allowAdultContent', 'true');
+      final fixture = _createApp(configDir: tempDir, database: db);
+      final admin = db.getUserByUsername('admin')!;
+      final adultScript = _sampleExtensionScript(
+        id: 'adult_restore_check',
+        name: 'Adult Restore Check',
+        contentRating: 'adult',
+      );
+      final adultHash = sha256.convert(utf8.encode(adultScript)).toString();
+      final now = DateTime.utc(2026, 12, 29, 12, 0);
+      db.metadataExtensions.upsertInstalled(
+        id: 'adult_restore_check',
+        name: 'Adult Restore Check',
+        version: '1.0.0',
+        description: 'Adult test extension.',
+        manifest: <String, Object?>{
+          'id': 'adult_restore_check',
+          'name': 'Adult Restore Check',
+          'version': '1.0.0',
+          'apps': const <String>['uniseerr'],
+          'hosts': const <String>['api.ext.example.com'],
+          'covers': const <String>['cdn.ext.example.com'],
+          'media': const <String>['movie'],
+          'contentRating': 'adult',
+          'languages': const <String>['en'],
+          'rails': const <Map<String, Object?>>[],
+          'settings': const <Map<String, Object?>>[],
+        },
+        expectedSha256: adultHash,
+        approvedSha256: adultHash,
+        isBuiltin: false,
+        enabled: true,
+        showInDiscover: true,
+        contentRating: 'adult',
+        languages: const <String>['en'],
+        media: const <String>['movie'],
+        hosts: const <String>['api.ext.example.com'],
+        covers: const <String>['cdn.ext.example.com'],
+        now: now,
+      );
+
+      // SFW admin must NOT see adult extension in restore-builtins items.
+      db.updateUser(admin.id, allowAdult: false);
+      final sfwResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/restore-builtins',
+        apiKey: fixture.adminKey,
+      );
+      expect(sfwResp.statusCode, 200);
+      final sfwItems =
+          ((jsonDecode(await sfwResp.readAsString()) as Map)['items'] as List)
+              .cast<Map<String, Object?>>();
+      expect(
+        sfwItems.map((item) => item['id']),
+        isNot(contains('adult_restore_check')),
+      );
+
+      // Adult admin sees adult extension in restore-builtins items.
+      db.updateUser(admin.id, allowAdult: true);
+      final adultResp = await _send(
+        fixture.app,
+        'POST',
+        '/api/v1/extensions/restore-builtins',
+        apiKey: fixture.adminKey,
+      );
+      expect(adultResp.statusCode, 200);
+      final adultItems =
+          ((jsonDecode(await adultResp.readAsString()) as Map)['items'] as List)
+              .cast<Map<String, Object?>>();
+      expect(
+        adultItems.map((item) => item['id']),
+        contains('adult_restore_check'),
+      );
     });
   });
 }

@@ -17,18 +17,41 @@ void registerExtensionAndSettingsRoutes({
         .listRepositories()
         .map((repo) => repo.toJson())
         .toList(growable: false),
-    createRepository: (body) {
-      final name = body['name'];
+    createRepository: (body) async {
+      final rawName = body['name'];
       final indexUrl = body['indexUrl'];
-      if (name is! String || indexUrl is! String) {
-        throw const ValidationError('Both "name" and "indexUrl" are required.');
+      if (rawName != null && rawName is! String) {
+        throw const ValidationError(
+          'Field "name" must be a string when provided.',
+        );
       }
+      if (indexUrl is! String) {
+        throw const ValidationError('Field "indexUrl" is required.');
+      }
+      final explicitName = rawName is String ? rawName.trim() : '';
       final repo = extensionService.addRepository(
-        name: name,
+        name: explicitName.isEmpty ? null : explicitName,
         indexUrl: indexUrl,
         id: body['id'] is String ? body['id'] as String : null,
       );
-      return repo.toJson();
+      try {
+        final extensions = await extensionService.syncRepository(
+          repo.id,
+          overwriteNameFromIndex: explicitName.isEmpty,
+        );
+        final updatedRepo =
+            extensionService.database.extensions.getRepository(repo.id) ?? repo;
+        return <String, Object?>{
+          ...updatedRepo.toJson(),
+          'synced': extensions.length,
+        };
+      } on Object catch (error) {
+        return <String, Object?>{
+          ...repo.toJson(),
+          'synced': 0,
+          'syncError': extensionService.formatSafeSyncError(error),
+        };
+      }
     },
     deleteRepository: extensionService.deleteRepository,
     syncRepository: (repoId) async {

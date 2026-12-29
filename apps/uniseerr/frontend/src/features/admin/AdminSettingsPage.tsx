@@ -11,13 +11,15 @@ import { LoadingState } from '../../core/ui/LoadingState';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { ToggleSwitch } from '../../core/ui/ToggleSwitch';
 import { useToast } from '../../core/ui/ToastProvider';
+import { BlocklistSection } from './BlocklistSection';
 import { InstancesSection } from './InstancesSection';
+import { OverrideRulesSection } from './OverrideRulesSection';
 import { UsersSection } from './UsersSection';
 
-type SettingsTab = 'general' | 'instances' | 'users';
+type SettingsTab = 'general' | 'instances' | 'users' | 'overrides' | 'blocklist';
 
 function resolveTab(raw?: string): SettingsTab {
-  if (raw === 'instances' || raw === 'users') {
+  if (raw === 'instances' || raw === 'users' || raw === 'overrides' || raw === 'blocklist') {
     return raw;
   }
   return 'general';
@@ -199,12 +201,14 @@ export function AdminSettingsPage() {
         </div>
       </div>
 
-      <div className="flex gap-2 border-b border-slate-800 pb-3" role="tablist">
+      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3" role="tablist">
         {(
           [
             ['general', 'General & Webhooks'],
             ['instances', 'Service Instances'],
             ['users', 'Users & Quotas'],
+            ['overrides', 'Override Rules'],
+            ['blocklist', 'Blocklist'],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -425,8 +429,12 @@ export function AdminSettingsPage() {
         )
       ) : tab === 'instances' ? (
         <InstancesSection />
-      ) : (
+      ) : tab === 'users' ? (
         <UsersSection />
+      ) : tab === 'overrides' ? (
+        <OverrideRulesSection />
+      ) : (
+        <BlocklistSection />
       )}
     </div>
   );

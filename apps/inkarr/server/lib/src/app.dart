@@ -17,6 +17,7 @@ import 'pipeline/cbz_packager.dart';
 import 'pipeline/library_scanner.dart';
 import 'routes/extension_settings_routes.dart';
 import 'routes/fulfillment_routes.dart';
+import 'services/chapter_monitor_service.dart';
 import 'services/extension_service.dart';
 import 'services/fulfillment_service.dart';
 import 'services/job_worker.dart';
@@ -46,6 +47,7 @@ final class InkarrApp {
     required this.sabnzbdClient,
     required this.qbittorrentClient,
     required this.fulfillmentService,
+    required this.chapterMonitorService,
     required this.jobWorker,
     required this.registeredRoutes,
     required this.handler,
@@ -239,6 +241,18 @@ final class InkarrApp {
       clock: clock,
     );
 
+    final chapterMonitorService = ChapterMonitorService(
+      database: effectiveDatabase,
+      extensionService: extensionService,
+      runnerClient: runnerClient,
+      libraryService: libraryService,
+      fulfillmentService: fulfillmentService,
+      tickInterval: Duration(minutes: config.chapterMonitorTickMinutes),
+      redactor: effectiveRedactor,
+      logger: effectiveLogger,
+      clock: clock,
+    );
+
     final jobWorker = JobWorker(
       database: effectiveDatabase,
       dataDirectory: dataDirectory,
@@ -285,6 +299,7 @@ final class InkarrApp {
       fulfillmentService: fulfillmentService,
       coverCacheService: coverCacheService,
       libraryService: libraryService,
+      chapterMonitorService: chapterMonitorService,
     );
     registerExtensionAndSettingsRoutes(
       registry: registry,
@@ -333,6 +348,7 @@ final class InkarrApp {
       sabnzbdClient: sabnzbdClient,
       qbittorrentClient: qbittorrentClient,
       fulfillmentService: fulfillmentService,
+      chapterMonitorService: chapterMonitorService,
       jobWorker: jobWorker,
       registeredRoutes: registry.routes,
       handler: handler,
@@ -357,12 +373,14 @@ final class InkarrApp {
   final SabnzbdClient? sabnzbdClient;
   final QbittorrentClient? qbittorrentClient;
   final FulfillmentService fulfillmentService;
+  final ChapterMonitorService chapterMonitorService;
   final JobWorker jobWorker;
   final List<RegisteredRoute> registeredRoutes;
   final shelf.Handler handler;
 
   /// Stops background workers and closes database/HTTP resources.
   Future<void> close() async {
+    await chapterMonitorService.stop();
     await jobWorker.stop();
     komgaNotifier.dispose();
     keigoSubClient.close();

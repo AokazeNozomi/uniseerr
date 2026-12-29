@@ -1756,6 +1756,248 @@ void main() {
       throwsA(isA<ConflictError>()),
     );
   });
+
+  test('extractRepositoryName reads supported JSON keys and ignores invalid values', () {
+    expect(
+      extractRepositoryName(
+        '{"name":"  Primary Audio Repo  ","extensions":[]}',
+      ),
+      'Primary Audio Repo',
+    );
+    expect(
+      extractRepositoryName('{"repositoryName":"Named Feed","extensions":[]}'),
+      'Named Feed',
+    );
+    expect(
+      extractRepositoryName('{"title":"Title Feed","extensions":[]}'),
+      'Title Feed',
+    );
+    expect(
+      extractRepositoryName(
+        '{"repository":{"name":"Nested Repo"},"extensions":[]}',
+      ),
+      'Nested Repo',
+    );
+    expect(extractRepositoryName('{"name":"bad\nname"}'), isNull);
+    expect(extractRepositoryName('{"name":"${'a' * 121}"}'), isNull);
+    expect(extractRepositoryName('{"name":"   ","extensions":[]}'), isNull);
+    expect(extractRepositoryName('not json'), isNull);
+    expect(extractRepositoryName('[]'), isNull);
+  });
+
+  test('POST /api/v1/extensions/repos auto-detects repo name, preserves explicit name, uses URL fallback, and keeps repo on sync error', () async {
+    final db = PhonarrDatabase.inMemory();
+    final bundle = _buildPxArchive(
+      id: 'auto-audio',
+      allowedHosts: const <String>['audio.example.com'],
+    );
+    final sha = sha256.convert(bundle).toString();
+    final redactor = SecretRedactor()..register('top-secret-repo-token-987');
+
+    final app = PhonarrApp.create(
+      config: PhonarrConfig(
+        configDir: '${tempDir.path}/config_auto_sync',
+        dataDir: '${tempDir.path}/data_auto_sync',
+        asmrDir: '${tempDir.path}/data_auto_sync/media/asmr',
+        doujinshiDir: '${tempDir.path}/data_auto_sync/doujinshi',
+        apiKey: 'test-api-key',
+      ),
+      database: db,
+      redactor: redactor,
+      extensionHttpClient: MockClient((http.Request request) async {
+        final path = request.url.path;
+        if (path == '/named/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'repository': const <String, Object?>{
+                'name': 'Detected Audio Index',
+              },
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'auto-audio',
+                  'name': 'Auto Audio',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/auto.px',
+                  'sha256': sha,
+                  'allowedHosts': const <String>['audio.example.com'],
+                  'jpProxyPolicy': 'never',
+                  'contentRating': 'safe',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (path == '/unnamed-feed/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{'extensions': const <Object?>[]}),
+            200,
+          );
+        }
+        if (path == '/explicit/index.json') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'name': 'Upstream Different Name',
+              'extensions': const <Object?>[],
+            }),
+            200,
+          );
+        }
+        if (path == '/offline/index.json') {
+          throw Exception('dial failed for top-secret-repo-token-987');
+        }
+        return http.Response('not found', 404);
+      }),
+    );
+    addTearDown(app.close);
+
+    final sessionHeaders = issueTestSessionHeaders(db);
+
+    // Non-string name -> 400.
+    final badName = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8090/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'name': 42,
+          'indexUrl': 'https://repo.example.com/named/index.json',
+        }),
+      ),
+    );
+    expect(badName.statusCode, 400);
+
+    // Omitted name detects repository.name from index.json and auto-syncs.
+    final detected = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8090/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'indexUrl': 'https://repo.example.com/named/index.json',
+        }),
+      ),
+    );
+    expect(detected.statusCode, 201);
+    final detectedJson =
+        jsonDecode(await detected.readAsString()) as Map<String, Object?>;
+    expect(detectedJson['name'], 'Detected Audio Index');
+    expect(detectedJson['synced'], 1);
+    expect(detectedJson['syncError'], isNull);
+    expect(detectedJson['lastSyncedAt'], isNotNull);
+    expect(
+      db.extensions.getRepository(detectedJson['id'] as String)!.name,
+      'Detected Audio Index',
+    );
+    expect(db.extensions.listExtensions().map((e) => e.id), <String>[
+      'auto-audio',
+    ]);
+
+    // Omitted name with no JSON name falls back to path segment.
+    final fallback = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8090/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'name': '  ',
+          'indexUrl': 'https://repo.example.com/unnamed-feed/index.json',
+        }),
+      ),
+    );
+    expect(fallback.statusCode, 201);
+    final fallbackJson =
+        jsonDecode(await fallback.readAsString()) as Map<String, Object?>;
+    expect(fallbackJson['name'], 'unnamed-feed');
+    expect(fallbackJson['synced'], 0);
+    expect(fallbackJson['syncError'], isNull);
+
+    // Explicit name is preserved across add and subsequent syncs.
+    final explicit = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8090/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'name': 'My Custom Name',
+          'indexUrl': 'https://repo.example.com/explicit/index.json',
+        }),
+      ),
+    );
+    expect(explicit.statusCode, 201);
+    final explicitJson =
+        jsonDecode(await explicit.readAsString()) as Map<String, Object?>;
+    expect(explicitJson['name'], 'My Custom Name');
+    await app.extensionService.syncRepository(explicitJson['id'] as String);
+    expect(
+      db.extensions.getRepository(explicitJson['id'] as String)!.name,
+      'My Custom Name',
+    );
+
+    // Explicit name matching the URL-derived fallback must still be preserved (P4-B3).
+    final explicitMatchingFallback = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8090/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'name': 'explicit',
+          'indexUrl': 'https://repo.example.com/explicit/index.json?v=2',
+        }),
+      ),
+    );
+    expect(explicitMatchingFallback.statusCode, 201);
+    final explicitFallbackJson = jsonDecode(
+      await explicitMatchingFallback.readAsString(),
+    ) as Map<String, Object?>;
+    expect(explicitFallbackJson['name'], 'explicit');
+    await app.extensionService.syncRepository(
+      explicitFallbackJson['id'] as String,
+    );
+    expect(
+      db.extensions.getRepository(explicitFallbackJson['id'] as String)!.name,
+      'explicit',
+    );
+
+    // Failed auto-sync preserves repo row and returns 201 with redacted syncError.
+    final failed = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8090/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'indexUrl': 'https://repo.example.com/offline/index.json',
+        }),
+      ),
+    );
+    expect(failed.statusCode, 201);
+    final failedBody = await failed.readAsString();
+    expect(failedBody, isNot(contains('top-secret-repo-token-987')));
+    final failedJson = jsonDecode(failedBody) as Map<String, Object?>;
+    expect(failedJson['name'], 'offline');
+    expect(failedJson['synced'], 0);
+    expect(failedJson['syncError'], isA<String>());
+    expect((failedJson['syncError'] as String).trim(), isNotEmpty);
+    expect(db.extensions.getRepository(failedJson['id'] as String), isNotNull);
+  });
 }
 
 Uint8List _patchZipCentralDirectoryBitFlag(

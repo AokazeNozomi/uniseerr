@@ -8,9 +8,46 @@ import '../domain/phonarr_models.dart';
 import '../storage/phonarr_database.dart';
 
 const int _maxManifestBytes = 1024 * 1024;
+const int maxRepositoryNameLength = 120;
 const String _manifestEntryPath = 'Payload/source.json';
 final RegExp sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
 final RegExp _safeIdPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$');
+
+/// Extracts an optional repository display name from a raw `index.json` body.
+///
+/// Inspects `name`, `repositoryName`, `title`, and `repository.name` in order,
+/// returning the first trimmed non-empty string within [maxRepositoryNameLength]
+/// characters and free of control characters, or `null` otherwise.
+String? extractRepositoryName(String rawBody) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(rawBody);
+  } on FormatException {
+    return null;
+  }
+  if (decoded is! Map) {
+    return null;
+  }
+  final nestedRepository = decoded['repository'];
+  final candidates = <Object?>[
+    decoded['name'],
+    decoded['repositoryName'],
+    decoded['title'],
+    nestedRepository is Map ? nestedRepository['name'] : null,
+  ];
+  for (final candidate in candidates) {
+    if (candidate is! String) {
+      continue;
+    }
+    final trimmed = candidate.trim();
+    if (trimmed.isNotEmpty &&
+        trimmed.length <= maxRepositoryNameLength &&
+        !containsControlCharacters(trimmed)) {
+      return trimmed;
+    }
+  }
+  return null;
+}
 
 /// Parses and validates every entry in a repository `index.json` payload up
 /// front so callers commit atomically or abort with zero partial DB mutations.

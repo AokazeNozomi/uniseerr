@@ -236,34 +236,67 @@ class LibrarySyncService {
       redactor: redactor,
     );
     try {
-      return await collectPaginatedItems<JellyfinItem>(
+      final mediaItems = <JellyfinItem>[];
+      final seasonsByParentId = <String, Set<int>>{};
+      await collectPaginatedItems<JellyfinItem>(
         pageSize: 500,
         fetchPage: (page, size) =>
             client.listItems(startIndex: page * size, limit: size),
         onItem: (item) {
-          final mediaType = item.type.toLowerCase() == 'movie'
-              ? MediaType.movie
-              : MediaType.tv;
-          final tmdbId = normalizeOptionalText(item.providerIds['tmdb']);
-          final tvdbId = normalizeOptionalText(item.providerIds['tvdb']);
-          final providerId = tmdbId != null
-              ? 'tmdb'
-              : (tvdbId != null ? 'tvdb' : 'jellyfin');
-          final externalId = tmdbId ?? tvdbId ?? item.id;
-          return _tryUpsertSyncedItem(
-            id: CanonicalMediaId(
-              mediaType: mediaType,
-              providerId: providerId,
-              externalId: externalId,
-            ),
-            canonicalIds: item.providerIds,
-            title: item.name,
-            isAdult: instance.isAdult,
-            instanceId: instance.id,
-            playbackUrl: item.playbackUrl,
-          );
+          if (item.type.toLowerCase() == 'season') {
+            final parentId = normalizeOptionalText(item.parentId);
+            final seasonNumber = item.indexNumber;
+            if (parentId != null && seasonNumber != null && seasonNumber > 0) {
+              seasonsByParentId
+                  .putIfAbsent(parentId, () => <int>{})
+                  .add(seasonNumber);
+            }
+            return false;
+          }
+          mediaItems.add(item);
+          return true;
         },
       );
+      var synced = 0;
+      for (final item in mediaItems) {
+        final isMovie = item.type.toLowerCase() == 'movie';
+        final mediaType = isMovie ? MediaType.movie : MediaType.tv;
+        final tmdbId = normalizeOptionalText(item.providerIds['tmdb']);
+        final tvdbId = normalizeOptionalText(item.providerIds['tvdb']);
+        final providerId = tmdbId != null
+            ? 'tmdb'
+            : (tvdbId != null ? 'tvdb' : 'jellyfin');
+        final externalId = tmdbId ?? tvdbId ?? item.id;
+        final mediaId = CanonicalMediaId(
+          mediaType: mediaType,
+          providerId: providerId,
+          externalId: externalId,
+        );
+        Map<String, Object?> capabilitiesState = const <String, Object?>{};
+        if (!isMovie) {
+          final seasonSet = seasonsByParentId[item.id];
+          if (seasonSet != null && seasonSet.isNotEmpty) {
+            final sortedSeasons = seasonSet.toList()..sort();
+            final existing = database.getLibraryItem(mediaId);
+            capabilitiesState = <String, Object?>{
+              if (existing != null) ...existing.capabilitiesState,
+              'availableSeasons': sortedSeasons,
+            };
+          }
+        }
+        if (_tryUpsertSyncedItem(
+          id: mediaId,
+          canonicalIds: item.providerIds,
+          title: item.name,
+          isAdult: instance.isAdult,
+          instanceId: instance.id,
+          playbackUrl: item.playbackUrl,
+          capabilitiesState: capabilitiesState,
+        )) {
+          synced += 1;
+        }
+      }
+      return synced;
     } finally {
       client.close();
     }

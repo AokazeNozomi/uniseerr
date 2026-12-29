@@ -573,7 +573,7 @@ void main() {
         ('inkarr-disabled', 404),
         ('inkarr-active', 400),
       ]) {
-        final resp = await portal.send(
+        final memberResp = await portal.send(
           'POST',
           '/api/v1/requests',
           apiKey: portal.memberSfwKey,
@@ -586,7 +586,22 @@ void main() {
             'targetInstanceId': targetId,
           },
         );
-        expect(resp.statusCode, expectedStatus);
+        expect(memberResp.statusCode, 403);
+
+        final adminResp = await portal.send(
+          'POST',
+          '/api/v1/requests',
+          apiKey: portal.adminAdultKey,
+          body: <String, Object?>{
+            'mediaType': 'movie',
+            'providerId': 'tmdb',
+            'externalId': '999',
+            'title': 'Bad Target',
+            'isAdult': false,
+            'targetInstanceId': targetId,
+          },
+        );
+        expect(adminResp.statusCode, expectedStatus);
       }
       expect(portal.app.authService.countUserQuotaUsed(portal.memberSfw), 0);
 
@@ -677,7 +692,7 @@ void main() {
         );
 
       final createdReq = await portal.app.requestService.createRequest(
-        requester: portal.memberSfw,
+        requester: portal.adminSfw,
         serverAllowAdult: true,
         payload: <String, Object?>{
           'mediaType': 'movie',
@@ -1723,6 +1738,112 @@ void main() {
         'tv:tvdb:2',
       ]);
       expect(seenKeys.toSet(), hasLength(6));
+    });
+
+    test(
+      'getItemDetail marks requested season beyond 200 newer active requests',
+      () async {
+        final portal = _buildPortal(
+          configDir: tempDir,
+          tmdbApiKey: 'tmdb-key',
+          metadataHttpClient: MockClient((request) async {
+            if (request.url.host == 'api.themoviedb.org' &&
+                request.url.path == '/3/tv/777') {
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'id': 777,
+                  'name': 'Long Tail Show',
+                  'adult': false,
+                  'seasons': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'season_number': 1,
+                      'name': 'Season 1',
+                      'episode_count': 12,
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            return http.Response('not found', 404);
+          }),
+        );
+
+        // Older active request for TV show 777 Season 1
+        portal.database.createMediaRequest(
+          mediaId: CanonicalMediaId(
+            mediaType: MediaType.tv,
+            providerId: 'tmdb',
+            externalId: '777',
+          ),
+          title: 'Long Tail Show',
+          isAdult: false,
+          status: RequestStatus.submitted,
+          options: const <String, Object?>{
+            'seasons': <int>[1],
+          },
+          now: portal.now.subtract(const Duration(days: 30)),
+        );
+        // 205 newer active requests for unrelated titles
+        for (var index = 0; index < 205; index += 1) {
+          portal.database.createMediaRequest(
+            mediaId: CanonicalMediaId(
+              mediaType: MediaType.movie,
+              providerId: 'tmdb',
+              externalId: '${9000 + index}',
+            ),
+            title: 'Noise $index',
+            isAdult: false,
+            status: RequestStatus.submitted,
+            now: portal.now,
+          );
+        }
+
+        final detail = await portal.app.discoverService.getItemDetail(
+          mediaId: CanonicalMediaId(
+            mediaType: MediaType.tv,
+            providerId: 'tmdb',
+            externalId: '777',
+          ),
+          serverAllowAdult: false,
+          userAllowAdult: false,
+        );
+        final seasons = (detail['seasons'] as List)
+            .cast<Map<String, Object?>>();
+        expect(seasons.single['availabilityStatus'], 'requested');
+      },
+    );
+
+    test('PortalSerializers.mediaItem emits language when non-empty', () {
+      final withLang = PortalSerializers.mediaItem(
+        CatalogItem(
+          id: CanonicalMediaId(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: '42',
+          ),
+          title: 'JP Film',
+          language: 'ja',
+          contentRating: ContentRating.safe,
+          isAdult: false,
+        ),
+      );
+      expect(withLang['language'], 'ja');
+
+      final withoutLang = PortalSerializers.mediaItem(
+        CatalogItem(
+          id: CanonicalMediaId(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: '43',
+          ),
+          title: 'No Lang',
+          language: '',
+          contentRating: ContentRating.safe,
+          isAdult: false,
+        ),
+      );
+      expect(withoutLang.containsKey('language'), isFalse);
     });
   });
 }

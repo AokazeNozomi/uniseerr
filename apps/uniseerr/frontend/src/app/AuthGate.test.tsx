@@ -539,12 +539,26 @@ describe('AuthGate', () => {
     const adminPrimaryLinks = within(screen.getByRole('navigation', { name: 'Primary' }))
       .getAllByRole('link')
       .map((el) => el.textContent?.trim());
-    expect(adminPrimaryLinks).toEqual(['Discover', 'Requests', 'Extensions', 'Account', 'Settings']);
+    expect(adminPrimaryLinks).toEqual([
+      'Discover',
+      'Requests',
+      'Issues',
+      'Extensions',
+      'Account',
+      'Settings',
+    ]);
 
     const adminMobileLinks = within(screen.getByRole('navigation', { name: 'Mobile navigation' }))
       .getAllByRole('link')
       .map((el) => el.textContent?.trim());
-    expect(adminMobileLinks).toEqual(['Discover', 'Requests', 'Extensions', 'Account', 'Settings']);
+    expect(adminMobileLinks).toEqual([
+      'Discover',
+      'Requests',
+      'Issues',
+      'Extensions',
+      'Account',
+      'Settings',
+    ]);
     expect(screen.queryByRole('link', { name: 'Library' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Watch Rules' })).not.toBeInTheDocument();
     adminRender.unmount();
@@ -573,12 +587,12 @@ describe('AuthGate', () => {
     const userPrimaryLinks = within(screen.getByRole('navigation', { name: 'Primary' }))
       .getAllByRole('link')
       .map((el) => el.textContent?.trim());
-    expect(userPrimaryLinks).toEqual(['Discover', 'Requests', 'Account']);
+    expect(userPrimaryLinks).toEqual(['Discover', 'Requests', 'Issues', 'Account']);
 
     const userMobileLinks = within(screen.getByRole('navigation', { name: 'Mobile navigation' }))
       .getAllByRole('link')
       .map((el) => el.textContent?.trim());
-    expect(userMobileLinks).toEqual(['Discover', 'Requests', 'Account']);
+    expect(userMobileLinks).toEqual(['Discover', 'Requests', 'Issues', 'Account']);
     expect(screen.queryByRole('link', { name: 'Library' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Watch Rules' })).not.toBeInTheDocument();
   });

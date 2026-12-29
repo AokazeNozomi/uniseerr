@@ -56,6 +56,8 @@ export interface ArrExtensionRepo {
   enabled: boolean;
   lastSyncedAt?: string | null;
   createdAt?: string | null;
+  synced?: number;
+  syncError?: string;
 }
 
 export interface ArrExtensionBundle {
@@ -132,7 +134,7 @@ export interface ArrBaseCreateRequestInput {
 export interface ArrExtensionsApi {
   getExtensionRepos: () => Promise<ArrExtensionRepo[]>;
   addExtensionRepo: (input: {
-    name: string;
+    name?: string;
     indexUrl: string;
     ecosystem?: string;
   }) => Promise<ArrExtensionRepo>;
@@ -208,6 +210,8 @@ interface RawExtensionRepository {
   enabled: boolean;
   lastSyncedAt?: string;
   createdAt?: string;
+  synced?: number;
+  syncError?: string;
 }
 
 interface RawInstalledExtension {
@@ -309,6 +313,8 @@ function mapExtensionRepo(raw: RawExtensionRepository): ArrExtensionRepo {
     enabled: raw.enabled,
     lastSyncedAt: raw.lastSyncedAt ?? null,
     createdAt: raw.createdAt ?? null,
+    ...(typeof raw.synced === 'number' ? { synced: raw.synced } : {}),
+    ...(typeof raw.syncError === 'string' ? { syncError: raw.syncError } : {}),
   };
 }
 
@@ -496,13 +502,21 @@ export function createArrBaseApi() {
     },
 
     async addExtensionRepo(input: {
-      name: string;
+      name?: string;
       indexUrl: string;
       ecosystem?: string;
     }): Promise<ArrExtensionRepo> {
+      const body: Record<string, unknown> = {};
+      if (typeof input.name === 'string' && input.name.trim()) {
+        body.name = input.name.trim();
+      }
+      body.indexUrl = input.indexUrl;
+      if (input.ecosystem) {
+        body.ecosystem = input.ecosystem;
+      }
       const raw = await requestJson<RawExtensionRepository>('/api/v1/extensions/repos', {
         method: 'POST',
-        body: JSON.stringify(input),
+        body: JSON.stringify(body),
       });
       return mapExtensionRepo(raw);
     },

@@ -39,6 +39,17 @@ final class ExtensionService {
   }
 
   static const int defaultMaxArtifactBytes = 32 * 1024 * 1024;
+  static const int maxRepositoryNameLength = 120;
+  static const Set<String> _genericRepoSegments = <String>{
+    'index',
+    'manifest',
+    'repo',
+    'repository',
+    'extensions',
+    'raw',
+    'main',
+    'master',
+  };
   static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
   // Longest ecosystem prefix ('paperback_'/'mangayomi_') is 10 chars and
   // deriveStagedArtifactId reserves 13 chars ('_' + 12-hex digest) inside 128.
@@ -66,8 +77,19 @@ final class ExtensionService {
   Map<String, String> getAppSettings() => database.settings.getAll();
 
   /// Persists non-secret application setting [updates].
-  void saveAppSettings(Map<String, String> updates) =>
-      database.settings.setMany(updates);
+  void saveAppSettings(Map<String, String> updates) {
+    final rawInterval = updates['chapterMonitorIntervalDays'];
+    if (rawInterval != null) {
+      final parsed = int.tryParse(rawInterval.trim());
+      if (parsed == null ||
+          !allowedChapterMonitorIntervalDays.contains(parsed)) {
+        throw const ValidationError(
+          'chapterMonitorIntervalDays must be one of 0, 3, 7, 14, or 30.',
+        );
+      }
+    }
+    database.settings.setMany(updates);
+  }
 
   /// Registers all existing non-empty secret-like per-extension setting values
   /// with the injected [SecretRedactor].
@@ -80,20 +102,53 @@ final class ExtensionService {
   List<ExtensionRepository> listRepositories() =>
       database.extensions.listRepositories();
 
+  /// Derives a bounded, control-character-free repository display name from
+  /// [uri] by selecting the last meaningful path segment before generic index
+  /// filenames, falling back to `uri.host`.
+  static String deriveRepositoryNameFromUrl(Uri uri) {
+    for (var index = uri.pathSegments.length - 1; index >= 0; index--) {
+      var segment = uri.pathSegments[index].trim();
+      if (segment.toLowerCase().endsWith('.json')) {
+        segment = segment.substring(0, segment.length - 5).trim();
+      }
+      if (segment.isEmpty ||
+          containsControlCharacters(segment) ||
+          _genericRepoSegments.contains(segment.toLowerCase())) {
+        continue;
+      }
+      return segment.length > maxRepositoryNameLength
+          ? segment.substring(0, maxRepositoryNameLength)
+          : segment;
+    }
+    final host = uri.host.trim();
+    return host.length > maxRepositoryNameLength
+        ? host.substring(0, maxRepositoryNameLength)
+        : host;
+  }
+
+  /// Returns a single-line, redacted error summary suitable for API responses
+  /// without leaking secrets or stack traces.
+  String formatSafeSyncError(Object error) {
+    final raw = error is DomainError ? error.message : error.toString();
+    final redacted = _secretRedactor
+        .redactString(raw)
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F]+'), ' ')
+        .trim();
+    if (redacted.isEmpty) {
+      return 'Failed to sync repository.';
+    }
+    return redacted.length > 240 ? redacted.substring(0, 240) : redacted;
+  }
+
   /// Registers a new multi-ecosystem extension repository index URL (validated
-  /// strictly as a public HTTP(S) URL).
+  /// strictly as a public HTTP(S) URL). When [name] is omitted or blank, a
+  /// clean URL-derived fallback name is stored.
   ExtensionRepository addRepository({
-    required String name,
+    String? name,
     required ExtensionEcosystem ecosystem,
     required String indexUrl,
     String? id,
   }) {
-    final trimmedName = name.trim();
-    if (trimmedName.isEmpty || trimmedName.length > 120) {
-      throw const ValidationError(
-        'Repository name must be between 1 and 120 characters.',
-      );
-    }
     final validatedUri = validateStrictPublicHttpUrl(
       indexUrl,
       httpsOnly: httpsOnly,
@@ -102,6 +157,19 @@ final class ExtensionService {
       throw const ValidationError(
         'Repository indexUrl must be a valid public HTTPS URL.',
       );
+    }
+    final explicitName = name?.trim() ?? '';
+    final String resolvedName;
+    if (explicitName.isEmpty) {
+      resolvedName = deriveRepositoryNameFromUrl(validatedUri);
+    } else {
+      if (explicitName.length > maxRepositoryNameLength ||
+          containsControlCharacters(explicitName)) {
+        throw const ValidationError(
+          'Repository name must be between 1 and 120 characters without control characters.',
+        );
+      }
+      resolvedName = explicitName;
     }
     final repoId =
         (id != null && id.trim().isNotEmpty ? id.trim() : null) ??
@@ -120,7 +188,7 @@ final class ExtensionService {
 
     final repository = ExtensionRepository(
       id: repoId,
-      name: trimmedName,
+      name: resolvedName,
       ecosystem: ecosystem,
       indexUrl: validatedUri.toString(),
       enabled: true,

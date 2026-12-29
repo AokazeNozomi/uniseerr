@@ -3,6 +3,7 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/inkarr_models.dart';
+import '../services/chapter_monitor_service.dart';
 import '../services/fulfillment_service.dart';
 import '../services/library_service.dart';
 
@@ -13,6 +14,7 @@ void registerFulfillmentRoutes({
   required FulfillmentService fulfillmentService,
   required CoverCacheService coverCacheService,
   required LibraryService libraryService,
+  required ChapterMonitorService chapterMonitorService,
 }) {
   // Catalog & opaque cover proxy (static routes precede <providerId>/<externalId>)
   registry.addProtected('GET', '/api/v1/catalog/browse', (
@@ -200,6 +202,95 @@ void registerFulfillmentRoutes({
       'ok': true,
       'scannedWorks': scannedCount,
     });
+  });
+
+  // Session-only chapter monitoring routes (never allow X-Api-Key).
+  // Static /api/v1/library/check-updates must precede parameterized routes.
+  registry.addProtected('POST', '/api/v1/library/check-updates', (
+    shelf.Request request,
+  ) async {
+    final body = await readJsonObject(request, allowEmpty: true);
+    final rawMax = body['maxWorksPerRun'];
+    int? maxWorksPerRun;
+    if (rawMax != null) {
+      if (rawMax is! int || rawMax < 1 || rawMax > 100) {
+        throw const ValidationError(
+          'Field "maxWorksPerRun" must be an integer between 1 and 100.',
+        );
+      }
+      maxWorksPerRun = rawMax;
+    }
+    final summary = await chapterMonitorService.checkDueWorks(
+      maxWorksPerRun: maxWorksPerRun,
+    );
+    return jsonResponse(200, summary.toJson());
+  });
+
+  registry.addProtected1('PATCH', '/api/v1/library/<externalId>/monitoring', (
+    shelf.Request request,
+    String externalId,
+  ) async {
+    final body = await readJsonObject(request);
+    final monitored = body['monitored'];
+    if (monitored is! bool) {
+      throw const ValidationError('Field "monitored" must be a boolean.');
+    }
+    final queryProvider = request.requestedUri.queryParameters['providerId']
+        ?.trim();
+    final bodyProvider = body['providerId'] is String
+        ? (body['providerId'] as String).trim()
+        : null;
+    if (queryProvider != null &&
+        queryProvider.isNotEmpty &&
+        bodyProvider != null &&
+        bodyProvider.isNotEmpty &&
+        queryProvider != bodyProvider) {
+      throw const ValidationError(
+        'Conflicting providerId values in query and body.',
+      );
+    }
+    final resolvedProvider = (queryProvider != null && queryProvider.isNotEmpty)
+        ? queryProvider
+        : (bodyProvider != null && bodyProvider.isNotEmpty
+              ? bodyProvider
+              : null);
+    final updated = chapterMonitorService.setWorkMonitoring(
+      externalId: decodeRouteParam(externalId, 'externalId'),
+      providerId: resolvedProvider,
+      monitored: monitored,
+    );
+    return jsonResponse(200, updated.toFulfillmentLibraryItem().toJson());
+  });
+
+  registry.addProtected1('POST', '/api/v1/library/<externalId>/check-updates', (
+    shelf.Request request,
+    String externalId,
+  ) async {
+    final body = await readJsonObject(request, allowEmpty: true);
+    final queryProvider = request.requestedUri.queryParameters['providerId']
+        ?.trim();
+    final bodyProvider = body['providerId'] is String
+        ? (body['providerId'] as String).trim()
+        : null;
+    if (queryProvider != null &&
+        queryProvider.isNotEmpty &&
+        bodyProvider != null &&
+        bodyProvider.isNotEmpty &&
+        queryProvider != bodyProvider) {
+      throw const ValidationError(
+        'Conflicting providerId values in query and body.',
+      );
+    }
+    final resolvedProvider = (queryProvider != null && queryProvider.isNotEmpty)
+        ? queryProvider
+        : (bodyProvider != null && bodyProvider.isNotEmpty
+              ? bodyProvider
+              : null);
+    final result = await chapterMonitorService.checkSingleWork(
+      externalId: decodeRouteParam(externalId, 'externalId'),
+      providerId: resolvedProvider,
+    );
+    return jsonResponse(200, result.toJson());
   });
 
   registry.addProtected1('GET', '/api/v1/library/<externalId>/cover', (

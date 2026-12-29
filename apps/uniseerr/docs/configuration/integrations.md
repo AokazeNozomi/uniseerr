@@ -37,9 +37,24 @@ Each request accepts an optional `translate` boolean (default `false`):
 - On **Radarr**, **Sonarr**, **Whisparr**, and **Scryer**, `translate: true` resolves or creates and attaches the `"keigosub"` tag.
 - On **Inkarr** and **Phonarr**, `translate: true` is forwarded in the Fulfillment v1 request payload so the receiving service submits a non-fatal KeigoSub job after promotion when configured.
 
-## Regional Egress Proxies
+For already-requested or already-available titles, use post-request translation:
 
-UniSeerr communicates only with metadata APIs and your internal service instances over HTTP/HTTPS. Optional regional egress proxies for geo-restricted upstream traffic are configured on external runner sidecars such as `phonarr-runner` or `inkarr-runner`, not on UniSeerr.
+- `POST /api/v1/requests/{id}/translate` — flags a pending/unassigned request or dispatches a `translateOnly` job for an active/available request (allowed for admins, `autoApprove` users, or the original requester).
+- `POST /api/v1/requests/translate` — creates a translation-only request for an available title with no prior request (dispatched immediately for admins/`autoApprove` users; pending with quota enforcement for regular users).
+
+## Advanced Request Routing, Overrides, Blocklist & Issues
+
+- **4K, profiles, tags, seasons & partial availability:** `GET /api/v1/requests/options` exposes matching acquisition instances (including `has4k` and admin-only defaults), and `GET /api/v1/instances/{id}/options` fetches live root folders, quality profiles, tags, and Scryer libraries. Requests support `is4k`, `seasons`, `monitorType` (`all`, `future`, `missing_and_future`, `specific_seasons`), and admin-only overrides (`targetInstanceId`, `rootFolderPath`, `qualityProfileId`, `libraryId`, `tags`). Pending or unassigned approved requests can be edited (`PATCH /api/v1/requests/{id}`) and dispatched (`POST /api/v1/requests/{id}/dispatch`); terminal requests can be deleted (`DELETE /api/v1/requests/{id}`) while preserving quota history.
+- **Override Rules (`/api/v1/override-rules`):** Priority-ordered rules match `mediaTypes`, `providerIds`, `genres`, `languages`, `userIds`, `isAdult`, and `is4k` to apply routing overrides while skipping adult-targeting rules when `effectiveAllowAdult` is `false`.
+- **Blocklist (`/api/v1/blocklist`):** Admin-curated title blocklist preventing new requests, filtered and monotonically ratcheted under `AdultPolicy`.
+- **Issues (`/api/v1/issues`):** Users can report `video`, `audio`, `subtitles`, or `other` issues (with optional `problemSeason`/`problemEpisode`) and reply in comment threads; admins can resolve/reopen (`POST /api/v1/issues/{id}/status`) or delete issues with adult-isolated notifications.
+
+## Regional Egress Proxy (`JP_PROXY_URL`)
+
+Set optional `JP_PROXY_URL` on UniSeerr to route outbound traffic for metadata extensions declaring `jpProxyPolicy` (`preferred` or `always`), overridable per extension via `useProxy` (`true`/`false`/`null`).
+
+!!! warning "Proxy Egress Hardening (DNS Rebinding / SSRF)"
+    `JP_PROXY_URL` must be egress-only and ACL-restricted against RFC1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`), and loopback addresses (`127.0.0.0/8`, `::1`).
 
 ## Fulfillment v1 Inbound Webhooks
 

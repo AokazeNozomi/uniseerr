@@ -142,6 +142,11 @@ class AdminService {
   Future<Map<String, Object?>> testInstanceConnection(String instanceId) =>
       integrationService.testConnection(instanceId);
 
+  /// Fetches live root folders, quality profiles, tags, and Scryer libraries
+  /// for a configured `*arr` v3 or Scryer instance.
+  Future<Map<String, Object?>> getInstanceOptions(String instanceId) =>
+      integrationService.getInstanceOptions(instanceId);
+
   /// Lists all users with their rolling quota usage.
   List<Map<String, Object?>> listUsers() {
     final defaultQuota = PortalSerializers.readDefaultQuota(database);

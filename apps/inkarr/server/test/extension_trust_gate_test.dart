@@ -1754,4 +1754,123 @@ void main() {
     }
     expect(db.extensions.listExtensions(), isEmpty);
   });
+
+  test('POST /api/v1/extensions/repos accepts optional name, derives URL fallback, auto-syncs, and preserves repo on sync error', () async {
+    final db = InkarrDatabase.inMemory();
+    final sha =
+        'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    var failCatalog = false;
+    final app = InkarrApp.create(
+      config: InkarrConfig(
+        configDir: '${tempDir.path}/config_auto_sync',
+        dataDir: '${tempDir.path}/data_auto_sync',
+        mangaDir: '${tempDir.path}/data_auto_sync/media/manga',
+        doujinshiDir: '${tempDir.path}/data_auto_sync/doujinshi',
+        apiKey: 'test-api-key',
+        runnerUrl: 'http://runner.internal:8093',
+        runnerToken: 'runner-secret-token-12345',
+      ),
+      database: db,
+      runnerHttpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/rpc/v1/catalogs/fetch') {
+          if (failCatalog) {
+            return http.Response(
+              '{"error":"upstream failed with runner-secret-token-12345"}',
+              502,
+            );
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'auto-sync-ext',
+                  'ecosystem': 'aidoku',
+                  'name': 'Auto Sync Ext',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/auto.aix',
+                  'sha256': sha,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('unexpected', 404);
+      }),
+    );
+    addTearDown(app.close);
+
+    final sessionHeaders = issueTestSessionHeaders(db);
+
+    // Non-string name must fail validation (400).
+    final badName = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8092/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'name': 123,
+          'ecosystem': 'aidoku',
+          'indexUrl': 'https://repo.example.com/bad/index.json',
+        }),
+      ),
+    );
+    expect(badName.statusCode, 400);
+
+    // Omitted name derives clean fallback from path segment and auto-syncs.
+    final created = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8092/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'ecosystem': 'aidoku',
+          'indexUrl': 'https://repo.example.com/manga-feed/index.json',
+        }),
+      ),
+    );
+    expect(created.statusCode, 201);
+    final createdJson =
+        jsonDecode(await created.readAsString()) as Map<String, Object?>;
+    expect(createdJson['name'], 'manga-feed');
+    expect(createdJson['synced'], 1);
+    expect(createdJson['syncError'], isNull);
+    expect(createdJson['lastSyncedAt'], isNotNull);
+    expect(db.extensions.listExtensions().map((e) => e.id), <String>[
+      'auto-sync-ext',
+    ]);
+
+    // Failed auto-sync keeps the saved repo row and returns 201 with redacted syncError.
+    failCatalog = true;
+    final failedSync = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8092/api/v1/extensions/repos'),
+        headers: <String, String>{
+          ...sessionHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'name': '   ',
+          'ecosystem': 'aidoku',
+          'indexUrl': 'https://repo.example.com/index.json',
+        }),
+      ),
+    );
+    expect(failedSync.statusCode, 201);
+    final failedBody = await failedSync.readAsString();
+    expect(failedBody, isNot(contains('runner-secret-token-12345')));
+    final failedJson = jsonDecode(failedBody) as Map<String, Object?>;
+    expect(failedJson['name'], 'repo.example.com');
+    expect(failedJson['synced'], 0);
+    expect(failedJson['syncError'], isA<String>());
+    expect((failedJson['syncError'] as String).trim(), isNotEmpty);
+    expect(db.extensions.getRepository(failedJson['id'] as String), isNotNull);
+  });
 }

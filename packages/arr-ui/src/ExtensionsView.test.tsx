@@ -284,6 +284,82 @@ describe('ArrExtensionsView', () => {
     expect(await screen.findByText('Removed repository "Main Repo".')).toBeInTheDocument();
   });
 
+  it('allows blank repository name on Add Repo, immediately displays auto-synced bundles, and shows error toast on syncError', async () => {
+    const syncedBundle: ArrExtensionBundle = {
+      id: 'ext-auto',
+      repoId: 'repo-auto',
+      name: 'Auto Synced Bundle',
+      version: '1.0.0',
+      sha256: 'aaaa1111bbbb2222',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/auto.px',
+      installed: false,
+      enabled: false,
+      capabilities: [],
+    };
+    const addExtensionRepo = vi
+      .fn()
+      .mockResolvedValueOnce({
+        id: 'repo-auto',
+        name: 'Detected Repo',
+        indexUrl: 'https://example.org/auto/index.json',
+        enabled: true,
+        synced: 1,
+      })
+      .mockResolvedValueOnce({
+        id: 'repo-fail',
+        name: 'offline',
+        indexUrl: 'https://example.org/offline/index.json',
+        enabled: true,
+        synced: 0,
+        syncError: 'Upstream returned 502',
+      });
+    const getExtensions = vi
+      .fn<() => Promise<ArrExtensionBundle[]>>()
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([syncedBundle]);
+    const api = createMockExtensionsApi({
+      addExtensionRepo,
+      getExtensions,
+    });
+
+    renderExtensions(api);
+
+    await screen.findByRole('button', { name: 'Add Repo' });
+    fireEvent.click(screen.getByRole('button', { name: 'Add Repo' }));
+    const addDialog = screen.getByRole('dialog', { name: 'Add Repository' });
+    expect(within(addDialog).getByText('Repository name (optional)')).toBeInTheDocument();
+    const nameInput = within(addDialog).getByLabelText('Repository name');
+    expect(nameInput).not.toBeRequired();
+    expect(nameInput).toHaveAttribute('placeholder', 'Auto-detected if left blank');
+
+    fireEvent.change(within(addDialog).getByLabelText('Repository index URL'), {
+      target: { value: 'https://example.org/auto/index.json' },
+    });
+    fireEvent.click(within(addDialog).getByRole('button', { name: 'Add Repository' }));
+
+    await waitFor(() =>
+      expect(addExtensionRepo).toHaveBeenCalledWith({
+        name: undefined,
+        indexUrl: 'https://example.org/auto/index.json',
+      }),
+    );
+    expect(await screen.findByText('Auto Synced Bundle')).toBeInTheDocument();
+    expect(await screen.findByText('Added "Detected Repo" (1 extension).')).toBeInTheDocument();
+
+    // Sync error still keeps the repo visible and emits an error toast.
+    fireEvent.click(screen.getByRole('button', { name: 'Add Repo' }));
+    const secondDialog = screen.getByRole('dialog', { name: 'Add Repository' });
+    fireEvent.change(within(secondDialog).getByLabelText('Repository index URL'), {
+      target: { value: 'https://example.org/offline/index.json' },
+    });
+    fireEvent.click(within(secondDialog).getByRole('button', { name: 'Add Repository' }));
+
+    await waitFor(() => expect(addExtensionRepo).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('offline')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Upstream returned 502');
+  });
+
   it('keeps ExtensionSettingsModal save errors inside the modal without duplicating a page banner', async () => {
     const bundle: ArrExtensionBundle = {
       id: 'ext-1',

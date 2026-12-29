@@ -16,7 +16,7 @@ Inkarr separates secrets (configured strictly via environment variables) from no
 | Service | Environment Variables | Purpose |
 | --- | --- | --- |
 | **Komga** | `KOMGA_URL`, `KOMGA_API_KEY`, `KOMGA_LIBRARY_ID` | Triggers library refreshes after atomic `.cbz` import into `MANGA_DIR` or `DOUJINSHI_DIR` |
-| **KeigoSub (Optional)** | `KEIGOSUB_URL`, `KEIGOSUB_API_KEY` | Opt-in translation job submission (`POST /api/v1/jobs` with `source: "inkarr"`) when a request sets `translate: true` |
+| **KeigoSub (Optional)** | `KEIGOSUB_URL`, `KEIGOSUB_API_KEY` | Opt-in translation job submission (`POST /api/v1/jobs` with `source: "inkarr"`) when a request sets `translate: true` (including `options.translateOnly: true` for existing/library works) |
 | **AniList** | `ANILIST_ENABLED` | Scoped AniList metadata refresh (`POST /api/v1/library/{externalId}/actions/hydrate`) |
 | **UniSeerr Webhook** | `WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_INSTANCE_ID` | Optional HMAC-SHA256 signed Fulfillment Protocol v1 push updates |
 | **Library Directories** | `MANGA_DIR`, `DOUJINSHI_DIR` | Read-only environment-configured destination paths |
@@ -31,6 +31,17 @@ Inkarr separates secrets (configured strictly via environment variables) from no
 Configure non-secret pipeline defaults in **Settings** (`PUT /api/v1/settings`):
 
 - **`autoHydrateAniList`** (default `true`): Automatically fetch AniList metadata for newly imported manga works.
+- **`autoMonitorManga`** (default `false`): Automatically enable ongoing chapter monitoring for newly imported multi-chapter manga works when `chapterMonitorIntervalDays` is greater than `0`.
+- **`chapterMonitorIntervalDays`** (default `7`; allowed values: `0`, `3`, `7`, `14`, `30`; `0` disables scheduled per-work checks): Cadence for rate-safe ongoing chapter monitoring.
+
+## Rate-Safe Ongoing Chapter Monitoring
+
+Inkarr supports opt-in (`monitored = true`) ongoing manga chapter checks with a configurable scheduler tick (`CHAPTER_MONITOR_TICK_MINUTES`, default `60`, set `0` to disable). To avoid overloading upstream sources:
+
+- Checks are strictly sequential per extension (`concurrency = 1`) with polite spacing (`5s` default delay between works) and a bounded drip cap (`10` works per run).
+- Backoff scales progressively (`base -> 2x -> 4x`, capped at `30` days), and completed/cancelled works are automatically unmonitored.
+- New chapters are deduplicated against both `downloaded_chapters_json`, on-disk `.cbz` chapter numbers, and active requests.
+- Per-extension circuit breakers cool down for 1 hour after HTTP `429` (respecting `Retry-After`) or 3 consecutive upstream errors.
 
 ## Library Scanning
 

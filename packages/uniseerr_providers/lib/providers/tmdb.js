@@ -210,6 +210,22 @@ function* provider(operation, input) {
         tvdbId: row.external_ids?.tvdb_id,
         imdbId: row.external_ids?.imdb_id ?? row.imdb_id,
       },
+      ...(effectiveOperation === "detail" &&
+      mediaType === "tv" &&
+      Array.isArray(row.seasons)
+        ? {
+            seasons: /** @type {Row[]} */ (row.seasons)
+              .filter((s) => Number.isInteger(s?.season_number))
+              .map((s) => ({
+                seasonNumber: s.season_number,
+                name: text(s.name) || "Season " + s.season_number,
+                episodeCount: Number.isInteger(s.episode_count)
+                  ? s.episode_count
+                  : 0,
+                airDate: text(s.air_date),
+              })),
+          }
+        : {}),
     });
   }
   return { items };

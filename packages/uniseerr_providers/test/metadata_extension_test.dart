@@ -965,9 +965,1332 @@ function* provider() {
       expect(capturedUri!.toString(), isNot(contains('%255D')));
     });
   });
+
+  group('jpProxyPolicy and proxy routing', () {
+    late ProviderPool pool;
+
+    setUp(() {
+      pool = ProviderPool(workers: 1, idle: const Duration(minutes: 5));
+    });
+
+    tearDown(() {
+      pool.close();
+    });
+
+    test('validates jpProxyPolicy and round-trips through JSON', () {
+      final defaultManifest = _manifest();
+      expect(defaultManifest.jpProxyPolicy, 'never');
+      expect(defaultManifest.toJson()['jpProxyPolicy'], 'never');
+
+      for (final policy in const <String>['never', 'preferred', 'always']) {
+        final json = _manifest().toJson()..['jpProxyPolicy'] = policy;
+        final parsed = MetadataExtensionManifest.fromJson(json);
+        expect(parsed.jpProxyPolicy, policy);
+        expect(
+          MetadataExtensionManifest.fromJson(parsed.toJson()).jpProxyPolicy,
+          policy,
+        );
+      }
+
+      for (final invalid in const <Object>['sometimes', '', true, 42]) {
+        final json = _manifest().toJson()..['jpProxyPolicy'] = invalid;
+        expect(
+          () => MetadataExtensionManifest.fromJson(json),
+          throwsA(isA<ValidationError>()),
+          reason: 'Expected jpProxyPolicy "$invalid" to be rejected',
+        );
+      }
+    });
+
+    test(
+      'resolves usesProxy across never, preferred, always, and override',
+      () async {
+        final directCalls = <Uri>[];
+        final proxyCalls = <Uri>[];
+        final directClient = MockClient((request) async {
+          directCalls.add(request.url);
+          return http.Response(
+            '{"via":"direct"}',
+            200,
+            headers: <String, String>{'content-type': 'application/json'},
+          );
+        });
+        final proxyClient = MockClient((request) async {
+          proxyCalls.add(request.url);
+          return http.Response(
+            '{"via":"proxy"}',
+            200,
+            headers: <String, String>{'content-type': 'application/json'},
+          );
+        });
+
+        const script = '''
+function* provider() {
+  return yield { host: 'api.example.com', path: '/ping' };
+}
+''';
+
+        MetadataExtensionManifest manifestWithPolicy(String policy) =>
+            MetadataExtensionManifest.fromJson(
+              _manifest(id: 'proxy_$policy').toJson()
+                ..['jpProxyPolicy'] = policy,
+            );
+
+        // never ignores jpProxyUri.
+        final neverHost = MetadataExtensionHost(
+          id: 'proxy_never',
+          script: script,
+          manifest: manifestWithPolicy('never'),
+          pool: pool,
+          client: directClient,
+          proxyClient: proxyClient,
+          jpProxyUri: Uri.parse(
+            'http://user:supersecretpass@proxy.internal:8888',
+          ),
+        );
+        addTearDown(neverHost.close);
+        expect(neverHost.usesProxy, isFalse);
+        expect(
+          jsonDecode((await neverHost.invoke('browse'))['body']! as String),
+          <String, Object?>{'via': 'direct'},
+        );
+
+        // preferred without proxy falls back to direct.
+        final preferredDirect = MetadataExtensionHost(
+          id: 'proxy_preferred',
+          script: script,
+          manifest: manifestWithPolicy('preferred'),
+          pool: pool,
+          client: directClient,
+        );
+        addTearDown(preferredDirect.close);
+        expect(preferredDirect.usesProxy, isFalse);
+        await preferredDirect.invoke('browse');
+
+        // preferred with proxyUri + proxyClient routes via proxy.
+        final redactor = SecretRedactor();
+        final preferredProxy = MetadataExtensionHost(
+          id: 'proxy_preferred',
+          script: script,
+          manifest: manifestWithPolicy('preferred'),
+          pool: pool,
+          client: directClient,
+          proxyClient: proxyClient,
+          jpProxyUri: Uri.parse(
+            'http://user:proxy-secret-token@proxy.internal:8888',
+          ),
+          redactor: redactor,
+        );
+        addTearDown(preferredProxy.close);
+        expect(preferredProxy.usesProxy, isTrue);
+        expect(
+          redactor.redactString('failed via proxy-secret-token'),
+          'failed via [REDACTED]',
+        );
+        expect(
+          jsonDecode(
+            (await preferredProxy.invoke('browse'))['body']! as String,
+          ),
+          <String, Object?>{'via': 'proxy'},
+        );
+
+        // always without proxy throws ServiceUnavailableError.
+        expect(
+          () => MetadataExtensionHost(
+            id: 'proxy_always',
+            script: script,
+            manifest: manifestWithPolicy('always'),
+            pool: pool,
+            client: directClient,
+          ),
+          throwsA(isA<ServiceUnavailableError>()),
+        );
+
+        // always with proxyClient uses proxy.
+        final alwaysProxy = MetadataExtensionHost(
+          id: 'proxy_always',
+          script: script,
+          manifest: manifestWithPolicy('always'),
+          pool: pool,
+          client: directClient,
+          proxyClient: proxyClient,
+        );
+        addTearDown(alwaysProxy.close);
+        expect(alwaysProxy.usesProxy, isTrue);
+        await alwaysProxy.invoke('browse');
+
+        // useProxyOverride: true on never without proxy throws ServiceUnavailableError.
+        expect(
+          () => MetadataExtensionHost(
+            id: 'proxy_never',
+            script: script,
+            manifest: manifestWithPolicy('never'),
+            pool: pool,
+            client: directClient,
+            useProxyOverride: true,
+          ),
+          throwsA(isA<ServiceUnavailableError>()),
+        );
+
+        // useProxyOverride: false on always without proxy uses direct cleanly.
+        final alwaysForcedDirect = MetadataExtensionHost(
+          id: 'proxy_always',
+          script: script,
+          manifest: manifestWithPolicy('always'),
+          pool: pool,
+          client: directClient,
+          useProxyOverride: false,
+        );
+        addTearDown(alwaysForcedDirect.close);
+        expect(alwaysForcedDirect.usesProxy, isFalse);
+        await alwaysForcedDirect.invoke('browse');
+
+        expect(directCalls.length, 3);
+        expect(proxyCalls.length, 2);
+      },
+    );
+
+    test(
+      'returns sanitized location on 302 redirect without following',
+      () async {
+        final client = MockClient((_) async {
+          return http.Response(
+            'redirecting',
+            302,
+            headers: <String, String>{
+              'content-type': 'text/plain',
+              'location':
+                  '/home/restricted-access-notice?token=secret-query-value',
+            },
+          );
+        });
+        final host = MetadataExtensionHost(
+          id: 'redir',
+          script: '''
+function* provider() {
+  return yield { host: 'api.example.com', path: '/restricted' };
+}
+''',
+          manifest: _manifest(id: 'redir'),
+          pool: pool,
+          client: client,
+        );
+        addTearDown(host.close);
+
+        final result = await host.invoke('browse');
+        expect(result['status'], 302);
+        expect(
+          result['location'],
+          'https://api.example.com/home/restricted-access-notice',
+        );
+      },
+    );
+  });
+
+  group('cookie_header injection', () {
+    late ProviderPool pool;
+
+    setUp(() {
+      pool = ProviderPool(workers: 1, idle: const Duration(minutes: 5));
+    });
+
+    tearDown(() {
+      pool.close();
+    });
+
+    test(
+      'validates cookie_header injection target and parses pairs strictly',
+      () {
+        final validLower = MetadataCredentialInjection.fromJson(
+          const <String, Object?>{'kind': 'cookie_header', 'name': 'cookie'},
+        );
+        expect(validLower.kind, 'cookie_header');
+        expect(validLower.name, 'cookie');
+
+        final validTitle = MetadataCredentialInjection.fromJson(
+          const <String, Object?>{'kind': 'cookie_header', 'name': 'Cookie'},
+        );
+        expect(validTitle.kind, 'cookie_header');
+
+        for (final badName in const <String>[
+          'set-cookie',
+          'authorization',
+          'x-cookie',
+        ]) {
+          expect(
+            () => MetadataCredentialInjection.fromJson(<String, Object?>{
+              'kind': 'cookie_header',
+              'name': badName,
+            }),
+            throwsA(isA<ValidationError>()),
+          );
+        }
+
+        expect(
+          parseCookieHeaderPairs('locale=ja-jp; session=abc==; flag='),
+          <String, String>{'locale': 'ja-jp', 'session': 'abc==', 'flag': ''},
+        );
+
+        for (final badHeader in const <String>[
+          '',
+          '   ',
+          ';;;',
+          'noequals',
+          'locale=en; badpair',
+          '=noname',
+          'bad name=val',
+          'a=1\r\nX-Injected: 2',
+        ]) {
+          expect(
+            () => parseCookieHeaderPairs(badHeader),
+            throwsA(isA<ValidationError>()),
+            reason: 'Expected cookie header "$badHeader" to be rejected',
+          );
+        }
+      },
+    );
+
+    test(
+      'rejects malformed stored cookie_header value in host constructor',
+      () {
+        final manifest = _manifest(
+          id: 'bad_cookie',
+          settings: const <MetadataSettingField>[
+            MetadataSettingField(
+              key: 'sessionCookies',
+              label: 'Session Cookies',
+              type: 'secret',
+              secret: true,
+              inject: MetadataCredentialInjection(
+                kind: 'cookie_header',
+                name: 'cookie',
+              ),
+            ),
+          ],
+        );
+
+        expect(
+          () => MetadataExtensionHost(
+            id: 'bad_cookie',
+            script: 'function* provider() { return {}; }',
+            manifest: manifest,
+            pool: pool,
+            client: MockClient((_) async => http.Response('{}', 200)),
+            settings: const <String, Object?>{
+              'sessionCookies': 'missing-equals-sign',
+            },
+          ),
+          throwsA(isA<ValidationError>()),
+        );
+      },
+    );
+
+    test('merges JS cookies with injected cookies winning and ignores short values in echo check', () async {
+      final observedCookies = <String, String>{};
+      final client = MockClient((request) async {
+        observedCookies[request.url.host] = request.headers['cookie'] ?? '';
+        // Ordinary HTML contains short cookie value "en" — must NOT trigger
+        // secret-echo rejection.
+        return http.Response(
+          '<html lang="en"><body>welcome en</body></html>',
+          200,
+          headers: <String, String>{'content-type': 'text/html'},
+        );
+      });
+
+      final redactor = SecretRedactor();
+      const rawCookieHeader = 'locale=en; sid=very-long-session-token-9876';
+      final manifest = _manifest(
+        id: 'cookie_merge',
+        hosts: const <String>['api.example.com', 'public.example.org'],
+        settings: const <MetadataSettingField>[
+          MetadataSettingField(
+            key: 'sessionCookies',
+            label: 'Session Cookies',
+            type: 'secret',
+            secret: true,
+            inject: MetadataCredentialInjection(
+              kind: 'cookie_header',
+              name: 'cookie',
+              hosts: <String>['api.example.com'],
+            ),
+          ),
+        ],
+      );
+
+      final host = MetadataExtensionHost(
+        id: 'cookie_merge',
+        script: '''
+function* provider() {
+  yield { host: 'api.example.com', path: '/me', headers: { cookie: 'theme=dark; sid=spoofed-value' } };
+  yield { host: 'public.example.org', path: '/public', headers: { cookie: 'theme=dark' } };
+  return { ok: true };
+}
+''',
+        manifest: manifest,
+        pool: pool,
+        client: client,
+        redactor: redactor,
+        settings: const <String, Object?>{'sessionCookies': rawCookieHeader},
+      );
+      addTearDown(host.close);
+
+      final result = await host.invoke('browse');
+      expect(result['ok'], isTrue);
+      expect(
+        observedCookies['api.example.com'],
+        'theme=dark; sid=very-long-session-token-9876; locale=en',
+      );
+      expect(observedCookies['public.example.org'], 'theme=dark');
+      expect(
+        redactor.redactString('leaked very-long-session-token-9876'),
+        'leaked [REDACTED]',
+      );
+
+      // Long individual cookie value echoed back MUST throw UpstreamError.
+      final echoHost = MetadataExtensionHost(
+        id: 'cookie_merge',
+        script: 'function* provider() { yield { host: "api.example.com", path: "/me" }; return {}; }',
+        manifest: manifest,
+        pool: pool,
+        client: MockClient(
+          (_) async => http.Response(
+            'oops very-long-session-token-9876',
+            200,
+            headers: <String, String>{'content-type': 'text/plain'},
+          ),
+        ),
+        settings: const <String, Object?>{'sessionCookies': rawCookieHeader},
+      );
+      addTearDown(echoHost.close);
+      await expectLater(
+        echoHost.invoke('browse'),
+        throwsA(isA<UpstreamError>()),
+      );
+    });
+  });
+
+  group('manifest.auth.login and invokeLogin', () {
+    late ProviderPool pool;
+
+    setUp(() {
+      pool = ProviderPool(workers: 1, idle: const Duration(minutes: 5));
+    });
+
+    tearDown(() {
+      pool.close();
+    });
+
+    MetadataExtensionManifest authManifest({
+      List<String> hosts = const <String>[
+        'login.example.com',
+        'www.example.com',
+      ],
+      List<String> sessionHosts = const <String>[
+        'login.example.com',
+        'www.example.com',
+      ],
+      String sessionCookieSettingKey = 'sessionCookies',
+      String injectionKind = 'cookie_header',
+      String injectionName = 'cookie',
+      bool settingSecret = true,
+      String operation = 'login',
+    }) {
+      return MetadataExtensionManifest.fromJson(<String, Object?>{
+        'id': 'auth_ext',
+        'name': 'Auth Extension',
+        'version': '1.0.0',
+        'contentRating': 'mixed',
+        'hosts': hosts,
+        'settings': <Map<String, Object?>>[
+          <String, Object?>{
+            'key': 'sessionCookies',
+            'label': 'Session Cookies',
+            'type': settingSecret ? 'secret' : 'text',
+            'secret': settingSecret,
+            'inject': <String, Object?>{
+              'kind': injectionKind,
+              'name': injectionName,
+              'hosts': hosts,
+            },
+          },
+          <String, Object?>{'key': 'locale', 'label': 'Locale', 'type': 'text'},
+        ],
+        'auth': <String, Object?>{
+          'login': <String, Object?>{
+            'label': 'Sign in with account',
+            'description': 'Exchanges credentials for session cookies.',
+            'operation': operation,
+            'fields': const <Map<String, Object?>>[
+              <String, Object?>{
+                'key': 'username',
+                'label': 'Username',
+                'type': 'text',
+                'required': true,
+              },
+              <String, Object?>{
+                'key': 'password',
+                'label': 'Password',
+                'type': 'secret',
+                'required': true,
+              },
+            ],
+            'sessionCookieSettingKey': sessionCookieSettingKey,
+            'sessionHosts': sessionHosts,
+          },
+        },
+      });
+    }
+
+    test('validates and round-trips manifest.auth.login', () {
+      final manifest = authManifest();
+      expect(manifest.authLogin, isNotNull);
+      expect(manifest.authLogin!.operation, 'login');
+      expect(manifest.authLogin!.fields.length, 2);
+      expect(manifest.authLogin!.sessionCookieSettingKey, 'sessionCookies');
+      expect(manifest.authLogin!.sessionHosts, <String>[
+        'login.example.com',
+        'www.example.com',
+      ]);
+
+      final reparsed = MetadataExtensionManifest.fromJson(manifest.toJson());
+      expect(reparsed.toJson(), manifest.toJson());
+
+      // Rejects missing sessionCookieSettingKey.
+      expect(
+        () => authManifest(sessionCookieSettingKey: 'missing'),
+        throwsA(isA<ValidationError>()),
+      );
+      // Rejects non-cookie_header target.
+      expect(
+        () => authManifest(injectionKind: 'cookie', injectionName: 'sid'),
+        throwsA(isA<ValidationError>()),
+      );
+      // Rejects non-secret target.
+      expect(
+        () => authManifest(settingSecret: false),
+        throwsA(isA<ValidationError>()),
+      );
+      // Rejects sessionHost outside manifest.hosts.
+      expect(
+        () => authManifest(sessionHosts: const <String>['other.example.net']),
+        throwsA(isA<ValidationError>()),
+      );
+      // Rejects empty sessionHosts.
+      expect(
+        () => authManifest(sessionHosts: const <String>[]),
+        throwsA(isA<ValidationError>()),
+      );
+    });
+
+    test('substitutes authField in Dart, captures cookies across 302 redirects, never exposes secrets to JS', () async {
+      final seenRequests =
+          <
+            ({
+              Uri uri,
+              String method,
+              String body,
+              String cookie,
+              String contentType,
+            })
+          >[];
+      final client = _CallbackStreamingClient((request) async {
+        final bodyBytes = await request.finalize().toBytes();
+        seenRequests.add((
+          uri: request.url,
+          method: request.method,
+          body: utf8.decode(bodyBytes),
+          cookie: request.headers['cookie'] ?? '',
+          contentType: request.headers['content-type'] ?? '',
+        ));
+        if (request.url.host == 'login.example.com' &&
+            request.url.path == '/signin') {
+          return MultiHeaderStreamedResponse(
+            Stream<List<int>>.value(utf8.encode('redirect')),
+            302,
+            headers: <String, String>{
+              'content-type': 'text/plain',
+              'location': 'https://www.example.com/welcome',
+            },
+            rawHeaders: <String, List<String>>{
+              'content-type': <String>['text/plain'],
+              'location': <String>['https://www.example.com/welcome'],
+              'set-cookie': <String>[
+                'login_sid=login-session-123456; Secure; HttpOnly',
+              ],
+            },
+          );
+        }
+        return MultiHeaderStreamedResponse(
+          Stream<List<int>>.value(utf8.encode('<html>Welcome Alice</html>')),
+          200,
+          headers: <String, String>{
+            'content-type': 'text/html',
+            'cf-mitigated': 'none',
+          },
+          rawHeaders: <String, List<String>>{
+            'content-type': <String>['text/html'],
+            'cf-mitigated': <String>['none'],
+            'set-cookie': <String>[
+              'app_sid=app-session-abcdef; Expires=Wed, 21 Oct 2035 07:28:00 GMT; Secure; HttpOnly',
+              'locale=ja-jp; Secure',
+            ],
+          },
+        );
+      });
+
+      final redactor = SecretRedactor();
+      final host = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider(operation, input) {
+  const res = yield {
+    host: 'login.example.com',
+    method: 'POST',
+    path: '/signin',
+    followRedirects: true,
+    headers: { cookie: 'locale=en' },
+    form: {
+      login_id: { '\$authField': 'username' },
+      password: { '\$authField': 'password' },
+    },
+  };
+  const inputSafe =
+    Array.isArray(input.authFields) &&
+    input.authFields.length === 2 &&
+    input.authFields.includes('username') &&
+    input.authFields.includes('password') &&
+    !JSON.stringify(input).includes('my-super-secret-password') &&
+    !JSON.stringify(input).includes('alice@example.com');
+  const responseSafe =
+    res.status === 200 &&
+    res.cfMitigated === 'none' &&
+    res.cookieNames.includes('app_sid') &&
+    res.cookieNames.includes('locale') &&
+    !JSON.stringify(res).includes('app-session-abcdef');
+  return {
+    ok: inputSafe && responseSafe,
+    accountLabel: 'Alice',
+  };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: client,
+        redactor: redactor,
+        settings: const <String, Object?>{'locale': 'ja'},
+      );
+      addTearDown(host.close);
+
+      final result = await host.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice@example.com',
+          'password': 'my-super-secret-password',
+        },
+      );
+
+      expect(result.ok, isTrue, reason: result.message);
+      expect(result.challenge, isFalse);
+      expect(result.accountLabel, 'Alice');
+      expect(
+        result.cookieHeader,
+        'app_sid=app-session-abcdef; locale=ja-jp; login_sid=login-session-123456',
+      );
+
+      // Verify POST form encoding happened in Dart and 302 converted to GET.
+      expect(seenRequests.length, 2);
+      expect(seenRequests[0].method, 'POST');
+      expect(
+        seenRequests[0].contentType,
+        contains('application/x-www-form-urlencoded'),
+      );
+      expect(
+        seenRequests[0].body,
+        'login_id=alice%40example.com&password=my-super-secret-password',
+      );
+      expect(seenRequests[0].cookie, 'locale=en');
+      expect(seenRequests[1].method, 'GET');
+      expect(seenRequests[1].body, isEmpty);
+      expect(seenRequests[1].uri.toString(), 'https://www.example.com/welcome');
+      // login.example.com cookie must NOT leak to www.example.com on redirect.
+      expect(seenRequests[1].cookie, isNot(contains('login-session-123456')));
+
+      // Redactor knows both password and captured session cookies.
+      expect(
+        redactor.redactString(
+          'leak my-super-secret-password app-session-abcdef',
+        ),
+        'leak [REDACTED] [REDACTED]',
+      );
+    });
+
+    test('stops cross-host redirects without leaking cookies and reports challenge failures', () async {
+      final seenHosts = <String>[];
+      final client = MockClient.streaming((request, _) async {
+        seenHosts.add(request.url.host);
+        return MultiHeaderStreamedResponse(
+          Stream<List<int>>.value(utf8.encode('moved')),
+          302,
+          headers: <String, String>{
+            'content-type': 'text/plain',
+            'location': 'https://evil.example.net/capture?secret=1',
+            'cf-mitigated': 'challenge',
+          },
+          rawHeaders: <String, List<String>>{
+            'content-type': <String>['text/plain'],
+            'location': <String>['https://evil.example.net/capture?secret=1'],
+            'cf-mitigated': <String>['challenge'],
+            'set-cookie': <String>['sid=should-not-leak-12345; Secure'],
+          },
+        );
+      });
+
+      final host = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider() {
+  const res = yield {
+    host: 'login.example.com',
+    method: 'POST',
+    path: '/signin',
+    followRedirects: true,
+    form: {
+      login_id: { '\$authField': 'username' },
+      password: { '\$authField': 'password' },
+    },
+  };
+  return {
+    ok: false,
+    challenge: res.cfMitigated === 'challenge',
+    message: res.location,
+  };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: client,
+      );
+      addTearDown(host.close);
+
+      final result = await host.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice',
+          'password': 'secret-password-xyz',
+        },
+      );
+
+      expect(seenHosts, <String>['login.example.com']);
+      expect(result.ok, isFalse);
+      expect(result.challenge, isTrue);
+      expect(result.message, 'https://evil.example.net/capture');
+      expect(result.cookieHeader, isNull);
+    });
+
+    test('rejects missing auth.login, missing credentials, unknown authField, and echoed password', () async {
+      final noAuthHost = MetadataExtensionHost(
+        id: 'no_auth',
+        script: 'function* provider() { return { ok: true }; }',
+        manifest: _manifest(id: 'no_auth'),
+        pool: pool,
+        client: MockClient((_) async => http.Response('{}', 200)),
+      );
+      addTearDown(noAuthHost.close);
+      await expectLater(
+        noAuthHost.invokeLogin(credentials: const <String, String>{}),
+        throwsA(isA<ValidationError>()),
+      );
+
+      final host = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider() {
+  yield {
+    host: 'login.example.com',
+    method: 'POST',
+    path: '/signin',
+    form: { bad: { '\$authField': 'nope' } },
+  };
+  return { ok: true };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: MockClient((_) async => http.Response('{}', 200)),
+      );
+      addTearDown(host.close);
+      await expectLater(
+        host.invokeLogin(
+          credentials: const <String, String>{'username': 'alice'},
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+      await expectLater(
+        host.invokeLogin(
+          credentials: const <String, String>{
+            'username': 'alice',
+            'password': 'secret-password-xyz',
+          },
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+
+      final echoHost = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider() {
+  yield {
+    host: 'login.example.com',
+    method: 'POST',
+    path: '/signin',
+    form: {
+      login_id: { '\$authField': 'username' },
+      password: { '\$authField': 'password' },
+    },
+  };
+  return { ok: true };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: MockClient(
+          (_) async => http.Response(
+            'error echoing secret-password-xyz',
+            401,
+            headers: <String, String>{'content-type': 'text/plain'},
+          ),
+        ),
+      );
+      addTearDown(echoHost.close);
+      await expectLater(
+        echoHost.invokeLogin(
+          credentials: const <String, String>{
+            'username': 'alice',
+            'password': 'secret-password-xyz',
+          },
+        ),
+        throwsA(isA<UpstreamError>()),
+      );
+    });
+
+    test('returns failure when ok: true yields no session cookies', () async {
+      final host = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider() {
+  yield { host: 'login.example.com', method: 'GET', path: '/check' };
+  return { ok: true };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: MockClient(
+          (_) async => http.Response(
+            'ok',
+            200,
+            headers: <String, String>{'content-type': 'text/plain'},
+          ),
+        ),
+      );
+      addTearDown(host.close);
+
+      final result = await host.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice',
+          'password': 'secret-password-xyz',
+        },
+      );
+      expect(result.ok, isFalse);
+      expect(result.cookieHeader, isNull);
+    });
+
+    test('forwards Domain=.dlsite.com cookies across allowlisted hosts during invokeLogin', () async {
+      final seenPlayCookies = <String>[];
+      final manifest = MetadataExtensionManifest.fromJson(<String, Object?>{
+        'id': 'dlsite_auth',
+        'name': 'DLsite Auth Fixture',
+        'version': '1.0.0',
+        'contentRating': 'mixed',
+        'hosts': const <String>[
+          'login.dlsite.com',
+          'www.dlsite.com',
+          'play.dlsite.com',
+        ],
+        'settings': const <Map<String, Object?>>[
+          <String, Object?>{
+            'key': 'sessionCookies',
+            'label': 'Session Cookies',
+            'type': 'secret',
+            'secret': true,
+            'inject': <String, Object?>{
+              'kind': 'cookie_header',
+              'name': 'cookie',
+              'hosts': <String>['www.dlsite.com', 'play.dlsite.com'],
+            },
+          },
+        ],
+        'auth': const <String, Object?>{
+          'login': <String, Object?>{
+            'label': 'Sign in',
+            'operation': 'login',
+            'fields': <Map<String, Object?>>[
+              <String, Object?>{
+                'key': 'username',
+                'label': 'Username',
+                'type': 'text',
+                'required': true,
+              },
+              <String, Object?>{
+                'key': 'password',
+                'label': 'Password',
+                'type': 'secret',
+                'required': true,
+              },
+            ],
+            'sessionCookieSettingKey': 'sessionCookies',
+            'sessionHosts': <String>['www.dlsite.com', 'play.dlsite.com'],
+          },
+        },
+      });
+
+      final client = _CallbackStreamingClient((request) async {
+        if (request.url.host == 'login.dlsite.com') {
+          return MultiHeaderStreamedResponse(
+            Stream<List<int>>.value(utf8.encode('ok')),
+            200,
+            headers: const <String, String>{'content-type': 'text/plain'},
+            rawHeaders: const <String, List<String>>{
+              'content-type': <String>['text/plain'],
+              'set-cookie': <String>[
+                'sid=abc; Domain=.dlsite.com; Secure; Path=/',
+              ],
+            },
+          );
+        }
+        seenPlayCookies.add(request.headers['cookie'] ?? '');
+        return MultiHeaderStreamedResponse(
+          Stream<List<int>>.value(utf8.encode('ok')),
+          200,
+          headers: const <String, String>{'content-type': 'text/plain'},
+          rawHeaders: const <String, List<String>>{
+            'content-type': <String>['text/plain'],
+          },
+        );
+      });
+
+      final host = MetadataExtensionHost(
+        id: 'dlsite_auth',
+        script: '''
+function* provider() {
+  yield { host: 'login.dlsite.com', method: 'POST', path: '/login', form: { u: { '\$authField': 'username' }, p: { '\$authField': 'password' } } };
+  yield { host: 'play.dlsite.com', method: 'GET', path: '/me' };
+  return { ok: true };
+}
+''',
+        manifest: manifest,
+        pool: pool,
+        client: client,
+      );
+      addTearDown(host.close);
+
+      final result = await host.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice',
+          'password': 'secret-password-xyz',
+        },
+      );
+
+      expect(result.ok, isTrue);
+      expect(seenPlayCookies, <String>['sid=abc']);
+      expect(result.cookieHeader, 'sid=abc');
+    });
+
+    test('strips auth/proxy/JS cookies on cross-host 302 and preserves host-scoped jar cookies', () async {
+      final seenRequests =
+          <
+            ({
+              Uri uri,
+              String? authorization,
+              String? proxyAuthorization,
+              String? cookie,
+            })
+          >[];
+      final client = _CallbackStreamingClient((request) async {
+        seenRequests.add((
+          uri: request.url,
+          authorization: request.headers['authorization'],
+          proxyAuthorization: request.headers['proxy-authorization'],
+          cookie: request.headers['cookie'],
+        ));
+        if (request.url.host == 'login.example.com') {
+          return MultiHeaderStreamedResponse(
+            Stream<List<int>>.value(utf8.encode('redirect')),
+            302,
+            headers: const <String, String>{
+              'content-type': 'text/plain',
+              'location': 'https://www.example.com/after?token=secret-query',
+            },
+            rawHeaders: const <String, List<String>>{
+              'content-type': <String>['text/plain'],
+              'location': <String>[
+                'https://www.example.com/after?token=secret-query',
+              ],
+              'set-cookie': <String>[
+                'shared=yes; Domain=.example.com; Secure; Path=/',
+              ],
+            },
+          );
+        }
+        return MultiHeaderStreamedResponse(
+          Stream<List<int>>.value(utf8.encode('done')),
+          200,
+          headers: const <String, String>{'content-type': 'text/plain'},
+          rawHeaders: const <String, List<String>>{
+            'content-type': <String>['text/plain'],
+          },
+        );
+      });
+
+      final host = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider() {
+  const res = yield {
+    host: 'login.example.com',
+    method: 'GET',
+    path: '/start',
+    followRedirects: true,
+    headers: {
+      authorization: 'Bearer js-token',
+      cookie: 'js_only=leak',
+    },
+  };
+  return {
+    ok: res.finalUrl === 'https://www.example.com/after',
+    message: res.finalUrl,
+  };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: client,
+      );
+      addTearDown(host.close);
+
+      final result = await host.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice',
+          'password': 'secret-password-xyz',
+        },
+      );
+
+      expect(result.ok, isTrue, reason: result.message);
+      expect(seenRequests, hasLength(2));
+      expect(seenRequests[0].authorization, 'Bearer js-token');
+      expect(seenRequests[0].proxyAuthorization, isNull);
+      expect(seenRequests[0].cookie, 'js_only=leak');
+      expect(seenRequests[1].authorization, isNull);
+      expect(seenRequests[1].proxyAuthorization, isNull);
+      expect(seenRequests[1].cookie, 'shared=yes');
+    });
+
+    test('stops cross-host 307 and 308 redirects with authField body without following', () async {
+      for (final status in const <int>[307, 308]) {
+        final seenHosts = <String>[];
+        final client = _CallbackStreamingClient((request) async {
+          seenHosts.add(request.url.host);
+          return MultiHeaderStreamedResponse(
+            Stream<List<int>>.value(utf8.encode('temp redirect')),
+            status,
+            headers: const <String, String>{
+              'content-type': 'text/plain',
+              'location': 'https://www.example.com/replay',
+            },
+            rawHeaders: const <String, List<String>>{
+              'content-type': <String>['text/plain'],
+              'location': <String>['https://www.example.com/replay'],
+            },
+          );
+        });
+
+        final host = MetadataExtensionHost(
+          id: 'auth_ext',
+          script: '''
+function* provider() {
+  const res = yield {
+    host: 'login.example.com',
+    method: 'POST',
+    path: '/signin',
+    followRedirects: true,
+    form: {
+      login_id: { '\$authField': 'username' },
+      password: { '\$authField': 'password' },
+    },
+  };
+  return {
+    ok: false,
+    message: res.status + ':' + res.finalUrl + ':' + res.location,
+  };
+}
+''',
+          manifest: authManifest(),
+          pool: pool,
+          client: client,
+        );
+        addTearDown(host.close);
+
+        final result = await host.invokeLogin(
+          credentials: const <String, String>{
+            'username': 'alice',
+            'password': 'secret-password-xyz',
+          },
+        );
+        expect(seenHosts, <String>['login.example.com']);
+        expect(
+          result.message,
+          '$status:https://login.example.com/signin:https://www.example.com/replay',
+        );
+      }
+    });
+
+    test('omits finalUrl when a secret appears in the final path and preserves same-host redirect query params', () async {
+      final secretHost = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider() {
+  const res = yield {
+    host: 'login.example.com',
+    method: 'GET',
+    path: '/start',
+    followRedirects: true,
+  };
+  return {
+    ok: false,
+    message: ('finalUrl' in res) ? res.finalUrl : 'omitted',
+  };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: _CallbackStreamingClient((request) async {
+          if (request.url.path == '/start') {
+            return MultiHeaderStreamedResponse(
+              Stream<List<int>>.value(utf8.encode('redirect')),
+              302,
+              headers: const <String, String>{
+                'content-type': 'text/plain',
+                'location': 'https://login.example.com/u/secret-password-xyz',
+              },
+              rawHeaders: const <String, List<String>>{
+                'content-type': <String>['text/plain'],
+                'location': <String>[
+                  'https://login.example.com/u/secret-password-xyz',
+                ],
+              },
+            );
+          }
+          return MultiHeaderStreamedResponse(
+            Stream<List<int>>.value(utf8.encode('ok')),
+            200,
+            headers: const <String, String>{'content-type': 'text/plain'},
+            rawHeaders: const <String, List<String>>{
+              'content-type': <String>['text/plain'],
+            },
+          );
+        }),
+      );
+      addTearDown(secretHost.close);
+
+      final secretResult = await secretHost.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice',
+          'password': 'secret-password-xyz',
+        },
+      );
+      expect(secretResult.message, 'omitted');
+
+      final queryManifest = MetadataExtensionManifest.fromJson(
+        <String, Object?>{
+          'id': 'query_auth',
+          'name': 'Query Auth Fixture',
+          'version': '1.0.0',
+          'contentRating': 'mixed',
+          'hosts': const <String>['login.example.com'],
+          'settings': const <Map<String, Object?>>[
+            <String, Object?>{
+              'key': 'sessionCookies',
+              'label': 'Session Cookies',
+              'type': 'secret',
+              'secret': true,
+              'inject': <String, Object?>{
+                'kind': 'cookie_header',
+                'name': 'cookie',
+                'hosts': <String>['login.example.com'],
+              },
+            },
+            <String, Object?>{
+              'key': 'apiKey',
+              'label': 'API Key',
+              'type': 'secret',
+              'secret': true,
+              'inject': <String, Object?>{
+                'kind': 'query',
+                'name': 'api_key',
+                'hosts': <String>['login.example.com'],
+              },
+            },
+          ],
+          'auth': const <String, Object?>{
+            'login': <String, Object?>{
+              'label': 'Sign in',
+              'operation': 'login',
+              'fields': <Map<String, Object?>>[
+                <String, Object?>{
+                  'key': 'username',
+                  'label': 'Username',
+                  'type': 'text',
+                  'required': true,
+                },
+                <String, Object?>{
+                  'key': 'password',
+                  'label': 'Password',
+                  'type': 'secret',
+                  'required': true,
+                },
+              ],
+              'sessionCookieSettingKey': 'sessionCookies',
+              'sessionHosts': <String>['login.example.com'],
+            },
+          },
+        },
+      );
+
+      final seenUris = <Uri>[];
+      final queryHost = MetadataExtensionHost(
+        id: 'query_auth',
+        script: '''
+function* provider() {
+  const res = yield {
+    host: 'login.example.com',
+    method: 'GET',
+    path: '/step1',
+    followRedirects: true,
+  };
+  return { ok: true, accountLabel: res.finalUrl };
+}
+''',
+        manifest: queryManifest,
+        pool: pool,
+        settings: const <String, Object?>{'apiKey': 'inj-key-123'},
+        client: _CallbackStreamingClient((request) async {
+          seenUris.add(request.url);
+          if (request.url.path == '/step1') {
+            return MultiHeaderStreamedResponse(
+              Stream<List<int>>.value(utf8.encode('redirect')),
+              302,
+              headers: const <String, String>{
+                'content-type': 'text/plain',
+                'location': 'https://login.example.com/step2?keep=1&mode=fast',
+              },
+              rawHeaders: const <String, List<String>>{
+                'content-type': <String>['text/plain'],
+                'location': <String>[
+                  'https://login.example.com/step2?keep=1&mode=fast',
+                ],
+                'set-cookie': <String>['sid=ok-123; Secure; Path=/'],
+              },
+            );
+          }
+          return MultiHeaderStreamedResponse(
+            Stream<List<int>>.value(utf8.encode('done')),
+            200,
+            headers: const <String, String>{'content-type': 'text/plain'},
+            rawHeaders: const <String, List<String>>{
+              'content-type': <String>['text/plain'],
+            },
+          );
+        }),
+      );
+      addTearDown(queryHost.close);
+
+      final queryResult = await queryHost.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice',
+          'password': 'secret-password-xyz',
+        },
+      );
+      expect(queryResult.ok, isTrue);
+      expect(queryResult.accountLabel, 'https://login.example.com/step2');
+      expect(seenUris[1].queryParameters, <String, String>{
+        'keep': '1',
+        'mode': 'fast',
+        'api_key': 'inj-key-123',
+      });
+    });
+
+    test('rejects backslash in redirect Location header', () async {
+      final seenUris = <Uri>[];
+      final host = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider() {
+  const res = yield {
+    host: 'login.example.com',
+    method: 'GET',
+    path: '/start',
+    followRedirects: true,
+  };
+  return {
+    ok: false,
+    message: ('location' in res) ? res.location : 'no-location',
+  };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: _CallbackStreamingClient((request) async {
+          seenUris.add(request.url);
+          return MultiHeaderStreamedResponse(
+            Stream<List<int>>.value(utf8.encode('redirect')),
+            302,
+            headers: const <String, String>{
+              'content-type': 'text/plain',
+              'location': r'https://login.example.com\@evil.example.net/',
+            },
+            rawHeaders: const <String, List<String>>{
+              'content-type': <String>['text/plain'],
+              'location': <String>[
+                r'https://login.example.com\@evil.example.net/',
+              ],
+            },
+          );
+        }),
+      );
+      addTearDown(host.close);
+
+      final result = await host.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice',
+          'password': 'secret-password-xyz',
+        },
+      );
+      expect(seenUris, hasLength(1));
+      expect(result.message, 'no-location');
+    });
+  });
 }
 
 Future<String> _readProviderScript(String id) async {
   final dir = await ProviderExtension.directory();
   return File.fromUri(dir.uri.resolve('$id.js')).readAsString();
+}
+
+final class _CallbackStreamingClient extends http.BaseClient {
+  _CallbackStreamingClient(this._handler);
+
+  final Future<http.StreamedResponse> Function(http.BaseRequest request)
+  _handler;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _handler(request);
 }

@@ -86,7 +86,7 @@ final class FulfillmentService {
     ];
     return FulfillmentSystemStatus(
       appName: 'Inkarr',
-      version: '0.7.0',
+      version: '0.8.0',
       mediaType: 'manga',
       capabilities: capabilities,
       providers: providers,
@@ -399,6 +399,37 @@ final class FulfillmentService {
       throw NotFoundError('Library work "$externalId" was not found.');
     }
     return work.toFulfillmentLibraryItem();
+  }
+
+  /// Updates the ongoing chapter monitoring flag for a promoted library work.
+  FulfillmentLibraryItem setWorkMonitoring({
+    required String externalId,
+    String? providerId,
+    required bool monitored,
+  }) {
+    final normalizedProvider = _normalizeOptionalProvider(providerId);
+    final work = normalizedProvider != null
+        ? database.works.findByKey(normalizedProvider, externalId)
+        : database.works.findByExternalId(externalId);
+    if (work == null) {
+      throw NotFoundError('Library work "$externalId" was not found.');
+    }
+    final intervalDays = parseChapterMonitorIntervalDays(
+      database.settings.get('chapterMonitorIntervalDays'),
+    );
+    final nextCheckAt = monitored && intervalDays > 0
+        ? formatSqliteUtcTimestamp(
+            _now().toUtc().add(Duration(days: intervalDays)),
+          )
+        : null;
+    final updated = database.works.updateMonitoringState(
+      providerId: work.providerId,
+      externalId: work.externalId,
+      monitored: monitored,
+      nextChapterCheckAt: nextCheckAt,
+      resetBackoff: monitored,
+    )!;
+    return updated.toFulfillmentLibraryItem();
   }
 
   /// Resolves a disk-cached hydrated cover, direct-child folder cover, or

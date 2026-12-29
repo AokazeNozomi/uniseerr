@@ -11,6 +11,7 @@ import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
+import 'blocklist_service.dart';
 import 'cover_store.dart';
 import 'integration_service.dart';
 import 'metadata_extension_service.dart';
@@ -50,6 +51,7 @@ class DiscoverService {
     required this.integrationService,
     required this.coverStore,
     this.metadataExtensionService,
+    this.blocklistService,
     this.extensionTimeout = defaultExtensionTimeout,
     this.extensionConcurrency = defaultExtensionConcurrency,
     TtlCache<String, Object?>? cache,
@@ -70,6 +72,7 @@ class DiscoverService {
   final IntegrationService integrationService;
   final CoverStore coverStore;
   final MetadataExtensionService? metadataExtensionService;
+  final BlocklistService? blocklistService;
   final Duration extensionTimeout;
   final int extensionConcurrency;
   final ConcurrencyGate _extensionGate;
@@ -592,13 +595,47 @@ class DiscoverService {
       isAdultOverride: effectiveItemIsAdult,
       libraryCache: libraryCache,
     );
+    final libraryItem = _lookupLibraryItem(mediaId, libraryCache);
+    final visibleLibraryItem =
+        libraryItem != null && (!libraryItem.isAdult || effectiveAdult)
+        ? libraryItem
+        : null;
+    final availableSeasons = _extractAvailableSeasons(visibleLibraryItem);
+    final normalizedExternalIds = _normalizeExternalIds(detail.externalIds);
+    final activeRequests = detail.seasons.isNotEmpty
+        ? database.listActiveRequestsForMedia(
+            mediaId,
+            allowAdult: effectiveAdult,
+          )
+        : const <MediaRequestRecord>[];
+    final enrichedSeasons = <Map<String, Object?>>[
+      for (final season in detail.seasons)
+        <String, Object?>{
+          ...season.toJson(),
+          'availabilityStatus': _resolveSeasonAvailability(
+            season.seasonNumber,
+            availableSeasons: availableSeasons,
+            activeRequests: activeRequests,
+          ),
+        },
+    ];
+    final detailAvailability = _resolveSeriesDetailAvailability(
+      baseAvailability: baseItem['availabilityStatus'] as String? ?? 'none',
+      hasLibraryItem: visibleLibraryItem != null,
+      seasons: detail.seasons,
+      availableSeasons: availableSeasons,
+    );
     return <String, Object?>{
       ...baseItem,
+      'availabilityStatus': detailAvailability,
       if (detail.creators.isNotEmpty) 'creator': detail.creators.join(', '),
       if (detail.tags.isNotEmpty) 'genres': detail.tags,
       if (detail.runtimeMinutes != null)
         'durationMinutes': detail.runtimeMinutes,
       if (detail.unitCount != null) 'pageCount': detail.unitCount,
+      if (normalizedExternalIds.isNotEmpty)
+        'externalIds': normalizedExternalIds,
+      if (enrichedSeasons.isNotEmpty) 'seasons': enrichedSeasons,
     };
   }
 
@@ -1302,10 +1339,12 @@ class DiscoverService {
       }
     }
     final libraryItem = _lookupLibraryItem(item.id, libraryCache);
+    final isBlocklisted = blocklistService?.isBlocklisted(item.id) == true;
     final availability = _resolveAvailability(
       item.id,
       libraryItem: libraryItem,
       effectiveAdult: effectiveAdult,
+      isBlocklisted: isBlocklisted,
     );
     final links = <Map<String, Object?>>[];
     if (libraryItem != null &&
@@ -1330,6 +1369,9 @@ class DiscoverService {
     if (effectiveItemIsAdult) {
       serialized['isAdult'] = true;
     }
+    if (isBlocklisted) {
+      serialized['isBlocklisted'] = true;
+    }
     return serialized;
   }
 
@@ -1337,6 +1379,7 @@ class DiscoverService {
     CanonicalMediaId mediaId, {
     required LibraryItemRecord? libraryItem,
     required bool effectiveAdult,
+    bool isBlocklisted = false,
   }) {
     if (libraryItem != null && (!libraryItem.isAdult || effectiveAdult)) {
       return 'available';
@@ -1349,6 +1392,9 @@ class DiscoverService {
       return activeRequest.status == RequestStatus.pending
           ? 'pending'
           : 'requested';
+    }
+    if (isBlocklisted) {
+      return 'blocklisted';
     }
     return 'none';
   }
@@ -1412,4 +1458,81 @@ class DiscoverService {
     String? rail, {
     required bool allowAdult,
   }) => !allowAdult && _findManifestRail(extension, rail)?.adultOnly == true;
+
+  static Set<int> _extractAvailableSeasons(LibraryItemRecord? libraryItem) {
+    if (libraryItem == null) {
+      return const <int>{};
+    }
+    final raw = libraryItem.capabilitiesState['availableSeasons'];
+    if (raw is! List) {
+      return const <int>{};
+    }
+    return <int>{
+      for (final entry in raw)
+        if (entry is int && entry > 0) entry,
+    };
+  }
+
+  static Map<String, Object?> _normalizeExternalIds(
+    Map<String, Object?> externalIds,
+  ) {
+    final normalized = <String, Object?>{};
+    for (final entry in externalIds.entries) {
+      final value = entry.value;
+      if (value is int) {
+        normalized[entry.key] = value;
+      } else if (value is String && value.trim().isNotEmpty) {
+        normalized[entry.key] = value.trim();
+      }
+    }
+    return normalized;
+  }
+
+  static String _resolveSeasonAvailability(
+    int seasonNumber, {
+    required Set<int> availableSeasons,
+    required List<MediaRequestRecord> activeRequests,
+  }) {
+    if (availableSeasons.contains(seasonNumber)) {
+      return 'available';
+    }
+    var hasPending = false;
+    for (final request in activeRequests) {
+      final rawSeasons = request.options['seasons'];
+      final coversSeason = switch (rawSeasons) {
+        List<Object?> _ => rawSeasons.contains(seasonNumber),
+        _ => seasonNumber > 0,
+      };
+      if (!coversSeason) {
+        continue;
+      }
+      if (request.status == RequestStatus.pending) {
+        hasPending = true;
+      } else {
+        return 'requested';
+      }
+    }
+    return hasPending ? 'pending' : 'none';
+  }
+
+  static String _resolveSeriesDetailAvailability({
+    required String baseAvailability,
+    required bool hasLibraryItem,
+    required List<CatalogSeason> seasons,
+    required Set<int> availableSeasons,
+  }) {
+    if (!hasLibraryItem) {
+      return baseAvailability;
+    }
+    final regularSeasons = seasons
+        .where((season) => season.seasonNumber > 0)
+        .toList(growable: false);
+    if (regularSeasons.isNotEmpty && availableSeasons.isNotEmpty) {
+      final allRegularAvailable = regularSeasons.every(
+        (season) => availableSeasons.contains(season.seasonNumber),
+      );
+      return allRegularAvailable ? 'available' : 'partially_available';
+    }
+    return 'available';
+  }
 }

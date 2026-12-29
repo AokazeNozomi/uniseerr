@@ -12,7 +12,7 @@ Phonarr ships with **zero built-in gray-area scrapers**. Third-party audio adapt
 
 Every installed or updated `.px` bundle passes through `UnisourceTrustGate` before it can execute:
 
-1. Add an extension repository URL in **Extensions** (`POST /api/v1/extensions/repos`).
+1. Add an extension repository URL in **Extensions** (`POST /api/v1/extensions/repos`). The repository `name` is optional — when omitted, Phonarr derives a name from the URL and replaces it with the index JSON's declared name after an automatic initial sync (returning `synced` and, on failure, `syncError` while keeping the repository row).
 2. Sync the repository (`POST /api/v1/extensions/repos/{repoId}/sync`) and install a bundle (`POST /api/v1/extensions/{extensionId}/install`).
 3. New bundles enter **`pending_approval`**; updated bundles whose SHA-256 digest differs from the previously approved hash enter **`digest_changed`** and fail closed.
 4. Open **Review Trust Gate** to inspect:

@@ -66,6 +66,8 @@ final class ArrRunnerRpcTransport {
   }
 
   static const int _maxErrorBodyBytes = 64 * 1024;
+  static const Duration _maxRetryAfter = Duration(hours: 24);
+  static final RegExp _digitsOnly = RegExp(r'^\d+$');
   static final Random _secureRandom = Random.secure();
 
   final String serviceName;
@@ -91,7 +93,11 @@ final class ArrRunnerRpcTransport {
       ..body = jsonEncode(body);
     final response = await client.send(request);
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw mapError(response.statusCode, response.body);
+      throw mapError(
+        response.statusCode,
+        response.body,
+        headers: response.headers,
+      );
     }
     final Object? decoded;
     try {
@@ -136,7 +142,11 @@ final class ArrRunnerRpcTransport {
       )..headers.addAll(_headers()),
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw mapError(response.statusCode, response.body);
+      throw mapError(
+        response.statusCode,
+        response.body,
+        headers: response.headers,
+      );
     }
   }
 
@@ -217,7 +227,7 @@ final class ArrRunnerRpcTransport {
         timeoutMessage: '$serviceName media stream error response timed out.',
       );
       final errorBody = utf8.decode(errorBytes, allowMalformed: true);
-      throw mapError(response.statusCode, errorBody);
+      throw mapError(response.statusCode, errorBody, headers: response.headers);
     }
 
     final framing = response.headers[mediaStreamFramingHeader];
@@ -435,7 +445,11 @@ final class ArrRunnerRpcTransport {
   /// Maps an HTTP error response from the runner into a typed [DomainError],
   /// preserving structured `{"error": {"code": ..., "message": ...}}` fields
   /// when present.
-  DomainError mapError(int statusCode, String rawBody) {
+  DomainError mapError(
+    int statusCode,
+    String rawBody, {
+    Map<String, String>? headers,
+  }) {
     final parsed = _parseStructuredError(rawBody);
     final code = parsed?.code;
     final message = parsed?.message != null
@@ -453,13 +467,55 @@ final class ArrRunnerRpcTransport {
         message,
         code: code ?? 'unsupported_media_type',
       ),
-      429 => RateLimitError(message, code: code ?? 'rate_limited'),
+      429 => RateLimitError(
+        message,
+        code: code ?? 'rate_limited',
+        retryAfter: _parseRetryAfter(headers),
+      ),
       503 => ServiceUnavailableError(
         message,
         code: code ?? 'service_unavailable',
       ),
       _ => UpstreamError(message, code: code ?? 'upstream_error'),
     };
+  }
+
+  static Duration? _parseRetryAfter(Map<String, String>? headers) {
+    if (headers == null || headers.isEmpty) {
+      return null;
+    }
+    String? rawValue;
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == 'retry-after') {
+        rawValue = entry.value.trim();
+        break;
+      }
+    }
+    if (rawValue == null || rawValue.isEmpty) {
+      return null;
+    }
+    if (_digitsOnly.hasMatch(rawValue)) {
+      final parsedSeconds = int.tryParse(rawValue);
+      if (parsedSeconds == null || parsedSeconds > _maxRetryAfter.inSeconds) {
+        return _maxRetryAfter;
+      }
+      return Duration(seconds: parsedSeconds);
+    }
+    try {
+      final retryAt = HttpDate.parse(rawValue).toUtc();
+      final delta = retryAt.difference(DateTime.now().toUtc());
+      if (delta.isNegative) {
+        return Duration.zero;
+      }
+      if (delta > _maxRetryAfter) {
+        return _maxRetryAfter;
+      }
+      return delta;
+    } on HttpException {
+      return null;
+    } on FormatException {
+      return null;
+    }
   }
 
   /// Releases the underlying HTTP client when owned by this transport.

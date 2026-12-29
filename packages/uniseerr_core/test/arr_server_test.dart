@@ -183,6 +183,97 @@ void main() {
         isFalse,
       );
     });
+
+    test('markTranslateRequested, isTranslateRequested, and findActiveByMedia work against migrated fulfillment_requests', () {
+      manager.database.execute(
+        'ALTER TABLE fulfillment_requests '
+        'ADD COLUMN translate_requested INTEGER NOT NULL DEFAULT 0 '
+        'CHECK (translate_requested IN (0, 1));',
+      );
+      final requests = FulfillmentRequestRepository(manager);
+      final t1 = formatSqliteUtcTimestamp(DateTime.utc(2026, 1, 1, 0, 0, 1));
+      final t2 = formatSqliteUtcTimestamp(DateTime.utc(2026, 1, 1, 0, 0, 2));
+      final t3 = formatSqliteUtcTimestamp(DateTime.utc(2026, 1, 1, 0, 0, 3));
+
+      FulfillmentRequestRecord buildRecord(
+        String id, {
+        required String providerId,
+        required String externalId,
+        required String status,
+        required String timestamp,
+      }) => FulfillmentRequestRecord(
+        remoteRequestId: id,
+        providerId: providerId,
+        externalId: externalId,
+        title: 'Title $id',
+        requestedBy: 'admin',
+        status: status,
+        progressPercent: 0,
+        stage: status,
+        isAdult: false,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      );
+
+      requests
+        ..insert(
+          buildRecord(
+            'req-done',
+            providerId: 'Ext-A',
+            externalId: 'RJ01234567',
+            status: 'completed',
+            timestamp: t3,
+          ),
+        )
+        ..insert(
+          buildRecord(
+            'req-old-active',
+            providerId: 'Ext-A',
+            externalId: 'RJ01234567',
+            status: 'queued',
+            timestamp: t1,
+          ),
+        )
+        ..insert(
+          buildRecord(
+            'req-new-active',
+            providerId: ' ext-a ',
+            externalId: ' rj01234567 ',
+            status: 'downloading',
+            timestamp: t2,
+          ),
+        );
+
+      expect(requests.isTranslateRequested('missing'), isFalse);
+      expect(requests.isTranslateRequested('req-new-active'), isFalse);
+
+      final active = requests.findActiveByMedia(
+        providerId: 'EXT-A',
+        externalId: 'rj01234567',
+      );
+      expect(active?.remoteRequestId, 'req-new-active');
+
+      final excluded = requests.findActiveByMedia(
+        providerId: 'EXT-A',
+        externalId: 'rj01234567',
+        excludeRemoteRequestId: 'req-new-active',
+      );
+      expect(excluded?.remoteRequestId, 'req-old-active');
+
+      expect(
+        requests.findActiveByMedia(providerId: '   ', externalId: 'RJ01234567'),
+        isNull,
+      );
+      expect(
+        requests.findActiveByMedia(providerId: 'ext-a', externalId: ''),
+        isNull,
+      );
+
+      requests.markTranslateRequested('req-new-active');
+      expect(requests.isTranslateRequested('req-new-active'), isTrue);
+      final updated = requests.findById('req-new-active')!;
+      expect(updated.updatedAt, isNot(t2));
+    });
   });
 
   group('setting_redaction', () {

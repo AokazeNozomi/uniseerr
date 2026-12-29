@@ -37,7 +37,28 @@ export interface LibraryWork {
   hasComicInfo: boolean;
   coverUrl?: string | null;
   tags: string[];
+  monitored: boolean;
+  seriesStatus?: string | null;
+  lastChapterCheckAt?: string | null;
+  nextChapterCheckAt?: string | null;
   updatedAt?: string | null;
+}
+
+export interface ChapterCheckSummary {
+  checked: number;
+  enqueued: number;
+  skipped: number;
+  rateLimitedExtensions: string[];
+}
+
+export interface ChapterSingleCheckResult {
+  checked: number;
+  enqueued: number;
+  skipped: number;
+  newChapters: number;
+  rateLimited?: boolean;
+  seriesStatus?: string | null;
+  reason?: string | null;
 }
 
 export interface ActionResult {
@@ -73,9 +94,13 @@ export interface InkarrSettings {
   mangaPath: string;
   doujinshiPath: string;
   autoHydrateAniList: boolean;
+  chapterMonitorIntervalDays: number;
+  autoMonitorManga: boolean;
   integrations: IntegrationSummary[];
 }
 
 export interface UpdateSettingsInput {
   autoHydrateAniList?: boolean;
+  chapterMonitorIntervalDays?: number;
+  autoMonitorManga?: boolean;
 }

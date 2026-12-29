@@ -41,10 +41,18 @@ final class InkarrConfig implements ArrAuthConfig {
     this.webhookInstanceId = 'inkarr',
     this.staticDir,
     this.anilistEnabled = true,
+    this.chapterMonitorTickMinutes = 60,
   }) : trustedProxyPolicy = TrustedProxyPolicy.parse(trustedProxies),
        remotePathMappings = RemotePathMapping.parseJsonList(
          remotePathMappingsJson,
        ) {
+    if (chapterMonitorTickMinutes < 0) {
+      throw ArgumentError.value(
+        chapterMonitorTickMinutes,
+        'chapterMonitorTickMinutes',
+        'Must be >= 0 (0 disables background scheduler).',
+      );
+    }
     if (port < 1 || port > 65535) {
       throw ArgumentError.value(port, 'port', 'Must be between 1 and 65535.');
     }
@@ -78,6 +86,15 @@ final class InkarrConfig implements ArrAuthConfig {
       throw FormatException('Invalid PORT value "$rawPort".');
     }
     final rawAuthMode = _nonEmpty(env['AUTH_MODE']);
+    final rawMonitorTick = _nonEmpty(env['CHAPTER_MONITOR_TICK_MINUTES']);
+    final chapterMonitorTickMinutes = rawMonitorTick == null
+        ? 60
+        : int.tryParse(rawMonitorTick);
+    if (chapterMonitorTickMinutes == null || chapterMonitorTickMinutes < 0) {
+      throw FormatException(
+        'Invalid CHAPTER_MONITOR_TICK_MINUTES value "$rawMonitorTick".',
+      );
+    }
     return InkarrConfig(
       port: port,
       bindHost: _nonEmpty(env['BIND_HOST']) ?? '0.0.0.0',
@@ -113,6 +130,7 @@ final class InkarrConfig implements ArrAuthConfig {
       webhookInstanceId: _nonEmpty(env['WEBHOOK_INSTANCE_ID']) ?? 'inkarr',
       staticDir: _nonEmpty(env['STATIC_DIR']),
       anilistEnabled: _parseBool(env['ANILIST_ENABLED'], defaultValue: true),
+      chapterMonitorTickMinutes: chapterMonitorTickMinutes,
     );
   }
 
@@ -154,6 +172,7 @@ final class InkarrConfig implements ArrAuthConfig {
   final String webhookInstanceId;
   final String? staticDir;
   final bool anilistEnabled;
+  final int chapterMonitorTickMinutes;
 
   String get databasePath => path.join(configDir, 'Inkarr.db');
   String get extensionsDirectory => path.join(configDir, 'extensions');
@@ -212,6 +231,7 @@ final class InkarrConfig implements ArrAuthConfig {
     'webhookInstanceId': webhookInstanceId,
     'staticDirConfigured': _isSet(staticDir),
     'anilistEnabled': anilistEnabled,
+    'chapterMonitorTickMinutes': chapterMonitorTickMinutes,
   };
 
   static bool _parseBool(String? raw, {required bool defaultValue}) {

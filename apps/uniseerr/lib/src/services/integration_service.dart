@@ -76,6 +76,7 @@ class IntegrationService {
         kind == ServiceInstanceKind.whisparr;
     final enabled = _optionalBool(payload, 'enabled') ?? true;
     final isDefault = _optionalBool(payload, 'isDefault') ?? false;
+    final is4k = _optionalBool(payload, 'is4k') ?? false;
     final mediaTypes = _parseMediaTypes(payload['mediaTypes'], kind);
     final defaultRootFolder = _optionalNonBlankString(
       payload,
@@ -85,7 +86,22 @@ class IntegrationService {
       payload,
       'defaultQualityProfileId',
     );
-    final extra = <String, Object?>{'isDefault': isDefault};
+    final defaultScryerQualityProfileId = _optionalNonBlankString(
+      payload,
+      'defaultScryerQualityProfileId',
+    );
+    final defaultScryerLibraryId = _optionalNonBlankString(
+      payload,
+      'defaultScryerLibraryId',
+    );
+    final defaultTags = _parseTagsList(payload, 'defaultTags');
+    final extra = <String, Object?>{
+      'isDefault': isDefault,
+      'is4k': is4k,
+      'defaultScryerQualityProfileId': ?defaultScryerQualityProfileId,
+      'defaultScryerLibraryId': ?defaultScryerLibraryId,
+      if (defaultTags.isNotEmpty) 'defaultTags': defaultTags,
+    };
 
     final created = database.createInstance(
       id: id,
@@ -169,6 +185,55 @@ class IntegrationService {
     final isDefault = _optionalBool(payload, 'isDefault');
     if (isDefault != null) {
       nextExtra['isDefault'] = isDefault;
+    }
+    final is4k = _optionalBool(payload, 'is4k');
+    if (is4k != null) {
+      nextExtra['is4k'] = is4k;
+    }
+    final clearDefaultScryerQualityProfileId =
+        _optionalBool(payload, 'clearDefaultScryerQualityProfileId') ?? false;
+    if (clearDefaultScryerQualityProfileId) {
+      _validateClearConflict(
+        payload,
+        'defaultScryerQualityProfileId',
+        'clearDefaultScryerQualityProfileId',
+      );
+      nextExtra.remove('defaultScryerQualityProfileId');
+    } else if (payload.containsKey('defaultScryerQualityProfileId')) {
+      final value = _optionalNonBlankString(
+        payload,
+        'defaultScryerQualityProfileId',
+      );
+      if (value == null) {
+        nextExtra.remove('defaultScryerQualityProfileId');
+      } else {
+        nextExtra['defaultScryerQualityProfileId'] = value;
+      }
+    }
+    final clearDefaultScryerLibraryId =
+        _optionalBool(payload, 'clearDefaultScryerLibraryId') ?? false;
+    if (clearDefaultScryerLibraryId) {
+      _validateClearConflict(
+        payload,
+        'defaultScryerLibraryId',
+        'clearDefaultScryerLibraryId',
+      );
+      nextExtra.remove('defaultScryerLibraryId');
+    } else if (payload.containsKey('defaultScryerLibraryId')) {
+      final value = _optionalNonBlankString(payload, 'defaultScryerLibraryId');
+      if (value == null) {
+        nextExtra.remove('defaultScryerLibraryId');
+      } else {
+        nextExtra['defaultScryerLibraryId'] = value;
+      }
+    }
+    if (payload.containsKey('defaultTags')) {
+      final tags = _parseTagsList(payload, 'defaultTags');
+      if (tags.isEmpty) {
+        nextExtra.remove('defaultTags');
+      } else {
+        nextExtra['defaultTags'] = tags;
+      }
     }
 
     final updated = database.updateInstance(
@@ -372,24 +437,145 @@ class IntegrationService {
     };
   }
 
+  /// Fetches live root folders, quality profiles, tags (and Scryer libraries)
+  /// from an `*arr` v3 or Scryer instance.
+  Future<Map<String, Object?>> getInstanceOptions(String instanceId) async {
+    final instance = database.getInstanceById(instanceId);
+    if (instance == null) {
+      throw NotFoundError('Service instance "$instanceId" was not found.');
+    }
+    final apiKey = instance.apiKey ?? '';
+    switch (instance.kind) {
+      case ServiceInstanceKind.radarr:
+        final client = RadarrClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final rootFolders = await client.getRootFolders();
+          final qualityProfiles = await client.getQualityProfiles();
+          final tags = await client.getTags();
+          return <String, Object?>{
+            'rootFolders': rootFolders
+                .map((entry) => entry.toJson())
+                .toList(growable: false),
+            'qualityProfiles': qualityProfiles
+                .map((entry) => entry.toJson())
+                .toList(growable: false),
+            'tags': tags.map((entry) => entry.toJson()).toList(growable: false),
+          };
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.sonarr:
+      case ServiceInstanceKind.whisparr:
+        final serviceLabel = instance.kind == ServiceInstanceKind.whisparr
+            ? 'Whisparr'
+            : 'Sonarr';
+        final client = SonarrClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          serviceName: serviceLabel,
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final rootFolders = await client.getRootFolders();
+          final qualityProfiles = await client.getQualityProfiles();
+          final tags = await client.getTags();
+          return <String, Object?>{
+            'rootFolders': rootFolders
+                .map((entry) => entry.toJson())
+                .toList(growable: false),
+            'qualityProfiles': qualityProfiles
+                .map((entry) => entry.toJson())
+                .toList(growable: false),
+            'tags': tags.map((entry) => entry.toJson()).toList(growable: false),
+          };
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.scryer:
+        final facet = instance.mediaTypes.contains(MediaType.anime)
+            ? 'anime'
+            : instance.mediaTypes.contains(MediaType.movie)
+            ? 'movie'
+            : 'series';
+        final client = ScryerClient(
+          baseUrl: instance.baseUrl,
+          apiKey: apiKey,
+          httpClient: httpClient,
+          redactor: redactor,
+        );
+        try {
+          final rootFolders = await client.getRootFolders(facet);
+          final qualityProfiles = await client.getQualityProfiles(facet: facet);
+          final tags = await client.getTagDefinitions();
+          final libraries = await client.getLibraries(facet: facet);
+          return <String, Object?>{
+            'facet': facet,
+            'rootFolders': rootFolders
+                .map((entry) => entry.toJson())
+                .toList(growable: false),
+            'qualityProfiles': qualityProfiles
+                .map((entry) => entry.toJson())
+                .toList(growable: false),
+            'tags': tags.map((entry) => entry.toJson()).toList(growable: false),
+            'libraries': libraries
+                .map((entry) => entry.toJson())
+                .toList(growable: false),
+          };
+        } finally {
+          client.close();
+        }
+      case ServiceInstanceKind.inkarr:
+      case ServiceInstanceKind.phonarr:
+      case ServiceInstanceKind.jellyfin:
+      case ServiceInstanceKind.komga:
+      case ServiceInstanceKind.shoko:
+        throw ValidationError(
+          'Service kind "${instance.kind.wireValue}" does not support fetchable options.',
+        );
+    }
+  }
+
   /// Selects the best enabled instance matching [kind] (preferring
-  /// `isDefault`, matching adult flag when specified).
+  /// `isDefault`, matching adult flag when specified, and strictly isolating
+  /// 4K instances from non-4K requests).
   ServiceInstanceRecord? selectPreferredInstance(
     ServiceInstanceKind kind, {
     bool? isAdult,
+    bool is4k = false,
+    MediaType? mediaType,
   }) {
-    final candidates = database.listInstances(kind: kind, enabled: true);
+    final candidates = database
+        .listInstances(kind: kind, enabled: true)
+        .where(
+          (entry) =>
+              mediaType == null ||
+              entry.mediaTypes.isEmpty ||
+              entry.mediaTypes.contains(mediaType),
+        )
+        .toList(growable: false);
     if (candidates.isEmpty) {
       return null;
     }
+    final tierCandidates = is4k
+        ? candidates.where((entry) => entry.extra['is4k'] == true).toList()
+        : candidates.where((entry) => entry.extra['is4k'] != true).toList();
+    if (tierCandidates.isEmpty) {
+      return null;
+    }
     final filtered = isAdult == null
-        ? candidates
-        : candidates.where((entry) => entry.isAdult == isAdult).toList();
+        ? tierCandidates
+        : tierCandidates.where((entry) => entry.isAdult == isAdult).toList();
     final pool = filtered.isNotEmpty
         ? filtered
         : (isAdult == true
-              ? candidates
-              : candidates.where((entry) => !entry.isAdult).toList());
+              ? tierCandidates
+              : tierCandidates.where((entry) => !entry.isAdult).toList());
     if (pool.isEmpty) {
       return null;
     }
@@ -529,5 +715,30 @@ class IntegrationService {
       throw ValidationError('Field "$key" must be a non-empty string.');
     }
     return value.trim();
+  }
+
+  static List<String> _parseTagsList(Map<String, Object?> json, String key) {
+    if (!json.containsKey(key) || json[key] == null) {
+      return const <String>[];
+    }
+    final raw = json[key];
+    if (raw is! List) {
+      throw ValidationError('Field "$key" must be an array of strings.');
+    }
+    final result = <String>[];
+    final seenLower = <String>{};
+    for (final entry in raw) {
+      if (entry is! String) {
+        throw ValidationError('Field "$key" entries must be strings.');
+      }
+      final trimmed = entry.trim();
+      if (trimmed.isEmpty) {
+        continue;
+      }
+      if (seenLower.add(trimmed.toLowerCase())) {
+        result.add(trimmed);
+      }
+    }
+    return result;
   }
 }

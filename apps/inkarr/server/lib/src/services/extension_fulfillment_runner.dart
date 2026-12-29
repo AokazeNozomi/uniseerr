@@ -59,6 +59,7 @@ final class ExtensionFulfillmentRunner {
   })
   maybeAutoHydrateAniList;
   final Future<void> Function({
+    String? remoteRequestId,
     required FulfillmentRequestPayload request,
     required MangaWorkRecord workRecord,
     required File lastCbzFile,
@@ -88,21 +89,68 @@ final class ExtensionFulfillmentRunner {
       return;
     }
 
+    final Set<String>? requestedChapterIds;
+    if (request.options.containsKey('chapterIds') &&
+        request.options['chapterIds'] != null) {
+      final rawChapterIds = request.options['chapterIds'];
+      if (rawChapterIds is! List) {
+        throw const TerminalJobError(
+          'options.chapterIds must be a list of non-empty chapter IDs.',
+        );
+      }
+      final parsedChapterIds = rawChapterIds
+          .whereType<String>()
+          .map((id) => id.trim())
+          .where((id) => id.isNotEmpty)
+          .toSet();
+      if (parsedChapterIds.isEmpty) {
+        throw const TerminalJobError(
+          'options.chapterIds must contain at least one non-empty chapter ID.',
+        );
+      }
+      requestedChapterIds = parsedChapterIds;
+    } else {
+      requestedChapterIds = null;
+    }
     final requestedChapterId = request.options['chapterId'] is String
         ? (request.options['chapterId'] as String).trim()
         : null;
-    final chapters = requestedChapterId != null && requestedChapterId.isNotEmpty
-        ? detailResult.chapters
-              .where((chapter) => chapter.chapterId == requestedChapterId)
+    final List<RunnerChapterEntry> chapters;
+    if (requestedChapterIds != null) {
+      final chapterIdFilter = requestedChapterIds;
+      chapters =
+          detailResult.chapters
+              .where(
+                (chapter) => chapterIdFilter.contains(chapter.chapterId.trim()),
+              )
               .toList(growable: false)
-        : (List<RunnerChapterEntry>.from(detailResult.chapters)..sort(
-            (left, right) => left.sourceOrder.compareTo(right.sourceOrder),
-          ));
+            ..sort(
+              (left, right) => left.sourceOrder.compareTo(right.sourceOrder),
+            );
+    } else if (requestedChapterId != null && requestedChapterId.isNotEmpty) {
+      chapters = detailResult.chapters
+          .where((chapter) => chapter.chapterId == requestedChapterId)
+          .toList(growable: false);
+    } else {
+      chapters = List<RunnerChapterEntry>.from(detailResult.chapters)
+        ..sort((left, right) => left.sourceOrder.compareTo(right.sourceOrder));
+    }
     if (chapters.isEmpty) {
       throw TerminalJobError(
         'No chapters found for "$targetExternalId" on "${extension.id}".',
       );
     }
+
+    final seriesStatus = extractSeriesStatusFromDetail(
+      detailResult.detail,
+      detailResult.context,
+    );
+    final workExistedBefore =
+        libraryService.database.works.findByKey(
+          extension.id,
+          request.externalId,
+        ) !=
+        null;
 
     // Check total source chapters (not filtered selection) so single-chapter
     // grabs of a multi-chapter series stay under manga/<series>/ instead of
@@ -329,6 +377,16 @@ final class ExtensionFulfillmentRunner {
         if (result != null) {
           warnings.addAll(result.warnings);
           lastResult = result;
+          libraryService.database.works.mergeDownloadedChapters(
+            providerId: extension.id,
+            externalId: request.externalId,
+            chapterKeys: <String>[
+              chapter.chapterId,
+              if (chapter.chapterNumber != null)
+                normalizeChapterNumberKey(chapter.chapterNumber!),
+            ],
+            seriesStatus: seriesStatus,
+          );
         }
       } finally {
         await deleteDirectoryBestEffort(chapterDir);
@@ -337,6 +395,31 @@ final class ExtensionFulfillmentRunner {
 
     if (isRequestInactive(remoteRequestId)) {
       return;
+    }
+    if (lastResult != null &&
+        !workExistedBefore &&
+        !isOneshot &&
+        !isTerminalSeriesStatus(seriesStatus) &&
+        libraryService.database.settings.getBool(
+          'autoMonitorManga',
+          defaultValue: false,
+        )) {
+      final intervalDays = parseChapterMonitorIntervalDays(
+        libraryService.database.settings.get('chapterMonitorIntervalDays'),
+      );
+      if (intervalDays > 0) {
+        final nowUtc = (libraryService.clock ?? DateTime.now)().toUtc();
+        libraryService.database.works.updateMonitoringState(
+          providerId: extension.id,
+          externalId: request.externalId,
+          monitored: true,
+          nextChapterCheckAt: formatSqliteUtcTimestamp(
+            nowUtc.add(Duration(days: intervalDays)),
+          ),
+          seriesStatus: seriesStatus,
+          resetBackoff: true,
+        );
+      }
     }
     await maybeAutoHydrateAniList(
       providerId: extension.id,
@@ -348,6 +431,7 @@ final class ExtensionFulfillmentRunner {
     }
     if (lastResult != null && maybeSubmitKeigoSub != null) {
       await maybeSubmitKeigoSub!(
+        remoteRequestId: remoteRequestId,
         request: request,
         workRecord: lastResult.workRecord,
         lastCbzFile: lastResult.cbzFile,

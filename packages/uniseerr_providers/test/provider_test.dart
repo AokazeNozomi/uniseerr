@@ -227,4 +227,68 @@ function* provider() {
     );
     expect(items.single['ok'], isTrue);
   });
+
+  test('tmdb.js detail for tv returns seasons metadata', () async {
+    final client = MockClient((request) async {
+      expect(request.url.host, 'api.themoviedb.org');
+      expect(request.url.path, '/3/tv/1396');
+      return http.Response(
+        jsonEncode({
+          'id': 1396,
+          'name': 'Example Series',
+          'adult': false,
+          'first_air_date': '2020-01-01',
+          'number_of_episodes': 22,
+          'external_ids': {'tvdb_id': 81189, 'imdb_id': 'tt0903747'},
+          'seasons': [
+            {
+              'season_number': 0,
+              'name': 'Specials',
+              'episode_count': 2,
+              'air_date': '2020-02-01',
+            },
+            {'season_number': 1, 'episode_count': 10, 'air_date': '2020-01-01'},
+            {
+              'season_number': 2,
+              'name': 'Season Two',
+              'episode_count': 12,
+              'air_date': null,
+            },
+            {'season_number': 'bad', 'name': 'Ignored'},
+          ],
+        }),
+        200,
+      );
+    });
+    final tmdb = CatalogExtension(
+      'tmdb',
+      'api.themoviedb.org',
+      client: client,
+      querySecret: 'fixture-tmdb-key',
+    );
+    addTearDown(tmdb.close);
+
+    final items = await tmdb.items('detail', {'mediaType': 'tv', 'id': 1396});
+    expect(items, hasLength(1));
+    expect(items.single['externalIds'], {
+      'tmdbId': 1396,
+      'tvdbId': 81189,
+      'imdbId': 'tt0903747',
+    });
+    expect(items.single['seasons'], [
+      {
+        'seasonNumber': 0,
+        'name': 'Specials',
+        'episodeCount': 2,
+        'airDate': '2020-02-01',
+      },
+      {
+        'seasonNumber': 1,
+        'name': 'Season 1',
+        'episodeCount': 10,
+        'airDate': '2020-01-01',
+      },
+      {'seasonNumber': 2, 'name': 'Season Two', 'episodeCount': 12},
+    ]);
+  });
 }

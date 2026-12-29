@@ -387,7 +387,10 @@ Future<Socket> _defaultSocketConnector(
   return Socket.connect(address, port, timeout: timeout);
 }
 
-Stream<List<int>> _enforceResponseLimits(
+/// Enforces [maxResponseBytes] and [deadline] on [response], rejecting
+/// oversized declared `Content-Length` headers upfront and capping streamed
+/// chunks.
+Stream<List<int>> enforceResponseLimits(
   HttpClientResponse response, {
   required int maxResponseBytes,
   required DateTime deadline,
@@ -712,7 +715,7 @@ class PublicHttpClient extends http.BaseClient {
       final declaredLength = ioResponse.contentLength >= 0
           ? ioResponse.contentLength
           : null;
-      final cappedStream = _enforceResponseLimits(
+      final cappedStream = enforceResponseLimits(
         ioResponse,
         maxResponseBytes: maxResponseBytes,
         deadline: deadline,
@@ -848,7 +851,7 @@ class NoRedirectHttpClient extends http.BaseClient {
     final declaredLength = ioResponse.contentLength >= 0
         ? ioResponse.contentLength
         : null;
-    final cappedStream = _enforceResponseLimits(
+    final cappedStream = enforceResponseLimits(
       ioResponse,
       maxResponseBytes: maxResponseBytes,
       deadline: deadline,

@@ -142,6 +142,7 @@ final class MetadataExtensionRecord {
     required this.isBuiltin,
     required this.enabled,
     required this.showInDiscover,
+    this.useProxy,
     Map<String, Object?> settings = const <String, Object?>{},
     required this.contentRating,
     List<String> languages = const <String>[],
@@ -160,6 +161,7 @@ final class MetadataExtensionRecord {
 
   factory MetadataExtensionRecord.fromRow(Row row) {
     final rawTrustedAt = row['trusted_at'] as String?;
+    final rawUseProxy = row['use_proxy'] as int?;
     return MetadataExtensionRecord(
       id: row['id'] as String,
       name: row['name'] as String,
@@ -177,6 +179,7 @@ final class MetadataExtensionRecord {
       isBuiltin: (row['is_builtin'] as int) != 0,
       enabled: (row['enabled'] as int) != 0,
       showInDiscover: (row['show_in_discover'] as int) != 0,
+      useProxy: rawUseProxy == null ? null : rawUseProxy != 0,
       settings: decodeJsonMap(row['settings_json'] as String),
       contentRating: row['content_rating'] as String,
       languages: _decodeStringList(row['languages_json'] as String),
@@ -203,6 +206,7 @@ final class MetadataExtensionRecord {
   final bool isBuiltin;
   final bool enabled;
   final bool showInDiscover;
+  final bool? useProxy;
   final Map<String, Object?> settings;
   final String contentRating;
   final List<String> languages;
@@ -243,14 +247,23 @@ final class MetadataExtensionRepository {
   // Repositories
   // ---------------------------------------------------------------------------
 
-  List<MetadataExtensionRepoRecord> listRepos() {
-    final rows = _database.select('''
-      SELECT r.*, (
-        SELECT COUNT(*) FROM metadata_repo_entries e WHERE e.repo_id = r.id
-      ) AS entry_count
-      FROM metadata_extension_repos r
-      ORDER BY r.name COLLATE NOCASE ASC, r.id ASC;
-      ''');
+  List<MetadataExtensionRepoRecord> listRepos({bool allowAdult = true}) {
+    final rows = allowAdult
+        ? _database.select('''
+            SELECT r.*, (
+              SELECT COUNT(*) FROM metadata_repo_entries e WHERE e.repo_id = r.id
+            ) AS entry_count
+            FROM metadata_extension_repos r
+            ORDER BY r.name COLLATE NOCASE ASC, r.id ASC;
+            ''')
+        : _database.select('''
+            SELECT r.*, (
+              SELECT COUNT(*) FROM metadata_repo_entries e
+              WHERE e.repo_id = r.id AND e.content_rating != 'adult'
+            ) AS entry_count
+            FROM metadata_extension_repos r
+            ORDER BY r.name COLLATE NOCASE ASC, r.id ASC;
+            ''');
     return rows
         .map(
           (row) => MetadataExtensionRepoRecord.fromRow(
@@ -261,18 +274,34 @@ final class MetadataExtensionRepository {
         .toList(growable: false);
   }
 
-  MetadataExtensionRepoRecord? getRepoById(String id) {
-    final rows = _database.select(
-      '''
-      SELECT r.*, (
-        SELECT COUNT(*) FROM metadata_repo_entries e WHERE e.repo_id = r.id
-      ) AS entry_count
-      FROM metadata_extension_repos r
-      WHERE r.id = ?
-      LIMIT 1;
-      ''',
-      <Object?>[id],
-    );
+  MetadataExtensionRepoRecord? getRepoById(
+    String id, {
+    bool allowAdult = true,
+  }) {
+    final rows = allowAdult
+        ? _database.select(
+            '''
+            SELECT r.*, (
+              SELECT COUNT(*) FROM metadata_repo_entries e WHERE e.repo_id = r.id
+            ) AS entry_count
+            FROM metadata_extension_repos r
+            WHERE r.id = ?
+            LIMIT 1;
+            ''',
+            <Object?>[id],
+          )
+        : _database.select(
+            '''
+            SELECT r.*, (
+              SELECT COUNT(*) FROM metadata_repo_entries e
+              WHERE e.repo_id = r.id AND e.content_rating != 'adult'
+            ) AS entry_count
+            FROM metadata_extension_repos r
+            WHERE r.id = ?
+            LIMIT 1;
+            ''',
+            <Object?>[id],
+          );
     if (rows.isEmpty) {
       return null;
     }
@@ -315,6 +344,17 @@ final class MetadataExtensionRepository {
       rethrow;
     }
     return getRepoById(id)!;
+  }
+
+  void updateRepoName(String repoId, String name, {DateTime? now}) {
+    _database.execute(
+      '''
+      UPDATE metadata_extension_repos
+      SET name = ?, updated_at = ?
+      WHERE id = ?;
+      ''',
+      <Object?>[requireNonEmptyText(name, 'name'), sqliteUtcNow(now), repoId],
+    );
   }
 
   void setRepoError(String repoId, String? error, {DateTime? now}) {
@@ -758,11 +798,16 @@ final class MetadataExtensionRepository {
     String id, {
     bool? enabled,
     bool? showInDiscover,
+    bool? useProxy,
+    bool clearUseProxy = false,
     String? expectedSha256,
     bool matchApprovedSha256 = false,
     String? approvedSha256,
     DateTime? now,
   }) => _manager.runInImmediateTransaction((database) {
+    if (clearUseProxy && useProxy != null) {
+      throw ArgumentError('Cannot specify both useProxy and clearUseProxy.');
+    }
     final rows = database.select(
       'SELECT * FROM metadata_extensions WHERE id = ? LIMIT 1;',
       <Object?>[id],
@@ -777,10 +822,18 @@ final class MetadataExtensionRepository {
         'Extension "$id" must pass Trust Gate approval before enabling or showing in Discover.',
       );
     }
+    final int? nextUseProxy = clearUseProxy
+        ? null
+        : (useProxy != null
+              ? (useProxy ? 1 : 0)
+              : (existing.useProxy == null
+                    ? null
+                    : (existing.useProxy! ? 1 : 0)));
     final whereClauses = <String>['id = ?'];
     final args = <Object?>[
       (enabled ?? existing.enabled) ? 1 : 0,
       (showInDiscover ?? existing.showInDiscover) ? 1 : 0,
+      nextUseProxy,
       sqliteUtcNow(now),
       id,
     ];
@@ -799,7 +852,7 @@ final class MetadataExtensionRepository {
     }
     database.execute('''
       UPDATE metadata_extensions
-      SET enabled = ?, show_in_discover = ?, updated_at = ?
+      SET enabled = ?, show_in_discover = ?, use_proxy = ?, updated_at = ?
       WHERE ${whereClauses.join(' AND ')};
       ''', args);
     if (database.updatedRows == 0) {

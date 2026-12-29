@@ -45,9 +45,24 @@ export function ExtensionReposModal({
   const [pendingDelete, setPendingDelete] = useState<ExtensionRepo | null>(null);
 
   const addMutation = useMutation({
-    mutationFn: () => addExtensionRepo({ name: name.trim(), url: url.trim() }),
+    mutationFn: () => {
+      const trimmedName = name.trim();
+      return addExtensionRepo({
+        ...(trimmedName ? { name: trimmedName } : {}),
+        url: url.trim(),
+      });
+    },
     onSuccess: async (repo) => {
-      pushToast(`Added repository "${repo.name}"`, 'success');
+      if (repo.syncError) {
+        pushToast(`Added "${repo.name}", but sync failed: ${repo.syncError}`, 'error');
+      } else if (typeof repo.synced === 'number') {
+        pushToast(
+          `Added "${repo.name}" (${repo.synced} ${repo.synced === 1 ? 'extension' : 'extensions'})`,
+          'success',
+        );
+      } else {
+        pushToast(`Added repository "${repo.name}"`, 'success');
+      }
       setName('');
       setUrl('');
       setAddError(null);
@@ -106,8 +121,8 @@ export function ExtensionReposModal({
   function handleAddSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAddError(null);
-    if (!name.trim() || !url.trim()) {
-      setAddError('Name and HTTPS repository URL are required.');
+    if (!url.trim()) {
+      setAddError('HTTPS repository URL is required.');
       return;
     }
     addMutation.mutate();
@@ -153,14 +168,14 @@ export function ExtensionReposModal({
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label htmlFor="repo-name" className="mb-1 block text-xs font-medium text-slate-300">
-                    Name
+                    Name (optional — auto-detected)
                   </label>
                   <input
                     id="repo-name"
                     type="text"
                     value={name}
                     onChange={(event) => setName(event.target.value)}
-                    placeholder="Community Metadata"
+                    placeholder="Auto-detected from index"
                     className="w-full rounded-xl border border-slate-700 bg-[#141c2f] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                   />
                 </div>

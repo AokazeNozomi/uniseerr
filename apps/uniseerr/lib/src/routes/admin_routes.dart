@@ -63,6 +63,17 @@ void registerAdminRoutes(
     return jsonResponse(result);
   });
 
+  routes.get('/api/v1/instances/<id>/options', (
+    shelf.Request request,
+    String id,
+  ) async {
+    authService.requireAdmin(authRequestContextFromShelf(request));
+    final result = await adminService.getInstanceOptions(
+      decodePathParam(id, 'id'),
+    );
+    return jsonResponse(result);
+  });
+
   routes.get('/api/v1/users', (shelf.Request request) {
     authService.requireAdmin(authRequestContextFromShelf(request));
     return jsonResponse(<String, Object?>{'items': adminService.listUsers()});

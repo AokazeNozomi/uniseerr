@@ -232,6 +232,12 @@ export function ExtensionsPage() {
     setPage(1);
   }, [effectiveTab, debouncedSearch, languageFilter, repoFilter, ratingFilter]);
 
+  useEffect(() => {
+    if (!auth.effectiveAllowAdult && ratingFilter === 'adult') {
+      setRatingFilter('');
+    }
+  }, [auth.effectiveAllowAdult, ratingFilter]);
+
   const availableUninstalledCount = useMemo(
     () => availableItems.filter((entry) => !entry.installed).length,
     [availableItems],
@@ -606,7 +612,7 @@ export function ExtensionsPage() {
           <option value="">All Ratings</option>
           <option value="safe">Safe</option>
           <option value="mixed">Mixed</option>
-          <option value="adult">Adult</option>
+          {auth.effectiveAllowAdult ? <option value="adult">Adult</option> : null}
         </select>
       </div>
 
@@ -786,7 +792,10 @@ export function ExtensionsPage() {
                               >
                                 <ShieldCheck className="h-4 w-4" aria-hidden="true" />
                               </button>
-                              {extension.settingsSchema.length > 0 ? (
+                              {extension.settingsSchema.length > 0 ||
+                              (Boolean(extension.jpProxyPolicy) &&
+                                extension.jpProxyPolicy !== 'never') ||
+                              Boolean(extension.authLogin) ? (
                                 <button
                                   type="button"
                                   onClick={() => setSettingsTarget(extension)}

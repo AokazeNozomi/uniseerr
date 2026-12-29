@@ -25,6 +25,7 @@ function renderRoute(
 
   return {
     auth,
+    queryClient,
     ...render(
       <QueryClientProvider client={queryClient}>
         <ToastProvider>
@@ -633,5 +634,520 @@ describe('DiscoverPage & MediaDetailPage', () => {
     expect(
       discoverUrls.some((url) => new URL(url, 'http://localhost').searchParams.get('mediaType') === 'all'),
     ).toBe(true);
+  });
+
+  it('shows Request 4K when has4k is true and restricts Advanced Options to admins', async () => {
+    const user = userEvent.setup();
+    const requestBodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.startsWith('/api/v1/requests/options?')) {
+        return Response.json({
+          has4k: true,
+          items: [
+            { id: 'radarr-1', name: 'Radarr HD', kind: 'radarr', isDefault: true, is4k: false, isAdult: false },
+            { id: 'radarr-4k', name: 'Radarr 4K', kind: 'radarr', isDefault: false, is4k: true, isAdult: false },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        requestBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ id: 'req-4k', status: 'pending' }, { status: 201 });
+      }
+      return Response.json({
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '777',
+        title: 'Four Kay Movie',
+        availabilityStatus: 'none',
+      });
+    });
+
+    const { unmount } = renderRoute('/media/movie/tmdb/777', { role: 'user' });
+    expect(await screen.findByRole('button', { name: 'Request 4K' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Advanced Options' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Request 4K' }));
+    await waitFor(() => expect(requestBodies).toHaveLength(1));
+    expect(requestBodies[0]).toMatchObject({ is4k: true });
+    unmount();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.startsWith('/api/v1/requests/options?')) {
+        return Response.json({
+          has4k: true,
+          items: [
+            {
+              id: 'radarr-1',
+              name: 'Radarr HD',
+              kind: 'radarr',
+              isDefault: true,
+              is4k: false,
+              isAdult: false,
+              defaultRootFolder: '/movies',
+              defaultQualityProfileId: 1,
+            },
+            {
+              id: 'radarr-4k',
+              name: 'Radarr 4K',
+              kind: 'radarr',
+              isDefault: false,
+              is4k: true,
+              isAdult: false,
+              defaultRootFolder: '/movies/4k',
+              defaultQualityProfileId: 5,
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        requestBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ id: 'req-admin-adv', status: 'queued' }, { status: 201 });
+      }
+      return Response.json({
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '777',
+        title: 'Four Kay Movie',
+        availabilityStatus: 'none',
+      });
+    });
+
+    renderRoute('/media/movie/tmdb/777', { role: 'admin' });
+    await user.click(await screen.findByRole('button', { name: 'Advanced Options' }));
+    await user.selectOptions(screen.getByLabelText('Target Instance'), 'radarr-1');
+    await user.type(screen.getByLabelText('Root Folder Override'), '/movies/custom');
+    await user.type(screen.getByLabelText('Quality Profile ID'), '5');
+    await user.type(screen.getByLabelText('Tags'), 'vip, remux');
+    await user.click(screen.getByRole('button', { name: 'Request' }));
+    await waitFor(() => expect(requestBodies).toHaveLength(2));
+    expect(requestBodies[1]).toMatchObject({
+      targetInstanceId: 'radarr-1',
+      rootFolderPath: '/movies/custom',
+      qualityProfileId: 5,
+      tags: ['vip', 'remux'],
+      is4k: false,
+    });
+  });
+
+  it('shows Partial badge, season checklist, keeps Request enabled on partially_available, and forwards externalIds + seasons + monitorType', async () => {
+    const user = userEvent.setup();
+    const requestBodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.startsWith('/api/v1/requests/options?')) {
+        return Response.json({ has4k: false, items: [] });
+      }
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        requestBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ id: 'req-s2', status: 'pending' }, { status: 201 });
+      }
+      return Response.json({
+        mediaType: 'tv',
+        providerId: 'tmdb',
+        externalId: '1396',
+        title: 'Multi-Season Series',
+        availabilityStatus: 'partially_available',
+        externalIds: { tmdbId: 1396, tvdbId: 81189 },
+        seasons: [
+          {
+            seasonNumber: 0,
+            name: 'Specials',
+            episodeCount: 2,
+            availabilityStatus: 'none',
+          },
+          {
+            seasonNumber: 1,
+            name: 'Season 1',
+            episodeCount: 10,
+            availabilityStatus: 'available',
+          },
+          {
+            seasonNumber: 2,
+            name: 'Season 2',
+            episodeCount: 12,
+            availabilityStatus: 'none',
+          },
+        ],
+      });
+    });
+
+    renderRoute('/media/tv/tmdb/1396', { role: 'user' });
+    expect(await screen.findByText('Partial')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Request' })).toBeEnabled();
+
+    const specialsBox = screen.getByRole('checkbox', { name: /Specials/i });
+    const season1Box = screen.getByRole('checkbox', { name: /Season 1/i });
+    const season2Box = screen.getByRole('checkbox', { name: /Season 2/i });
+
+    expect(specialsBox).not.toBeChecked();
+    expect(season1Box).not.toBeChecked();
+    expect(season2Box).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: 'Select all' }));
+    expect(specialsBox).not.toBeChecked();
+    expect(season1Box).toBeChecked();
+    expect(season2Box).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: 'Select missing' }));
+    expect(specialsBox).not.toBeChecked();
+    expect(season1Box).not.toBeChecked();
+    expect(season2Box).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: 'Request' }));
+    await waitFor(() => expect(requestBodies).toHaveLength(1));
+    expect(requestBodies[0]).toMatchObject({
+      mediaType: 'tv',
+      providerId: 'tmdb',
+      externalId: '1396',
+      externalIds: { tmdbId: 1396, tvdbId: 81189 },
+      monitorType: 'specific_seasons',
+      seasons: [2],
+    });
+  });
+
+  it('shows Request Translation (KeigoSub) on available titles and supports admin Request on behalf of dropdown', async () => {
+    const user = userEvent.setup();
+    const translateBodies: Record<string, unknown>[] = [];
+    const requestBodies: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/requests/translate') && init?.method === 'POST') {
+        translateBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ id: 'req-tr-1', status: 'available', translate: true }, { status: 201 });
+      }
+      return Response.json({
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '888',
+        title: 'Already Available Movie',
+        canonicalUrl: 'https://catalog.example.com/movie/888',
+        isAdult: false,
+        externalIds: { tmdbId: 888 },
+        availabilityStatus: 'available',
+      });
+    });
+
+    const { unmount } = renderRoute('/media/movie/tmdb/888', { role: 'admin' });
+    const translateButton = await screen.findByRole('button', {
+      name: 'Request Translation (KeigoSub)',
+    });
+    await user.click(translateButton);
+    await waitFor(() => expect(translateBodies).toHaveLength(1));
+    expect(translateBodies[0]).toMatchObject({
+      mediaType: 'movie',
+      providerId: 'tmdb',
+      externalId: '888',
+      title: 'Already Available Movie',
+      isAdult: false,
+      sourceUrl: 'https://catalog.example.com/movie/888',
+      externalIds: { tmdbId: 888 },
+    });
+    unmount();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.startsWith('/api/v1/requests/options?')) {
+        return Response.json({ has4k: false, items: [] });
+      }
+      if (url.endsWith('/api/v1/users')) {
+        return Response.json({
+          items: [
+            {
+              id: '2',
+              username: 'alice',
+              displayName: 'Alice',
+              role: 'user',
+              allowAdult: false,
+              autoApprove: false,
+              quotaLimit: 5,
+              enabled: true,
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        requestBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ id: 'req-behalf', status: 'approved' }, { status: 201 });
+      }
+      return Response.json({
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '889',
+        title: 'Admin Behalf Film',
+        availabilityStatus: 'none',
+      });
+    });
+
+    renderRoute('/media/movie/tmdb/889', { role: 'admin' });
+    await user.click(await screen.findByRole('button', { name: 'Advanced Options' }));
+    const behalfSelect = await screen.findByLabelText('Request on behalf of');
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: /Alice/i })).toBeInTheDocument();
+    });
+    await user.selectOptions(behalfSelect, '2');
+    await user.click(screen.getByRole('button', { name: 'Request' }));
+    await waitFor(() => expect(requestBodies).toHaveLength(1));
+    expect(requestBodies[0]).toMatchObject({
+      requestedByUserId: 2,
+    });
+  });
+
+  it('hides request actions and renders Blocklisted badge for blocklisted titles', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.startsWith('/api/v1/discover/movie/tmdb/404')) {
+        return Response.json({
+          mediaType: 'movie',
+          providerId: 'tmdb',
+          externalId: '404',
+          title: 'Blocklisted Film',
+          isAdult: false,
+          isBlocklisted: true,
+          availabilityStatus: 'blocklisted',
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderRoute('/media/movie/tmdb/404', { role: 'user' });
+    expect(await screen.findByRole('heading', { name: 'Blocklisted Film' })).toBeInTheDocument();
+    expect(screen.getByText('Blocklisted')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Request' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Request 4K' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'Needs translation (KeigoSub)' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add note' })).not.toBeInTheDocument();
+  });
+
+  it('allows admins to Blocklist and Unblock titles from MediaDetailPage', async () => {
+    const user = userEvent.setup();
+    const blocklistCalls: { method: string; url: string; body?: unknown }[] = [];
+    let isBlocklisted = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.startsWith('/api/v1/requests/options?')) {
+        return Response.json({ has4k: false, items: [] });
+      }
+      if (url === '/api/v1/blocklist' && method === 'POST') {
+        const body = JSON.parse(String(init?.body));
+        blocklistCalls.push({ method, url, body });
+        isBlocklisted = true;
+        return Response.json(
+          {
+            mediaType: 'movie',
+            providerId: 'tmdb',
+            externalId: '321',
+            title: 'Admin Managed Film',
+            isAdult: false,
+            createdAt: '2026-12-29T12:00:00Z',
+          },
+          { status: 201 },
+        );
+      }
+      if (url === '/api/v1/blocklist/movie/tmdb/321' && method === 'DELETE') {
+        blocklistCalls.push({ method, url });
+        isBlocklisted = false;
+        return new Response(null, { status: 204 });
+      }
+      if (url.startsWith('/api/v1/discover/movie/tmdb/321')) {
+        return Response.json({
+          mediaType: 'movie',
+          providerId: 'tmdb',
+          externalId: '321',
+          title: 'Admin Managed Film',
+          isAdult: false,
+          isBlocklisted,
+          availabilityStatus: isBlocklisted ? 'blocklisted' : 'none',
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const { queryClient } = renderRoute('/media/movie/tmdb/321', { role: 'admin' });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    await user.click(await screen.findByRole('button', { name: 'Blocklist' }));
+    await waitFor(() => expect(blocklistCalls).toHaveLength(1));
+    expect(blocklistCalls[0]).toMatchObject({
+      method: 'POST',
+      url: '/api/v1/blocklist',
+      body: {
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '321',
+        title: 'Admin Managed Film',
+        isAdult: false,
+      },
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['admin-blocklist'] });
+
+    await user.click(await screen.findByRole('button', { name: 'Unblock' }));
+    await waitFor(() => expect(blocklistCalls).toHaveLength(2));
+    expect(blocklistCalls[1]).toEqual({
+      method: 'DELETE',
+      url: '/api/v1/blocklist/movie/tmdb/321',
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['admin-blocklist'] });
+  });
+
+  it('opens Report Issue modal on available titles and submits POST /api/v1/issues', async () => {
+    const user = userEvent.setup();
+    const issueBodies: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.endsWith('/api/v1/issues') && init?.method === 'POST') {
+        issueBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json(
+          {
+            id: 'issue-1',
+            mediaType: 'tv',
+            providerId: 'tmdb',
+            externalId: '654',
+            title: 'Playable Show',
+            isAdult: false,
+            issueType: 'audio',
+            status: 'open',
+            problemSeason: 2,
+            problemEpisode: 4,
+            commentCount: 1,
+            createdAt: '2026-12-29T12:00:00Z',
+            updatedAt: '2026-12-29T12:00:00Z',
+          },
+          { status: 201 },
+        );
+      }
+      return Response.json({
+        mediaType: 'tv',
+        providerId: 'tmdb',
+        externalId: '654',
+        title: 'Playable Show',
+        isAdult: false,
+        availabilityStatus: 'available',
+      });
+    });
+
+    renderRoute('/media/tv/tmdb/654', { role: 'user' });
+    await user.click(await screen.findByRole('button', { name: 'Report Issue' }));
+    expect(screen.getByRole('dialog', { name: 'Report Issue' })).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Issue Type'), 'audio');
+    await user.type(screen.getByLabelText('Season (optional)'), '2');
+    await user.type(screen.getByLabelText('Episode (optional)'), '4');
+    await user.type(screen.getByLabelText('Description'), 'Audio drifts out of sync.');
+    await user.click(screen.getByRole('button', { name: 'Submit Issue' }));
+
+    await waitFor(() => expect(issueBodies).toHaveLength(1));
+    expect(issueBodies[0]).toEqual({
+      mediaType: 'tv',
+      providerId: 'tmdb',
+      externalId: '654',
+      title: 'Playable Show',
+      isAdult: false,
+      issueType: 'audio',
+      problemSeason: 2,
+      problemEpisode: 4,
+      message: 'Audio drifts out of sync.',
+    });
+  });
+
+  it('forwards genres and languages on POST /api/v1/requests', async () => {
+    const user = userEvent.setup();
+    const requestBodies: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.startsWith('/api/v1/requests/options?')) {
+        return Response.json({ has4k: false, items: [] });
+      }
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        requestBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ id: 'req-meta', status: 'pending' }, { status: 201 });
+      }
+      return Response.json({
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '987',
+        title: 'Tagged Film',
+        genres: ['Sci-Fi', 'Thriller'],
+        language: 'ja',
+        availabilityStatus: 'none',
+      });
+    });
+
+    renderRoute('/media/movie/tmdb/987', { role: 'user' });
+    await user.click(await screen.findByRole('button', { name: 'Request' }));
+    await waitFor(() => expect(requestBodies).toHaveLength(1));
+    expect(requestBodies[0]).toMatchObject({
+      genres: ['Sci-Fi', 'Thriller'],
+      languages: ['ja'],
+    });
+  });
+
+  it('disables both Request and Request 4K when specific_seasons has zero selected seasons', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.startsWith('/api/v1/requests/options?')) {
+        return Response.json({ has4k: true, items: [] });
+      }
+      return Response.json({
+        mediaType: 'tv',
+        providerId: 'tmdb',
+        externalId: '777',
+        title: 'Episodic 4K Show',
+        availabilityStatus: 'none',
+        seasons: [
+          { seasonNumber: 1, name: 'Season 1', episodeCount: 10 },
+          { seasonNumber: 2, name: 'Season 2', episodeCount: 8 },
+        ],
+      });
+    });
+
+    renderRoute('/media/tv/tmdb/777', { role: 'user' });
+    const requestBtn = await screen.findByRole('button', { name: 'Request' });
+    const request4kBtn = await screen.findByRole('button', { name: 'Request 4K' });
+    expect(requestBtn).toBeEnabled();
+    expect(request4kBtn).toBeEnabled();
+
+    await user.selectOptions(screen.getByLabelText('Monitor'), 'specific_seasons');
+    const season1Box = screen.getByRole('checkbox', { name: /Season 1/i });
+    const season2Box = screen.getByRole('checkbox', { name: /Season 2/i });
+    await user.click(season1Box);
+    await user.click(season2Box);
+    expect(requestBtn).toBeDisabled();
+    expect(request4kBtn).toBeDisabled();
   });
 });

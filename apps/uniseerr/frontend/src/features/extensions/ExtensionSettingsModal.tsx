@@ -1,10 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Eye, EyeOff, Loader2, RotateCcw, Save, Trash2 } from 'lucide-react';
+import { Eye, EyeOff, Loader2, LogIn, LogOut, RotateCcw, Save, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError } from '../../core/api/client';
 import {
   getExtensionSettings,
+  loginExtension,
+  logoutExtension,
   REDACTED_SETTING_PLACEHOLDER,
+  updateExtension,
   updateExtensionSettings,
 } from '../../core/api/extensions';
 import { invalidateExtensionQueries } from '../../core/api/invalidate';
@@ -14,6 +17,28 @@ import { ModalDialog } from '../../core/ui/ModalDialog';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
 import { ToggleSwitch } from '../../core/ui/ToggleSwitch';
 import { useToast } from '../../core/ui/ToastProvider';
+
+type ProxyMode = 'default' | 'proxy' | 'direct';
+
+function proxyModeFromValue(value: boolean | null | undefined): ProxyMode {
+  if (value === true) {
+    return 'proxy';
+  }
+  if (value === false) {
+    return 'direct';
+  }
+  return 'default';
+}
+
+function proxyValueFromMode(mode: ProxyMode): boolean | null {
+  if (mode === 'proxy') {
+    return true;
+  }
+  if (mode === 'direct') {
+    return false;
+  }
+  return null;
+}
 
 function buildInitialDraft(fields: RedactedSettingField[]): Record<string, string | boolean> {
   const draft: Record<string, string | boolean> = {};
@@ -49,9 +74,15 @@ export function ExtensionSettingsModal({
   const { pushToast } = useToast();
 
   const [draft, setDraft] = useState<Record<string, string | boolean>>({});
+  const [proxyMode, setProxyMode] = useState<ProxyMode>('default');
   const [clearedSecrets, setClearedSecrets] = useState<Set<string>>(new Set());
   const [revealedSecrets, setRevealedSecrets] = useState<Set<string>>(new Set());
   const [formError, setFormError] = useState<string | null>(null);
+  const [credentials, setCredentials] = useState<Record<string, string>>({});
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authChallenge, setAuthChallenge] = useState(false);
+  const [signedInOverride, setSignedInOverride] = useState<boolean | null>(null);
+  const [accountLabel, setAccountLabel] = useState<string | null>(null);
 
   const seededExtensionIdRef = useRef<string | null>(null);
   const draftDirtyRef = useRef(false);
@@ -63,6 +94,29 @@ export function ExtensionSettingsModal({
   });
 
   const fields = settingsQuery.data?.fields ?? extension?.settings ?? [];
+  const showProxySection = Boolean(
+    extension &&
+      (extension.proxyConfigured ||
+        (extension.jpProxyPolicy && extension.jpProxyPolicy !== 'never')),
+  );
+  const showUnconfiguredProxyHint = Boolean(
+    extension &&
+      extension.jpProxyPolicy &&
+      extension.jpProxyPolicy !== 'never' &&
+      !extension.proxyConfigured,
+  );
+  const initialProxyMode = proxyModeFromValue(extension?.useProxy);
+  const authLogin = extension?.authLogin;
+  const sessionCookieField = authLogin
+    ? fields.find((field) => field.key === authLogin.sessionCookieSettingKey)
+    : undefined;
+  const sessionCookieLabel = sessionCookieField?.label ?? 'Session Cookie';
+  const effectiveSignedIn =
+    signedInOverride !== null
+      ? signedInOverride
+      : sessionCookieField
+        ? sessionCookieField.hasValue
+        : Boolean(authLogin?.signedIn);
 
   useEffect(() => {
     if (!extension) {
@@ -82,6 +136,14 @@ export function ExtensionSettingsModal({
     setClearedSecrets(new Set());
     setRevealedSecrets(new Set());
     setFormError(null);
+    if (isNewExtension) {
+      setProxyMode(proxyModeFromValue(extension.useProxy));
+      setCredentials({});
+      setAuthError(null);
+      setAuthChallenge(false);
+      setSignedInOverride(null);
+      setAccountLabel(null);
+    }
     seededExtensionIdRef.current = extension.id;
     if (isNewExtension || hasFreshQueryFields) {
       draftDirtyRef.current = false;
@@ -89,8 +151,22 @@ export function ExtensionSettingsModal({
   }, [extension?.id, settingsQuery.data?.fields, settingsQuery.isError]);
 
   const saveMutation = useMutation({
-    mutationFn: (payload: Record<string, unknown>) =>
-      updateExtensionSettings(extension!.id, payload),
+    mutationFn: async ({
+      payload,
+      nextUseProxy,
+      shouldUpdateProxy,
+    }: {
+      payload: Record<string, unknown>;
+      nextUseProxy: boolean | null;
+      shouldUpdateProxy: boolean;
+    }) => {
+      if (fields.length > 0) {
+        await updateExtensionSettings(extension!.id, payload);
+      }
+      if (shouldUpdateProxy) {
+        await updateExtension(extension!.id, { useProxy: nextUseProxy });
+      }
+    },
     onSuccess: async () => {
       pushToast(`Saved settings for ${extension!.name}`, 'success');
       await Promise.all([
@@ -105,6 +181,58 @@ export function ExtensionSettingsModal({
       );
     },
   });
+
+  const loginMutation = useMutation({
+    mutationFn: (creds: Record<string, string>) => loginExtension(extension!.id, creds),
+    onSuccess: async (result) => {
+      if (!result.ok) {
+        setAuthChallenge(Boolean(result.challenge));
+        setAuthError(result.message ?? 'Sign-in failed.');
+        return;
+      }
+      setAuthError(null);
+      setAuthChallenge(false);
+      setCredentials({});
+      setSignedInOverride(true);
+      setAccountLabel(result.accountLabel ?? null);
+      pushToast(
+        result.accountLabel
+          ? `Signed in as ${result.accountLabel}`
+          : `Signed in to ${extension!.name}`,
+        'success',
+      );
+      await Promise.all([
+        invalidateExtensionQueries(queryClient),
+        queryClient.invalidateQueries({ queryKey: ['extension-settings', extension!.id] }),
+      ]);
+    },
+    onError: (error) => {
+      setAuthChallenge(false);
+      setAuthError(error instanceof ApiError ? error.message : 'Unable to sign in.');
+    },
+  });
+
+  const logoutMutation = useMutation({
+    mutationFn: () => logoutExtension(extension!.id),
+    onSuccess: async () => {
+      setAuthError(null);
+      setAuthChallenge(false);
+      setCredentials({});
+      setSignedInOverride(false);
+      setAccountLabel(null);
+      pushToast(`Signed out of ${extension!.name}`, 'success');
+      await Promise.all([
+        invalidateExtensionQueries(queryClient),
+        queryClient.invalidateQueries({ queryKey: ['extension-settings', extension!.id] }),
+      ]);
+    },
+    onError: (error) => {
+      setAuthError(error instanceof ApiError ? error.message : 'Unable to sign out.');
+    },
+  });
+
+  const isBusy =
+    saveMutation.isPending || loginMutation.isPending || logoutMutation.isPending;
 
   if (!extension) {
     return null;
@@ -190,7 +318,33 @@ export function ExtensionSettingsModal({
       }
     }
 
-    saveMutation.mutate(payload);
+    const shouldUpdateProxy = showProxySection && proxyMode !== initialProxyMode;
+    saveMutation.mutate({
+      payload,
+      nextUseProxy: proxyValueFromMode(proxyMode),
+      shouldUpdateProxy,
+    });
+  }
+
+  function handleSignIn() {
+    if (!authLogin) {
+      return;
+    }
+    setAuthError(null);
+    setAuthChallenge(false);
+    const payload: Record<string, string> = {};
+    for (const field of authLogin.fields) {
+      const rawValue = credentials[field.key] ?? '';
+      const isBlank = field.type === 'secret' ? rawValue.length === 0 : rawValue.trim().length === 0;
+      if (field.required && isBlank) {
+        setAuthError(`${field.label} is required.`);
+        return;
+      }
+      if (rawValue.length > 0) {
+        payload[field.key] = rawValue;
+      }
+    }
+    loginMutation.mutate(payload);
   }
 
   return (
@@ -199,7 +353,7 @@ export function ExtensionSettingsModal({
       title={`Settings — ${extension.name}`}
       subtitle="Leave stored secret fields blank to keep their current value."
       onClose={onClose}
-      dismissible={!saveMutation.isPending}
+      dismissible={!isBusy}
       maxWidthClass="max-w-lg"
     >
       <form onSubmit={handleSubmit} className="space-y-5">
@@ -209,6 +363,123 @@ export function ExtensionSettingsModal({
             className="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200"
           >
             {formError}
+          </div>
+        ) : null}
+
+        {authLogin ? (
+          <section className="space-y-3 rounded-xl border border-slate-800 bg-[#0b0f19]/70 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-slate-100">{authLogin.label}</h3>
+                {authLogin.description ? (
+                  <p className="mt-0.5 text-xs text-slate-400">{authLogin.description}</p>
+                ) : null}
+              </div>
+              {effectiveSignedIn ? <Badge tone="emerald">Signed in</Badge> : null}
+            </div>
+
+            {authError ? (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200"
+              >
+                <p>{authError}</p>
+                {authChallenge ? (
+                  <p className="mt-1 text-amber-200">
+                    Sign in using your browser and paste the cookie into the{' '}
+                    <strong>{sessionCookieLabel}</strong> field below.
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
+            {effectiveSignedIn ? (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-slate-400">
+                  {accountLabel ? `Active session for ${accountLabel}.` : 'Session cookie is stored.'}
+                </p>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => logoutMutation.mutate()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/80 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:text-white disabled:opacity-50"
+                >
+                  {logoutMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  Sign Out
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {authLogin.fields.map((field) => {
+                  const authInputId = `ext-auth-${extension.id}-${field.key}`;
+                  return (
+                    <div key={field.key} className="space-y-1">
+                      <label htmlFor={authInputId} className="text-xs font-medium text-slate-200">
+                        {field.label}
+                        {field.required ? <span className="ml-1 text-amber-300">*</span> : null}
+                      </label>
+                      <input
+                        id={authInputId}
+                        type={field.type === 'secret' ? 'password' : 'text'}
+                        autoComplete="off"
+                        value={credentials[field.key] ?? ''}
+                        onChange={(event) =>
+                          setCredentials((prev) => ({ ...prev, [field.key]: event.target.value }))
+                        }
+                        placeholder={`Enter ${field.label}`}
+                        className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                      />
+                    </div>
+                  );
+                })}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={handleSignIn}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {loginMutation.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    Sign In
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        ) : null}
+
+        {showProxySection ? (
+          <div className="space-y-1.5">
+            <label
+              htmlFor={`ext-proxy-${extension.id}`}
+              className="text-xs font-medium text-slate-200"
+            >
+              VPN Proxy Routing
+            </label>
+            <select
+              id={`ext-proxy-${extension.id}`}
+              value={proxyMode}
+              onChange={(event) => setProxyMode(event.target.value as ProxyMode)}
+              className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2 text-sm text-white focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+            >
+              <option value="default">Default (manifest)</option>
+              <option value="proxy">Always via proxy</option>
+              <option value="direct">Direct</option>
+            </select>
+            {showUnconfiguredProxyHint ? (
+              <p className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                This extension recommends routing through a proxy, but <code>JP_PROXY_URL</code> is
+                not configured on the server.
+              </p>
+            ) : null}
           </div>
         ) : null}
 
@@ -386,7 +657,7 @@ export function ExtensionSettingsModal({
         <div className="flex justify-end gap-2.5 border-t border-slate-800 pt-4">
           <button
             type="button"
-            disabled={saveMutation.isPending}
+            disabled={isBusy}
             onClick={onClose}
             className="rounded-xl border border-slate-700 px-4 py-2 text-sm font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:opacity-50"
           >
@@ -395,10 +666,10 @@ export function ExtensionSettingsModal({
           <button
             type="submit"
             disabled={
-              saveMutation.isPending ||
+              isBusy ||
               settingsQuery.isLoading ||
               settingsQuery.isError ||
-              fields.length === 0
+              (fields.length === 0 && !showProxySection)
             }
             className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
           >

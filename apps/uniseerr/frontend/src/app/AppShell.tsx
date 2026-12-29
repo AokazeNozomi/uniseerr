@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import {
+  AlertCircle,
   Compass,
   Inbox,
   LogOut,
@@ -33,6 +34,7 @@ interface NavEntry {
 const PRIMARY_NAV_ITEMS: NavEntry[] = [
   { to: '/', label: 'Discover', icon: Compass },
   { to: '/requests', label: 'Requests', icon: Inbox, showPendingCount: true },
+  { to: '/issues', label: 'Issues', icon: AlertCircle },
   { to: '/extensions', label: 'Extensions', icon: Puzzle, adminOnly: true },
   { to: '/account', label: 'Account', icon: UserCircle2 },
   { to: '/settings', label: 'Settings', icon: Settings, adminOnly: true },

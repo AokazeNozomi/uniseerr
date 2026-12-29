@@ -1,6 +1,6 @@
 name: phonarr_runner
 description: Isolated egress-sandboxed QuickJS-ng runner sidecar for Aidoku-modeled Phonarr JS (.px) extensions.
-version: 0.7.0
+version: 0.8.0
 repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 

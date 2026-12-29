@@ -1,5 +1,5 @@
 import { BookOpen, FileCode2, Layers, RefreshCw } from 'lucide-react';
-import { Badge, SlideOverDrawer, type BadgeTone } from '@uniseerr/arr-ui';
+import { Badge, SlideOverDrawer, ToggleSwitch, type BadgeTone } from '@uniseerr/arr-ui';
 import { isSafeHttpOrRelativeUrl } from '../api/client';
 import type { HydrationStatus, LibraryWork } from '../api/types';
 
@@ -29,6 +29,8 @@ export interface LibraryWorkDrawerProps {
   onCoverError: (url: string) => void;
   onRefreshMetadata: (work: LibraryWork) => void;
   onReinjectComicInfo: (work: LibraryWork) => void;
+  onToggleMonitoring: (work: LibraryWork, monitored: boolean) => void;
+  onCheckUpdates: (work: LibraryWork) => void;
   onClose: () => void;
 }
 
@@ -39,6 +41,8 @@ export function LibraryWorkDrawer({
   onCoverError,
   onRefreshMetadata,
   onReinjectComicInfo,
+  onToggleMonitoring,
+  onCheckUpdates,
   onClose,
 }: LibraryWorkDrawerProps) {
   const statusInfo = metadataStatusBadge(work.hydrationStatus);
@@ -71,6 +75,7 @@ export function LibraryWorkDrawer({
           <div className="min-w-0 flex-1 space-y-3">
             <div className="flex flex-wrap items-center gap-1.5">
               <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+              {work.monitored ? <Badge tone="emerald">Monitored</Badge> : null}
               {work.isAdult ? <Badge tone="rose">18+</Badge> : null}
               {work.format ? <Badge tone="neutral">{work.format.toUpperCase()}</Badge> : null}
               {work.hasComicInfo ? <Badge tone="sky">ComicInfo.xml</Badge> : null}
@@ -115,6 +120,37 @@ export function LibraryWorkDrawer({
             Re-inject ComicInfo
           </button>
         </div>
+
+        <section className="space-y-3 rounded-lg border border-[#1F2638] bg-[#0B0D14] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <ToggleSwitch
+              label="Monitor New Chapters"
+              checked={work.monitored}
+              disabled={busy}
+              onChange={(checked) => onToggleMonitoring(work, checked)}
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onCheckUpdates(work)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3550] bg-[#161C2B] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1E263A] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+              Check Now
+            </button>
+          </div>
+          {work.seriesStatus || work.lastChapterCheckAt || work.nextChapterCheckAt ? (
+            <p className="text-[11px] text-slate-400">
+              {[
+                work.seriesStatus ? `Status: ${work.seriesStatus}` : null,
+                work.lastChapterCheckAt ? `Last checked: ${work.lastChapterCheckAt}` : null,
+                work.nextChapterCheckAt ? `Next check: ${work.nextChapterCheckAt}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          ) : null}
+        </section>
 
         {work.hydrationError ? (
           <section className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-3">

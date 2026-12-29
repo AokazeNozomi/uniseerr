@@ -221,12 +221,14 @@ void main() {
       expect(config.oidcAllowLocalFallback, isFalse);
       expect(config.externalAdminUsers, isEmpty);
       expect(config.externalAdminGroups, isEmpty);
+      expect(config.jpProxyUri, isNull);
       expect(config.databasePath, path.join('/config', 'UniSeerr.db'));
       final summary = config.toRedactedSummary();
       expect(summary['externalAdminUsersConfigured'], isFalse);
       expect(summary['externalAdminUserCount'], 0);
       expect(summary['externalAdminGroupsConfigured'], isFalse);
       expect(summary['externalAdminGroupCount'], 0);
+      expect(summary['jpProxyConfigured'], isFalse);
     });
 
     test(
@@ -250,6 +252,8 @@ void main() {
           'OIDC_ALLOW_LOCAL_FALLBACK': 'yes',
           'EXTERNAL_ADMIN_USERS': ' Alice, BOB , ',
           'EXTERNAL_ADMIN_GROUPS': ' Admins, Media-Admins ',
+          'JP_PROXY_URL':
+              'http://proxyuser:p%40ssword123@jp-proxy.internal:8888',
         });
 
         expect(config.port, 9090);
@@ -263,6 +267,8 @@ void main() {
         expect(config.oidcAllowedGroups, <String>{'media', 'admins'});
         expect(config.externalAdminUsers, <String>{'alice', 'bob'});
         expect(config.externalAdminGroups, <String>{'admins', 'media-admins'});
+        expect(config.jpProxyUri?.host, 'jp-proxy.internal');
+        expect(config.jpProxyUri?.port, 8888);
 
         final directConfig = UniseerrConfig(
           externalAdminUsers: const <String>{' CharLie '},
@@ -275,9 +281,9 @@ void main() {
         config.registerSecrets(redactor);
         expect(
           redactor.redactString(
-            'leak tmdb-secret-value-1234 oidc-secret-value-5678',
+            'leak tmdb-secret-value-1234 oidc-secret-value-5678 p%40ssword123 p@ssword123',
           ),
-          'leak [REDACTED] [REDACTED]',
+          'leak [REDACTED] [REDACTED] [REDACTED] [REDACTED]',
         );
 
         final summary = config.toRedactedSummary();
@@ -287,8 +293,12 @@ void main() {
         expect(summary['externalAdminUserCount'], 2);
         expect(summary['externalAdminGroupsConfigured'], isTrue);
         expect(summary['externalAdminGroupCount'], 2);
+        expect(summary['jpProxyConfigured'], isTrue);
         expect(summary.toString(), isNot(contains('tmdb-secret-value-1234')));
         expect(summary.toString(), isNot(contains('oidc-secret-value-5678')));
+        expect(summary.toString(), isNot(contains('jp-proxy.internal')));
+        expect(summary.toString(), isNot(contains('p%40ssword123')));
+        expect(summary.toString(), isNot(contains('p@ssword123')));
       },
     );
 
@@ -321,6 +331,23 @@ void main() {
         }),
         throwsFormatException,
       );
+      for (final badProxy in const <String>[
+        'socks5://proxy.example.com:1080',
+        'ftp://proxy.example.com:21',
+        'http:///missing-host',
+        'http://proxy.example.com:0',
+        'http://proxy.example.com:70000',
+        'http://proxy.example.com:8888\r\ninjected',
+        'not a url',
+      ]) {
+        expect(
+          () => UniseerrConfig.fromEnvironment(<String, String>{
+            'JP_PROXY_URL': badProxy,
+          }),
+          throwsFormatException,
+          reason: 'Expected FormatException for JP_PROXY_URL="$badProxy"',
+        );
+      }
     });
   });
 
@@ -344,7 +371,7 @@ void main() {
           'PRAGMA journal_mode;',
         );
         expect(modeRow.first.values.first.toString().toLowerCase(), 'wal');
-        expect(fileDatabase.manager.schemaVersion, 4);
+        expect(fileDatabase.manager.schemaVersion, 5);
       } finally {
         fileDatabase.close();
       }
@@ -951,6 +978,10 @@ void main() {
       try {
         raw
           ..execute('DELETE FROM schema_migrations WHERE version >= 2;')
+          ..execute('DROP TABLE IF EXISTS media_issue_comments;')
+          ..execute('DROP TABLE IF EXISTS media_issues;')
+          ..execute('DROP TABLE IF EXISTS blocklist_items;')
+          ..execute('DROP TABLE IF EXISTS override_rules;')
           ..execute('DROP TABLE IF EXISTS metadata_builtin_tombstones;')
           ..execute('DROP TABLE IF EXISTS metadata_extensions;')
           ..execute('DROP TABLE IF EXISTS metadata_repo_entries;')
@@ -1046,7 +1077,7 @@ void main() {
 
       final migrated = UniseerrDatabase.open(dbPath);
       try {
-        expect(migrated.manager.schemaVersion, 4);
+        expect(migrated.manager.schemaVersion, 5);
         final sql = migrated.manager.database;
 
         final userRow = sql
@@ -1305,6 +1336,10 @@ void main() {
       final rawV2 = sqlite3.open(dbPath);
       try {
         rawV2
+          ..execute('DROP TABLE IF EXISTS media_issue_comments;')
+          ..execute('DROP TABLE IF EXISTS media_issues;')
+          ..execute('DROP TABLE IF EXISTS blocklist_items;')
+          ..execute('DROP TABLE IF EXISTS override_rules;')
           ..execute('DROP TABLE IF EXISTS metadata_builtin_tombstones;')
           ..execute('DROP TABLE IF EXISTS metadata_extensions;')
           ..execute('DROP TABLE IF EXISTS metadata_repo_entries;')
@@ -1350,6 +1385,127 @@ void main() {
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'watch_rule_matches';",
       );
       expect(matchTables, hasLength(1));
+    });
+
+    test('upgrades v4 database to v5 adding use_proxy, 4 new tables, and 5 indexes', () {
+      final tempDir = createPackageTestTempDir('uniseerr-v5-migration-');
+      final dbPath = path.join(tempDir.path, 'UniSeerr.db');
+      final initial = UniseerrDatabase.open(dbPath);
+      initial.close();
+
+      // Rewind schema to v4 by removing v5 objects and rebuilding metadata_extensions without use_proxy.
+      final rawV4 = sqlite3.open(dbPath);
+      try {
+        rawV4
+          ..execute('DROP TABLE IF EXISTS media_issue_comments;')
+          ..execute('DROP TABLE IF EXISTS media_issues;')
+          ..execute('DROP TABLE IF EXISTS blocklist_items;')
+          ..execute('DROP TABLE IF EXISTS override_rules;')
+          ..execute('DROP TABLE IF EXISTS metadata_extensions;')
+          ..execute('''
+            CREATE TABLE metadata_extensions (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              version TEXT NOT NULL,
+              description TEXT NOT NULL DEFAULT '',
+              manifest_json TEXT NOT NULL,
+              source_repo_id TEXT REFERENCES metadata_extension_repos(id) ON DELETE SET NULL,
+              source_url TEXT,
+              script_path TEXT,
+              expected_sha256 TEXT NOT NULL,
+              approved_sha256 TEXT,
+              trusted_at TEXT,
+              is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1)),
+              enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+              show_in_discover INTEGER NOT NULL DEFAULT 0 CHECK (show_in_discover IN (0, 1)),
+              settings_json TEXT NOT NULL DEFAULT '{}',
+              content_rating TEXT NOT NULL CHECK (content_rating IN ('safe', 'mixed', 'adult')),
+              languages_json TEXT NOT NULL,
+              media_json TEXT NOT NULL,
+              hosts_json TEXT NOT NULL,
+              covers_json TEXT NOT NULL,
+              last_error TEXT,
+              installed_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+          ''')
+          ..execute('''
+            CREATE INDEX idx_metadata_extensions_enabled_discover
+              ON metadata_extensions(enabled, show_in_discover);
+          ''')
+          ..execute('''
+            INSERT INTO metadata_extensions (
+              id, name, version, description, manifest_json, expected_sha256,
+              content_rating, languages_json, media_json, hosts_json,
+              covers_json, installed_at, updated_at
+            ) VALUES (
+              'legacy-ext', 'Legacy Ext', '1.0.0', '', '{}', '${'a' * 64}',
+              'safe', '[]', '[]', '[]', '[]',
+              '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z'
+            );
+          ''')
+          ..execute('DELETE FROM schema_migrations WHERE version >= 5;');
+      } finally {
+        rawV4.dispose();
+      }
+
+      final upgraded = UniseerrDatabase.open(dbPath);
+      addTearDown(upgraded.close);
+      expect(upgraded.manager.schemaVersion, 5);
+      final sql = upgraded.manager.database;
+
+      final tables = sql
+          .select(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('override_rules', 'blocklist_items', 'media_issues', 'media_issue_comments');",
+          )
+          .map((row) => row['name'] as String)
+          .toSet();
+      expect(tables, <String>{
+        'override_rules',
+        'blocklist_items',
+        'media_issues',
+        'media_issue_comments',
+      });
+
+      final indexes = sql
+          .select(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_override_rules_priority', 'idx_blocklist_adult_created', 'idx_media_issues_status_adult_updated', 'idx_media_issues_identity', 'idx_media_issue_comments_issue_created');",
+          )
+          .map((row) => row['name'] as String)
+          .toSet();
+      expect(indexes, <String>{
+        'idx_override_rules_priority',
+        'idx_blocklist_adult_created',
+        'idx_media_issues_status_adult_updated',
+        'idx_media_issues_identity',
+        'idx_media_issue_comments_issue_created',
+      });
+
+      // Legacy row survives with use_proxy = NULL, accepts 0 and 1, rejects 2.
+      final legacy = upgraded.metadataExtensions.getInstalledById(
+        'legacy-ext',
+      )!;
+      expect(legacy.useProxy, isNull);
+      sql.execute(
+        "UPDATE metadata_extensions SET use_proxy = 1 WHERE id = 'legacy-ext';",
+      );
+      expect(
+        upgraded.metadataExtensions.getInstalledById('legacy-ext')!.useProxy,
+        isTrue,
+      );
+      sql.execute(
+        "UPDATE metadata_extensions SET use_proxy = 0 WHERE id = 'legacy-ext';",
+      );
+      expect(
+        upgraded.metadataExtensions.getInstalledById('legacy-ext')!.useProxy,
+        isFalse,
+      );
+      expect(
+        () => sql.execute(
+          "UPDATE metadata_extensions SET use_proxy = 2 WHERE id = 'legacy-ext';",
+        ),
+        throwsA(isA<SqliteException>()),
+      );
     });
 
     test('UniseerrConfig parses scheduler interval env vars and rejects invalid values', () {

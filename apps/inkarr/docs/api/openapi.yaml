@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Inkarr API
-  version: 0.7.0
+  version: 0.8.0
   description: >-
     Zero-scraper Manga, Comics, and Doujinshi acquisition and CBZ packaging
     service implementing Fulfillment Protocol v1, multi-ecosystem TrustGate
@@ -628,6 +628,127 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+  /api/v1/library/check-updates:
+    post:
+      tags: [Library]
+      summary: Check due monitored manga works for new chapters (session-only)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                maxWorksPerRun:
+                  type: integer
+                  minimum: 1
+                  maximum: 100
+      responses:
+        '200':
+          description: Chapter monitor check summary.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [checked, enqueued, skipped, rateLimitedExtensions]
+                properties:
+                  checked:
+                    type: integer
+                  enqueued:
+                    type: integer
+                  skipped:
+                    type: integer
+                  rateLimitedExtensions:
+                    type: array
+                    items:
+                      type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/library/{externalId}/monitoring:
+    patch:
+      tags: [Library]
+      summary: Enable or disable ongoing chapter monitoring for a library work (session-only)
+      parameters:
+        - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [monitored]
+              properties:
+                monitored:
+                  type: boolean
+                providerId:
+                  type: string
+      responses:
+        '200':
+          description: Updated library work record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FulfillmentLibraryItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/library/{externalId}/check-updates:
+    post:
+      tags: [Library]
+      summary: Run an immediate chapter update check for a single library work (session-only)
+      parameters:
+        - $ref: '#/components/parameters/ExternalIdPath'
+        - $ref: '#/components/parameters/ProviderIdQuery'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                providerId:
+                  type: string
+      responses:
+        '200':
+          description: Single-work chapter check result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [checked, enqueued, skipped, newChapters]
+                properties:
+                  checked:
+                    type: integer
+                  enqueued:
+                    type: integer
+                  skipped:
+                    type: integer
+                  newChapters:
+                    type: integer
+                  rateLimited:
+                    type: boolean
+                  seriesStatus:
+                    type: string
+                  reason:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /api/v1/library/{externalId}/cover:
     get:
       tags: [Library]
@@ -766,7 +887,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, ecosystem, indexUrl]
+              required: [ecosystem, indexUrl]
               properties:
                 id:
                   type: string
@@ -784,7 +905,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ExtensionRepository'
+                allOf:
+                  - $ref: '#/components/schemas/ExtensionRepository'
+                  - type: object
+                    required: [synced]
+                    properties:
+                      synced:
+                        type: integer
+                      syncError:
+                        type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':

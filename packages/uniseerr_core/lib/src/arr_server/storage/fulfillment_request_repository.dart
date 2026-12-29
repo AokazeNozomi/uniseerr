@@ -113,6 +113,64 @@ final class FulfillmentRequestRepository {
     return findById(remoteRequestId);
   }
 
+  /// Marks [remoteRequestId] as requiring translation upon completion.
+  void markTranslateRequested(String remoteRequestId) {
+    final now = formatSqliteUtcTimestamp(DateTime.now());
+    _manager.database.execute(
+      'UPDATE fulfillment_requests '
+      'SET translate_requested = 1, updated_at = ? '
+      'WHERE remote_request_id = ?;',
+      <Object?>[now, remoteRequestId],
+    );
+  }
+
+  /// Returns `true` when [remoteRequestId] exists and has
+  /// `translate_requested = 1`.
+  bool isTranslateRequested(String remoteRequestId) {
+    final rows = _manager.database.select(
+      'SELECT translate_requested FROM fulfillment_requests '
+      'WHERE remote_request_id = ? LIMIT 1;',
+      <Object?>[remoteRequestId],
+    );
+    if (rows.isEmpty) {
+      return false;
+    }
+    return ((rows.first['translate_requested'] as int?) ?? 0) != 0;
+  }
+
+  /// Returns the most recently updated active request matching
+  /// ([providerId], [externalId]) with trimmed case-insensitive comparison.
+  FulfillmentRequestRecord? findActiveByMedia({
+    required String providerId,
+    required String externalId,
+    String? excludeRemoteRequestId,
+  }) {
+    final trimmedProvider = providerId.trim();
+    final trimmedExternal = externalId.trim();
+    if (trimmedProvider.isEmpty || trimmedExternal.isEmpty) {
+      return null;
+    }
+    final trimmedExclude = excludeRemoteRequestId?.trim();
+    final hasExclude = trimmedExclude != null && trimmedExclude.isNotEmpty;
+    final rows = _manager.database.select(
+      'SELECT * FROM fulfillment_requests '
+      'WHERE LOWER(TRIM(provider_id)) = LOWER(?) '
+      '  AND LOWER(TRIM(external_id)) = LOWER(?) '
+      "  AND status IN ('queued', 'downloading', 'importing', 'processing') "
+      '${hasExclude ? '  AND remote_request_id != ? ' : ''}'
+      'ORDER BY updated_at DESC, rowid DESC LIMIT 1;',
+      <Object?>[
+        trimmedProvider,
+        trimmedExternal,
+        if (hasExclude) trimmedExclude,
+      ],
+    );
+    if (rows.isEmpty) {
+      return null;
+    }
+    return mapRow(rows.first);
+  }
+
   /// Maps a SQLite `fulfillment_requests` row into a [FulfillmentRequestRecord].
   static FulfillmentRequestRecord mapRow(Row row) => FulfillmentRequestRecord(
     remoteRequestId: row['remote_request_id'] as String,

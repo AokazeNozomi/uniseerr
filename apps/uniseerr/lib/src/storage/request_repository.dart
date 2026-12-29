@@ -42,13 +42,13 @@ final class RequestRepository {
     final createdAt = (now ?? DateTime.now()).toUtc();
     final timestamp = formatSqliteUtcTimestamp(createdAt);
     return _manager.runInImmediateTransaction((database) {
+      final requestedIs4k = options['is4k'] == true;
       final activeRows = database.select(
         '''
-        SELECT is_adult FROM media_requests
+        SELECT is_adult, options_json FROM media_requests
         WHERE media_type = ? AND provider_id = ? AND external_id = ?
           AND status IN (?, ?, ?, ?, ?)
-        ORDER BY is_adult DESC
-        LIMIT 1;
+        ORDER BY is_adult DESC;
         ''',
         <Object?>[
           mediaId.mediaType.wireValue,
@@ -62,17 +62,34 @@ final class RequestRepository {
         ],
       );
       if (activeRows.isNotEmpty) {
-        final existingIsAdult = (activeRows.first['is_adult'] as int) != 0;
-        if (existingIsAdult && !allowAdult) {
+        final hasAdultRow = activeRows.any(
+          (row) => (row['is_adult'] as int) != 0,
+        );
+        if (hasAdultRow && !allowAdult) {
           throw const ForbiddenError(
             'Adult content is disabled for this account.',
             code: 'adult_policy_denied',
           );
         }
-        throw const ConflictError(
-          'An active request for this media item already exists.',
-          code: 'duplicate_active_request',
-        );
+        final hasMatchingTier = activeRows.any((row) {
+          final rawOptions = row['options_json'];
+          if (rawOptions is! String || rawOptions.isEmpty) {
+            return !requestedIs4k;
+          }
+          try {
+            final decoded = jsonDecode(rawOptions);
+            final rowIs4k = decoded is Map && decoded['is4k'] == true;
+            return rowIs4k == requestedIs4k;
+          } on FormatException {
+            return !requestedIs4k;
+          }
+        });
+        if (hasMatchingTier) {
+          throw const ConflictError(
+            'An active request for this media item already exists.',
+            code: 'duplicate_active_request',
+          );
+        }
       }
       if (enforceQuota) {
         final countRows = database.select(
@@ -225,6 +242,15 @@ final class RequestRepository {
   MediaRequestRecord? getMediaRequestById(int requestId) =>
       _selectById(_database, requestId);
 
+  /// Deletes a media request row by [requestId]. Any linked
+  /// `quota_usage_events.request_id` is set to `NULL` by the schema FK,
+  /// preserving rolling quota history.
+  void deleteMediaRequest(int requestId) {
+    _database.execute('DELETE FROM media_requests WHERE id = ?;', <Object?>[
+      requestId,
+    ]);
+  }
+
   MediaRequestRecord? getMediaRequestByRemote({
     required String fulfillmentInstanceId,
     required String remoteRequestId,
@@ -245,6 +271,7 @@ final class RequestRepository {
   MediaRequestRecord? findActiveRequestForMedia(
     CanonicalMediaId mediaId, {
     required bool allowAdult,
+    bool? is4k,
   }) {
     final adultClause = allowAdult ? '' : ' AND is_adult = 0';
     final rows = _database.select(
@@ -252,8 +279,7 @@ final class RequestRepository {
       SELECT * FROM media_requests
       WHERE media_type = ? AND provider_id = ? AND external_id = ?
         AND status NOT IN (?, ?)$adultClause
-      ORDER BY id DESC
-      LIMIT 1;
+      ORDER BY id DESC${is4k == null ? '\n      LIMIT 1' : ''};
       ''',
       <Object?>[
         mediaId.mediaType.wireValue,
@@ -263,7 +289,19 @@ final class RequestRepository {
         RequestStatus.denied.wireValue,
       ],
     );
-    return rows.isEmpty ? null : MediaRequestRecord.fromRow(rows.first);
+    if (rows.isEmpty) {
+      return null;
+    }
+    if (is4k == null) {
+      return MediaRequestRecord.fromRow(rows.first);
+    }
+    for (final row in rows) {
+      final record = MediaRequestRecord.fromRow(row);
+      if ((record.options['is4k'] == true) == is4k) {
+        return record;
+      }
+    }
+    return null;
   }
 
   /// Returns `true` if any stored request for [mediaId] is marked adult.
@@ -318,6 +356,34 @@ final class RequestRepository {
         <Object?>[timestamp, instanceId],
       );
     });
+  }
+
+  /// Lists all active media requests for [mediaId] without a row cap,
+  /// enforcing `is_adult = 0` when [allowAdult] is `false`.
+  List<MediaRequestRecord> listActiveRequestsForMedia(
+    CanonicalMediaId mediaId, {
+    required bool allowAdult,
+  }) {
+    final adultClause = allowAdult ? '' : ' AND is_adult = 0';
+    final rows = _database.select(
+      '''
+      SELECT * FROM media_requests
+      WHERE media_type = ? AND provider_id = ? AND external_id = ?
+        AND status IN (?, ?, ?, ?, ?)$adultClause
+      ORDER BY id DESC;
+      ''',
+      <Object?>[
+        mediaId.mediaType.wireValue,
+        mediaId.providerId,
+        mediaId.externalId,
+        RequestStatus.pending.wireValue,
+        RequestStatus.approved.wireValue,
+        RequestStatus.submitted.wireValue,
+        RequestStatus.downloading.wireValue,
+        RequestStatus.processing.wireValue,
+      ],
+    );
+    return rows.map(MediaRequestRecord.fromRow).toList(growable: false);
   }
 
   /// Lists all active media requests eligible for background polling or
@@ -381,6 +447,7 @@ final class RequestRepository {
     bool clearMessage = false,
     String? error,
     bool clearError = false,
+    Map<String, Object?>? options,
     DateTime? now,
   }) {
     final timestamp = sqliteUtcNow(now);
@@ -401,6 +468,7 @@ final class RequestRepository {
         clearMessage: clearMessage,
         error: error,
         clearError: clearError,
+        options: options,
         timestamp: timestamp,
       );
     });
@@ -416,6 +484,7 @@ final class RequestRepository {
     required bool Function(MediaRequestRecord current) predicate,
     RequestStatus? status,
     String? fulfillmentInstanceId,
+    bool clearFulfillmentInstanceId = false,
     String? remoteRequestId,
     double? progressPercent,
     String? stage,
@@ -423,6 +492,9 @@ final class RequestRepository {
     bool clearMessage = false,
     String? error,
     bool clearError = false,
+    Map<String, Object?>? options,
+    Map<String, Object?> Function(MediaRequestRecord current)? optionsTransform,
+    bool ratchetAdult = false,
     DateTime? now,
   }) {
     final timestamp = sqliteUtcNow(now);
@@ -436,6 +508,7 @@ final class RequestRepository {
         existing,
         status: status,
         fulfillmentInstanceId: fulfillmentInstanceId,
+        clearFulfillmentInstanceId: clearFulfillmentInstanceId,
         remoteRequestId: remoteRequestId,
         progressPercent: progressPercent,
         stage: stage,
@@ -443,6 +516,9 @@ final class RequestRepository {
         clearMessage: clearMessage,
         error: error,
         clearError: clearError,
+        options: options,
+        optionsTransform: optionsTransform,
+        ratchetAdult: ratchetAdult,
         timestamp: timestamp,
       );
     });
@@ -453,6 +529,7 @@ final class RequestRepository {
     MediaRequestRecord existing, {
     RequestStatus? status,
     String? fulfillmentInstanceId,
+    bool clearFulfillmentInstanceId = false,
     String? remoteRequestId,
     double? progressPercent,
     String? stage,
@@ -460,11 +537,27 @@ final class RequestRepository {
     bool clearMessage = false,
     String? error,
     bool clearError = false,
+    Map<String, Object?>? options,
+    Map<String, Object?> Function(MediaRequestRecord current)? optionsTransform,
+    bool ratchetAdult = false,
     required String timestamp,
   }) {
+    final nextFulfillmentInstanceId = clearFulfillmentInstanceId
+        ? null
+        : (fulfillmentInstanceId != null
+              ? requireNonEmptyText(
+                  fulfillmentInstanceId,
+                  'fulfillmentInstanceId',
+                )
+              : existing.fulfillmentInstanceId);
+    final nextOptions = optionsTransform != null
+        ? optionsTransform(existing)
+        : (options ?? existing.options);
+    final nextIsAdult = ratchetAdult || existing.isAdult;
     database.execute(
       '''
       UPDATE media_requests SET
+        is_adult = ?,
         status = ?,
         fulfillment_instance_id = ?,
         remote_request_id = ?,
@@ -472,17 +565,14 @@ final class RequestRepository {
         stage = ?,
         message = ?,
         error = ?,
+        options_json = ?,
         updated_at = ?
       WHERE id = ?;
       ''',
       <Object?>[
+        nextIsAdult ? 1 : 0,
         (status ?? existing.status).wireValue,
-        fulfillmentInstanceId != null
-            ? requireNonEmptyText(
-                fulfillmentInstanceId,
-                'fulfillmentInstanceId',
-              )
-            : existing.fulfillmentInstanceId,
+        nextFulfillmentInstanceId,
         remoteRequestId != null
             ? requireNonEmptyText(remoteRequestId, 'remoteRequestId')
             : existing.remoteRequestId,
@@ -498,6 +588,7 @@ final class RequestRepository {
             : (error != null
                   ? requireNonEmptyText(error, 'error')
                   : existing.error),
+        jsonEncode(nextOptions),
         timestamp,
         existing.id,
       ],

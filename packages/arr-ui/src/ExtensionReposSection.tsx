@@ -142,16 +142,15 @@ export function ExtensionReposSection({
           <form onSubmit={(event) => void handleModalSubmit(event)} className="space-y-4">
             <div>
               <label htmlFor="repo-name-input" className="mb-1 block text-xs font-medium text-slate-300">
-                Repository name
+                Repository name (optional)
               </label>
               <input
                 id="repo-name-input"
                 type="text"
                 aria-label="Repository name"
-                required
                 value={repoName}
                 onChange={(event) => onRepoNameChange(event.target.value)}
-                placeholder="Community Index"
+                placeholder="Auto-detected if left blank"
                 className="w-full rounded-lg border border-[#263049] bg-[#0B0D14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-[var(--arr-accent-border)] focus:outline-none"
               />
             </div>

@@ -44,6 +44,7 @@ final class UniseerrConfig {
     this.allowAdultContent = false,
     this.tmdbApiKey,
     this.anilistEnabled = true,
+    this.jpProxyUri,
     this.oidcIssuerUrl,
     this.oidcClientId,
     this.oidcClientSecret,
@@ -126,6 +127,10 @@ final class UniseerrConfig {
       name: 'ANILIST_ENABLED',
       fallback: true,
     );
+    final jpProxyUri = _parseProxyUri(
+      env['JP_PROXY_URL'],
+      name: 'JP_PROXY_URL',
+    );
     final oidcAutoLogin = _parseBoolean(
       env['OIDC_AUTO_LOGIN'],
       name: 'OIDC_AUTO_LOGIN',
@@ -147,6 +152,7 @@ final class UniseerrConfig {
       allowAdultContent: allowAdultContent,
       tmdbApiKey: _optionalValue(env['TMDB_API_KEY']),
       anilistEnabled: anilistEnabled,
+      jpProxyUri: jpProxyUri,
       oidcIssuerUrl: _optionalValue(env['OIDC_ISSUER_URL']),
       oidcClientId: _optionalValue(env['OIDC_CLIENT_ID']),
       oidcClientSecret: _optionalValue(env['OIDC_CLIENT_SECRET']),
@@ -191,6 +197,7 @@ final class UniseerrConfig {
   final bool allowAdultContent;
   final String? tmdbApiKey;
   final bool anilistEnabled;
+  final Uri? jpProxyUri;
   final String? oidcIssuerUrl;
   final String? oidcClientId;
   final String? oidcClientSecret;
@@ -222,7 +229,8 @@ final class UniseerrConfig {
   void registerSecrets(SecretRedactor redactor) {
     redactor
       ..register(tmdbApiKey)
-      ..register(oidcClientSecret);
+      ..register(oidcClientSecret)
+      ..registerUrl(jpProxyUri?.toString());
   }
 
   /// Returns a safe, non-secret diagnostic summary of this configuration.
@@ -238,6 +246,7 @@ final class UniseerrConfig {
     'allowAdultContent': allowAdultContent,
     'tmdbApiKeyConfigured': tmdbApiKey != null && tmdbApiKey!.isNotEmpty,
     'anilistEnabled': anilistEnabled,
+    'jpProxyConfigured': jpProxyUri != null,
     'oidcConfigured': oidcConfigured,
     'oidcIssuerUrl': oidcIssuerUrl,
     'oidcClientId': oidcClientId,
@@ -327,6 +336,35 @@ final class UniseerrConfig {
       for (final value in values)
         if (value.trim().isNotEmpty) value.trim().toLowerCase(),
     });
+  }
+
+  static Uri? _parseProxyUri(String? rawValue, {required String name}) {
+    final trimmed = _optionalValue(rawValue);
+    if (trimmed == null) {
+      return null;
+    }
+    if (containsControlCharacters(trimmed)) {
+      throw FormatException(
+        'Invalid $name: control characters are disallowed.',
+      );
+    }
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed == null) {
+      throw FormatException('Invalid $name: malformed URL.');
+    }
+    final scheme = parsed.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      throw FormatException(
+        'Invalid $name: expected http:// or https:// scheme.',
+      );
+    }
+    if (parsed.host.isEmpty) {
+      throw FormatException('Invalid $name: host must not be empty.');
+    }
+    if (parsed.hasPort && (parsed.port < 1 || parsed.port > 65535)) {
+      throw FormatException('Invalid $name: port must be between 1 and 65535.');
+    }
+    return parsed;
   }
 
   static String? _optionalValue(String? rawValue) {

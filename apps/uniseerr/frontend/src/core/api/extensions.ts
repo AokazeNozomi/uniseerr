@@ -1,10 +1,13 @@
-import { apiFetch } from './client';
+import { ApiError, apiFetch } from './client';
 import type {
   CatalogBrowseResponse,
   DiscoverFilter,
   DiscoverProvidersResponse,
   DiscoverResponse,
+  ExtensionAuthLoginResponse,
+  ExtensionAuthLogoutResponse,
   ExtensionRepo,
+  ExtensionRepoAddResponse,
   ExtensionRepoSyncResponse,
   ExtensionRestoreResponse,
   ExtensionSettingsResponse,
@@ -106,14 +109,30 @@ export function getExtensionRepos(): Promise<{ items: ExtensionRepo[] }> {
 }
 
 export function addExtensionRepo(input: {
-  name: string;
+  name?: string;
   url: string;
   enabled?: boolean;
   id?: string;
-}): Promise<ExtensionRepo> {
-  return apiFetch<ExtensionRepo>('/api/v1/extensions/repos', {
+}): Promise<ExtensionRepoAddResponse> {
+  const payload: {
+    name?: string;
+    url: string;
+    enabled?: boolean;
+    id?: string;
+  } = { url: input.url };
+  const trimmedName = input.name?.trim();
+  if (trimmedName) {
+    payload.name = trimmedName;
+  }
+  if (input.enabled !== undefined) {
+    payload.enabled = input.enabled;
+  }
+  if (input.id !== undefined) {
+    payload.id = input.id;
+  }
+  return apiFetch<ExtensionRepoAddResponse>('/api/v1/extensions/repos', {
     method: 'POST',
-    body: JSON.stringify(input),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -153,15 +172,80 @@ export function approveExtension(
   );
 }
 
-export function updateExtensionFlags(
+export function updateExtension(
   extensionId: string,
-  patch: { enabled?: boolean; showInDiscover?: boolean },
+  patch: { enabled?: boolean; showInDiscover?: boolean; useProxy?: boolean | null },
 ): Promise<InstalledExtension> {
   return apiFetch<InstalledExtension>(
     `/api/v1/extensions/${encodeURIComponent(extensionId)}`,
     {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    },
+  );
+}
+
+export const updateExtensionFlags = updateExtension;
+
+export async function loginExtension(
+  extensionId: string,
+  credentials: Record<string, string>,
+): Promise<ExtensionAuthLoginResponse> {
+  const response = await fetch(
+    `/api/v1/extensions/${encodeURIComponent(extensionId)}/auth/login`,
+    {
+      credentials: 'same-origin',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(credentials),
+    },
+  );
+  const text = await response.text();
+  let payload: unknown = {};
+  if (text.length > 0) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = {};
+    }
+  }
+  if (response.status === 401) {
+    window.dispatchEvent(new CustomEvent('uniseerr:unauthorized'));
+  }
+  if (response.status === 422 && typeof payload === 'object' && payload !== null) {
+    const body = payload as { ok?: unknown; challenge?: unknown; message?: unknown };
+    return {
+      ok: false,
+      challenge: body.challenge === true,
+      message:
+        typeof body.message === 'string' && body.message.trim().length > 0
+          ? body.message
+          : 'Sign-in failed.',
+    };
+  }
+  if (!response.ok) {
+    const errorObject =
+      typeof payload === 'object' && payload !== null && 'error' in payload
+        ? (payload as { error?: { code?: unknown; message?: unknown } }).error
+        : undefined;
+    const message =
+      typeof errorObject?.message === 'string' && errorObject.message.length > 0
+        ? errorObject.message
+        : `Request failed (HTTP ${response.status})`;
+    const code =
+      typeof errorObject?.code === 'string' && errorObject.code.length > 0
+        ? errorObject.code
+        : 'http_error';
+    throw new ApiError(message, response.status, code);
+  }
+  return payload as ExtensionAuthLoginResponse;
+}
+
+export function logoutExtension(extensionId: string): Promise<ExtensionAuthLogoutResponse> {
+  return apiFetch<ExtensionAuthLogoutResponse>(
+    `/api/v1/extensions/${encodeURIComponent(extensionId)}/auth/logout`,
+    {
+      method: 'POST',
     },
   );
 }

@@ -448,4 +448,100 @@ describe('LibraryView', () => {
       '/api/v1/library/cover-work/cover?providerId=local&ref=abcdef',
     );
   });
+
+  it('shows Monitored badge, toggles monitoring and runs Check Now in drawer, and runs Check Due Updates in header', async () => {
+    const user = userEvent.setup();
+    let monitored = true;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=50') {
+        return jsonResponse({
+          items: [
+            {
+              externalId: 'mon-1',
+              providerId: 'ext-manga',
+              canonicalIds: { 'ext-manga': 'mon-1' },
+              title: 'Ongoing Series',
+              capabilitiesState: {
+                chapterCount: 5,
+                pageCount: 100,
+                monitored,
+                seriesStatus: 'ongoing',
+              },
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/library/check-updates' && init?.method === 'POST') {
+        return jsonResponse({
+          checked: 1,
+          enqueued: 1,
+          skipped: 0,
+          rateLimitedExtensions: [],
+        });
+      }
+      if (
+        url === '/api/v1/library/mon-1/monitoring?providerId=ext-manga' &&
+        init?.method === 'PATCH'
+      ) {
+        const body = JSON.parse(String(init.body)) as { monitored: boolean };
+        monitored = body.monitored;
+        return jsonResponse({
+          externalId: 'mon-1',
+          providerId: 'ext-manga',
+          canonicalIds: { 'ext-manga': 'mon-1' },
+          title: 'Ongoing Series',
+          capabilitiesState: {
+            chapterCount: 5,
+            pageCount: 100,
+            monitored,
+            seriesStatus: 'ongoing',
+          },
+        });
+      }
+      if (
+        url === '/api/v1/library/mon-1/check-updates?providerId=ext-manga' &&
+        init?.method === 'POST'
+      ) {
+        return jsonResponse({
+          checked: 1,
+          enqueued: 0,
+          skipped: 0,
+          newChapters: 0,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { container } = renderLibraryView();
+
+    const table = await screen.findByRole('table');
+    expect(within(table).getByText('Monitored')).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/hydrat/i);
+
+    await user.click(screen.getByRole('button', { name: 'Check Due Updates' }));
+    expect(
+      await screen.findByText(/Checked 1 work.*1 update queued/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(table).getByText('Ongoing Series'));
+    const drawer = await screen.findByRole('dialog', { name: 'Ongoing Series' });
+    const monitorToggle = within(drawer).getByRole('switch', { name: 'Monitor New Chapters' });
+    expect(monitorToggle).toHaveAttribute('aria-checked', 'true');
+
+    await user.click(monitorToggle);
+    await waitFor(() => {
+      expect(monitorToggle).toHaveAttribute('aria-checked', 'false');
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/library/mon-1/monitoring?providerId=ext-manga',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ monitored: false }),
+      }),
+    );
+
+    await user.click(within(drawer).getByRole('button', { name: 'Check Now' }));
+    expect(await screen.findByText(/No new chapters found/i)).toBeInTheDocument();
+  });
 });

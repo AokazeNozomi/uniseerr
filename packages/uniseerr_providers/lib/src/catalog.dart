@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -13,7 +14,26 @@ final RegExp _httpTokenPattern = RegExp(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$");
 final RegExp _whitespacePattern = RegExp(r'\s');
 
 const Set<String> _validContentRatings = <String>{'safe', 'mixed', 'adult'};
-const Set<String> _validInjectionKinds = <String>{'query', 'header', 'cookie'};
+const Set<String> _validJpProxyPolicies = <String>{
+  'never',
+  'preferred',
+  'always',
+};
+const Set<String> _validInjectionKinds = <String>{
+  'query',
+  'header',
+  'cookie',
+  'cookie_header',
+};
+const Set<String> _validAuthFieldTypes = <String>{'text', 'secret'};
+const Set<String> _redirectStatusCodes = <String>{
+  '301',
+  '302',
+  '303',
+  '307',
+  '308',
+};
+const int _minIndividualCookieSecretLength = 8;
 const Set<String> _validSettingTypes = <String>{
   'text',
   'string',
@@ -56,6 +76,41 @@ String validateMetadataHostname(String host, {String field = 'host'}) {
   return host;
 }
 
+/// Parses and strictly validates a semicolon-separated HTTP `Cookie` header
+/// into ordered `name -> value` pairs.
+///
+/// Rejects empty values, control characters, malformed segments without `=`,
+/// empty cookie names, and non-token cookie names.
+Map<String, String> parseCookieHeaderPairs(String raw) {
+  if (raw.trim().isEmpty || containsControlCharacters(raw)) {
+    throw const ValidationError('Invalid cookie header value.');
+  }
+  final pairs = <String, String>{};
+  for (final part in raw.split(';')) {
+    final trimmed = part.trim();
+    if (trimmed.isEmpty) continue;
+    final separator = trimmed.indexOf('=');
+    if (separator <= 0) {
+      throw ValidationError('Malformed cookie header pair: "$trimmed".');
+    }
+    final name = trimmed.substring(0, separator).trim();
+    final value = trimmed.substring(separator + 1).trim();
+    if (name.isEmpty || !_httpTokenPattern.hasMatch(name)) {
+      throw ValidationError('Invalid cookie name: "$name".');
+    }
+    if (containsControlCharacters(value)) {
+      throw const ValidationError('Cookie value contains control characters.');
+    }
+    pairs[name] = value;
+  }
+  if (pairs.isEmpty) {
+    throw const ValidationError(
+      'Cookie header must contain at least one pair.',
+    );
+  }
+  return pairs;
+}
+
 /// Declares how Dart injects a secret setting into outbound extension requests
 /// without ever passing the secret value into JavaScript.
 final class MetadataCredentialInjection {
@@ -88,7 +143,7 @@ final class MetadataCredentialInjection {
     return injection;
   }
 
-  /// Injection target: `'query'`, `'header'`, or `'cookie'`.
+  /// Injection target: `'query'`, `'header'`, `'cookie'`, or `'cookie_header'`.
   final String kind;
 
   /// Query parameter name, HTTP header name, or cookie name.
@@ -124,6 +179,12 @@ final class MetadataCredentialInjection {
       case 'cookie':
         if (!_httpTokenPattern.hasMatch(name)) {
           throw ValidationError('Invalid cookie injection name: "$name".');
+        }
+      case 'cookie_header':
+        if (name.toLowerCase() != 'cookie') {
+          throw ValidationError(
+            'Invalid cookie_header injection name: "$name" (must be "cookie").',
+          );
         }
     }
     if (hosts != null) {
@@ -336,6 +397,210 @@ final class MetadataRailDefinition {
   };
 }
 
+/// Typed schema for a credential input field declared by `manifest.auth.login`.
+final class MetadataAuthFieldSpec {
+  const MetadataAuthFieldSpec({
+    required this.key,
+    required this.label,
+    this.type = 'text',
+    this.required = true,
+    this.description,
+  });
+
+  factory MetadataAuthFieldSpec.fromJson(Map<String, Object?> json) {
+    final key = _requireString(json, 'key');
+    final label = _requireString(json, 'label');
+    final type = _optionalString(json, 'type') ?? 'text';
+    final rawRequired = json['required'];
+    if (rawRequired != null && rawRequired is! bool) {
+      throw ValidationError(
+        'Auth field "$key" required flag must be a boolean.',
+      );
+    }
+    final description = _optionalString(json, 'description');
+    final field = MetadataAuthFieldSpec(
+      key: key,
+      label: label,
+      type: type,
+      required: rawRequired as bool? ?? true,
+      description: description,
+    );
+    field.validate();
+    return field;
+  }
+
+  final String key;
+  final String label;
+  final String type;
+  final bool required;
+  final String? description;
+
+  void validate() {
+    if (!_settingKeyPattern.hasMatch(key)) {
+      throw ValidationError('Invalid auth field key: "$key".');
+    }
+    if (label.trim().isEmpty || containsControlCharacters(label)) {
+      throw ValidationError('Auth field "$key" must have a valid label.');
+    }
+    if (!_validAuthFieldTypes.contains(type)) {
+      throw ValidationError(
+        'Auth field "$key" type must be "text" or "secret" (got "$type").',
+      );
+    }
+    if (description != null && containsControlCharacters(description!)) {
+      throw ValidationError(
+        'Auth field "$key" description must not contain control characters.',
+      );
+    }
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'key': key,
+    'label': label,
+    'type': type,
+    'required': required,
+    if (description != null) 'description': description,
+  };
+}
+
+/// Typed contract describing an interactive credential-to-cookie login flow
+/// executed by Dart on behalf of a metadata extension without passing raw
+/// credentials or session cookies into JavaScript.
+final class MetadataAuthLoginSpec {
+  MetadataAuthLoginSpec({
+    required this.label,
+    this.description,
+    this.operation = 'login',
+    required List<MetadataAuthFieldSpec> fields,
+    required this.sessionCookieSettingKey,
+    required List<String> sessionHosts,
+  }) : fields = List<MetadataAuthFieldSpec>.unmodifiable(fields),
+       sessionHosts = List<String>.unmodifiable(
+         _deduplicateHosts(sessionHosts, field: 'auth.login.sessionHosts'),
+       ) {
+    validate();
+  }
+
+  factory MetadataAuthLoginSpec.fromJson(Map<String, Object?> json) {
+    final label = _requireString(json, 'label');
+    final description = _optionalString(json, 'description');
+    final operation = _optionalString(json, 'operation') ?? 'login';
+    final fields = _parseObjectList(
+      json['fields'],
+      field: 'auth.login.fields',
+      parse: MetadataAuthFieldSpec.fromJson,
+    );
+    final sessionCookieSettingKey = _requireString(
+      json,
+      'sessionCookieSettingKey',
+    );
+    final sessionHosts = _parseStrictHostList(
+      json['sessionHosts'],
+      field: 'auth.login.sessionHosts',
+    );
+    return MetadataAuthLoginSpec(
+      label: label,
+      description: description,
+      operation: operation,
+      fields: fields,
+      sessionCookieSettingKey: sessionCookieSettingKey,
+      sessionHosts: sessionHosts,
+    );
+  }
+
+  final String label;
+  final String? description;
+  final String operation;
+  final List<MetadataAuthFieldSpec> fields;
+  final String sessionCookieSettingKey;
+  final List<String> sessionHosts;
+
+  void validate({
+    Set<String>? allowedManifestHosts,
+    Map<String, MetadataSettingField>? settingsByKey,
+  }) {
+    if (label.trim().isEmpty || containsControlCharacters(label)) {
+      throw const ValidationError('auth.login.label must be non-empty.');
+    }
+    if (description != null && containsControlCharacters(description!)) {
+      throw const ValidationError(
+        'auth.login.description must not contain control characters.',
+      );
+    }
+    if (!_railIdPattern.hasMatch(operation)) {
+      throw ValidationError('Invalid auth.login.operation: "$operation".');
+    }
+    if (fields.isEmpty) {
+      throw const ValidationError('auth.login.fields must not be empty.');
+    }
+    final seenFieldKeys = <String>{};
+    for (final field in fields) {
+      field.validate();
+      if (!seenFieldKeys.add(field.key)) {
+        throw ValidationError('Duplicate auth field key "${field.key}".');
+      }
+    }
+    if (!_settingKeyPattern.hasMatch(sessionCookieSettingKey)) {
+      throw ValidationError(
+        'Invalid auth.login.sessionCookieSettingKey: "$sessionCookieSettingKey".',
+      );
+    }
+    if (sessionHosts.isEmpty) {
+      throw const ValidationError('auth.login.sessionHosts must not be empty.');
+    }
+    for (final host in sessionHosts) {
+      validateMetadataHostname(host, field: 'auth.login.sessionHosts');
+      if (allowedManifestHosts != null &&
+          !allowedManifestHosts.contains(host)) {
+        throw ValidationError(
+          'auth.login.sessionHosts entry "$host" must be declared in manifest.hosts.',
+        );
+      }
+    }
+    if (settingsByKey != null) {
+      final target = settingsByKey[sessionCookieSettingKey];
+      if (target == null) {
+        throw ValidationError(
+          'auth.login.sessionCookieSettingKey "$sessionCookieSettingKey" '
+          'must match a declared setting.',
+        );
+      }
+      if (!target.secret || target.inject?.kind != 'cookie_header') {
+        throw ValidationError(
+          'auth.login.sessionCookieSettingKey "$sessionCookieSettingKey" '
+          'must be a secret setting injected via cookie_header.',
+        );
+      }
+    }
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'label': label,
+    if (description != null) 'description': description,
+    'operation': operation,
+    'fields': fields.map((field) => field.toJson()).toList(growable: false),
+    'sessionCookieSettingKey': sessionCookieSettingKey,
+    'sessionHosts': List<String>.unmodifiable(sessionHosts),
+  };
+}
+
+/// Result returned by [MetadataExtensionHost.invokeLogin].
+final class MetadataLoginResult {
+  const MetadataLoginResult({
+    required this.ok,
+    this.challenge = false,
+    this.message,
+    this.cookieHeader,
+    this.accountLabel,
+  });
+
+  final bool ok;
+  final bool challenge;
+  final String? message;
+  final String? cookieHeader;
+  final String? accountLabel;
+}
+
 /// Strictly validated manifest describing a QuickJS metadata extension.
 final class MetadataExtensionManifest {
   MetadataExtensionManifest({
@@ -348,9 +613,11 @@ final class MetadataExtensionManifest {
     List<String> covers = const <String>[],
     List<String> media = const <String>[],
     required this.contentRating,
+    this.jpProxyPolicy = 'never',
     List<String> languages = const <String>[],
     List<MetadataRailDefinition> rails = const <MetadataRailDefinition>[],
     List<MetadataSettingField> settings = const <MetadataSettingField>[],
+    this.authLogin,
   }) : apps = List<String>.unmodifiable(apps),
        hosts = List<String>.unmodifiable(
          _deduplicateHosts(hosts, field: 'hosts'),
@@ -382,6 +649,12 @@ final class MetadataExtensionManifest {
         '(got "$contentRating").',
       );
     }
+    if (!_validJpProxyPolicies.contains(jpProxyPolicy)) {
+      throw ValidationError(
+        'Manifest jpProxyPolicy must be "never", "preferred", or "always" '
+        '(got "$jpProxyPolicy").',
+      );
+    }
     final seenRailIds = <String>{};
     for (final rail in this.rails) {
       rail.validate();
@@ -390,13 +663,18 @@ final class MetadataExtensionManifest {
       }
     }
     final allowedHostSet = Set<String>.unmodifiable(this.hosts);
-    final seenSettingKeys = <String>{};
+    final settingsByKey = <String, MetadataSettingField>{};
     for (final field in this.settings) {
       field.validate(allowedManifestHosts: allowedHostSet);
-      if (!seenSettingKeys.add(field.key)) {
+      if (settingsByKey.containsKey(field.key)) {
         throw ValidationError('Duplicate setting key "${field.key}".');
       }
+      settingsByKey[field.key] = field;
     }
+    authLogin?.validate(
+      allowedManifestHosts: allowedHostSet,
+      settingsByKey: settingsByKey,
+    );
   }
 
   factory MetadataExtensionManifest.fromJson(
@@ -419,6 +697,7 @@ final class MetadataExtensionManifest {
       lowercase: true,
     );
     final contentRating = _requireString(json, 'contentRating');
+    final jpProxyPolicy = _optionalString(json, 'jpProxyPolicy') ?? 'never';
     final languages = _parseStringList(json['languages'], field: 'languages');
     final rails = _parseObjectList(
       json['rails'],
@@ -430,6 +709,22 @@ final class MetadataExtensionManifest {
       field: 'settings',
       parse: MetadataSettingField.fromJson,
     );
+    MetadataAuthLoginSpec? authLogin;
+    final rawAuth = json['auth'];
+    if (rawAuth != null) {
+      if (rawAuth is! Map<String, Object?>) {
+        throw const ValidationError('Manifest field "auth" must be an object.');
+      }
+      final rawLogin = rawAuth['login'];
+      if (rawLogin != null) {
+        if (rawLogin is! Map<String, Object?>) {
+          throw const ValidationError(
+            'Manifest field "auth.login" must be an object.',
+          );
+        }
+        authLogin = MetadataAuthLoginSpec.fromJson(rawLogin);
+      }
+    }
     return MetadataExtensionManifest(
       id: rawId,
       name: name,
@@ -440,9 +735,11 @@ final class MetadataExtensionManifest {
       covers: covers,
       media: media,
       contentRating: contentRating,
+      jpProxyPolicy: jpProxyPolicy,
       languages: languages,
       rails: rails,
       settings: settings,
+      authLogin: authLogin,
     );
   }
 
@@ -455,9 +752,11 @@ final class MetadataExtensionManifest {
   final List<String> covers;
   final List<String> media;
   final String contentRating;
+  final String jpProxyPolicy;
   final List<String> languages;
   final List<MetadataRailDefinition> rails;
   final List<MetadataSettingField> settings;
+  final MetadataAuthLoginSpec? authLogin;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'id': id,
@@ -469,16 +768,20 @@ final class MetadataExtensionManifest {
     'covers': covers,
     'media': media,
     'contentRating': contentRating,
+    'jpProxyPolicy': jpProxyPolicy,
     'languages': languages,
     'rails': rails.map((rail) => rail.toJson()).toList(growable: false),
     'settings': settings.map((field) => field.toJson()).toList(growable: false),
+    if (authLogin != null)
+      'auth': <String, Object?>{'login': authLogin!.toJson()},
   };
 }
 
 /// Executes any QuickJS metadata extension `(id, script, manifest)` inside
 /// [ProviderPool] with DNS-pinned HTTPS requests, strict multi-host allowlists,
-/// HTML/text and JSON support, Dart-only credential injection scoped to
-/// `inject.hosts`, and response secret-echo rejection.
+/// HTML/text and JSON support, optional operator-configured proxy routing,
+/// Dart-only credential injection scoped to `inject.hosts`, and response
+/// secret-echo rejection.
 final class MetadataExtensionHost {
   MetadataExtensionHost({
     required this.id,
@@ -490,19 +793,17 @@ final class MetadataExtensionHost {
     SecretRedactor? redactor,
     Duration timeout = const Duration(seconds: 20),
     this.maxResponseBytes = defaultMaxResponseBytes,
+    Uri? jpProxyUri,
+    bool allowPrivateProxyHost = true,
+    this._useProxyOverride,
+    http.Client? proxyClient,
+    DnsLookup? dnsLookup,
+    SocketConnector? socketConnector,
   }) : _pool = pool ?? _sharedPool,
+       _redactor = redactor,
+       _jpProxyUri = jpProxyUri,
        _ownsClient = client == null,
-       _allowedHosts = Set<String>.unmodifiable(manifest.hosts),
-       _client =
-           client ??
-           PublicHttpClient(
-             httpsOnly: true,
-             allowedHosts: Set<String>.unmodifiable(manifest.hosts),
-             exactHostOnly: true,
-             maxRedirects: 0,
-             maxResponseBytes: maxResponseBytes,
-             timeout: timeout,
-           ) {
+       _allowedHosts = Set<String>.unmodifiable(manifest.hosts) {
     if (id != manifest.id) {
       throw ValidationError(
         'MetadataExtensionHost id "$id" does not match manifest.id "${manifest.id}".',
@@ -515,6 +816,11 @@ final class MetadataExtensionHost {
         'Must be > 0.',
       );
     }
+    if (jpProxyUri != null) {
+      redactor?.registerUrl(jpProxyUri.toString());
+    }
+
+    // Validate stored settings before allocating any owned HTTP clients.
     for (final field in manifest.settings) {
       final rawValue = settings[field.key];
       final isSensitive = field.secret || field.inject != null;
@@ -528,16 +834,74 @@ final class MetadataExtensionHost {
               'Setting "${field.key}" contains invalid control characters.',
             );
           }
-          _secretValues.add(rawValue);
-          redactor?.register(rawValue);
+          Map<String, String>? cookiePairs;
+          if (field.inject?.kind == 'cookie_header') {
+            cookiePairs = parseCookieHeaderPairs(rawValue);
+            _secretValues.add(rawValue);
+            redactor?.register(rawValue);
+            for (final pairValue in cookiePairs.values) {
+              if (pairValue.length >= _minIndividualCookieSecretLength) {
+                _secretValues.add(pairValue);
+                redactor?.register(pairValue);
+              }
+            }
+          } else {
+            _secretValues.add(rawValue);
+            redactor?.register(rawValue);
+          }
           if (field.inject case final MetadataCredentialInjection injection) {
-            _injections.add((injection, rawValue));
+            _injections.add((
+              key: field.key,
+              injection: injection,
+              value: rawValue,
+              cookiePairs: cookiePairs,
+            ));
           }
         }
       } else if (rawValue != null) {
         _publicSettings[field.key] = rawValue;
       }
     }
+
+    if (usesProxy) {
+      if (proxyClient != null) {
+        _proxyClient = proxyClient;
+        _ownsProxyClient = false;
+      } else if (jpProxyUri != null) {
+        _proxyClient = ConfiguredProxyHttpClient(
+          proxyUri: jpProxyUri,
+          httpsOnly: true,
+          allowedHosts: _allowedHosts,
+          exactHostOnly: true,
+          allowPrivateProxyHost: allowPrivateProxyHost,
+          maxResponseBytes: maxResponseBytes,
+          timeout: timeout,
+          dnsLookup: dnsLookup,
+          socketConnector: socketConnector,
+        );
+        _ownsProxyClient = true;
+      } else {
+        throw ServiceUnavailableError(
+          'JP_PROXY_URL is not configured for extension "$id".',
+        );
+      }
+    } else {
+      _proxyClient = proxyClient;
+      _ownsProxyClient = false;
+    }
+
+    _client =
+        client ??
+        PublicHttpClient(
+          httpsOnly: true,
+          allowedHosts: _allowedHosts,
+          exactHostOnly: true,
+          maxRedirects: 0,
+          maxResponseBytes: maxResponseBytes,
+          timeout: timeout,
+          dnsLookup: dnsLookup,
+          socketConnector: socketConnector,
+        );
   }
 
   /// Default per-response size cap (4 MiB).
@@ -555,17 +919,48 @@ final class MetadataExtensionHost {
   final int maxResponseBytes;
 
   final ProviderPool _pool;
-  final http.Client _client;
+  final SecretRedactor? _redactor;
+  final Uri? _jpProxyUri;
+  final bool? _useProxyOverride;
+  late final http.Client _client;
   final bool _ownsClient;
+  late final http.Client? _proxyClient;
+  late final bool _ownsProxyClient;
   final Set<String> _allowedHosts;
   final Set<String> _secretKeys = <String>{};
   final List<String> _secretValues = <String>[];
-  final List<(MetadataCredentialInjection, String)> _injections =
-      <(MetadataCredentialInjection, String)>[];
+  final List<
+    ({
+      String key,
+      MetadataCredentialInjection injection,
+      String value,
+      Map<String, String>? cookiePairs,
+    })
+  >
+  _injections =
+      <
+        ({
+          String key,
+          MetadataCredentialInjection injection,
+          String value,
+          Map<String, String>? cookiePairs,
+        })
+      >[];
   final Map<String, Object?> _publicSettings = <String, Object?>{};
+
+  /// Whether outbound requests route through the configured JP proxy.
+  bool get usesProxy {
+    final override = _useProxyOverride;
+    if (override != null) return override;
+    return manifest.jpProxyPolicy == 'always' ||
+        (manifest.jpProxyPolicy == 'preferred' && _jpProxyUri != null);
+  }
+
+  http.Client get _activeClient => usesProxy ? _proxyClient! : _client;
 
   void close() {
     if (_ownsClient) _client.close();
+    if (_ownsProxyClient) _proxyClient?.close();
   }
 
   /// Invokes [operation] on the extension inside [ProviderPool].
@@ -583,6 +978,121 @@ final class MetadataExtensionHost {
       operation,
       sanitizedInput,
       request: _executeRequest,
+    );
+  }
+
+  /// Executes the extension's `manifest.auth.login` flow in an isolated
+  /// cookie jar without ever passing raw credential values or `Set-Cookie`
+  /// headers into JavaScript.
+  Future<MetadataLoginResult> invokeLogin({
+    required Map<String, String> credentials,
+    int maxRedirects = 5,
+  }) async {
+    final loginSpec = manifest.authLogin;
+    if (loginSpec == null) {
+      throw ValidationError('Extension "$id" does not declare auth.login.');
+    }
+    if (maxRedirects < 0) {
+      throw ArgumentError.value(maxRedirects, 'maxRedirects', 'Must be >= 0.');
+    }
+
+    final presentFieldKeys = <String>[];
+    final loginSecrets = <String>[];
+    final resolvedCredentials = <String, String>{};
+    for (final field in loginSpec.fields) {
+      final value = credentials[field.key];
+      if (value == null || value.isEmpty) {
+        if (field.required) {
+          throw ValidationError('Missing required login field "${field.key}".');
+        }
+        continue;
+      }
+      if (containsControlCharacters(value)) {
+        throw ValidationError(
+          'Login field "${field.key}" contains invalid control characters.',
+        );
+      }
+      if (field.type == 'text' && value.trim().isEmpty) {
+        if (field.required) {
+          throw ValidationError('Missing required login field "${field.key}".');
+        }
+        continue;
+      }
+      resolvedCredentials[field.key] = value;
+      presentFieldKeys.add(field.key);
+      if (field.type == 'secret') {
+        loginSecrets.add(value);
+        _redactor?.register(value);
+      }
+    }
+
+    final allSecrets = <String>[..._secretValues, ...loginSecrets];
+    final jar = ExtensionCookieJar(allowedHosts: _allowedHosts);
+    final input = <String, Object?>{
+      if (_publicSettings.isNotEmpty)
+        'settings': Map<String, Object?>.of(_publicSettings),
+      'authFields': presentFieldKeys,
+    };
+
+    final result = await _pool.invoke(
+      id,
+      script,
+      loginSpec.operation,
+      input,
+      request: (plan) => _executeLoginRequest(
+        plan,
+        jar: jar,
+        credentials: resolvedCredentials,
+        allSecrets: allSecrets,
+        skipSettingKey: loginSpec.sessionCookieSettingKey,
+        maxRedirects: maxRedirects,
+      ),
+    );
+
+    if (result['ok'] == true) {
+      final collected = <String, String>{};
+      for (final host in loginSpec.sessionHosts) {
+        collected.addAll(jar.cookiesForHost(host, isHttps: true));
+      }
+      if (collected.isEmpty) {
+        return const MetadataLoginResult(
+          ok: false,
+          message: 'Sign-in did not yield any session cookies.',
+        );
+      }
+      final sortedKeys = collected.keys.toList()..sort();
+      final ordered = <String, String>{
+        for (final key in sortedKeys) key: collected[key]!,
+      };
+      final header = _formatCookiePairs(ordered);
+      _redactor?.register(header);
+      for (final value in ordered.values) {
+        if (value.length >= _minIndividualCookieSecretLength) {
+          _redactor?.register(value);
+        }
+      }
+      final rawLabel = result['accountLabel'];
+      final accountLabel =
+          rawLabel is String &&
+              rawLabel.trim().isNotEmpty &&
+              !containsControlCharacters(rawLabel)
+          ? rawLabel.trim()
+          : null;
+      return MetadataLoginResult(
+        ok: true,
+        cookieHeader: header,
+        accountLabel: accountLabel,
+      );
+    }
+
+    final rawMessage = result['message'];
+    final message = rawMessage is String && rawMessage.trim().isNotEmpty
+        ? rawMessage.trim()
+        : 'Sign-in failed.';
+    return MetadataLoginResult(
+      ok: false,
+      challenge: result['challenge'] == true,
+      message: message,
     );
   }
 
@@ -652,44 +1162,262 @@ final class MetadataExtensionHost {
       request.body = requestBody;
     }
 
-    final http.Response response;
+    final http.StreamedResponse streamed;
     try {
       await HostPacer.shared.wait(request.url);
-      response = await http.Response.fromStream(await _client.send(request));
+      streamed = await _activeClient.send(request);
     } on DomainError {
       rethrow;
     } catch (_) {
       throw UpstreamError('$id request failed.');
     }
 
-    if (response.bodyBytes.length > maxResponseBytes) {
-      throw UpstreamError(
-        'Response exceeded maximum allowed size of $maxResponseBytes bytes.',
+    final response = await _readAndValidateResponse(
+      streamed,
+      maxResponseBytes: maxResponseBytes,
+      secrets: _secretValues,
+      extensionId: id,
+    );
+    final location = _sanitizeLocationHeader(
+      streamed.headers['location'],
+      url,
+      _secretValues,
+    );
+
+    return <String, Object?>{
+      'status': streamed.statusCode,
+      'body': response.body,
+      'contentType': response.contentType,
+      'location': ?location,
+    };
+  }
+
+  Future<Map<String, Object?>> _executeLoginRequest(
+    Map<String, Object?> plan, {
+    required ExtensionCookieJar jar,
+    required Map<String, String> credentials,
+    required List<String> allSecrets,
+    required String skipSettingKey,
+    required int maxRedirects,
+  }) async {
+    final host = _resolveAndValidateHost(plan['host']);
+    final rawForm = plan['form'];
+    final rawBody = plan['body'];
+    if (rawForm != null && rawBody != null) {
+      throw const ValidationError(
+        'Login request cannot specify both form and body.',
       );
     }
+    final method = _resolveAndValidateMethod(
+      plan['method'],
+      rawForm ?? rawBody,
+    );
+    final path = _validateRequestPath(plan['path']);
+    final query = _parseValidatedStringMap(plan['query'], field: 'query');
+    final baseHeaders = _parseValidatedHeaders(plan['headers']);
+    final jsCookies = _parseExistingCookieHeader(_popCookieHeader(baseHeaders));
+    final followRedirects = plan['followRedirects'] == true;
 
-    final contentType = _normalizeContentType(response.headers['content-type']);
-    if (!_isSupportedTextContentType(contentType)) {
-      throw UpstreamError('$id returned unsupported content type.');
-    }
-
-    final String raw;
-    try {
-      raw = utf8.decode(response.bodyBytes);
-    } on FormatException {
-      throw UpstreamError('$id returned invalid UTF-8 response.');
-    }
-
-    for (final secret in _secretValues) {
-      if (_containsSecret(raw, secret)) {
-        throw const UpstreamError('Unexpected credential in response.');
+    String? requestBody;
+    if (rawForm != null) {
+      if (method == 'GET') {
+        throw const ForbiddenError('GET requests cannot include a body.');
+      }
+      if (rawForm is! Map) {
+        throw const ValidationError('Login request form must be an object.');
+      }
+      final encodedPairs = <String>[];
+      for (final entry in rawForm.entries) {
+        final key = entry.key;
+        if (key is! String || key.isEmpty || containsControlCharacters(key)) {
+          throw const ValidationError('Invalid login form field name.');
+        }
+        final value = _resolveFormValue(entry.value, credentials);
+        encodedPairs.add(
+          '${Uri.encodeQueryComponent(key)}=${Uri.encodeQueryComponent(value)}',
+        );
+      }
+      requestBody = encodedPairs.join('&');
+      _setHeaderIfAbsent(
+        baseHeaders,
+        'content-type',
+        'application/x-www-form-urlencoded',
+      );
+    } else if (rawBody != null) {
+      if (method == 'GET') {
+        throw const ForbiddenError('GET requests cannot include a body.');
+      }
+      if (rawBody is String) {
+        requestBody = rawBody;
+        _setHeaderIfAbsent(
+          baseHeaders,
+          'content-type',
+          'text/plain; charset=utf-8',
+        );
+      } else {
+        final substituted = _substituteAuthFields(rawBody, credentials);
+        requestBody = jsonEncode(substituted);
+        _setHeaderIfAbsent(baseHeaders, 'content-type', 'application/json');
       }
     }
 
+    _setHeaderIfAbsent(
+      baseHeaders,
+      'accept',
+      'application/json, text/html, text/plain;q=0.9, */*;q=0.1',
+    );
+
+    var currentUri = Uri.https(host, path, query.isEmpty ? null : query);
+    var currentMethod = method;
+    var currentBody = requestBody;
+    var dropContentType = false;
+    var crossedHost = false;
+    late http.StreamedResponse finalStreamed;
+
+    for (var hop = 0; ; hop++) {
+      final hopHeaders = Map<String, String>.of(baseHeaders);
+      if (dropContentType) {
+        hopHeaders.removeWhere((key, _) => key.toLowerCase() == 'content-type');
+      }
+      if (hop > 0 && crossedHost) {
+        hopHeaders.removeWhere((key, _) {
+          final lower = key.toLowerCase();
+          return lower == 'authorization' || lower == 'proxy-authorization';
+        });
+      }
+      final currentHost = currentUri.host.toLowerCase();
+      final hopQuery = hop == 0
+          ? Map<String, String>.of(query)
+          : <String, String>{};
+      _applyScopedInjections(
+        currentHost,
+        hopQuery,
+        hopHeaders,
+        skipSettingKey: skipSettingKey,
+      );
+
+      final injectedCookies = _parseExistingCookieHeader(
+        _popCookieHeader(hopHeaders),
+      );
+      final mergedCookies = <String, String>{
+        if (!(hop > 0 && crossedHost)) ...jsCookies,
+        ...injectedCookies,
+        ...jar.cookiesForHost(currentHost, isHttps: true),
+      };
+      if (mergedCookies.isNotEmpty) {
+        hopHeaders['cookie'] = _formatCookiePairs(mergedCookies);
+      }
+
+      final Uri hopUri;
+      if (hop == 0) {
+        hopUri = Uri.https(
+          currentHost,
+          path,
+          hopQuery.isEmpty ? null : hopQuery,
+        );
+      } else if (hopQuery.isNotEmpty) {
+        final mergedQuery = <String, List<String>>{
+          ...currentUri.queryParametersAll,
+          for (final entry in hopQuery.entries)
+            entry.key: <String>[entry.value],
+        };
+        hopUri = currentUri.replace(queryParameters: mergedQuery);
+      } else {
+        hopUri = currentUri;
+      }
+      final request = http.Request(currentMethod, hopUri)
+        ..followRedirects = false;
+      request.headers.addAll(hopHeaders);
+      if (currentBody != null) {
+        request.body = currentBody;
+      }
+
+      final http.StreamedResponse streamed;
+      try {
+        await HostPacer.shared.wait(hopUri);
+        streamed = await _activeClient.send(request);
+      } on DomainError {
+        rethrow;
+      } catch (_) {
+        throw UpstreamError('$id request failed.');
+      }
+
+      final setCookies = _extractSetCookieHeaders(streamed);
+      if (setCookies.isNotEmpty) {
+        jar.recordSetCookies(currentHost, setCookies);
+      }
+
+      final rawLocation = streamed.headers['location'];
+      final isRedirect =
+          _redirectStatusCodes.contains('${streamed.statusCode}') &&
+          rawLocation != null &&
+          rawLocation.isNotEmpty;
+      if (followRedirects && isRedirect && hop < maxRedirects) {
+        final nextUri = _resolveAllowedRedirectUri(
+          hopUri,
+          rawLocation,
+          _allowedHosts,
+        );
+        if (nextUri != null) {
+          final isCrossHost =
+              nextUri.host.toLowerCase() != hopUri.host.toLowerCase();
+          if (isCrossHost &&
+              currentBody != null &&
+              (streamed.statusCode == 307 || streamed.statusCode == 308)) {
+            currentUri = hopUri;
+            finalStreamed = streamed;
+            break;
+          }
+          final subscription = streamed.stream.listen((_) {});
+          await subscription.cancel();
+          if (isCrossHost) {
+            crossedHost = true;
+          }
+          currentUri = nextUri;
+          if (streamed.statusCode == 301 ||
+              streamed.statusCode == 302 ||
+              streamed.statusCode == 303) {
+            currentMethod = 'GET';
+            currentBody = null;
+            dropContentType = true;
+          }
+          continue;
+        }
+      }
+
+      currentUri = hopUri;
+      finalStreamed = streamed;
+      break;
+    }
+
+    final response = await _readAndValidateResponse(
+      finalStreamed,
+      maxResponseBytes: maxResponseBytes,
+      secrets: allSecrets,
+      extensionId: id,
+    );
+    final safeLocation = _sanitizeLocationHeader(
+      finalStreamed.headers['location'],
+      currentUri,
+      allSecrets,
+    );
+    final safeFinalUrl = _sanitizeUrlForJs(currentUri, allSecrets);
+    final cfMitigated = _sanitizeCfMitigated(
+      finalStreamed.headers['cf-mitigated'],
+    );
+    final cookieNames = jar
+        .cookiesForHost(currentUri.host.toLowerCase(), isHttps: true)
+        .keys
+        .toList(growable: false);
+
     return <String, Object?>{
-      'status': response.statusCode,
-      'body': raw,
-      'contentType': contentType,
+      'status': finalStreamed.statusCode,
+      'body': response.body,
+      'contentType': response.contentType,
+      'location': ?safeLocation,
+      'finalUrl': ?safeFinalUrl,
+      'cfMitigated': ?cfMitigated,
+      'cookieNames': cookieNames,
     };
   }
 
@@ -783,9 +1511,15 @@ final class MetadataExtensionHost {
   void _applyScopedInjections(
     String host,
     Map<String, String> query,
-    Map<String, String> headers,
-  ) {
-    for (final (injection, value) in _injections) {
+    Map<String, String> headers, {
+    String? skipSettingKey,
+  }) {
+    for (final entry in _injections) {
+      if (skipSettingKey != null && entry.key == skipSettingKey) {
+        continue;
+      }
+      final injection = entry.injection;
+      final value = entry.value;
       final scopedHosts = injection.hosts ?? manifest.hosts;
       if (!scopedHosts.contains(host)) {
         continue;
@@ -799,33 +1533,259 @@ final class MetadataExtensionHost {
           );
           headers[injection.name] = value;
         case 'cookie':
-          String? existingCookie;
-          headers.removeWhere((key, existingValue) {
-            if (key.toLowerCase() == 'cookie') {
-              existingCookie = existingValue;
-              return true;
-            }
-            return false;
-          });
-          final pairs = <String>[];
-          if (existingCookie != null && existingCookie!.isNotEmpty) {
-            for (final part in existingCookie!.split(';')) {
-              final trimmed = part.trim();
-              if (trimmed.isEmpty) continue;
-              final separator = trimmed.indexOf('=');
-              final name = separator >= 0
-                  ? trimmed.substring(0, separator).trim()
-                  : trimmed;
-              if (name != injection.name) {
-                pairs.add(trimmed);
-              }
-            }
-          }
-          pairs.add('${injection.name}=$value');
-          headers['cookie'] = pairs.join('; ');
+          final merged = <String, String>{
+            ..._parseExistingCookieHeader(_popCookieHeader(headers)),
+            injection.name: value,
+          };
+          headers['cookie'] = _formatCookiePairs(merged);
+        case 'cookie_header':
+          final pairs = entry.cookiePairs ?? parseCookieHeaderPairs(value);
+          final merged = <String, String>{
+            ..._parseExistingCookieHeader(_popCookieHeader(headers)),
+            ...pairs,
+          };
+          headers['cookie'] = _formatCookiePairs(merged);
       }
     }
   }
+}
+
+String? _popCookieHeader(Map<String, String> headers) {
+  String? existing;
+  headers.removeWhere((key, value) {
+    if (key.toLowerCase() == 'cookie') {
+      existing = value;
+      return true;
+    }
+    return false;
+  });
+  return existing;
+}
+
+Map<String, String> _parseExistingCookieHeader(String? rawCookie) {
+  final result = <String, String>{};
+  if (rawCookie == null || rawCookie.trim().isEmpty) {
+    return result;
+  }
+  for (final part in rawCookie.split(';')) {
+    final trimmed = part.trim();
+    if (trimmed.isEmpty) continue;
+    final separator = trimmed.indexOf('=');
+    if (separator <= 0) continue;
+    final name = trimmed.substring(0, separator).trim();
+    final value = trimmed.substring(separator + 1).trim();
+    if (name.isEmpty || !_httpTokenPattern.hasMatch(name)) continue;
+    result[name] = value;
+  }
+  return result;
+}
+
+String _formatCookiePairs(Map<String, String> pairs) =>
+    pairs.entries.map((entry) => '${entry.key}=${entry.value}').join('; ');
+
+String _resolveFormValue(Object? raw, Map<String, String> credentials) {
+  if (raw is Map) {
+    final fieldKey = _extractAuthFieldKey(raw);
+    final secret = credentials[fieldKey];
+    if (secret == null) {
+      throw ValidationError('Unknown or missing auth field "$fieldKey".');
+    }
+    return secret;
+  }
+  if (raw == null || raw is List) {
+    throw const ValidationError(
+      'Login form values must be scalar or \$authField.',
+    );
+  }
+  final text = raw.toString();
+  if (containsControlCharacters(text)) {
+    throw const ValidationError(
+      'Login form value contains control characters.',
+    );
+  }
+  return text;
+}
+
+Object? _substituteAuthFields(Object? value, Map<String, String> credentials) {
+  if (value is Map) {
+    if (value.length == 1 && value.containsKey(r'$authField')) {
+      final fieldKey = _extractAuthFieldKey(value);
+      final secret = credentials[fieldKey];
+      if (secret == null) {
+        throw ValidationError('Unknown or missing auth field "$fieldKey".');
+      }
+      return secret;
+    }
+    final result = <String, Object?>{};
+    for (final entry in value.entries) {
+      final key = entry.key;
+      if (key is! String) {
+        throw const ValidationError('Login body object keys must be strings.');
+      }
+      result[key] = _substituteAuthFields(entry.value, credentials);
+    }
+    return result;
+  }
+  if (value is List) {
+    return value
+        .map((item) => _substituteAuthFields(item, credentials))
+        .toList(growable: false);
+  }
+  return value;
+}
+
+String _extractAuthFieldKey(Map<Object?, Object?> placeholder) {
+  if (placeholder.length != 1 || !placeholder.containsKey(r'$authField')) {
+    throw const ValidationError(
+      'Only {\$authField: "<key>"} objects are allowed in login payloads.',
+    );
+  }
+  final fieldKey = placeholder[r'$authField'];
+  if (fieldKey is! String || fieldKey.isEmpty) {
+    throw const ValidationError(r'$authField must be a non-empty string.');
+  }
+  return fieldKey;
+}
+
+List<String> _extractSetCookieHeaders(http.StreamedResponse streamed) {
+  if (streamed is MultiHeaderStreamedResponse) {
+    final rawValues = streamed.rawHeaders['set-cookie'];
+    if (rawValues != null && rawValues.isNotEmpty) {
+      return rawValues;
+    }
+  }
+  final split = streamed.headersSplitValues['set-cookie'];
+  if (split != null && split.isNotEmpty) {
+    return split;
+  }
+  final single = streamed.headers['set-cookie'];
+  if (single != null && single.isNotEmpty) {
+    return <String>[single];
+  }
+  return const <String>[];
+}
+
+Uri? _resolveAllowedRedirectUri(
+  Uri baseUri,
+  String rawLocation,
+  Set<String> allowedHosts,
+) {
+  if (containsControlCharacters(rawLocation) || rawLocation.contains(r'\')) {
+    return null;
+  }
+  final Uri resolved;
+  try {
+    resolved = baseUri.resolve(rawLocation);
+  } on FormatException {
+    return null;
+  }
+  if (resolved.scheme.toLowerCase() != 'https' ||
+      resolved.userInfo.isNotEmpty ||
+      (resolved.hasPort && resolved.port != 443) ||
+      containsControlCharacters(resolved.toString())) {
+    return null;
+  }
+  final lowerHost = resolved.host.toLowerCase();
+  if (!allowedHosts.contains(lowerHost)) {
+    return null;
+  }
+  return resolved.replace(scheme: 'https', host: lowerHost);
+}
+
+String? _sanitizeUrlForJs(Uri uri, List<String> secrets) {
+  final scheme = uri.scheme.toLowerCase();
+  if ((scheme != 'http' && scheme != 'https') || uri.host.isEmpty) {
+    return null;
+  }
+  final sanitized = Uri(
+    scheme: scheme,
+    host: uri.host.toLowerCase(),
+    path: uri.path,
+  ).toString();
+  for (final secret in secrets) {
+    if (_containsSecret(sanitized, secret)) {
+      return null;
+    }
+  }
+  return sanitized;
+}
+
+String? _sanitizeLocationHeader(
+  String? rawLocation,
+  Uri baseUri,
+  List<String> secrets,
+) {
+  if (rawLocation == null ||
+      rawLocation.isEmpty ||
+      containsControlCharacters(rawLocation) ||
+      rawLocation.contains(r'\')) {
+    return null;
+  }
+  final Uri resolved;
+  try {
+    resolved = baseUri.resolve(rawLocation);
+  } on FormatException {
+    return null;
+  }
+  return _sanitizeUrlForJs(resolved, secrets);
+}
+
+String? _sanitizeCfMitigated(String? rawValue) {
+  if (rawValue == null) return null;
+  final trimmed = rawValue.trim();
+  if (trimmed.isEmpty || containsControlCharacters(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+Future<({String body, String contentType})> _readAndValidateResponse(
+  http.StreamedResponse streamed, {
+  required int maxResponseBytes,
+  required List<String> secrets,
+  required String extensionId,
+}) async {
+  final contentType = _normalizeContentType(streamed.headers['content-type']);
+  if (!_isSupportedTextContentType(contentType)) {
+    final subscription = streamed.stream.listen((_) {});
+    await subscription.cancel();
+    throw UpstreamError('$extensionId returned unsupported content type.');
+  }
+
+  final bytes = await _readBoundedResponseBody(
+    streamed,
+    maxResponseBytes: maxResponseBytes,
+  );
+  final String raw;
+  try {
+    raw = utf8.decode(bytes);
+  } on FormatException {
+    throw UpstreamError('$extensionId returned invalid UTF-8 response.');
+  }
+
+  for (final secret in secrets) {
+    if (_containsSecret(raw, secret)) {
+      throw const UpstreamError('Unexpected credential in response.');
+    }
+  }
+
+  return (body: raw, contentType: contentType);
+}
+
+Future<List<int>> _readBoundedResponseBody(
+  http.StreamedResponse streamed, {
+  required int maxResponseBytes,
+}) async {
+  final builder = BytesBuilder(copy: false);
+  await for (final chunk in streamed.stream) {
+    if (builder.length + chunk.length > maxResponseBytes) {
+      throw UpstreamError(
+        'Response exceeded maximum allowed size of $maxResponseBytes bytes.',
+      );
+    }
+    builder.add(chunk);
+  }
+  return builder.takeBytes();
 }
 
 bool _containsSecret(String body, String secret) {

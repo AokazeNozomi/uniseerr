@@ -6,6 +6,7 @@ import { AdminSettingsPage } from '../features/admin/AdminSettingsPage';
 import { DiscoverPage } from '../features/discover/DiscoverPage';
 import { MediaDetailPage } from '../features/discover/MediaDetailPage';
 import { ExtensionsPage } from '../features/extensions/ExtensionsPage';
+import { IssuesPage } from '../features/issues/IssuesPage';
 import { RequestsPage } from '../features/requests/RequestsPage';
 import { AppShell } from './AppShell';
 import { AuthGate } from './AuthGate';
@@ -35,6 +36,7 @@ export function App() {
                     element={<MediaDetailPage />}
                   />
                   <Route path="/requests" element={<RequestsPage />} />
+                  <Route path="/issues" element={<IssuesPage />} />
                   <Route path="/extensions" element={<ExtensionsPage />} />
                   <Route path="/account" element={<AccountPage />} />
                   <Route path="/settings" element={<AdminSettingsPage />} />

@@ -1013,6 +1013,56 @@ Future<void> main() async {
     expect(afterClear.subtitlesError, isNull);
   });
 
+  test('migrates v3 SQLite database to v4 adding translate_requested defaulting to 0', () async {
+    final dbPath = path.join(tempDir.path, 'legacy_v3.db');
+    final raw = sqlite.sqlite3.open(dbPath);
+    try {
+      final v3Manager = SqliteDatabaseManager.open(dbPath);
+      try {
+        v3Manager.migrate(
+          phonarrMigrations
+              .where((migration) => migration.version <= 3)
+              .toList(growable: false),
+        );
+      } finally {
+        v3Manager.close();
+      }
+      raw.execute(
+        'INSERT INTO fulfillment_requests ('
+        '  remote_request_id, provider_id, external_id, title, requested_by, '
+        '  status, progress_percent, stage, is_adult, created_at, updated_at'
+        ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
+        <Object?>[
+          'legacy-req-1',
+          'retail',
+          'RJ00002222',
+          'Legacy Request',
+          'tester',
+          'queued',
+          0,
+          'queued',
+          0,
+          fixedTimestamp,
+          fixedTimestamp,
+        ],
+      );
+    } finally {
+      raw.dispose();
+    }
+
+    final migrated = PhonarrDatabase.open(dbPath);
+    addTearDown(migrated.close);
+
+    final columns = migrated.manager.database
+        .select('PRAGMA table_info(fulfillment_requests);')
+        .map((row) => row['name'] as String)
+        .toSet();
+    expect(columns, contains('translate_requested'));
+    expect(migrated.requests.isTranslateRequested('legacy-req-1'), isFalse);
+    migrated.requests.markTranslateRequested('legacy-req-1');
+    expect(migrated.requests.isTranslateRequested('legacy-req-1'), isTrue);
+  });
+
   test('GET /api/v1/library serves persisted state with zero KeigoSub calls and actions persist state', () async {
     final db = PhonarrDatabase.inMemory();
     db.works.upsert(

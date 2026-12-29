@@ -13,6 +13,7 @@ export 'src/arr_runner/runner_media_fetcher.dart';
 export 'src/files/zip_preflight.dart';
 export 'src/fulfillment/media_stream_framing.dart';
 export 'src/fulfillment/runner_rpc_models.dart';
+export 'src/security/extension_cookie_jar.dart';
 export 'src/security/public_http_client.dart'
     show
         MultiHeaderStreamedResponse,

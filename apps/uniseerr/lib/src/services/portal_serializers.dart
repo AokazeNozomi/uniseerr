@@ -86,6 +86,17 @@ final class PortalSerializers {
     final lastTestMessage = instance.extra['lastTestMessage'];
     final lastTestedAt = instance.extra['lastTestedAt'];
     final isDefault = instance.extra['isDefault'] == true;
+    final is4k = instance.extra['is4k'] == true;
+    final defaultScryerQualityProfileId =
+        instance.extra['defaultScryerQualityProfileId'];
+    final defaultScryerLibraryId = instance.extra['defaultScryerLibraryId'];
+    final rawDefaultTags = instance.extra['defaultTags'];
+    final defaultTags = rawDefaultTags is List
+        ? <String>[
+            for (final entry in rawDefaultTags)
+              if (entry is String && entry.trim().isNotEmpty) entry.trim(),
+          ]
+        : const <String>[];
     final apiKeySet = instance.apiKey != null && instance.apiKey!.isNotEmpty;
     final webhookSecretSet =
         instance.webhookSecret != null && instance.webhookSecret!.isNotEmpty;
@@ -97,6 +108,7 @@ final class PortalSerializers {
       if (instance.publicUrl != null) 'publicUrl': instance.publicUrl,
       'enabled': instance.enabled,
       'isDefault': isDefault,
+      'is4k': is4k,
       'isAdult': instance.isAdult,
       'mediaTypes': instance.mediaTypes
           .map((type) => type.wireValue)
@@ -109,6 +121,12 @@ final class PortalSerializers {
         'defaultRootFolder': instance.defaultRootFolder,
       if (instance.defaultQualityProfileId != null)
         'defaultQualityProfileId': instance.defaultQualityProfileId,
+      if (defaultScryerQualityProfileId is String &&
+          defaultScryerQualityProfileId.isNotEmpty)
+        'defaultScryerQualityProfileId': defaultScryerQualityProfileId,
+      if (defaultScryerLibraryId is String && defaultScryerLibraryId.isNotEmpty)
+        'defaultScryerLibraryId': defaultScryerLibraryId,
+      if (defaultTags.isNotEmpty) 'defaultTags': defaultTags,
       if (lastTestStatus is String && lastTestStatus.isNotEmpty)
         'lastTestStatus': lastTestStatus,
       if (lastTestMessage is String && lastTestMessage.isNotEmpty)
@@ -200,6 +218,18 @@ final class PortalSerializers {
     final note = request.options['note'] is String
         ? request.options['note'] as String
         : null;
+    final rawSeasons = request.options['seasons'];
+    final seasons = rawSeasons is List
+        ? <int>[
+            for (final entry in rawSeasons)
+              if (entry is int && entry >= 0) entry,
+          ]
+        : null;
+    final rawMonitorType = request.options['monitorType'];
+    final monitorType =
+        rawMonitorType is String && rawMonitorType.trim().isNotEmpty
+        ? rawMonitorType.trim()
+        : null;
     return <String, Object?>{
       'id': '${request.id}',
       'mediaType': request.mediaType.wireValue,
@@ -213,6 +243,7 @@ final class PortalSerializers {
       'progressPercent': request.progressPercent,
       'stage': request.stage,
       'isAdult': request.isAdult,
+      'is4k': request.options['is4k'] == true,
       if (request.requestedByUserId != null)
         'requestedBy': '${request.requestedByUserId}',
       if (requestedByUsername != null && requestedByUsername.isNotEmpty)
@@ -224,6 +255,8 @@ final class PortalSerializers {
       if (note != null && note.isNotEmpty) 'note': note,
       if (request.message != null) 'message': request.message,
       if (request.error != null) 'error': request.error,
+      if (seasons != null && seasons.isNotEmpty) 'seasons': seasons,
+      'monitorType': ?monitorType,
       'createdAt': request.createdAt.toUtc().toIso8601String(),
       'updatedAt': request.updatedAt.toUtc().toIso8601String(),
     };
@@ -259,6 +292,8 @@ final class PortalSerializers {
         'canonicalUrl': item.canonicalUrl,
       if (item.overview != null) 'overview': item.overview,
       'rating': ?rating,
+      if (item.language != null && item.language!.isNotEmpty)
+        'language': item.language,
       'isAdult': item.isAdult,
       'availabilityStatus': availabilityStatus,
       if (item.tags.isNotEmpty) 'tags': item.tags,

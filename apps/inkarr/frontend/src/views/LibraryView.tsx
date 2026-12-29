@@ -93,6 +93,7 @@ export function LibraryView({ onWorksChange }: LibraryViewProps = {}) {
   const [activeWorkKey, setActiveWorkKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const [checkingDue, setCheckingDue] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [failedCoverUrls, setFailedCoverUrls] = useState<Set<string>>(() => new Set());
@@ -262,6 +263,85 @@ export function LibraryView({ onWorksChange }: LibraryViewProps = {}) {
     });
   }
 
+  async function handleCheckDueUpdates() {
+    setCheckingDue(true);
+    try {
+      const summary = await api.checkDueUpdates();
+      const parts = [
+        `Checked ${summary.checked} work${summary.checked === 1 ? '' : 's'}`,
+        summary.enqueued > 0
+          ? `${summary.enqueued} update${summary.enqueued === 1 ? '' : 's'} queued`
+          : 'no new chapters',
+      ];
+      if (summary.skipped > 0) {
+        parts.push(`${summary.skipped} skipped`);
+      }
+      if (summary.rateLimitedExtensions.length > 0) {
+        parts.push(`rate-limited: ${summary.rateLimitedExtensions.join(', ')}`);
+      }
+      toast.success(`${parts.join(', ')}.`);
+      if (summary.checked > 0 || summary.enqueued > 0) {
+        await loadLibrary();
+      }
+    } catch (caught) {
+      toast.error(caught instanceof ApiError ? caught.message : 'Failed to check due updates.');
+    } finally {
+      setCheckingDue(false);
+    }
+  }
+
+  async function handleToggleMonitoring(work: LibraryWork, monitored: boolean) {
+    const key = workCompositeKey(work);
+    addBusyId(key);
+    try {
+      const updated = await api.setWorkMonitoring(work.id, monitored, work.providerId);
+      setWorks((current) => {
+        const next = current.map((item) =>
+          workCompositeKey(item) === key ? updated : item,
+        );
+        onWorksChangeRef.current?.(next);
+        return next;
+      });
+      toast.success(
+        monitored
+          ? `Monitoring enabled for "${work.title}".`
+          : `Monitoring disabled for "${work.title}".`,
+      );
+    } catch (caught) {
+      toast.error(caught instanceof ApiError ? caught.message : 'Failed to update monitoring.');
+    } finally {
+      removeBusyId(key);
+    }
+  }
+
+  async function handleCheckWorkUpdates(work: LibraryWork) {
+    const key = workCompositeKey(work);
+    addBusyId(key);
+    try {
+      const result = await api.checkWorkUpdates(work.id, work.providerId);
+      if (result.rateLimited) {
+        toast.warning(`"${work.title}" check deferred due to extension rate limit.`);
+      } else if (result.reason === 'active_request') {
+        toast.warning(`"${work.title}" already has an active download request.`);
+      } else if (result.reason === 'extension_unavailable') {
+        toast.warning(`Source extension for "${work.title}" is not available.`);
+      } else if (result.reason === 'series_finished') {
+        toast.success(`"${work.title}" is marked ${result.seriesStatus ?? 'finished'}; monitoring stopped.`);
+      } else if (result.enqueued > 0) {
+        toast.success(
+          `Queued ${result.newChapters} new chapter${result.newChapters === 1 ? '' : 's'} for "${work.title}".`,
+        );
+      } else {
+        toast.success(`No new chapters found for "${work.title}".`);
+      }
+      await loadLibrary();
+    } catch (caught) {
+      toast.error(caught instanceof ApiError ? caught.message : 'Failed to check updates.');
+    } finally {
+      removeBusyId(key);
+    }
+  }
+
   async function handleRescanLibrary() {
     setScanning(true);
     setError(null);
@@ -423,6 +503,16 @@ export function LibraryView({ onWorksChange }: LibraryViewProps = {}) {
               <LayoutGrid className="h-4 w-4" />
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => void handleCheckDueUpdates()}
+            disabled={checkingDue}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#232B40] bg-[#111520] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-[#192033] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingDue ? 'animate-spin' : ''}`} />
+            Check Due Updates
+          </button>
 
           <button
             type="button"
@@ -693,6 +783,7 @@ export function LibraryView({ onWorksChange }: LibraryViewProps = {}) {
                     <td className="px-4 py-2.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+                        {work.monitored ? <Badge tone="emerald">Monitored</Badge> : null}
                         {work.isAdult ? <Badge tone="rose">18+</Badge> : null}
                       </div>
                     </td>
@@ -751,6 +842,7 @@ export function LibraryView({ onWorksChange }: LibraryViewProps = {}) {
                 <div className="flex flex-1 flex-col gap-1.5 p-3">
                   <div className="flex flex-wrap items-center gap-1">
                     <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+                    {work.monitored ? <Badge tone="emerald">Monitored</Badge> : null}
                     {work.isAdult ? <Badge tone="rose">18+</Badge> : null}
                   </div>
                   <h2 className="line-clamp-2 text-sm font-semibold text-white">{work.title}</h2>
@@ -779,6 +871,8 @@ export function LibraryView({ onWorksChange }: LibraryViewProps = {}) {
           onCoverError={markCoverFailed}
           onRefreshMetadata={(work) => void handleRefreshMetadata(work)}
           onReinjectComicInfo={(work) => void handleReinjectComicInfo(work)}
+          onToggleMonitoring={(work, monitored) => void handleToggleMonitoring(work, monitored)}
+          onCheckUpdates={(work) => void handleCheckWorkUpdates(work)}
           onClose={() => setActiveWorkKey(null)}
         />
       ) : null}

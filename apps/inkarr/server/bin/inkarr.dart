@@ -41,6 +41,7 @@ Future<void> main() async {
     logger: logger,
   );
   app.jobWorker.start();
+  app.chapterMonitorService.start();
 
   final server = await shelf_io.serve(
     app.handler,

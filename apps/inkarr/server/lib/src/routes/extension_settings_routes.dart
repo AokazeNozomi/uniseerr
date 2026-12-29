@@ -16,13 +16,18 @@ void registerExtensionAndSettingsRoutes({
         .listRepositories()
         .map((repo) => repo.toJson())
         .toList(growable: false),
-    createRepository: (body) {
-      final name = body['name'];
+    createRepository: (body) async {
+      final rawName = body['name'];
       final indexUrl = body['indexUrl'];
       final rawEcosystem = body['ecosystem'];
-      if (name is! String || indexUrl is! String || rawEcosystem is! String) {
+      if (rawName != null && rawName is! String) {
         throw const ValidationError(
-          'Fields "name", "ecosystem", and "indexUrl" are required.',
+          'Field "name" must be a string when provided.',
+        );
+      }
+      if (indexUrl is! String || rawEcosystem is! String) {
+        throw const ValidationError(
+          'Fields "ecosystem" and "indexUrl" are required.',
         );
       }
       final ExtensionEcosystem ecosystem;
@@ -32,12 +37,26 @@ void registerExtensionAndSettingsRoutes({
         throw ValidationError(error.message);
       }
       final repo = extensionService.addRepository(
-        name: name,
+        name: rawName is String ? rawName : null,
         ecosystem: ecosystem,
         indexUrl: indexUrl,
         id: body['id'] is String ? body['id'] as String : null,
       );
-      return repo.toJson();
+      try {
+        final entries = await extensionService.syncRepository(repo.id);
+        final syncedRepo =
+            extensionService.database.extensions.getRepository(repo.id) ?? repo;
+        return <String, Object?>{
+          ...syncedRepo.toJson(),
+          'synced': entries.length,
+        };
+      } on Object catch (error) {
+        return <String, Object?>{
+          ...repo.toJson(),
+          'synced': 0,
+          'syncError': extensionService.formatSafeSyncError(error),
+        };
+      }
     },
     deleteRepository: extensionService.deleteRepository,
     syncRepository: (repoId) async =>

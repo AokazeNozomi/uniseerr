@@ -1096,13 +1096,35 @@ void main() {
         app.authService.createPersonalApiKey(user: member, name: 'm')['key']
             as String;
 
-    // Read-only target rejected in createRequest without consuming quota.
-    final readOnlyCreate = await app.handler(
+    // Read-only target rejected in createRequest without consuming quota (admin)
+    // and forbidden for non-admin callers.
+    final memberOverrideResp = await app.handler(
       shelf.Request(
         'POST',
         Uri.parse('http://localhost:8080/api/v1/requests'),
         headers: <String, String>{
           'x-api-key': memberKey,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(<String, Object?>{
+          'mediaType': 'movie',
+          'providerId': 'tmdb',
+          'externalId': '456',
+          'title': 'Target Movie',
+          'isAdult': false,
+          'targetInstanceId': 'jellyfin-1',
+        }),
+      ),
+    );
+    expect(memberOverrideResp.statusCode, 403);
+    expect(app.authService.countUserQuotaUsed(member), 0);
+
+    final readOnlyCreate = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8080/api/v1/requests'),
+        headers: <String, String>{
+          'x-api-key': adminKey,
           'content-type': 'application/json',
         },
         body: jsonEncode(<String, Object?>{

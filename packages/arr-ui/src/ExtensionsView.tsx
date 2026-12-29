@@ -250,12 +250,12 @@ export function ArrExtensionsView({
   async function handleAddRepo(event: FormEvent<HTMLFormElement>): Promise<boolean> {
     event.preventDefault();
     if (addingRepo) return false;
-    if (!repoName.trim() || !repoUrl.trim()) return false;
+    if (!repoUrl.trim()) return false;
     setAddingRepo(true);
     setError(null);
     try {
-      const input: { name: string; indexUrl: string; ecosystem?: string } = {
-        name: repoName.trim(),
+      const input: { name?: string; indexUrl: string; ecosystem?: string } = {
+        name: repoName.trim() || undefined,
         indexUrl: repoUrl.trim(),
       };
       if (hasEcosystems && repoEcosystem) {
@@ -268,11 +268,31 @@ export function ArrExtensionsView({
       ]);
       setRepoName('');
       setRepoUrl('');
-      toast.success(
-        created.ecosystem
-          ? `Added ${created.ecosystem} repository "${created.name}".`
-          : `Added repository "${created.name}".`,
-      );
+      if (!created.syncError && (typeof created.synced !== 'number' || created.synced > 0)) {
+        const seq = ++extensionsSyncSeqRef.current;
+        try {
+          const latest = await api.getExtensions();
+          if (mountedRef.current && extensionsSyncSeqRef.current === seq) {
+            extensionsRef.current = latest;
+            setExtensions(latest);
+          }
+        } catch {
+          // Keep the added repo visible even if refreshing bundles fails.
+        }
+      }
+      if (created.syncError) {
+        toast.error(`Added "${created.name}", but sync failed: ${created.syncError}`);
+      } else if (typeof created.synced === 'number') {
+        toast.success(
+          `Added "${created.name}" (${created.synced} extension${created.synced === 1 ? '' : 's'}).`,
+        );
+      } else {
+        toast.success(
+          created.ecosystem
+            ? `Added ${created.ecosystem} repository "${created.name}".`
+            : `Added repository "${created.name}".`,
+        );
+      }
       return true;
     } catch (caught) {
       const message = caught instanceof ApiError ? caught.message : 'Failed to add repository.';

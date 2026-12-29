@@ -70,6 +70,24 @@ final class ArrQualityProfile {
   Map<String, Object?> toJson() => <String, Object?>{'id': id, 'name': name};
 }
 
+/// Shared tag descriptor from Radarr, Sonarr, or Whisparr v3.
+@immutable
+final class ArrTag {
+  const ArrTag({required this.id, required this.label});
+
+  factory ArrTag.fromJson(Map<String, Object?> json) {
+    return ArrTag(
+      id: (json['id'] as int?) ?? 0,
+      label: (json['label'] as String?) ?? '',
+    );
+  }
+
+  final int id;
+  final String label;
+
+  Map<String, Object?> toJson() => <String, Object?>{'id': id, 'label': label};
+}
+
 /// Ensures [decoded] is a JSON object map for an `*arr` v3 client.
 Map<String, Object?> requireArrObject(Object? decoded, String serviceName) {
   if (decoded is Map<String, Object?>) {
@@ -151,6 +169,18 @@ abstract class ArrV3Client {
       decoded,
       serviceName,
     ).map(ArrQualityProfile.fromJson).toList(growable: false);
+  }
+
+  Future<List<ArrTag>> getTags() async {
+    final decoded = await client.sendJson(
+      'GET',
+      '/api/v3/tag',
+      headers: headers,
+    );
+    return requireArrObjectList(
+      decoded,
+      serviceName,
+    ).map(ArrTag.fromJson).toList(growable: false);
   }
 
   /// Resolves an existing tag id by case-insensitive label match or creates a

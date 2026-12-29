@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: UniSeerr API
-  version: 1.6.0
+  version: 1.7.0
   description: >
     Pure-API unified multi-media discovery, request, Media-Server availability,
     and instance-bound fulfillment portal for Movies, TV, Anime, Manga/Comics,
@@ -29,6 +29,12 @@ tags:
     description: Removable QuickJS metadata extension repositories, SHA-256 Trust Gate, discovery pinning, and redacted settings.
   - name: Webhooks
     description: Instance-bound HMAC-SHA256 fulfillment webhook receiver.
+  - name: Override Rules
+    description: Priority-ordered request routing override rules with AdultPolicy guards.
+  - name: Blocklist
+    description: Admin-curated title blocklist preventing requests with AdultPolicy hiding.
+  - name: Issues
+    description: Media issue reporting, comment threads, and admin resolution workflow.
 components:
   securitySchemes:
     sessionCookie:
@@ -420,6 +426,71 @@ paths:
         '403': { description: Adult cover restricted }
         '404': { description: Cover not found }
 
+  /api/v1/requests/options:
+    get:
+      tags: [Requests]
+      summary: List enabled acquisition instances matching mediaType and isAdult
+      parameters:
+        - { name: mediaType, in: query, required: true, schema: { type: string, enum: [movie, tv, anime, manga, audio] } }
+        - { name: isAdult, in: query, schema: { type: boolean, default: false } }
+      responses:
+        '200':
+          description: Matching target instances (admin-only default routing fields included for admins)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [has4k, items]
+                properties:
+                  has4k: { type: boolean }
+                  items:
+                    type: array
+                    items: { type: object }
+        '400': { description: Missing or invalid query parameter }
+        '403': { description: Restricted by adult policy }
+  /api/v1/requests/translate:
+    post:
+      tags: [Requests]
+      summary: Create a translation-only KeigoSub request for an already-available title
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mediaType, providerId, externalId, title, isAdult]
+              properties:
+                mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
+                providerId: { type: string }
+                externalId: { type: string }
+                title: { type: string }
+                isAdult: { type: boolean }
+                targetInstanceId: { type: string, description: Admin only }
+                sourceUrl: { type: string, format: uri }
+                canonicalUrl: { type: string, format: uri }
+                coverUrl: { type: string }
+                is4k: { type: boolean, default: false }
+                note: { type: string }
+                externalIds:
+                  type: object
+                  properties:
+                    tvdbId: { type: integer }
+                    tmdbId: { type: integer }
+                    imdbId: { type: string }
+                    anilistId: { type: integer }
+                options:
+                  type: object
+                  properties:
+                    sourceLanguage: { type: string }
+                    targetLanguage: { type: string }
+                    lrcMode: { type: string, enum: [en-only, bilingual] }
+      responses:
+        '201': { description: Translation request created (dispatched immediately for admins/autoApprove users) }
+        '400': { description: Invalid request payload }
+        '403': { description: Restricted by adult policy, disabled domain, or non-admin routing override }
+        '404': { description: Target service instance not found or disabled }
+        '409': { description: Active request already exists for this media item }
+        '429': { description: Rolling request quota exceeded }
   /api/v1/requests:
     get:
       tags: [Requests]
@@ -463,6 +534,38 @@ paths:
                 sourceUrl: { type: string, format: uri, description: Optional valid public HTTPS canonical URL forwarded to Inkarr or Phonarr for independent resolution (also accepts optional canonicalUrl alias) }
                 canonicalUrl: { type: string, format: uri, description: Optional alias for sourceUrl (valid public HTTPS URL) }
                 translate: { type: boolean, default: false, description: Opt-in KeigoSub translation request (applies "keigosub" tag on Radarr/Sonarr/Whisparr/Scryer or forwards translate to Inkarr/Phonarr) }
+                is4k: { type: boolean, default: false, description: Route request to a matching 4K acquisition instance }
+                rootFolderPath: { type: string, description: Admin-only root folder override }
+                qualityProfileId:
+                  oneOf:
+                    - { type: integer, minimum: 1 }
+                    - { type: string }
+                  description: Admin-only quality profile override
+                libraryId: { type: string, description: Admin-only Scryer library override }
+                tags:
+                  type: array
+                  items: { type: string }
+                  description: Admin-only custom tag list
+                genres:
+                  type: array
+                  items: { type: string }
+                languages:
+                  type: array
+                  items: { type: string }
+                seasons:
+                  type: array
+                  items: { type: integer, minimum: 0 }
+                monitorType:
+                  type: string
+                  enum: [all, future, missing_and_future, specific_seasons]
+                requestedByUserId: { type: integer, minimum: 1, description: Admin-only on-behalf-of user ID }
+                externalIds:
+                  type: object
+                  properties:
+                    tvdbId: { type: integer }
+                    tmdbId: { type: integer }
+                    imdbId: { type: string }
+                    anilistId: { type: integer }
                 coverUrl: { type: string, description: Relative /api/v1/covers/... path used locally by UniSeerr (never forwarded to fulfillment services) }
                 note: { type: string }
                 options:
@@ -476,6 +579,96 @@ paths:
         '403': { description: Restricted by adult policy or disabled domain }
         '409': { description: Active request already exists for this media item }
         '429': { description: Rolling request quota exceeded }
+  /api/v1/requests/{id}:
+    patch:
+      tags: [Requests]
+      summary: Edit routing or options on a pending or unassigned approved request (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                targetInstanceId: { type: [string, 'null'] }
+                rootFolderPath: { type: [string, 'null'] }
+                qualityProfileId:
+                  oneOf:
+                    - { type: integer, minimum: 1 }
+                    - { type: [string, 'null'] }
+                libraryId: { type: [string, 'null'] }
+                tags:
+                  type: array
+                  items: { type: string }
+                seasons:
+                  type: [array, 'null']
+                  items: { type: integer, minimum: 0 }
+                monitorType:
+                  type: [string, 'null']
+                  enum: [all, future, missing_and_future, specific_seasons, null]
+                translate: { type: boolean }
+                is4k: { type: boolean }
+                note: { type: [string, 'null'] }
+      responses:
+        '200': { description: Request updated }
+        '400': { description: Invalid request ID or payload }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Request or target instance not found }
+        '409': { description: Request is not pending or unassigned approved }
+    delete:
+      tags: [Requests]
+      summary: Delete a terminal media request while preserving quota history (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '204': { description: Terminal request deleted }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Request not found }
+        '409': { description: Request is not in a terminal state (available, declined, cancelled, failed) }
+  /api/v1/requests/{id}/translate:
+    post:
+      tags: [Requests]
+      summary: Request opt-in KeigoSub translation for an existing request
+      description: Allowed for admins, autoApprove users, or the original requester. Sets translate on pending/unassigned requests or dispatches a translation-only job for active/available requests.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { description: Translation requested or already enabled }
+        '400': { description: Invalid request ID or no enabled matching instance }
+        '403': { description: Permission denied or restricted by adult policy }
+        '404': { description: Request not found }
+        '409': { description: Request is cancelled, denied, or failed }
+  /api/v1/requests/{id}/dispatch:
+    post:
+      tags: [Requests]
+      summary: Dispatch an unassigned approved request to an acquisition instance (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                targetInstanceId: { type: string }
+                rootFolderPath: { type: string }
+                qualityProfileId:
+                  oneOf:
+                    - { type: integer, minimum: 1 }
+                    - { type: string }
+                libraryId: { type: string }
+                tags:
+                  type: array
+                  items: { type: string }
+      responses:
+        '200': { description: Request dispatched }
+        '400': { description: Invalid request ID, payload, or incompatible target instance }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Request or target instance not found or disabled }
+        '409': { description: Request is not an unassigned approved request }
   /api/v1/requests/{id}/approve:
     post:
       tags: [Requests]
@@ -652,6 +845,29 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
         '200': { description: Test result }
+  /api/v1/instances/{id}/options:
+    get:
+      tags: [Admin]
+      summary: Fetch live root folders, quality profiles, tags, and Scryer libraries from an *arr v3 or Scryer instance (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Live instance options (facet and libraries included for Scryer)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rootFolders, qualityProfiles, tags]
+                properties:
+                  facet: { type: string, enum: [anime, movie, series] }
+                  rootFolders: { type: array, items: { type: object } }
+                  qualityProfiles: { type: array, items: { type: object } }
+                  tags: { type: array, items: { type: object } }
+                  libraries: { type: array, items: { type: object } }
+        '400': { description: Service kind does not support fetchable options }
+        '403': { description: Administrator privileges required }
+        '404': { description: Service instance not found }
   /api/v1/users:
     get:
       tags: [Admin]
@@ -683,21 +899,35 @@ paths:
         '403': { description: Administrator privileges required }
     post:
       tags: [Extensions]
-      summary: Add an HTTPS metadata extension repository URL (admin only)
+      summary: Add an HTTPS metadata extension repository URL and trigger an initial sync (admin only)
+      description: When name is omitted or blank, a fallback name is derived from url and replaced by the index JSON name when present. If the initial sync fails, the repository row is kept and syncError is returned alongside synced=0.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [name, url]
+              required: [url]
               properties:
                 id: { type: string }
-                name: { type: string }
+                name: { type: string, description: Optional display name (derived from URL/index when omitted) }
                 url: { type: string, format: uri }
+                indexUrl: { type: string, format: uri, description: Optional alias for url }
                 enabled: { type: boolean, default: true }
       responses:
-        '201': { description: Repository created }
+        '201':
+          description: Repository created (with synced count and optional syncError if initial sync failed)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  name: { type: string }
+                  url: { type: string }
+                  enabled: { type: boolean }
+                  synced: { type: integer }
+                  syncError: { type: string }
         '400': { description: Invalid repository payload or disallowed URL }
         '403': { description: Administrator privileges required }
         '409': { description: Repository URL already exists }
@@ -773,7 +1003,7 @@ paths:
   /api/v1/extensions/{id}:
     patch:
       tags: [Extensions]
-      summary: Toggle enabled or showInDiscover flags for an installed metadata extension (admin only)
+      summary: Toggle enabled, showInDiscover, or useProxy override flags for an installed metadata extension (admin only)
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       requestBody:
@@ -785,9 +1015,11 @@ paths:
               properties:
                 enabled: { type: boolean }
                 showInDiscover: { type: boolean }
+                useProxy: { type: [boolean, 'null'], description: Override JP_PROXY_URL egress routing (true=always, false=direct, null=manifest default) }
       responses:
         '200': { description: Extension updated }
-        '403': { description: Administrator privileges required or extension not approved }
+        '400': { description: Invalid flag value }
+        '403': { description: Administrator privileges required, restricted by adult policy, or extension not approved }
         '404': { description: Extension not found }
     delete:
       tags: [Extensions]
@@ -797,6 +1029,66 @@ paths:
       responses:
         '204': { description: Extension removed }
         '403': { description: Administrator privileges required }
+        '404': { description: Extension not found }
+  /api/v1/extensions/{id}/auth/login:
+    post:
+      tags: [Extensions]
+      summary: Execute an extension's declared manifest.auth.login flow and store the resulting session cookie (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: 'Login fields matching manifest.auth.login.fields (flat object or wrapped in {"credentials": {...}})'
+              additionalProperties: true
+      responses:
+        '200':
+          description: Sign-in succeeded and session cookie stored (redacted fields returned)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, fields]
+                properties:
+                  ok: { type: boolean, const: true }
+                  accountLabel: { type: string }
+                  fields: { type: array, items: { type: object } }
+        '400': { description: Extension does not support login or invalid/missing login fields }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Extension not found }
+        '422':
+          description: Sign-in rejected or interactive challenge required
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, challenge, message]
+                properties:
+                  ok: { type: boolean, const: false }
+                  challenge: { type: boolean }
+                  message: { type: string }
+  /api/v1/extensions/{id}/auth/logout:
+    post:
+      tags: [Extensions]
+      summary: Clear the stored session cookie for an extension declaring manifest.auth.login (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Session cookie cleared (redacted fields returned)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, fields]
+                properties:
+                  ok: { type: boolean, const: true }
+                  fields: { type: array, items: { type: object } }
+        '400': { description: Extension does not support login }
+        '403': { description: Administrator privileges required or restricted by adult policy }
         '404': { description: Extension not found }
   /api/v1/extensions/{id}/settings:
     get:
@@ -818,6 +1110,222 @@ paths:
         '400': { description: Invalid setting key or value }
         '403': { description: Administrator privileges required }
         '404': { description: Extension not found }
+
+  /api/v1/override-rules:
+    get:
+      tags: [Override Rules]
+      summary: List priority-ordered request routing override rules (admin only)
+      responses:
+        '200': { description: Override rules ordered by ascending priority, then ID }
+        '403': { description: Administrator privileges required }
+    post:
+      tags: [Override Rules]
+      summary: Create a request routing override rule (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 200 }
+                priority: { type: integer, default: 100 }
+                enabled: { type: boolean, default: true }
+                conditions:
+                  type: object
+                  properties:
+                    mediaTypes: { type: array, items: { type: string, enum: [movie, tv, anime, manga, audio] } }
+                    providerIds: { type: array, items: { type: string } }
+                    genres: { type: array, items: { type: string } }
+                    languages: { type: array, items: { type: string } }
+                    userIds: { type: array, items: { type: integer, minimum: 1 } }
+                    isAdult: { type: [boolean, 'null'] }
+                    is4k: { type: [boolean, 'null'] }
+                actions:
+                  type: object
+                  properties:
+                    targetInstanceId: { type: [string, 'null'] }
+                    qualityProfileId:
+                      oneOf:
+                        - { type: integer, minimum: 1 }
+                        - { type: [string, 'null'] }
+                    rootFolderPath: { type: [string, 'null'] }
+                    tags: { type: array, items: { type: string } }
+                    translate: { type: [boolean, 'null'] }
+      responses:
+        '201': { description: Override rule created }
+        '400': { description: Invalid rule payload or target instance }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+  /api/v1/override-rules/{id}:
+    patch:
+      tags: [Override Rules]
+      summary: Update a request routing override rule (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 200 }
+                priority: { type: integer }
+                enabled: { type: boolean }
+                conditions: { type: object }
+                actions: { type: object }
+      responses:
+        '200': { description: Override rule updated }
+        '400': { description: Invalid rule payload or target instance }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Override rule not found }
+    delete:
+      tags: [Override Rules]
+      summary: Delete a request routing override rule (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '204': { description: Override rule deleted }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Override rule not found }
+
+  /api/v1/blocklist:
+    get:
+      tags: [Blocklist]
+      summary: List blocklisted titles visible under AdultPolicy
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: Optional case-insensitive search query }
+      responses:
+        '200': { description: Blocklist items }
+    post:
+      tags: [Blocklist]
+      summary: Add or update a title on the blocklist (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mediaType, providerId, externalId, title, isAdult]
+              properties:
+                mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
+                providerId: { type: string }
+                externalId: { type: string }
+                title: { type: string }
+                isAdult: { type: boolean }
+                reason: { type: [string, 'null'], maxLength: 500 }
+      responses:
+        '201': { description: Blocklist entry saved }
+        '400': { description: Invalid payload }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+  /api/v1/blocklist/{mediaType}/{providerId}/{externalId}:
+    delete:
+      tags: [Blocklist]
+      summary: Remove a title from the blocklist (admin only)
+      parameters:
+        - { name: mediaType, in: path, required: true, schema: { type: string, enum: [movie, tv, anime, manga, audio] } }
+        - { name: providerId, in: path, required: true, schema: { type: string } }
+        - { name: externalId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Blocklist entry removed }
+        '400': { description: Invalid route parameters }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Blocklist entry not found }
+
+  /api/v1/issues:
+    get:
+      tags: [Issues]
+      summary: List media issues visible to the current user (enforcing RBAC ownership and AdultPolicy)
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [open, resolved] } }
+        - { name: issueType, in: query, schema: { type: string, enum: [video, audio, subtitles, other] } }
+      responses:
+        '200': { description: Issue list with comment counts }
+        '400': { description: Invalid filter value }
+    post:
+      tags: [Issues]
+      summary: Report a new media issue with an initial comment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mediaType, providerId, externalId, title, isAdult, issueType, message]
+              properties:
+                mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
+                providerId: { type: string }
+                externalId: { type: string }
+                title: { type: string }
+                isAdult: { type: boolean }
+                issueType: { type: string, enum: [video, audio, subtitles, other] }
+                problemSeason: { type: [integer, 'null'], minimum: 1 }
+                problemEpisode: { type: [integer, 'null'], minimum: 1 }
+                message: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '201': { description: Issue created with initial comment }
+        '400': { description: Invalid payload }
+        '403': { description: Restricted by adult policy }
+  /api/v1/issues/{id}:
+    get:
+      tags: [Issues]
+      summary: Fetch a media issue and its chronological comments
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { description: Issue details and comments }
+        '403': { description: Ownership denied or restricted by adult policy }
+        '404': { description: Issue not found }
+    delete:
+      tags: [Issues]
+      summary: Delete a media issue and its comments (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '204': { description: Issue deleted }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Issue not found }
+  /api/v1/issues/{id}/comments:
+    post:
+      tags: [Issues]
+      summary: Append a comment to an issue owned by the caller (or any issue for admins)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '201': { description: Comment added }
+        '400': { description: Invalid message }
+        '403': { description: Ownership denied or restricted by adult policy }
+        '404': { description: Issue not found }
+  /api/v1/issues/{id}/status:
+    post:
+      tags: [Issues]
+      summary: Transition an issue between open and resolved (admin only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [open, resolved] }
+      responses:
+        '200': { description: Issue status updated }
+        '400': { description: Invalid status }
+        '403': { description: Administrator privileges required or restricted by adult policy }
+        '404': { description: Issue not found }
 
   /api/v1/webhooks/fulfillment/{instanceId}:
     post:

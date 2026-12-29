@@ -1,15 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertCircle,
+  AlertTriangle,
   Ban,
   BookOpen,
   Check,
   Film,
   Headphones,
   Inbox,
+  Languages,
+  Pencil,
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
   Sparkles,
+  Trash2,
   Tv,
   X,
 } from 'lucide-react';
@@ -57,7 +63,7 @@ const ACQUISITION_MEDIA_TYPES: Readonly<Partial<Record<ServiceInstanceKind, read
   radarr: ['movie'],
   sonarr: ['tv', 'anime'],
   whisparr: ['tv'],
-  scryer: ['tv', 'anime'],
+  scryer: ['movie', 'tv', 'anime'],
   inkarr: ['manga'],
   phonarr: ['audio'],
 };
@@ -138,6 +144,14 @@ function RequestThumbnail({ request }: { request: MediaRequest }) {
   );
 }
 
+type EditableMediaRequest = MediaRequest & {
+  targetInstanceId?: string;
+  rootFolderPath?: string;
+  qualityProfileId?: string | number;
+  libraryId?: string;
+  tags?: string[];
+};
+
 export function RequestsPage() {
   const auth = useAuth();
   const isAdmin = auth.user?.role === 'admin';
@@ -148,6 +162,14 @@ export function RequestsPage() {
   const [searchInput, setSearchInput] = useState('');
   const debouncedSearch = useDebouncedValue(searchInput, 150);
   const [targetSelections, setTargetSelections] = useState<Record<string, string>>({});
+  const [editingRequest, setEditingRequest] = useState<EditableMediaRequest | null>(null);
+  const [editTargetInstanceId, setEditTargetInstanceId] = useState('');
+  const [editQualityProfileId, setEditQualityProfileId] = useState('');
+  const [editRootFolderPath, setEditRootFolderPath] = useState('');
+  const [editTags, setEditTags] = useState('');
+  const [editTranslate, setEditTranslate] = useState(false);
+  const [editNote, setEditNote] = useState('');
+  const [deletingRequest, setDeletingRequest] = useState<MediaRequest | null>(null);
   const [pageVisible, setPageVisible] = useState(
     () => typeof document === 'undefined' || document.visibilityState === 'visible',
   );
@@ -191,13 +213,13 @@ export function RequestsPage() {
       targetInstanceId,
     }: {
       id: string;
-      action: 'approve' | 'decline' | 'cancel';
+      action: 'approve' | 'decline' | 'cancel' | 'dispatch';
       targetInstanceId?: string;
     }) =>
       apiFetch(`/api/v1/requests/${encodeURIComponent(id)}/${action}`, {
         method: 'POST',
         body:
-          action === 'approve' && targetInstanceId
+          (action === 'approve' || action === 'dispatch') && targetInstanceId
             ? JSON.stringify({ targetInstanceId })
             : undefined,
       }),
@@ -207,9 +229,11 @@ export function RequestsPage() {
           ? 'approved'
           : variables.action === 'decline'
             ? 'declined'
-            : 'cancelled';
+            : variables.action === 'dispatch'
+              ? 'dispatched'
+              : 'cancelled';
       pushToast(`Request ${label}`, 'success');
-      if (variables.action === 'approve') {
+      if (variables.action === 'approve' || variables.action === 'dispatch') {
         setTargetSelections((previous) => {
           if (!(variables.id in previous)) {
             return previous;
@@ -245,6 +269,15 @@ export function RequestsPage() {
         payload.sourceUrl = request.sourceUrl;
       }
       payload.translate = Boolean(request.translate);
+      if (typeof request.is4k === 'boolean') {
+        payload.is4k = request.is4k;
+      }
+      if (request.monitorType) {
+        payload.monitorType = request.monitorType;
+      }
+      if (Array.isArray(request.seasons) && request.seasons.length > 0) {
+        payload.seasons = request.seasons;
+      }
       if (request.note) {
         payload.note = request.note;
       }
@@ -264,6 +297,103 @@ export function RequestsPage() {
       );
     },
   });
+
+  const translateMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<MediaRequest>(`/api/v1/requests/${encodeURIComponent(id)}/translate`, {
+        method: 'POST',
+      }),
+    onSuccess: async () => {
+      pushToast('Translation requested', 'success');
+      await queryClient.invalidateQueries({ queryKey: ['requests'] });
+    },
+    onError: (error) => {
+      pushToast(
+        error instanceof ApiError ? error.message : 'Unable to request translation.',
+        'error',
+      );
+    },
+  });
+
+  const editMutation = useMutation({
+    mutationFn: ({ id, payload }: { id: string; payload: Record<string, unknown> }) =>
+      apiFetch<MediaRequest>(`/api/v1/requests/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }),
+    onSuccess: async () => {
+      pushToast('Request updated', 'success');
+      setEditingRequest(null);
+      await queryClient.invalidateQueries({ queryKey: ['requests'] });
+    },
+    onError: (error) => {
+      pushToast(
+        error instanceof ApiError ? error.message : 'Unable to update request.',
+        'error',
+      );
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch(`/api/v1/requests/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    onSuccess: async () => {
+      pushToast('Request deleted', 'success');
+      setDeletingRequest(null);
+      await queryClient.invalidateQueries({ queryKey: ['requests'] });
+    },
+    onError: (error) => {
+      pushToast(
+        error instanceof ApiError ? error.message : 'Unable to delete request.',
+        'error',
+      );
+    },
+  });
+
+  function openEditModal(request: EditableMediaRequest) {
+    setEditingRequest(request);
+    setEditTargetInstanceId(request.targetInstanceId ?? '');
+    setEditQualityProfileId(
+      request.qualityProfileId !== undefined ? String(request.qualityProfileId) : '',
+    );
+    setEditRootFolderPath(request.rootFolderPath ?? '');
+    setEditTags(Array.isArray(request.tags) ? request.tags.join(', ') : '');
+    setEditTranslate(Boolean(request.translate));
+    setEditNote(request.note ?? '');
+  }
+
+  function handleSaveEdit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!editingRequest) {
+      return;
+    }
+    const trimmedTarget = editTargetInstanceId.trim();
+    const trimmedProfile = editQualityProfileId.trim();
+    const trimmedRoot = editRootFolderPath.trim();
+    const parsedTags = editTags
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+    const trimmedNote = editNote.trim();
+    editMutation.mutate({
+      id: editingRequest.id,
+      payload: {
+        targetInstanceId: trimmedTarget.length > 0 ? trimmedTarget : null,
+        qualityProfileId:
+          trimmedProfile.length === 0
+            ? null
+            : /^\d+$/.test(trimmedProfile)
+              ? Number.parseInt(trimmedProfile, 10)
+              : trimmedProfile,
+        rootFolderPath: trimmedRoot.length > 0 ? trimmedRoot : null,
+        tags: parsedTags,
+        translate: editTranslate,
+        note: trimmedNote.length > 0 ? trimmedNote : null,
+      },
+    });
+  }
 
   const requests = useMemo(
     () => (Array.isArray(requestsQuery.data?.items) ? requestsQuery.data.items : []),
@@ -455,7 +585,16 @@ export function RequestsPage() {
           {filteredRequests.map((request) => {
             const isTerminal = TERMINAL_REQUEST_STATUSES.has(request.status);
             const canApproveDecline = isAdmin && request.status === 'pending';
+            const isStrandedApproved =
+              request.status === 'approved' && !request.fulfillmentInstanceId;
+            const canDispatch = isAdmin && isStrandedApproved;
+            const canEdit = isAdmin && (request.status === 'pending' || isStrandedApproved);
+            const canDelete = isAdmin && isTerminal;
             const canRetry = request.status === 'failed' || request.status === 'declined';
+            const canRequestTranslation =
+              (!isTerminal || request.status === 'available') &&
+              !request.translate &&
+              (isAdmin || Boolean(auth.user?.autoApprove) || request.requestedBy === auth.user?.id);
             const showAdultBadge = auth.effectiveAllowAdult && request.isAdult === true;
             const progressValue =
               typeof request.progress === 'number' && !isTerminal
@@ -463,9 +602,14 @@ export function RequestsPage() {
                 : null;
             const detailPath = `/media/${encodeURIComponent(request.mediaType)}/${encodeURIComponent(request.providerId)}/${encodeURIComponent(request.externalId)}`;
             const timestampLabel = formatTimestamp(request.updatedAt ?? request.createdAt);
-            const targetOptions = canApproveDecline ? getTargetOptions(request) : [];
+            const targetOptions = canApproveDecline || canDispatch ? getTargetOptions(request) : [];
             const selectedTarget = targetSelections[request.id] ?? '';
-            const busy = actionMutation.isPending || retryMutation.isPending;
+            const busy =
+              actionMutation.isPending ||
+              retryMutation.isPending ||
+              translateMutation.isPending ||
+              editMutation.isPending ||
+              deleteMutation.isPending;
 
             return (
               <div
@@ -484,6 +628,7 @@ export function RequestsPage() {
                         {request.title}
                       </Link>
                       <Badge tone="neutral">{mediaDomainLabel(request.mediaType)}</Badge>
+                      {request.is4k ? <Badge tone="sky">4K</Badge> : null}
                       {request.translate ? <Badge tone="amber">Translation</Badge> : null}
                       {showAdultBadge ? <Badge tone="rose">18+</Badge> : null}
                       <RequestStatusBadge status={request.status} />
@@ -504,6 +649,34 @@ export function RequestsPage() {
                       <p className="line-clamp-2 rounded-lg border border-slate-800 bg-[#0b0f19]/60 px-2.5 py-1.5 text-xs text-slate-300">
                         {request.note}
                       </p>
+                    ) : null}
+
+                    {request.message ? (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-950/30 px-2.5 py-1.5 text-xs text-amber-100">
+                        <AlertTriangle
+                          className="h-3.5 w-3.5 shrink-0 text-amber-300"
+                          aria-hidden="true"
+                        />
+                        <span>{request.message}</span>
+                        {canDispatch ? (
+                          <Link
+                            to="/settings/instances"
+                            className="font-semibold text-amber-200 underline underline-offset-2 hover:text-white"
+                          >
+                            Configure instances
+                          </Link>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {request.error && request.status === 'failed' ? (
+                      <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-950/30 px-2.5 py-1.5 text-xs text-rose-100">
+                        <AlertCircle
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-300"
+                          aria-hidden="true"
+                        />
+                        <span>{request.error}</span>
+                      </div>
                     ) : null}
 
                     {progressValue !== null ? (
@@ -572,6 +745,69 @@ export function RequestsPage() {
                     </>
                   ) : null}
 
+                  {canDispatch ? (
+                    <>
+                      {targetOptions.length > 0 ? (
+                        <div className="w-44">
+                          <SearchableSelect
+                            options={targetOptions}
+                            value={selectedTarget}
+                            onChange={(nextValue) =>
+                              setTargetSelections((previous) => ({
+                                ...previous,
+                                [request.id]: nextValue,
+                              }))
+                            }
+                            placeholder="Default instance"
+                            searchPlaceholder="Filter instances…"
+                            ariaLabel={`Target instance for ${request.title}`}
+                            compact
+                            dropdownAlign="right"
+                          />
+                        </div>
+                      ) : null}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          actionMutation.mutate({
+                            id: request.id,
+                            action: 'dispatch',
+                            targetInstanceId: selectedTarget || undefined,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-500 disabled:opacity-50"
+                      >
+                        <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                        Dispatch
+                      </button>
+                    </>
+                  ) : null}
+
+                  {canEdit ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => openEditModal(request as EditableMediaRequest)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      Edit
+                    </button>
+                  ) : null}
+
+                  {canRequestTranslation ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => translateMutation.mutate(request.id)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                    >
+                      <Languages className="h-3.5 w-3.5" aria-hidden="true" />
+                      Request Translation
+                    </button>
+                  ) : null}
+
                   {canRetry ? (
                     <button
                       type="button"
@@ -581,6 +817,18 @@ export function RequestsPage() {
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                       Request Again
+                    </button>
+                  ) : null}
+
+                  {canDelete ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setDeletingRequest(request)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      Delete
                     </button>
                   ) : null}
 
@@ -601,6 +849,197 @@ export function RequestsPage() {
           })}
         </div>
       )}
+
+      {editingRequest ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-request-title"
+        >
+          <form
+            onSubmit={handleSaveEdit}
+            className="w-full max-w-lg space-y-4 rounded-2xl border border-slate-800 bg-[#141c2f] p-6 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 id="edit-request-title" className="text-lg font-semibold text-white">
+                  Edit Request
+                </h2>
+                <p className="text-xs text-slate-400">{editingRequest.title}</p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close edit dialog"
+                onClick={() => setEditingRequest(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="edit-target-instance"
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                >
+                  Target Instance
+                </label>
+                <select
+                  id="edit-target-instance"
+                  value={editTargetInstanceId}
+                  onChange={(event) => setEditTargetInstanceId(event.target.value)}
+                  className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                >
+                  <option value="">Default instance</option>
+                  {instances
+                    .filter((instance) => {
+                      const allowedTypes = ACQUISITION_MEDIA_TYPES[instance.kind];
+                      return (
+                        instance.enabled &&
+                        Boolean(allowedTypes?.includes(editingRequest.mediaType)) &&
+                        (!instance.isAdult || auth.effectiveAllowAdult)
+                      );
+                    })
+                    .map((instance) => (
+                      <option key={instance.id} value={instance.id}>
+                        {instance.name} ({instance.kind})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-quality-profile"
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                >
+                  Quality Profile ID
+                </label>
+                <input
+                  id="edit-quality-profile"
+                  value={editQualityProfileId}
+                  onChange={(event) => setEditQualityProfileId(event.target.value)}
+                  placeholder="Default profile"
+                  className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-root-folder"
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                >
+                  Root Folder
+                </label>
+                <input
+                  id="edit-root-folder"
+                  value={editRootFolderPath}
+                  onChange={(event) => setEditRootFolderPath(event.target.value)}
+                  placeholder="Default root folder"
+                  className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="edit-tags"
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                >
+                  Tags
+                </label>
+                <input
+                  id="edit-tags"
+                  value={editTags}
+                  onChange={(event) => setEditTags(event.target.value)}
+                  placeholder="vip, remux"
+                  className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="edit-note"
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                >
+                  Note
+                </label>
+                <textarea
+                  id="edit-note"
+                  rows={2}
+                  value={editNote}
+                  onChange={(event) => setEditNote(event.target.value)}
+                  className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+                />
+              </div>
+
+              <label className="inline-flex cursor-pointer items-center gap-2 text-sm text-slate-200 sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={editTranslate}
+                  onChange={(event) => setEditTranslate(event.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 bg-[#0b0f19] accent-sky-500"
+                />
+                Request translation (KeigoSub)
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingRequest(null)}
+                className="rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editMutation.isPending}
+                className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                Save Changes
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {deletingRequest ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-request-title"
+        >
+          <div className="w-full max-w-md space-y-4 rounded-2xl border border-slate-800 bg-[#141c2f] p-6 shadow-2xl">
+            <h2 id="delete-request-title" className="text-lg font-semibold text-white">
+              Delete request?
+            </h2>
+            <p className="text-sm text-slate-300">
+              Remove <span className="font-semibold text-white">{deletingRequest.title}</span> from
+              the request history? Quota usage history is preserved.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeletingRequest(null)}
+                className="rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                disabled={deleteMutation.isPending}
+                onClick={() => deleteMutation.mutate(deletingRequest.id)}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -287,6 +287,46 @@ final class CatalogItem {
   };
 }
 
+/// Season summary attached to a TV or anime [CatalogDetail].
+@immutable
+final class CatalogSeason {
+  const CatalogSeason({
+    required this.seasonNumber,
+    required this.name,
+    this.episodeCount = 0,
+    this.airDate,
+  });
+
+  factory CatalogSeason.fromJson(Map<String, Object?> json) {
+    final rawSeasonNumber = json['seasonNumber'];
+    if (rawSeasonNumber is! int) {
+      throw const FormatException(
+        'CatalogSeason requires integer seasonNumber.',
+      );
+    }
+    final name = _optionalString(json['name']) ?? 'Season $rawSeasonNumber';
+    final rawEpisodeCount = json['episodeCount'];
+    return CatalogSeason(
+      seasonNumber: rawSeasonNumber,
+      name: name,
+      episodeCount: rawEpisodeCount is int ? rawEpisodeCount : 0,
+      airDate: _optionalString(json['airDate']),
+    );
+  }
+
+  final int seasonNumber;
+  final String name;
+  final int episodeCount;
+  final String? airDate;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'seasonNumber': seasonNumber,
+    'name': name,
+    'episodeCount': episodeCount,
+    if (airDate != null) 'airDate': airDate,
+  };
+}
+
 /// Full unified catalog detail including preview media and release metadata.
 @immutable
 final class CatalogDetail {
@@ -312,16 +352,25 @@ final class CatalogDetail {
     this.status,
     this.runtimeMinutes,
     Map<String, Object?> externalIds = const <String, Object?>{},
+    List<CatalogSeason> seasons = const <CatalogSeason>[],
   }) : creators = List<String>.unmodifiable(creators),
        tags = List<String>.unmodifiable(tags),
        metrics = Map<String, Object?>.unmodifiable(metrics),
        previewRefs = List<String>.unmodifiable(previewRefs),
-       externalIds = Map<String, Object?>.unmodifiable(externalIds);
+       externalIds = Map<String, Object?>.unmodifiable(externalIds),
+       seasons = List<CatalogSeason>.unmodifiable(seasons);
 
   factory CatalogDetail.fromJson(Map<String, Object?> json) {
     final summary = CatalogItem.fromJson(json);
     final rawUnitCount = json['unitCount'];
     final rawRuntimeMinutes = json['runtimeMinutes'];
+    final rawSeasons = json['seasons'];
+    final parsedSeasons = <CatalogSeason>[
+      if (rawSeasons is List)
+        for (final entry in rawSeasons)
+          if (entry is Map)
+            CatalogSeason.fromJson(Map<String, Object?>.from(entry)),
+    ];
     return CatalogDetail(
       id: summary.id,
       title: summary.title,
@@ -344,6 +393,7 @@ final class CatalogDetail {
       status: _optionalString(json['status']),
       runtimeMinutes: rawRuntimeMinutes is int ? rawRuntimeMinutes : null,
       externalIds: _objectMap(json['externalIds']),
+      seasons: parsedSeasons,
     );
   }
 
@@ -368,6 +418,7 @@ final class CatalogDetail {
   final String? status;
   final int? runtimeMinutes;
   final Map<String, Object?> externalIds;
+  final List<CatalogSeason> seasons;
 
   /// Converts this detail object into a summary [CatalogItem].
   CatalogItem toSummary() => CatalogItem(
@@ -410,6 +461,10 @@ final class CatalogDetail {
     if (status != null) 'status': status,
     if (runtimeMinutes != null) 'runtimeMinutes': runtimeMinutes,
     'externalIds': externalIds,
+    if (seasons.isNotEmpty)
+      'seasons': <Map<String, Object?>>[
+        for (final season in seasons) season.toJson(),
+      ],
   };
 }
 

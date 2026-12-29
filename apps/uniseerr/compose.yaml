@@ -45,5 +45,7 @@ services:
       # Optional: Background scheduler intervals (set to 0 to disable)
       # LIBRARY_SYNC_INTERVAL_MINUTES: "15"
       # REQUEST_POLL_INTERVAL_SECONDS: "60"
+      # Optional: Egress proxy for metadata extensions declaring jpProxyPolicy
+      # JP_PROXY_URL: "http://jp-proxy.example.com:8888"
     volumes:
       - "${CONFIG_PATH:-./config}:/config"

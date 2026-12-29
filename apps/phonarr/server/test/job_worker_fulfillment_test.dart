@@ -1411,6 +1411,241 @@ void main() {
       );
     });
 
+    test('handles translateOnly for library hits, unconfigured/failing KeigoSub, active-job attach, and missing works', () async {
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+
+      const secretApiKey = 'phonarr-ks-secret-xyz';
+      final submittedBodies = <Map<String, Object?>>[];
+      var failKeigoSub = false;
+      final webhookEvents = <Map<String, Object?>>[];
+      final configuredKeigoSub = KeigoSubClient(
+        baseUrl: 'http://keigosub.local:8080',
+        apiKey: secretApiKey,
+        httpClient: MockClient((http.Request request) async {
+          if (failKeigoSub) {
+            return http.Response('boom $secretApiKey', 502);
+          }
+          submittedBodies.add(jsonDecode(request.body) as Map<String, Object?>);
+          return http.Response('{"job_id":"ks-tr-1","status":"queued"}', 202);
+        }),
+      );
+      addTearDown(configuredKeigoSub.close);
+
+      final redactor = SecretRedactor()..register(secretApiKey);
+      final harness = JobWorkerHarness.create(
+        tempDir: tempDir,
+        name: 'tr_only',
+        database: db,
+        redactor: redactor,
+        webhookUrl: 'http://webhook.local/hook',
+        webhookSecret: 'hook-secret',
+        webhookHttpClient: MockClient((request) async {
+          webhookEvents.add(jsonDecode(request.body) as Map<String, Object?>);
+          return http.Response('ok', 200);
+        }),
+      );
+      final sourceDir = Directory(path.join(harness.dataDirectory.path, 'src'));
+      await sourceDir.create(recursive: true);
+      await File(path.join(sourceDir.path, '01.flac'))
+          .writeAsBytes(<int>[1, 2]);
+
+      final workDir = Directory(
+        path.join(harness.asmrDirectory.path, 'work-1'),
+      );
+      final scriptsDir = Directory(path.join(workDir.path, '_scripts'));
+      await scriptsDir.create(recursive: true);
+      final scriptFile = File(path.join(scriptsDir.path, 'track01.txt'));
+      await scriptFile.writeAsString('script line');
+
+      db.works.upsert(
+        AsmrWorkRecord(
+          externalId: 'RJ22223333',
+          providerId: 'retail',
+          workCode: 'RJ22223333',
+          title: 'Existing ASMR',
+          circle: 'Circle One',
+          voiceActors: const <String>['CV A'],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'work-1',
+          trackCount: 1,
+          hasScripts: true,
+          hasExtras: false,
+          extrasCount: 0,
+          updatedAt: formatSqliteUtcTimestamp(DateTime.utc(2026, 12, 1)),
+        ),
+      );
+
+      final configuredPromotion = LibraryPromotionService(
+        database: db,
+        asmrImporter: harness.asmrImporter,
+        jellyfinNotifier: harness.jellyfinNotifier,
+        keigoSubClient: configuredKeigoSub,
+      );
+      final configuredWorker = JobWorker(
+        database: db,
+        dataDirectory: harness.dataDirectory,
+        extensionService: harness.extensionService,
+        runnerClient: harness.runnerClient,
+        libraryPromotionService: configuredPromotion,
+        webhookDispatcher: harness.webhookDispatcher,
+        redactor: redactor,
+      );
+
+      void enqueueTranslateOnly(
+        String reqId, {
+        required String providerId,
+        required String externalId,
+        required String title,
+        Map<String, Object?> extraOptions = const <String, Object?>{},
+        DateTime? timestamp,
+      }) {
+        harness.insertRequest(
+          remoteRequestId: reqId,
+          providerId: providerId,
+          externalId: externalId,
+          title: title,
+          timestamp: timestamp,
+        );
+        db.jobs.enqueue(
+          jobType: 'fulfill_request',
+          maxAttempts: 3,
+          payload: <String, Object?>{
+            'remoteRequestId': reqId,
+            'request': <String, Object?>{
+              'providerId': providerId,
+              'externalId': externalId,
+              'title': title,
+              'translate': true,
+              'requestedBy': 'tester',
+              'options': <String, Object?>{
+                'translateOnly': true,
+                ...extraOptions,
+              },
+            },
+          },
+        );
+      }
+
+      // 1. Library hit submits directly to KeigoSub without downloading.
+      enqueueTranslateOnly(
+        'req_tr_lib',
+        providerId: 'retail',
+        externalId: 'RJ22223333',
+        title: 'Existing ASMR',
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      final libReq = db.requests.findById('req_tr_lib')!;
+      expect(libReq.status, 'completed');
+      expect(libReq.progressPercent, 100);
+      expect(libReq.stage, 'translated');
+      expect(libReq.libraryExternalId, 'RJ22223333');
+      expect(submittedBodies, hasLength(1));
+      expect(submittedBodies.last['source'], 'phonarr');
+      expect(submittedBodies.last['target_path'], workDir.path);
+      expect(submittedBodies.last['script_paths'], <String>[scriptFile.path]);
+      expect(
+        db.works.findByKey('retail', 'RJ22223333')!.subtitlesStatus,
+        'queued',
+      );
+      expect(webhookEvents.last['stage'], 'translated');
+
+      // 2. KeigoSub HTTP failure fails loudly with redacted error and records DB error state.
+      failKeigoSub = true;
+      enqueueTranslateOnly(
+        'req_tr_ks_fail',
+        providerId: 'retail',
+        externalId: 'RJ22223333',
+        title: 'Existing ASMR',
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      final failReq = db.requests.findById('req_tr_ks_fail')!;
+      expect(failReq.status, 'failed');
+      expect(failReq.error, isNotNull);
+      expect(failReq.error, isNot(contains(secretApiKey)));
+      expect(
+        db.works.findByKey('retail', 'RJ22223333')!.subtitlesStatus,
+        'error',
+      );
+      failKeigoSub = false;
+
+      // 3. Unconfigured KeigoSub fails loudly.
+      final unconfiguredWorker = harness.buildWorker();
+      enqueueTranslateOnly(
+        'req_tr_unconf',
+        providerId: 'retail',
+        externalId: 'RJ22223333',
+        title: 'Existing ASMR',
+      );
+      expect(await unconfiguredWorker.processNextAvailable(), isTrue);
+      final unconfReq = db.requests.findById('req_tr_unconf')!;
+      expect(unconfReq.status, 'failed');
+      expect(
+        unconfReq.error,
+        contains('Translation requested, but KeigoSub is not configured.'),
+      );
+
+      // 4. Active-job attach via findActiveByMedia sets translate_requested=1
+      //    and triggers KeigoSub on promotion.
+      harness.insertRequest(
+        remoteRequestId: 'req_dl_active',
+        providerId: 'retail',
+        externalId: 'RJ99998888',
+        title: 'Active Work',
+        status: 'downloading',
+        progressPercent: 50,
+      );
+      enqueueTranslateOnly(
+        'req_tr_attach',
+        providerId: 'retail',
+        externalId: 'RJ99998888',
+        title: 'Active Work',
+        timestamp: DateTime.utc(2026, 12, 1, 0, 0, 5),
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      final attachReq = db.requests.findById('req_tr_attach')!;
+      expect(attachReq.status, 'completed');
+      expect(attachReq.stage, 'attached');
+      expect(attachReq.message, contains('req_dl_active'));
+      expect(db.requests.isTranslateRequested('req_dl_active'), isTrue);
+
+      db.jobs.enqueue(
+        jobType: 'import_directory',
+        maxAttempts: 1,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_dl_active',
+          'sourcePath': 'src',
+          'request': <String, Object?>{
+            'providerId': 'retail',
+            'externalId': 'RJ99998888',
+            'title': 'Active Work',
+            'translate': false,
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_dl_active')!.status, 'completed');
+      expect(submittedBodies, hasLength(2));
+      expect(submittedBodies.last['external_id'], 'RJ99998888');
+
+      // 5. Missing work fails loudly.
+      enqueueTranslateOnly(
+        'req_tr_missing',
+        providerId: 'retail',
+        externalId: 'RJ00000000',
+        title: 'Missing Work',
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      final missingReq = db.requests.findById('req_tr_missing')!;
+      expect(missingReq.status, 'failed');
+      expect(
+        missingReq.error,
+        contains('not in the library or active queue yet'),
+      );
+    });
+
     test(
       'fails releaseOverride terminally when Prowlarr is not configured',
       () async {

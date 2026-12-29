@@ -359,6 +359,17 @@ final class JobWorker {
     final request = FulfillmentRequestPayload.fromJson(
       stringKeyMap(rawRequest),
     );
+    final providerId = (request.providerId?.trim().isNotEmpty ?? false)
+        ? request.providerId!.trim()
+        : 'local';
+    if (request.translate && request.options['translateOnly'] == true) {
+      await _handleTranslateOnlyRequest(
+        remoteRequestId: remoteRequestId,
+        providerId: providerId,
+        request: request,
+      );
+      return;
+    }
     if (request.releaseOverride != null) {
       await _downloadRunner.grabReleaseOverride(
         remoteRequestId: remoteRequestId,
@@ -367,9 +378,6 @@ final class JobWorker {
       return;
     }
 
-    final providerId = (request.providerId?.trim().isNotEmpty ?? false)
-        ? request.providerId!.trim()
-        : 'local';
     final workTempDir = Directory(
       path.join(dataDirectory.path, '.downloads', remoteRequestId),
     );
@@ -579,13 +587,132 @@ final class JobWorker {
     );
   }
 
+  Future<void> _handleTranslateOnlyRequest({
+    required String remoteRequestId,
+    required String providerId,
+    required FulfillmentRequestPayload request,
+  }) async {
+    final workCode =
+        extractWorkCode(request.externalId) ??
+        extractWorkCode(request.sourceUrl ?? '') ??
+        extractWorkCode(request.title);
+    final existingWork =
+        database.works.findByKey(providerId, request.externalId) ??
+        database.works.findByExternalId(request.externalId) ??
+        (workCode != null
+            ? (database.works.findByKey(providerId, workCode) ??
+                  database.works.findByExternalId(workCode))
+            : null);
+
+    if (existingWork != null) {
+      final client = keigoSubClient;
+      if (client == null || !client.isConfigured) {
+        throw const TerminalJobError(
+          'Translation requested, but KeigoSub is not configured.',
+        );
+      }
+      final relative = existingWork.relativePath.replaceAll(r'\', '/');
+      final Directory root;
+      final String innerPath;
+      if (relative.startsWith('doujinshi/')) {
+        root = libraryService.cbzPackager.doujinshiDirectory;
+        innerPath = relative.substring('doujinshi/'.length);
+      } else if (relative.startsWith('manga/')) {
+        root = libraryService.cbzPackager.mangaDirectory;
+        innerPath = relative.substring('manga/'.length);
+      } else {
+        throw ForbiddenError(
+          'Unrecognized library root prefix in "${existingWork.relativePath}".',
+        );
+      }
+      final targetPath = resolvePathWithinRoot(root, innerPath);
+      final targetType = await FileSystemEntity.type(
+        targetPath,
+        followLinks: false,
+      );
+      if (targetType == FileSystemEntityType.link) {
+        throw const ForbiddenError(
+          'Refusing to submit symlinked library target to KeigoSub.',
+        );
+      }
+      try {
+        await client.submitJob(
+          externalId: existingWork.externalId,
+          targetPath: targetPath,
+          title: existingWork.title,
+          groupName: existingWork.authors.isNotEmpty
+              ? existingWork.authors.first
+              : null,
+          source: 'inkarr',
+        );
+      } on DomainError catch (error) {
+        throw TerminalJobError(_redactor.redactString(error.message));
+      }
+      await _updateAndNotify(
+        remoteRequestId: remoteRequestId,
+        status: 'completed',
+        progressPercent: 100,
+        stage: 'translated',
+        message: 'Submitted to KeigoSub for translation.',
+        libraryExternalId: existingWork.externalId,
+        isAdult: existingWork.isAdult,
+      );
+      return;
+    }
+
+    const activeStatuses = <String>{
+      'queued',
+      'downloading',
+      'importing',
+      'processing',
+    };
+    FulfillmentRequestRecord? target;
+    final rawTargetId = request.options['targetRemoteRequestId'];
+    if (rawTargetId is String && rawTargetId.trim().isNotEmpty) {
+      final candidate = database.requests.findById(rawTargetId.trim());
+      if (candidate != null &&
+          candidate.remoteRequestId != remoteRequestId &&
+          activeStatuses.contains(candidate.status)) {
+        target = candidate;
+      }
+    }
+    target ??= database.requests.findActiveByMedia(
+      providerId: providerId,
+      externalId: request.externalId,
+      excludeRemoteRequestId: remoteRequestId,
+    );
+    if (target != null && target.remoteRequestId != remoteRequestId) {
+      database.requests.markTranslateRequested(target.remoteRequestId);
+      await _updateAndNotify(
+        remoteRequestId: remoteRequestId,
+        status: 'completed',
+        progressPercent: 100,
+        stage: 'attached',
+        message:
+            'Translation attached to active job ${target.remoteRequestId}.',
+        isAdult: request.isAdult || target.isAdult,
+      );
+      return;
+    }
+
+    throw TerminalJobError(
+      'Work "${request.title}" is not in the library or active queue yet; '
+      'cannot submit translation-only request.',
+    );
+  }
+
   Future<void> _maybeSubmitKeigoSub({
+    String? remoteRequestId,
     required FulfillmentRequestPayload request,
     required MangaWorkRecord workRecord,
     required File lastCbzFile,
     required List<String> warnings,
   }) async {
-    if (!request.translate) {
+    final translateNeeded =
+        request.translate ||
+        (remoteRequestId != null &&
+            database.requests.isTranslateRequested(remoteRequestId));
+    if (!translateNeeded) {
       return;
     }
     final client = keigoSubClient;

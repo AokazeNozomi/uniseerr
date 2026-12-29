@@ -32,10 +32,14 @@ export function AvailabilityBadge({ status }: { status?: AvailabilityStatus }) {
   switch (status) {
     case 'available':
       return <Badge tone="emerald">Available</Badge>;
+    case 'partially_available':
+      return <Badge tone="amber">Partial</Badge>;
     case 'requested':
       return <Badge tone="sky">Requested</Badge>;
     case 'pending':
       return <Badge tone="amber">Pending</Badge>;
+    case 'blocklisted':
+      return <Badge tone="rose">Blocklisted</Badge>;
     default:
       return null;
   }

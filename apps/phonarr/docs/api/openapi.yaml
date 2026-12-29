@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Phonarr API
-  version: 0.7.0
+  version: 0.8.0
   description: >-
     Self-hosted audio, voicework, and ASMR acquisition and post-processing
     service implementing Fulfillment Protocol v1, isolated `.px` extension
@@ -852,7 +852,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, indexUrl]
+              required: [indexUrl]
               properties:
                 id:
                   type: string
@@ -867,7 +867,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ExtensionRepository'
+                allOf:
+                  - $ref: '#/components/schemas/ExtensionRepository'
+                  - type: object
+                    required: [synced]
+                    properties:
+                      synced:
+                        type: integer
+                      syncError:
+                        type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':

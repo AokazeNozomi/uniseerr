@@ -133,6 +133,104 @@ final class ScryerTitlePage {
   final int totalCount;
 }
 
+/// Root folder record returned by Scryer GraphQL `rootFolders`.
+@immutable
+final class ScryerRootFolder {
+  const ScryerRootFolder({required this.path, required this.isDefault});
+
+  factory ScryerRootFolder.fromJson(Map<String, Object?> json) {
+    return ScryerRootFolder(
+      path: (json['path'] as String?) ?? '',
+      isDefault: json['isDefault'] == true,
+    );
+  }
+
+  final String path;
+  final bool isDefault;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'path': path,
+    'isDefault': isDefault,
+  };
+}
+
+/// Quality profile option returned by Scryer GraphQL
+/// `titleCatalogQualityProfileOptions`.
+@immutable
+final class ScryerQualityProfile {
+  const ScryerQualityProfile({required this.id, required this.name});
+
+  factory ScryerQualityProfile.fromJson(Map<String, Object?> json) {
+    return ScryerQualityProfile(
+      id: (json['id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+    );
+  }
+
+  final String id;
+  final String name;
+
+  Map<String, Object?> toJson() => <String, Object?>{'id': id, 'name': name};
+}
+
+/// Tag definition returned by Scryer GraphQL `titleTagDefinitions`.
+@immutable
+final class ScryerTagDefinition {
+  const ScryerTagDefinition({required this.id, required this.label});
+
+  factory ScryerTagDefinition.fromJson(Map<String, Object?> json) {
+    return ScryerTagDefinition(
+      id: (json['id'] as String?) ?? '',
+      label: (json['label'] as String?) ?? '',
+    );
+  }
+
+  final String id;
+  final String label;
+
+  Map<String, Object?> toJson() => <String, Object?>{'id': id, 'label': label};
+}
+
+/// Library record returned by Scryer GraphQL `libraries`.
+@immutable
+final class ScryerLibrary {
+  const ScryerLibrary({
+    required this.id,
+    required this.name,
+    required this.facet,
+    required this.isDefault,
+    this.qualityProfileId,
+    this.defaultMonitorType,
+  });
+
+  factory ScryerLibrary.fromJson(Map<String, Object?> json) {
+    return ScryerLibrary(
+      id: (json['id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+      facet: (json['facet'] as String?) ?? '',
+      isDefault: json['isDefault'] == true,
+      qualityProfileId: json['qualityProfileId'] as String?,
+      defaultMonitorType: json['defaultMonitorType'] as String?,
+    );
+  }
+
+  final String id;
+  final String name;
+  final String facet;
+  final bool isDefault;
+  final String? qualityProfileId;
+  final String? defaultMonitorType;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    'name': name,
+    'facet': facet,
+    'isDefault': isDefault,
+    if (qualityProfileId != null) 'qualityProfileId': qualityProfileId,
+    if (defaultMonitorType != null) 'defaultMonitorType': defaultMonitorType,
+  };
+}
+
 /// Result returned by Scryer's `addTitleAndQueueDownload` mutation.
 @immutable
 final class ScryerAddTitleResult {
@@ -190,6 +288,46 @@ class ScryerClient {
       }
 ''';
 
+  static const String _rootFoldersQuery = '''
+      query RootFolders(\$facet: MediaFacetValue!) {
+        rootFolders(facet: \$facet) {
+          path
+          isDefault
+        }
+      }
+''';
+
+  static const String _qualityProfilesQuery = '''
+      query QualityProfiles(\$facet: MediaFacetValue) {
+        titleCatalogQualityProfileOptions(facet: \$facet) {
+          id
+          name
+        }
+      }
+''';
+
+  static const String _tagDefinitionsQuery = '''
+      query TitleTagDefinitions {
+        titleTagDefinitions {
+          id
+          label
+        }
+      }
+''';
+
+  static const String _librariesQuery = '''
+      query Libraries(\$facet: MediaFacetValue) {
+        libraries(facet: \$facet) {
+          id
+          name
+          facet
+          isDefault
+          qualityProfileId
+          defaultMonitorType
+        }
+      }
+''';
+
   static const String _addTitleAndQueueMutation = '''
       mutation AddTitleAndQueueDownload(\$input: AddTitleInput!) {
         addTitleAndQueueDownload(input: \$input) {
@@ -198,6 +336,34 @@ class ScryerClient {
             name
           }
           downloadJobId
+        }
+      }
+''';
+
+  static const String _updateTitleMutation = '''
+      mutation UpdateTitle(\$input: UpdateTitleInput!) {
+        updateTitle(input: \$input) {
+          id
+          name
+          monitored
+        }
+      }
+''';
+
+  static const String _updateTitleTagsMutation = '''
+      mutation UpdateTitleTags(\$input: UpdateTitleTagsInput!) {
+        updateTitleTags(input: \$input) {
+          id
+          tags
+        }
+      }
+''';
+
+  static const String _triggerAcquisitionSearchMutation = '''
+      mutation TriggerAcquisitionSearch(\$input: TriggerAcquisitionSearchInput!) {
+        triggerAcquisitionSearch(input: \$input) {
+          id
+          state
         }
       }
 ''';
@@ -291,6 +457,240 @@ class ScryerClient {
     return all;
   }
 
+  /// Queries configured root folders for [facet].
+  Future<List<ScryerRootFolder>> getRootFolders(String facet) async {
+    final data = await _postGraphQl(_rootFoldersQuery, <String, Object?>{
+      'facet': facet.trim().toUpperCase(),
+    });
+    final raw = data['rootFolders'];
+    if (raw is! List) {
+      return const <ScryerRootFolder>[];
+    }
+    return <ScryerRootFolder>[
+      for (final entry in raw)
+        if (entry is Map)
+          ScryerRootFolder.fromJson(Map<String, Object?>.from(entry)),
+    ];
+  }
+
+  /// Queries available quality profiles (optionally filtered by [facet]).
+  Future<List<ScryerQualityProfile>> getQualityProfiles({String? facet}) async {
+    final normalizedFacet = facet?.trim().toUpperCase();
+    final data = await _postGraphQl(_qualityProfilesQuery, <String, Object?>{
+      if (normalizedFacet != null && normalizedFacet.isNotEmpty)
+        'facet': normalizedFacet,
+    });
+    final raw = data['titleCatalogQualityProfileOptions'];
+    if (raw is! List) {
+      return const <ScryerQualityProfile>[];
+    }
+    return <ScryerQualityProfile>[
+      for (final entry in raw)
+        if (entry is Map)
+          ScryerQualityProfile.fromJson(Map<String, Object?>.from(entry)),
+    ];
+  }
+
+  /// Queries configured tag definitions from Scryer.
+  Future<List<ScryerTagDefinition>> getTagDefinitions() async {
+    final data = await _postGraphQl(
+      _tagDefinitionsQuery,
+      const <String, Object?>{},
+    );
+    final raw = data['titleTagDefinitions'];
+    if (raw is! List) {
+      return const <ScryerTagDefinition>[];
+    }
+    return <ScryerTagDefinition>[
+      for (final entry in raw)
+        if (entry is Map)
+          ScryerTagDefinition.fromJson(Map<String, Object?>.from(entry)),
+    ];
+  }
+
+  /// Queries configured libraries (optionally filtered by [facet]).
+  Future<List<ScryerLibrary>> getLibraries({String? facet}) async {
+    final normalizedFacet = facet?.trim().toUpperCase();
+    final data = await _postGraphQl(_librariesQuery, <String, Object?>{
+      if (normalizedFacet != null && normalizedFacet.isNotEmpty)
+        'facet': normalizedFacet,
+    });
+    final raw = data['libraries'];
+    if (raw is! List) {
+      return const <ScryerLibrary>[];
+    }
+    return <ScryerLibrary>[
+      for (final entry in raw)
+        if (entry is Map)
+          ScryerLibrary.fromJson(Map<String, Object?>.from(entry)),
+    ];
+  }
+
+  /// Scans Scryer titles for [facet] and returns the first match across the
+  /// provided external IDs.
+  Future<ScryerTitle?> findTitleByExternalIds({
+    String? anilistId,
+    String? tmdbId,
+    String? tvdbId,
+    String? imdbId,
+    String? facet,
+  }) async {
+    String? normalize(String? raw, {bool lower = false}) {
+      final trimmed = raw?.trim();
+      if (trimmed == null || trimmed.isEmpty) {
+        return null;
+      }
+      return lower ? trimmed.toLowerCase() : trimmed;
+    }
+
+    final targetAnilist = normalize(anilistId);
+    final targetTmdb = normalize(tmdbId);
+    final targetTvdb = normalize(tvdbId);
+    final targetImdb = normalize(imdbId, lower: true);
+    if (targetAnilist == null &&
+        targetTmdb == null &&
+        targetTvdb == null &&
+        targetImdb == null) {
+      return null;
+    }
+
+    bool matchesSource(
+      ScryerTitle title,
+      String source,
+      String? convenienceValue,
+      String target, {
+      bool lower = false,
+    }) {
+      final normalizedConvenience = normalize(convenienceValue, lower: lower);
+      if (normalizedConvenience == target) {
+        return true;
+      }
+      final list = title.externalIdsBySource[source];
+      if (list == null) {
+        return false;
+      }
+      return list.any((entry) => normalize(entry, lower: lower) == target);
+    }
+
+    final titles = await getTitles(facet: facet);
+    for (final title in titles) {
+      if (targetAnilist != null &&
+          matchesSource(title, 'anilist', title.anilistId, targetAnilist)) {
+        return title;
+      }
+      if (targetTvdb != null &&
+          matchesSource(title, 'tvdb', title.tvdbId, targetTvdb)) {
+        return title;
+      }
+      if (targetTmdb != null &&
+          matchesSource(title, 'tmdb', title.tmdbId, targetTmdb)) {
+        return title;
+      }
+      if (targetImdb != null &&
+          matchesSource(title, 'imdb', title.imdbId, targetImdb, lower: true)) {
+        return title;
+      }
+    }
+    return null;
+  }
+
+  /// Updates an existing Scryer title's monitoring options via `updateTitle`.
+  Future<ScryerTitle> updateTitleOptions({
+    required String titleId,
+    String? qualityProfileId,
+    String? monitorType,
+    List<int>? seasonNumbers,
+  }) async {
+    final trimmedQualityProfileId = qualityProfileId?.trim();
+    final trimmedMonitorType = monitorType?.trim();
+    final options = <String, Object?>{
+      if (trimmedQualityProfileId != null && trimmedQualityProfileId.isNotEmpty)
+        'qualityProfileId': trimmedQualityProfileId,
+      if (trimmedMonitorType != null && trimmedMonitorType.isNotEmpty)
+        'monitorType': trimmedMonitorType,
+      if (seasonNumbers != null && seasonNumbers.isNotEmpty)
+        'monitorSelection': <String, Object?>{'seasonNumbers': seasonNumbers},
+    };
+    final data = await _postGraphQl(_updateTitleMutation, <String, Object?>{
+      'input': <String, Object?>{'titleId': titleId, 'options': options},
+    });
+    final payload = data['updateTitle'];
+    if (payload is! Map) {
+      throw const UpstreamError('Scryer updateTitle response is missing data.');
+    }
+    return ScryerTitle.fromJson(Map<String, Object?>.from(payload));
+  }
+
+  /// Adds [tags] to an existing Scryer title via a single `updateTitleTags`
+  /// mutation, skipping blank or duplicate entries.
+  Future<void> addTagsToTitle({
+    required String titleId,
+    required List<String> tags,
+  }) async {
+    final trimmedTitleId = titleId.trim();
+    if (trimmedTitleId.isEmpty) {
+      throw const ValidationError('Scryer addTagsToTitle requires titleId.');
+    }
+    final uniqueTags = <String>[];
+    final seenLower = <String>{};
+    for (final raw in tags) {
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty && seenLower.add(trimmed.toLowerCase())) {
+        uniqueTags.add(trimmed);
+      }
+    }
+    if (uniqueTags.isEmpty) {
+      return;
+    }
+    await _postGraphQl(_updateTitleTagsMutation, <String, Object?>{
+      'input': <String, Object?>{
+        'titleIds': <String>[trimmedTitleId],
+        'add': uniqueTags,
+      },
+    });
+  }
+
+  /// Adds [tag] to an existing Scryer title via `updateTitleTags`.
+  Future<void> addTagToTitle({
+    required String titleId,
+    required String tag,
+  }) async {
+    final trimmedTitleId = titleId.trim();
+    final trimmedTag = tag.trim();
+    if (trimmedTitleId.isEmpty) {
+      throw const ValidationError('Scryer addTagToTitle requires titleId.');
+    }
+    if (trimmedTag.isEmpty) {
+      throw const ValidationError('Scryer addTagToTitle requires tag.');
+    }
+    await addTagsToTitle(titleId: trimmedTitleId, tags: <String>[trimmedTag]);
+  }
+
+  /// Triggers an automatic missing-episode acquisition search on Scryer.
+  Future<Map<String, Object?>> triggerAcquisitionSearch({
+    required String titleId,
+    int? seasonNumber,
+  }) async {
+    final data = await _postGraphQl(
+      _triggerAcquisitionSearchMutation,
+      <String, Object?>{
+        'input': <String, Object?>{
+          'intent': 'AUTOMATIC',
+          'wantedKind': 'MISSING',
+          'titleId': titleId,
+          'seasonNumber': ?seasonNumber,
+        },
+      },
+    );
+    final payload = data['triggerAcquisitionSearch'];
+    if (payload is! Map) {
+      throw const UpstreamError(
+        'Scryer triggerAcquisitionSearch response is missing data.',
+      );
+    }
+    return Map<String, Object?>.from(payload);
+  }
+
   /// Calls Scryer's `addTitleAndQueueDownload` GraphQL mutation.
   Future<ScryerAddTitleResult> addTitleAndQueueDownload({
     required String name,
@@ -300,6 +700,10 @@ class ScryerClient {
     String? imdbId,
     String? anilistId,
     String? rootFolderPath,
+    String? libraryId,
+    String? qualityProfileId,
+    String? monitorType,
+    List<int>? seasonNumbers,
     bool monitored = true,
     List<String> tags = const <String>[],
   }) async {
@@ -314,6 +718,10 @@ class ScryerClient {
           imdbId: imdbId,
           anilistId: anilistId,
           rootFolderPath: rootFolderPath,
+          libraryId: libraryId,
+          qualityProfileId: qualityProfileId,
+          monitorType: monitorType,
+          seasonNumbers: seasonNumbers,
           monitored: monitored,
           tags: tags,
         ),
@@ -343,6 +751,10 @@ class ScryerClient {
     String? imdbId,
     String? anilistId,
     String? rootFolderPath,
+    String? libraryId,
+    String? qualityProfileId,
+    String? monitorType,
+    List<int>? seasonNumbers,
     required bool monitored,
     required List<String> tags,
   }) {
@@ -355,6 +767,18 @@ class ScryerClient {
       if (tmdbId != null && tmdbId.trim().isNotEmpty && parsedTmdbId == null)
         <String, Object?>{'source': 'tmdb', 'value': tmdbId.trim()},
     ];
+    final trimmedLibraryId = libraryId?.trim();
+    final trimmedQualityProfileId = qualityProfileId?.trim();
+    final trimmedMonitorType = monitorType?.trim();
+    final hasSeasons = seasonNumbers != null && seasonNumbers.isNotEmpty;
+    final options = <String, Object?>{
+      if (trimmedQualityProfileId != null && trimmedQualityProfileId.isNotEmpty)
+        'qualityProfileId': trimmedQualityProfileId,
+      if (trimmedMonitorType != null && trimmedMonitorType.isNotEmpty)
+        'monitorType': trimmedMonitorType,
+      if (hasSeasons)
+        'monitorSelection': <String, Object?>{'seasonNumbers': seasonNumbers},
+    };
     return <String, Object?>{
       'name': name,
       'facet': facet.trim().toUpperCase(),
@@ -362,6 +786,9 @@ class ScryerClient {
       'tmdbId': ?parsedTmdbId,
       if (imdbId != null && imdbId.trim().isNotEmpty) 'imdbId': imdbId.trim(),
       if (externalIds.isNotEmpty) 'externalIds': externalIds,
+      if (trimmedLibraryId != null && trimmedLibraryId.isNotEmpty)
+        'libraryId': trimmedLibraryId,
+      if (options.isNotEmpty) 'options': options,
       'monitored': monitored,
       'tags': tags,
     };

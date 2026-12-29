@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthGate } from '../../app/AuthGate';
+import { invalidateAdultScopedQueries } from '../../core/api/invalidate';
 import type { AvailableRepoEntry, InstalledExtension } from '../../core/api/types';
 import { ToastProvider } from '../../core/ui/ToastProvider';
 import { createTestQueryClient, makeAuthStatus } from '../../test/renderWithAuth';
@@ -634,5 +635,449 @@ describe('ExtensionsPage', () => {
     await waitFor(() => expect(listCalls).toBeGreaterThan(initialCalls));
     expect(await within(dialog).findByText(shaV2)).toBeInTheDocument();
     expect(within(dialog).getByText('Script digest changed on disk')).toBeInTheDocument();
+  });
+
+  it('adds a repository with blank name (auto-detected) and reports synced count or syncError', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/extensions') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          items: [makeInstalledExtension()],
+          available: [],
+          repos: [],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/repos') && init?.method === 'POST') {
+        attempt += 1;
+        capturedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        if (attempt === 1) {
+          return Response.json(
+            {
+              id: 'repo-auto',
+              name: 'Community Index',
+              url: 'https://example.org/community/index.json',
+              enabled: true,
+              entryCount: 3,
+              synced: 3,
+              createdAt: '2026-01-01T00:00:00Z',
+              updatedAt: '2026-01-01T00:00:00Z',
+            },
+            { status: 201 },
+          );
+        }
+        return Response.json(
+          {
+            id: 'repo-fail',
+            name: 'broken-feed',
+            url: 'https://example.org/broken-feed/index.json',
+            enabled: true,
+            entryCount: 0,
+            synced: 0,
+            syncError: 'Repository index request returned HTTP 502.',
+            lastError: 'Repository index request returned HTTP 502.',
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderExtensionsPage();
+    await user.click(await screen.findByRole('button', { name: /^Repos\b/i }));
+    await user.click(await screen.findByRole('button', { name: 'Add Repo' }));
+
+    const urlInput = screen.getByLabelText('Index URL');
+    await user.type(urlInput, 'https://example.org/community/index.json');
+    await user.click(screen.getByRole('button', { name: 'Save Repository' }));
+
+    expect(
+      await screen.findByText('Added "Community Index" (3 extensions)'),
+    ).toBeInTheDocument();
+    expect(capturedBodies[0]).toEqual({
+      url: 'https://example.org/community/index.json',
+    });
+    expect('name' in capturedBodies[0]!).toBe(false);
+
+    // Second add returns 201 with syncError — toast surfaces failure cleanly.
+    await user.click(screen.getByRole('button', { name: 'Add Repo' }));
+    await user.type(
+      screen.getByLabelText('Index URL'),
+      'https://example.org/broken-feed/index.json',
+    );
+    await user.click(screen.getByRole('button', { name: 'Save Repository' }));
+
+    expect(
+      await screen.findByText(
+        'Added "broken-feed", but sync failed: Repository index request returned HTTP 502.',
+      ),
+    ).toBeInTheDocument();
+    expect(capturedBodies[1]).toEqual({
+      url: 'https://example.org/broken-feed/index.json',
+    });
+    expect('name' in capturedBodies[1]!).toBe(false);
+  });
+
+  it('hides the Adult rating filter option when effectiveAllowAdult is false and resets stale selection', async () => {
+    const user = userEvent.setup();
+    let allowAdult = true;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(
+          makeAuthStatus({ role: 'admin', allowAdult, effectiveAllowAdult: allowAdult }),
+        );
+      }
+      if (url.endsWith('/api/v1/extensions') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          items: [makeInstalledExtension()],
+          available: [],
+          repos: [],
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const { queryClient } = renderExtensionsPage();
+    const ratingSelect = await screen.findByLabelText('Rating filter');
+    expect(within(ratingSelect).getByRole('option', { name: 'Adult' })).toBeInTheDocument();
+
+    await user.selectOptions(ratingSelect, 'adult');
+    expect(ratingSelect).toHaveValue('adult');
+
+    allowAdult = false;
+    await queryClient.refetchQueries({ queryKey: ['auth-status'] });
+
+    await waitFor(() => {
+      expect(within(ratingSelect).queryByRole('option', { name: 'Adult' })).not.toBeInTheDocument();
+      expect(ratingSelect).toHaveValue('');
+    });
+  });
+
+  it('invalidates extensions and discover-providers queries when adult policy changes', async () => {
+    const queryClient = createTestQueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    await invalidateAdultScopedQueries(queryClient);
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['extensions'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['discover-providers'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['extension-settings'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['admin-blocklist'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['admin-override-rules'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['issues'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['issue'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['request-options'] });
+  });
+
+  it('shows VPN proxy routing selector, amber hint when unconfigured, and patches useProxy incl. null reset', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/extensions') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          items: [
+            makeInstalledExtension({
+              id: 'portal-ext',
+              name: 'Portal Ext',
+              isBuiltin: false,
+              jpProxyPolicy: 'preferred',
+              useProxy: true,
+              effectiveUseProxy: true,
+              proxyConfigured: false,
+              settingsSchema: [
+                { key: 'region', label: 'Region', type: 'string', secret: false, required: false },
+              ],
+              settings: [
+                {
+                  key: 'region',
+                  label: 'Region',
+                  type: 'string',
+                  secret: false,
+                  required: false,
+                  hasValue: true,
+                  usesEnvFallback: false,
+                  value: 'JP',
+                },
+              ],
+            }),
+          ],
+          available: [],
+          repos: [],
+        });
+      }
+      if (
+        url.endsWith('/api/v1/extensions/portal-ext/settings') &&
+        (!init?.method || init.method === 'GET')
+      ) {
+        return Response.json({
+          extensionId: 'portal-ext',
+          fields: [
+            {
+              key: 'region',
+              label: 'Region',
+              type: 'string',
+              secret: false,
+              required: false,
+              hasValue: true,
+              usesEnvFallback: false,
+              value: 'JP',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/portal-ext/settings') && init?.method === 'PUT') {
+        return Response.json({ extensionId: 'portal-ext', fields: [] });
+      }
+      if (url.endsWith('/api/v1/extensions/portal-ext') && init?.method === 'PATCH') {
+        patchBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json(
+          makeInstalledExtension({
+            id: 'portal-ext',
+            name: 'Portal Ext',
+            isBuiltin: false,
+            jpProxyPolicy: 'preferred',
+            useProxy: null,
+            effectiveUseProxy: false,
+            proxyConfigured: false,
+          }),
+        );
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderExtensionsPage();
+    await user.click(await screen.findByRole('button', { name: 'Settings for Portal Ext' }));
+    const dialog = await screen.findByRole('dialog');
+
+    expect(within(dialog).getByText(/JP_PROXY_URL/i)).toBeInTheDocument();
+    const proxySelect = within(dialog).getByLabelText('VPN Proxy Routing');
+    expect(proxySelect).toHaveValue('proxy');
+
+    // Change to Default (manifest) -> PATCH sends { useProxy: null }.
+    await user.selectOptions(proxySelect, 'default');
+    await user.click(within(dialog).getByRole('button', { name: 'Save Settings' }));
+
+    await waitFor(() => {
+      expect(patchBodies).toEqual([{ useProxy: null }]);
+    });
+  });
+
+  it('supports generic Account Sign-In, 422 challenge guidance, and Sign Out', async () => {
+    const user = userEvent.setup();
+    let signedIn = false;
+    let loginAttempt = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/extensions') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          items: [
+            makeInstalledExtension({
+              id: 'portal-auth',
+              name: 'Portal Auth',
+              isBuiltin: false,
+              jpProxyPolicy: 'never',
+              proxyConfigured: false,
+              authLogin: {
+                label: 'Portal Account',
+                description: 'Sign in using your account.',
+                fields: [
+                  { key: 'username', label: 'Username', type: 'text', required: true },
+                  { key: 'password', label: 'Password', type: 'secret', required: true },
+                ],
+                sessionCookieSettingKey: 'sessionCookie',
+                signedIn,
+              },
+              settings: [
+                {
+                  key: 'sessionCookie',
+                  label: 'Session Cookie',
+                  type: 'secret',
+                  secret: true,
+                  required: false,
+                  hasValue: signedIn,
+                  usesEnvFallback: false,
+                },
+              ],
+            }),
+          ],
+          available: [],
+          repos: [],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/portal-auth/settings')) {
+        return Response.json({
+          extensionId: 'portal-auth',
+          fields: [
+            {
+              key: 'sessionCookie',
+              label: 'Session Cookie',
+              type: 'secret',
+              secret: true,
+              required: false,
+              hasValue: signedIn,
+              usesEnvFallback: false,
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/portal-auth/auth/login') && init?.method === 'POST') {
+        loginAttempt += 1;
+        if (loginAttempt === 1) {
+          return Response.json(
+            {
+              ok: false,
+              challenge: true,
+              message: 'Verification challenge required.',
+            },
+            { status: 422 },
+          );
+        }
+        signedIn = true;
+        return Response.json({
+          ok: true,
+          accountLabel: 'alice_jp',
+          fields: [
+            {
+              key: 'sessionCookie',
+              label: 'Session Cookie',
+              type: 'secret',
+              secret: true,
+              required: false,
+              hasValue: true,
+              usesEnvFallback: false,
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/portal-auth/auth/logout') && init?.method === 'POST') {
+        signedIn = false;
+        return Response.json({
+          ok: true,
+          fields: [
+            {
+              key: 'sessionCookie',
+              label: 'Session Cookie',
+              type: 'secret',
+              secret: true,
+              required: false,
+              hasValue: false,
+              usesEnvFallback: false,
+            },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderExtensionsPage();
+    await user.click(await screen.findByRole('button', { name: 'Settings for Portal Auth' }));
+    const dialog = await screen.findByRole('dialog');
+
+    const userInput = within(dialog).getByLabelText(/Username/i);
+    const passInput = within(dialog).getByLabelText(/Password/i);
+    expect(passInput).toHaveAttribute('type', 'password');
+
+    await user.type(userInput, 'alice');
+    await user.type(passInput, 'secret-pass');
+    await user.click(within(dialog).getByRole('button', { name: 'Sign In' }));
+
+    // 422 challenge error shows message + fallback Session Cookie guidance.
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent('Verification challenge required.');
+    expect(alert).toHaveTextContent(/Session Cookie/i);
+
+    // Retry succeeds -> shows emerald Signed in badge and Sign Out button.
+    await user.click(within(dialog).getByRole('button', { name: 'Sign In' }));
+    expect(await within(dialog).findByText('Signed in')).toBeInTheDocument();
+    const signOutBtn = within(dialog).getByRole('button', { name: 'Sign Out' });
+    await user.click(signOutBtn);
+
+    // Sign Out clears session and returns to login form.
+    expect(await within(dialog).findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
+  });
+
+  it('shows Settings button and opens modal for zero-settings extensions with jpProxyPolicy or authLogin', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/extensions')) {
+        return Response.json({
+          items: [
+            makeInstalledExtension({
+              id: 'proxy-only',
+              name: 'Proxy Only Ext',
+              isBuiltin: false,
+              jpProxyPolicy: 'preferred',
+              useProxy: null,
+              effectiveUseProxy: false,
+              proxyConfigured: false,
+              settingsSchema: [],
+              settings: [],
+            }),
+            makeInstalledExtension({
+              id: 'auth-only',
+              name: 'Auth Only Ext',
+              isBuiltin: false,
+              jpProxyPolicy: 'never',
+              settingsSchema: [],
+              settings: [],
+              authLogin: {
+                label: 'Account Login',
+                fields: [{ key: 'username', label: 'Username', type: 'text', required: true }],
+                sessionCookieSettingKey: 'sessionCookie',
+                signedIn: false,
+              },
+            }),
+          ],
+          available: [],
+          repos: [],
+        });
+      }
+      if (
+        url.endsWith('/api/v1/extensions/proxy-only/settings') ||
+        url.endsWith('/api/v1/extensions/auth-only/settings')
+      ) {
+        return Response.json({ extensionId: 'stub', fields: [] });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderExtensionsPage();
+
+    const proxySettingsBtn = await screen.findByRole('button', {
+      name: 'Settings for Proxy Only Ext',
+    });
+    await user.click(proxySettingsBtn);
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    const authSettingsBtn = await screen.findByRole('button', {
+      name: 'Settings for Auth Only Ext',
+    });
+    await user.click(authSettingsBtn);
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
   });
 });

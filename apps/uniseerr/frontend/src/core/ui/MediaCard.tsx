@@ -14,8 +14,10 @@ const STATUS_DOT_META: Record<
   { className: string; label: string }
 > = {
   available: { className: 'bg-emerald-400 shadow-emerald-950/80', label: 'Available' },
+  partially_available: { className: 'bg-amber-400 shadow-amber-950/80', label: 'Partial' },
   requested: { className: 'bg-sky-400 shadow-sky-950/80', label: 'Requested' },
   pending: { className: 'bg-amber-400 shadow-amber-950/80', label: 'Pending' },
+  blocklisted: { className: 'bg-rose-500 shadow-rose-950/80', label: 'Blocklisted' },
 };
 
 function DomainFallbackIcon({ mediaType }: { mediaType: MediaDomain }) {

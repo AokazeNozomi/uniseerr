@@ -141,3 +141,86 @@ it('switches webhook secret placeholder on origin change, preserves new edit tar
     expect(screen.getByRole('button', { name: 'Delete Second Instance' })).toBeEnabled(),
   );
 });
+
+it('toggles 4K Instance and loads Fetch Options for Radarr and Scryer', async () => {
+  const user = userEvent.setup();
+  const patchBodies: Record<string, unknown>[] = [];
+  const items = [
+    {
+      id: 'radarr-1',
+      name: 'Radarr Main',
+      kind: 'radarr',
+      baseUrl: 'http://radarr:7878',
+      enabled: true,
+      isDefault: true,
+      is4k: false,
+      apiKeySet: true,
+      webhookSecretSet: false,
+    },
+    {
+      id: 'scryer-1',
+      name: 'Scryer Main',
+      kind: 'scryer',
+      baseUrl: 'http://scryer:8080',
+      enabled: true,
+      isDefault: true,
+      is4k: false,
+      apiKeySet: true,
+      webhookSecretSet: false,
+    },
+  ];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/api/v1/instances/radarr-1/options')) {
+      return Response.json({
+        rootFolders: [{ id: 1, path: '/movies/4k' }],
+        qualityProfiles: [{ id: 5, name: 'Ultra-HD' }],
+        tags: [{ id: 2, label: 'keigosub' }],
+      });
+    }
+    if (url.endsWith('/api/v1/instances/scryer-1/options')) {
+      return Response.json({
+        facet: 'anime',
+        rootFolders: [{ path: '/anime', isDefault: true }],
+        qualityProfiles: [{ id: 'qp-anime', name: 'Anime 1080p' }],
+        tags: [{ id: 't1', label: 'subbed' }],
+        libraries: [{ id: 'lib-1', name: 'Anime Lib', facet: 'ANIME', isDefault: true }],
+      });
+    }
+    if (init?.method === 'PATCH') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      patchBodies.push(body);
+      return Response.json({ ...items[0], ...body });
+    }
+    return Response.json({ items });
+  });
+
+  renderWithProviders(<InstancesSection />);
+  await user.click(await screen.findByRole('button', { name: 'Edit Radarr Main' }));
+  await user.click(screen.getByRole('switch', { name: '4K Instance' }));
+  await user.click(screen.getByRole('button', { name: 'Fetch Options' }));
+  expect(await screen.findByRole('option', { name: '/movies/4k' })).toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText('Default Root Folder'), '/movies/4k');
+  await user.selectOptions(screen.getByLabelText('Default Quality Profile'), '5');
+  await user.type(screen.getByLabelText('Default Tags'), '4k, priority');
+  await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+  await waitFor(() => expect(patchBodies).toHaveLength(1));
+  expect(patchBodies[0]).toMatchObject({
+    is4k: true,
+    defaultRootFolder: '/movies/4k',
+    defaultQualityProfileId: 5,
+    defaultTags: ['4k', 'priority'],
+  });
+
+  await user.click(await screen.findByRole('button', { name: 'Edit Scryer Main' }));
+  await user.click(screen.getByRole('button', { name: 'Fetch Options' }));
+  expect(await screen.findByRole('option', { name: 'Anime Lib' })).toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText('Default Library'), 'lib-1');
+  await user.selectOptions(screen.getByLabelText('Default Quality Profile'), 'qp-anime');
+  await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+  await waitFor(() => expect(patchBodies).toHaveLength(2));
+  expect(patchBodies[1]).toMatchObject({
+    defaultScryerLibraryId: 'lib-1',
+    defaultScryerQualityProfileId: 'qp-anime',
+  });
+});

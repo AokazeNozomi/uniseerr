@@ -3,7 +3,23 @@ export type DiscoverFilter = 'all' | MediaDomain;
 export type AuthMode = 'local' | 'oidc' | 'external';
 export type UserRole = 'admin' | 'user';
 
-export type AvailabilityStatus = 'available' | 'requested' | 'pending' | 'none';
+export type AvailabilityStatus =
+  | 'available'
+  | 'partially_available'
+  | 'requested'
+  | 'pending'
+  | 'blocklisted'
+  | 'none';
+
+export type MonitorType = 'all' | 'future' | 'missing_and_future' | 'specific_seasons';
+
+export interface MediaSeason {
+  seasonNumber: number;
+  name: string;
+  episodeCount: number;
+  airDate?: string;
+  availabilityStatus?: AvailabilityStatus;
+}
 
 export type RequestStatus =
   | 'pending'
@@ -78,6 +94,7 @@ export interface MediaItem {
   overview?: string;
   rating?: number;
   isAdult?: boolean;
+  isBlocklisted?: boolean;
   availabilityStatus?: AvailabilityStatus;
   tags?: string[];
   mediaServerLinks?: MediaServerLink[];
@@ -144,13 +161,45 @@ export interface SearchResponse {
 export interface MediaDetail extends MediaItem {
   creator?: string;
   genres?: string[];
+  language?: string;
   pageCount?: number;
   durationMinutes?: number;
   playbackUrl?: string;
+  externalIds?: Record<string, string | number | null | undefined>;
+  seasons?: MediaSeason[];
 }
 
 export type ExtensionStatus = 'approved' | 'pending_approval' | 'disabled';
 export type ExtensionContentRating = 'safe' | 'mixed' | 'adult';
+export type ExtensionJpProxyPolicy = 'never' | 'preferred' | 'always';
+
+export interface ExtensionAuthLoginField {
+  key: string;
+  label: string;
+  type: string;
+  required: boolean;
+}
+
+export interface ExtensionAuthLoginInfo {
+  label: string;
+  description?: string;
+  fields: ExtensionAuthLoginField[];
+  sessionCookieSettingKey: string;
+  signedIn: boolean;
+}
+
+export interface ExtensionAuthLoginResponse {
+  ok: boolean;
+  accountLabel?: string;
+  challenge?: boolean;
+  message?: string;
+  fields?: RedactedSettingField[];
+}
+
+export interface ExtensionAuthLogoutResponse {
+  ok: boolean;
+  fields: RedactedSettingField[];
+}
 
 export interface ExtensionSettingFieldSchema {
   key: string;
@@ -192,6 +241,11 @@ export interface InstalledExtension {
   isApproved: boolean;
   enabled: boolean;
   showInDiscover: boolean;
+  jpProxyPolicy?: ExtensionJpProxyPolicy;
+  useProxy?: boolean | null;
+  effectiveUseProxy?: boolean;
+  proxyConfigured?: boolean;
+  authLogin?: ExtensionAuthLoginInfo;
   configured: boolean;
   contentRating: ExtensionContentRating;
   languages: string[];
@@ -238,6 +292,11 @@ export interface ExtensionRepo {
   updatedAt: string;
 }
 
+export interface ExtensionRepoAddResponse extends ExtensionRepo {
+  synced?: number;
+  syncError?: string;
+}
+
 export interface ExtensionsListResponse {
   items: InstalledExtension[];
   available: AvailableRepoEntry[];
@@ -271,10 +330,16 @@ export interface MediaRequest {
   status: RequestStatus;
   progress?: number;
   isAdult?: boolean;
+  is4k?: boolean;
   requestedBy?: string;
   requestedByUsername?: string;
+  fulfillmentInstanceId?: string;
   targetInstanceName?: string;
   note?: string;
+  message?: string;
+  error?: string;
+  seasons?: number[];
+  monitorType?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -322,7 +387,13 @@ export interface ServiceInstance {
   publicUrl?: string;
   enabled: boolean;
   isDefault: boolean;
+  is4k?: boolean;
   isAdult?: boolean;
+  defaultRootFolder?: string;
+  defaultQualityProfileId?: number;
+  defaultTags?: string[];
+  defaultScryerQualityProfileId?: string;
+  defaultScryerLibraryId?: string;
   apiKeySet: boolean;
   webhookSecretSet: boolean;
   lastTestStatus?: 'ok' | 'error';
@@ -339,7 +410,13 @@ export interface ServiceInstanceInput {
   webhookSecret?: string;
   enabled?: boolean;
   isDefault?: boolean;
+  is4k?: boolean;
   isAdult?: boolean;
+  defaultRootFolder?: string;
+  defaultQualityProfileId?: number;
+  defaultScryerQualityProfileId?: string;
+  defaultScryerLibraryId?: string;
+  defaultTags?: string[];
 }
 
 export interface ServiceInstanceUpdateInput {
@@ -353,7 +430,51 @@ export interface ServiceInstanceUpdateInput {
   clearWebhookSecret?: boolean;
   enabled?: boolean;
   isDefault?: boolean;
+  is4k?: boolean;
   isAdult?: boolean;
+  defaultRootFolder?: string;
+  clearDefaultRootFolder?: boolean;
+  defaultQualityProfileId?: number;
+  clearDefaultQualityProfileId?: boolean;
+  defaultScryerQualityProfileId?: string;
+  clearDefaultScryerQualityProfileId?: boolean;
+  defaultScryerLibraryId?: string;
+  clearDefaultScryerLibraryId?: boolean;
+  defaultTags?: string[];
+}
+
+export interface InstanceOptions {
+  facet?: string;
+  rootFolders: { id?: number; path: string; freeSpaceBytes?: number; isDefault?: boolean }[];
+  qualityProfiles: { id: number | string; name: string }[];
+  tags: { id: number | string; label: string }[];
+  libraries?: {
+    id: string;
+    name: string;
+    facet: string;
+    isDefault: boolean;
+    qualityProfileId?: string;
+    defaultMonitorType?: string;
+  }[];
+}
+
+export interface RequestOptionsItem {
+  id: string;
+  name: string;
+  kind: ServiceInstanceKind;
+  isDefault: boolean;
+  is4k: boolean;
+  isAdult: boolean;
+  defaultRootFolder?: string;
+  defaultQualityProfileId?: number;
+  defaultScryerQualityProfileId?: string;
+  defaultScryerLibraryId?: string;
+  defaultTags?: string[];
+}
+
+export interface RequestOptionsResponse {
+  has4k: boolean;
+  items: RequestOptionsItem[];
 }
 
 export interface InstanceTestResult {

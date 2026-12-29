@@ -2940,6 +2940,331 @@ void main() {
       );
     });
 
+    test('handles translateOnly for library hits, unconfigured/failing KeigoSub, active-job attach, and missing works', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'tr_only_data'));
+      final seriesSrc = Directory(path.join(dataDir.path, 'tr_series_src'));
+      await seriesSrc.create(recursive: true);
+      await File(path.join(seriesSrc.path, '01.jpg')).writeAsBytes(jpegBytes);
+
+      final doujinDir = Directory(path.join(dataDir.path, 'doujinshi'));
+      await doujinDir.create(recursive: true);
+      final doujinFile = File(path.join(doujinDir.path, 'sample.cbz'));
+      await doujinFile.writeAsBytes(const <int>[1, 2, 3]);
+      final mangaSeriesDir = Directory(
+        path.join(dataDir.path, 'media', 'manga', 'Series One'),
+      );
+      await mangaSeriesDir.create(recursive: true);
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.works
+        ..upsert(
+          MangaWorkRecord(
+            externalId: 'RJ11112222',
+            providerId: 'ext-one',
+            canonicalIds: const <String, String>{'ext-one': 'RJ11112222'},
+            title: 'Existing Doujin',
+            authors: const <String>['Author A'],
+            artists: const <String>[],
+            tags: const <String>[],
+            isAdult: false,
+            relativePath: 'doujinshi/sample.cbz',
+            pageCount: 10,
+            chapterCount: 1,
+            updatedAt: now,
+          ),
+        )
+        ..upsert(
+          MangaWorkRecord(
+            externalId: 'SERIES-1',
+            providerId: 'ext-one',
+            canonicalIds: const <String, String>{'ext-one': 'SERIES-1'},
+            title: 'Existing Series',
+            authors: const <String>['Author B'],
+            artists: const <String>[],
+            tags: const <String>[],
+            isAdult: false,
+            relativePath: 'manga/Series One',
+            pageCount: 20,
+            chapterCount: 2,
+            updatedAt: now,
+          ),
+        );
+
+      const secretApiKey = 'ks-secret-token-xyz';
+      final submittedBodies = <Map<String, Object?>>[];
+      var failKeigoSub = false;
+      final webhookEvents = <Map<String, Object?>>[];
+      final keigoSubClient = KeigoSubClient(
+        baseUrl: 'http://keigosub.local:8080',
+        apiKey: secretApiKey,
+        httpClient: MockClient((request) async {
+          if (failKeigoSub) {
+            return http.Response('upstream error $secretApiKey', 502);
+          }
+          submittedBodies.add(jsonDecode(request.body) as Map<String, Object?>);
+          return http.Response('{"job_id":"ks-tr-1","status":"queued"}', 202);
+        }),
+      );
+      addTearDown(keigoSubClient.close);
+
+      final redactor = SecretRedactor()..register(secretApiKey);
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final webhookDispatcher = WebhookDispatcher(
+        webhookUrl: 'http://webhook.local/hook',
+        webhookSecret: 'hook-secret',
+        instanceId: 'inkarr',
+        redactor: redactor,
+        httpClient: MockClient((request) async {
+          webhookEvents.add(jsonDecode(request.body) as Map<String, Object?>);
+          return http.Response('ok', 200);
+        }),
+        clock: () => fixedTestUtcNow,
+      );
+      addTearDown(webhookDispatcher.close);
+
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'tr_ext')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: webhookDispatcher,
+        keigoSubClient: keigoSubClient,
+        anilistEnabled: false,
+        redactor: redactor,
+        clock: () => fixedTestUtcNow,
+      );
+
+      void enqueueTranslateOnly(
+        String reqId, {
+        required String providerId,
+        required String externalId,
+        required String title,
+        Map<String, Object?> extraOptions = const <String, Object?>{},
+        DateTime? timestamp,
+      }) {
+        final ts = formatSqliteUtcTimestamp(timestamp ?? fixedTestUtcNow);
+        db.requests.insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: reqId,
+            providerId: providerId,
+            externalId: externalId,
+            title: title,
+            requestedBy: 'tester',
+            status: 'queued',
+            progressPercent: 0,
+            stage: 'queued',
+            isAdult: false,
+            createdAt: ts,
+            updatedAt: ts,
+          ),
+        );
+        db.jobs.enqueue(
+          jobType: 'fulfill_request',
+          maxAttempts: 3,
+          nextRunAt: fixedTestUtcNow,
+          payload: <String, Object?>{
+            'remoteRequestId': reqId,
+            'request': <String, Object?>{
+              'providerId': providerId,
+              'externalId': externalId,
+              'title': title,
+              'translate': true,
+              'requestedBy': 'tester',
+              'options': <String, Object?>{
+                'translateOnly': true,
+                ...extraOptions,
+              },
+            },
+          },
+        );
+      }
+
+      // 1. Library hit via work code on doujinshi .cbz submits directly without download.
+      enqueueTranslateOnly(
+        'req_tr_doujin',
+        providerId: 'other-provider',
+        externalId: 'alias-RJ11112222',
+        title: 'Existing Doujin',
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final doujinReq = db.requests.findById('req_tr_doujin')!;
+      expect(doujinReq.status, 'completed');
+      expect(doujinReq.progressPercent, 100);
+      expect(doujinReq.stage, 'translated');
+      expect(doujinReq.libraryExternalId, 'RJ11112222');
+      expect(submittedBodies, hasLength(1));
+      expect(submittedBodies.last['source'], 'inkarr');
+      expect(submittedBodies.last['target_path'], doujinFile.path);
+      expect(submittedBodies.last['group_name'], 'Author A');
+      expect(webhookEvents.last['stage'], 'translated');
+
+      // 2. Library hit on manga/ series submits series directory path.
+      enqueueTranslateOnly(
+        'req_tr_series',
+        providerId: 'ext-one',
+        externalId: 'SERIES-1',
+        title: 'Existing Series',
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_tr_series')!.stage, 'translated');
+      expect(submittedBodies, hasLength(2));
+      expect(submittedBodies.last['target_path'], mangaSeriesDir.path);
+
+      // 3. KeigoSub HTTP failure fails loudly with redacted message.
+      failKeigoSub = true;
+      enqueueTranslateOnly(
+        'req_tr_fail_ks',
+        providerId: 'ext-one',
+        externalId: 'SERIES-1',
+        title: 'Existing Series',
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final failKsReq = db.requests.findById('req_tr_fail_ks')!;
+      expect(failKsReq.status, 'failed');
+      expect(failKsReq.error, isNotNull);
+      expect(failKsReq.error, isNot(contains(secretApiKey)));
+      failKeigoSub = false;
+
+      // 4. Unconfigured KeigoSub fails loudly on library hit.
+      final unconfiguredWorker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'tr_ext2')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: webhookDispatcher,
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+      enqueueTranslateOnly(
+        'req_tr_unconf',
+        providerId: 'ext-one',
+        externalId: 'SERIES-1',
+        title: 'Existing Series',
+      );
+      expect(await unconfiguredWorker.processNextAvailable(), isTrue);
+      final unconfReq = db.requests.findById('req_tr_unconf')!;
+      expect(unconfReq.status, 'failed');
+      expect(
+        unconfReq.error,
+        contains('Translation requested, but KeigoSub is not configured.'),
+      );
+
+      // 5. Active-job attach via findActiveByMedia sets translate_requested=1
+      //    and triggers KeigoSub on promotion even when active job had translate: false.
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_dl_active',
+          providerId: 'ext-one',
+          externalId: 'NEW-WORK-1',
+          title: 'New Work 1',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 40,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      enqueueTranslateOnly(
+        'req_tr_attach_media',
+        providerId: 'ext-one',
+        externalId: 'NEW-WORK-1',
+        title: 'New Work 1',
+        timestamp: fixedTestUtcNow.add(const Duration(seconds: 5)),
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final attachReq = db.requests.findById('req_tr_attach_media')!;
+      expect(attachReq.status, 'completed');
+      expect(attachReq.stage, 'attached');
+      expect(attachReq.message, contains('req_dl_active'));
+      expect(db.requests.isTranslateRequested('req_dl_active'), isTrue);
+
+      db.jobs.enqueue(
+        jobType: 'import_directory',
+        maxAttempts: 1,
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_dl_active',
+          'sourcePath': 'tr_series_src',
+          'request': <String, Object?>{
+            'providerId': 'ext-one',
+            'externalId': 'NEW-WORK-1',
+            'title': 'New Work 1',
+            'translate': false,
+            'requestedBy': 'tester',
+            'options': <String, Object?>{'isOneshot': false},
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_dl_active')!.status, 'completed');
+      expect(submittedBodies, hasLength(3));
+      expect(submittedBodies.last['external_id'], 'NEW-WORK-1');
+
+      // 6. Active-job attach via explicit targetRemoteRequestId.
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_dl_target',
+          providerId: 'ext-one',
+          externalId: 'TARGET-2',
+          title: 'Target 2',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      enqueueTranslateOnly(
+        'req_tr_attach_target',
+        providerId: 'different-provider',
+        externalId: 'DIFFERENT-ID',
+        title: 'Target 2',
+        extraOptions: const <String, Object?>{
+          'targetRemoteRequestId': 'req_dl_target',
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_tr_attach_target')!.stage, 'attached');
+      expect(db.requests.isTranslateRequested('req_dl_target'), isTrue);
+
+      // 7. Missing work and no active job fails loudly.
+      enqueueTranslateOnly(
+        'req_tr_missing',
+        providerId: 'ext-one',
+        externalId: 'NO-SUCH-WORK',
+        title: 'Missing Work',
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final missingReq = db.requests.findById('req_tr_missing')!;
+      expect(missingReq.status, 'failed');
+      expect(
+        missingReq.error,
+        contains('not in the library or active queue yet'),
+      );
+    });
+
     test('does not match sourceUrl against downloadUrl, id, or name without declared allowedHosts', () async {
       final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
       addTearDown(db.close);

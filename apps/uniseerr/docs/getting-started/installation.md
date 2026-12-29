@@ -50,8 +50,9 @@ The published `compose.yaml` runs with:
 | `EXTERNAL_ADMIN_GROUPS` | unset | Comma-separated `Remote-Groups` values granted the `admin` role in `external` mode |
 | `LIBRARY_SYNC_INTERVAL_MINUTES` | `15` | Periodic Media Server availability sync interval in minutes (`0` disables) |
 | `REQUEST_POLL_INTERVAL_SECONDS` | `60` | Periodic Fulfillment/availability request polling interval in seconds (`0` disables) |
+| `JP_PROXY_URL` | unset | Optional egress proxy for metadata extensions declaring `jpProxyPolicy` (`preferred` or `always`) |
 
-UniSeerr stores its SQLite database and encrypted/redacted integration settings under `/config` (protect `/config` with host-level disk encryption or backups as appropriate). Optional regional egress proxies are configured on external runner sidecars such as `phonarr-runner` or `inkarr-runner`, not on UniSeerr.
+UniSeerr stores its SQLite database and encrypted/redacted integration settings under `/config` (protect `/config` with host-level disk encryption or backups as appropriate). When `JP_PROXY_URL` is configured, ensure it is egress-only and ACL-restricted against private, loopback, and link-local IP ranges.
 
 ## Health Check
 

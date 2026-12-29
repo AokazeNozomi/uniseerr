@@ -18,5 +18,7 @@ The `AdultPolicy` check is enforced consistently across:
 - Discover rails and `18+` badges
 - Omnisearch results
 - Library listings
+- Metadata extensions and repository entries (`contentRating: "adult"`)
+- Override rules, title blocklist, and media issues (monotonically ratcheted to adult)
 - Cover proxy endpoints
 - Outbound notification webhooks (separate SFW and Adult destinations)

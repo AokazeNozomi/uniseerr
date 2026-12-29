@@ -129,6 +129,17 @@ final List<DatabaseMigration> phonarrMigrations = <DatabaseMigration>[
         );
     },
   ),
+  DatabaseMigration(
+    version: 4,
+    description: 'Add translate_requested to fulfillment_requests',
+    up: (Database database) {
+      database.execute(
+        'ALTER TABLE fulfillment_requests '
+        'ADD COLUMN translate_requested INTEGER NOT NULL DEFAULT 0 '
+        'CHECK (translate_requested IN (0, 1));',
+      );
+    },
+  ),
 ];
 
 /// Cohesive persistence facade over `Phonarr.db` exposing typed repositories.
@@ -244,6 +255,13 @@ final class ExtensionRepositoryStore {
     _manager.database.execute(
       'UPDATE extension_repos SET last_synced_at = ? WHERE id = ?;',
       <Object?>[_utcNowIso(), id],
+    );
+  }
+
+  void updateRepositoryName(String id, String name) {
+    _manager.database.execute(
+      'UPDATE extension_repos SET name = ? WHERE id = ?;',
+      <Object?>[name, id],
     );
   }
 

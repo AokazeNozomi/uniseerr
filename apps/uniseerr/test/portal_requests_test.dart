@@ -76,6 +76,9 @@ Future<void> main() async {
             200,
           );
         }
+        if (path == '/api/v3/series' && request.method == 'GET') {
+          return http.Response('[]', 200);
+        }
         if (path == '/api/v3/series' && request.method == 'POST') {
           return http.Response(
             jsonEncode(<String, Object?>{
