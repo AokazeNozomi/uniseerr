@@ -685,6 +685,19 @@ void main() {
             );
           }
           if (query.contains('triggerAcquisitionSearch')) {
+            final input = vars['input'] as Map<String, Object?>? ?? const {};
+            if (input.containsKey('wantedKind')) {
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'errors': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'message': 'validation: Automatic search selects a title and optional season, without Wanted filters',
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
             return http.Response(
               jsonEncode(<String, Object?>{
                 'data': <String, Object?>{
@@ -776,13 +789,11 @@ void main() {
     expect(searchCalls, hasLength(2));
     expect(searchCalls[0].$2['input'], <String, Object?>{
       'intent': 'AUTOMATIC',
-      'wantedKind': 'MISSING',
       'titleId': 'title-99',
       'seasonNumber': 2,
     });
     expect(searchCalls[1].$2['input'], <String, Object?>{
       'intent': 'AUTOMATIC',
-      'wantedKind': 'MISSING',
       'titleId': 'title-99',
       'seasonNumber': 3,
     });
@@ -822,5 +833,107 @@ void main() {
       facet: 'series',
     );
     expect(found?.id, 'title-42');
+  });
+
+  test('clears stale unassigned message on failed dispatch and cancel', () async {
+    final database = UniseerrDatabase.inMemory();
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path),
+      database: database,
+      internalHttpClient: MockClient((request) async {
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'errors': <Map<String, Object?>>[
+              <String, Object?>{'message': 'upstream boom'},
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+    addTearDown(app.close);
+
+    final admin = database.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+    );
+    final adminKey =
+        app.authService.createPersonalApiKey(user: admin, name: 'k')['key']
+            as String;
+
+    // Create two stranded approved requests before adding Scryer.
+    final reqFail = await _send(
+      app,
+      'POST',
+      '/api/v1/requests',
+      apiKey: adminKey,
+      body: const <String, Object?>{
+        'mediaType': 'anime',
+        'providerId': 'anilist',
+        'externalId': '30001',
+        'title': 'Stranded Fail Anime',
+        'isAdult': false,
+      },
+    );
+    expect(reqFail.statusCode, 201);
+    final failId =
+        (jsonDecode(await reqFail.readAsString()) as Map<String, Object?>)['id']
+            as String;
+
+    final reqCancel = await _send(
+      app,
+      'POST',
+      '/api/v1/requests',
+      apiKey: adminKey,
+      body: const <String, Object?>{
+        'mediaType': 'anime',
+        'providerId': 'anilist',
+        'externalId': '30002',
+        'title': 'Stranded Cancel Anime',
+        'isAdult': false,
+      },
+    );
+    expect(reqCancel.statusCode, 201);
+    final cancelId =
+        (jsonDecode(await reqCancel.readAsString())
+                as Map<String, Object?>)['id']
+            as String;
+
+    // Now add Scryer and dispatch the first stranded request; upstream fails.
+    database.createInstance(
+      id: 'scryer-1',
+      kind: ServiceInstanceKind.scryer,
+      name: 'Scryer',
+      baseUrl: 'http://scryer:8080',
+      apiKey: 'sc-key',
+      mediaTypes: const <MediaType>[MediaType.anime],
+    );
+    final dispatchResp = await _send(
+      app,
+      'POST',
+      '/api/v1/requests/$failId/dispatch',
+      apiKey: adminKey,
+      body: const <String, Object?>{},
+    );
+    expect(dispatchResp.statusCode, 200);
+    final failedJson =
+        jsonDecode(await dispatchResp.readAsString()) as Map<String, Object?>;
+    expect(failedJson['status'], 'failed');
+    expect(failedJson['message'], isNull);
+    expect(failedJson['error'], contains('upstream boom'));
+
+    // Cancel the second stranded request and confirm stale message is cleared.
+    final cancelResp = await _send(
+      app,
+      'POST',
+      '/api/v1/requests/$cancelId/cancel',
+      apiKey: adminKey,
+      body: const <String, Object?>{},
+    );
+    expect(cancelResp.statusCode, 200);
+    final cancelledJson =
+        jsonDecode(await cancelResp.readAsString()) as Map<String, Object?>;
+    expect(cancelledJson['status'], 'cancelled');
+    expect(cancelledJson['message'], isNull);
   });
 }

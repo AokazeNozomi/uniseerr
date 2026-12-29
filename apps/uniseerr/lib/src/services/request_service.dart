@@ -1439,6 +1439,7 @@ class RequestService {
       predicate: (current) => current.status == RequestStatus.pending,
       status: RequestStatus.denied,
       stage: 'declined',
+      clearMessage: true,
       now: _clock(),
     );
     if (updated == null) {
@@ -1526,6 +1527,7 @@ class RequestService {
           current.status != RequestStatus.failed,
       status: RequestStatus.cancelled,
       stage: 'cancelled',
+      clearMessage: true,
       now: _clock(),
     );
     if (updated == null) {
@@ -2025,6 +2027,7 @@ class RequestService {
                 ),
                 status: RequestStatus.failed,
                 stage: 'failed',
+                clearMessage: true,
                 error:
                     'Read-only media server "${instance.kind.wireValue}" cannot accept requests.',
                 now: _clock(),
@@ -2043,6 +2046,7 @@ class RequestService {
             status: RequestStatus.failed,
             fulfillmentInstanceId: instance.id,
             stage: 'failed',
+            clearMessage: true,
             error: redactor.redactString(error.toString()),
             now: _clock(),
           ) ??
@@ -2400,6 +2404,7 @@ class RequestService {
           progressPercent: progressPercent,
           stage: stage,
           message: 'Queued in ${instance.name}.',
+          clearError: true,
           now: _clock(),
         ) ??
         database.getMediaRequestById(request.id) ??

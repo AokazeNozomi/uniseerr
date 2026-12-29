@@ -666,7 +666,8 @@ class ScryerClient {
     await addTagsToTitle(titleId: trimmedTitleId, tags: <String>[trimmedTag]);
   }
 
-  /// Triggers an automatic missing-episode acquisition search on Scryer.
+  /// Triggers an automatic acquisition search on Scryer for [titleId] and
+  /// optional [seasonNumber].
   Future<Map<String, Object?>> triggerAcquisitionSearch({
     required String titleId,
     int? seasonNumber,
@@ -676,7 +677,6 @@ class ScryerClient {
       <String, Object?>{
         'input': <String, Object?>{
           'intent': 'AUTOMATIC',
-          'wantedKind': 'MISSING',
           'titleId': titleId,
           'seasonNumber': ?seasonNumber,
         },
