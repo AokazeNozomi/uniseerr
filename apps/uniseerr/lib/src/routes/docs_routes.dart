@@ -3,7 +3,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import 'route_registry.dart';
 
 /// Single authoritative UniSeerr API/application version constant.
-const String uniseerrVersion = '1.7.1';
+const String uniseerrVersion = '1.8.0';
 
 /// Registers `/healthz`, authenticated zero-CDN `/api-docs`, and allowlisted
 /// authenticated `/swagger-ui/<file>` assets.
