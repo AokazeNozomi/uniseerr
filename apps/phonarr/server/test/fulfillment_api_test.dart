@@ -168,7 +168,7 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      const authHeaders = <String, String>{'x-api-key': 'phonarr-api-key-test'};
+      final authHeaders = issueTestSessionHeaders(db);
 
       // OpenAPI route & tag coverage gate.
       final report = verifyOpenApiRouteCoverage(
@@ -584,11 +584,12 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
+    final sessionHeaders = issueTestSessionHeaders(db);
     final detailResponse = await app.handler(
       shelf.Request(
         'GET',
         Uri.parse('http://localhost:8090/api/v1/catalog/audio-ext/item-1'),
-        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+        headers: sessionHeaders,
       ),
     );
     expect(detailResponse.statusCode, 200);
@@ -607,8 +608,8 @@ Future<void> main() async {
         Uri.parse(
           'http://localhost:8090/api/v1/library/RJ09999999/actions/generate_subtitles',
         ),
-        headers: const <String, String>{
-          'x-api-key': 'phonarr-api-key-test',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: '{}',
@@ -623,8 +624,8 @@ Future<void> main() async {
         Uri.parse(
           'http://localhost:8090/api/v1/library/RJ09999999/actions/generate_subtitles',
         ),
-        headers: const <String, String>{
-          'x-api-key': 'phonarr-api-key-test',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: '{}',
@@ -730,13 +731,14 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
+    final sessionHeaders = issueTestSessionHeaders(db);
     final browseResponse = await app.handler(
       shelf.Request(
         'GET',
         Uri.parse(
           'http://localhost:8090/api/v1/catalog/browse?providerId=audio-ext&page=0&limit=500',
         ),
-        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+        headers: sessionHeaders,
       ),
     );
     expect(browseResponse.statusCode, 200);
@@ -758,7 +760,7 @@ Future<void> main() async {
         Uri.parse(
           'http://localhost:8090/api/v1/catalog/search?providerId=audio-ext&query=rain&page=-3&limit=0',
         ),
-        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+        headers: sessionHeaders,
       ),
     );
     expect(searchResponse.statusCode, 200);
@@ -820,8 +822,8 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      const authHeaders = <String, String>{
-        'x-api-key': 'phonarr-api-key-test',
+      final authHeaders = <String, String>{
+        ...issueTestSessionHeaders(db),
         'content-type': 'application/json',
       };
 
@@ -833,7 +835,7 @@ Future<void> main() async {
         shelf.Request(
           'GET',
           Uri.parse('http://localhost:8090/api/v1/library/shared-id'),
-          headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+          headers: authHeaders,
         ),
       );
       expect(ambiguousResponse.statusCode, 409);
@@ -1092,8 +1094,8 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    const authHeaders = <String, String>{
-      'x-api-key': 'phonarr-api-key-test',
+    final authHeaders = <String, String>{
+      ...issueTestSessionHeaders(db),
       'content-type': 'application/json',
     };
 
@@ -1102,7 +1104,7 @@ Future<void> main() async {
       shelf.Request(
         'GET',
         Uri.parse('http://localhost:8090/api/v1/library'),
-        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+        headers: authHeaders,
       ),
     );
     expect(listResponse.statusCode, 200);
@@ -1173,7 +1175,7 @@ Future<void> main() async {
         Uri.parse(
           'http://localhost:8090/api/v1/library/persisted-1?providerId=retail',
         ),
-        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+        headers: authHeaders,
       ),
     );
     expect(errStatus.statusCode, 200);
@@ -1189,7 +1191,7 @@ Future<void> main() async {
         Uri.parse(
           'http://localhost:8090/api/v1/library/persisted-1?providerId=retail',
         ),
-        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+        headers: authHeaders,
       ),
     );
     expect(readyStatus.statusCode, 200);
@@ -1205,7 +1207,7 @@ Future<void> main() async {
         Uri.parse(
           'http://localhost:8090/api/v1/library/persisted-1?providerId=retail',
         ),
-        headers: const <String, String>{'x-api-key': 'phonarr-api-key-test'},
+        headers: authHeaders,
       ),
     );
     expect(offlineStatus.statusCode, 200);
@@ -1267,8 +1269,8 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    const authHeaders = <String, String>{
-      'x-api-key': 'phonarr-api-key-test',
+    final authHeaders = <String, String>{
+      ...issueTestSessionHeaders(db),
       'content-type': 'application/json',
     };
 
@@ -1705,7 +1707,7 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    const authHeaders = <String, String>{'x-api-key': 'phonarr-api-key-test'};
+    final authHeaders = issueTestSessionHeaders(db);
 
     // GET /api/v1/library populates coverUrl matching Inkarr convention.
     final listResp = await app.handler(
@@ -1917,4 +1919,191 @@ Future<void> main() async {
       );
     }
   });
+
+  test(
+    'enforces X-Api-Key Fulfillment allowlist and denies releaseOverride',
+    () async {
+      final db = PhonarrDatabase.inMemory();
+      final app = PhonarrApp.create(
+        config: PhonarrConfig(
+          configDir: path.join(tempDir.path, 'scope_config'),
+          dataDir: path.join(tempDir.path, 'scope_data'),
+          asmrDir: path.join(tempDir.path, 'scope_data', 'asmr'),
+          doujinshiDir: path.join(tempDir.path, 'scope_data', 'doujinshi'),
+          apiKey: 'phonarr-machine-key',
+        ),
+        database: db,
+      );
+      addTearDown(app.close);
+
+      const apiKeyHeaders = <String, String>{
+        'x-api-key': 'phonarr-machine-key',
+      };
+      final sessionHeaders = issueTestSessionHeaders(db);
+
+      for (final route in const <String>[
+        '/api/v1/catalog/browse',
+        '/api/v1/catalog/search?query=abc',
+        '/api/v1/releases/search?query=abc',
+        '/api/v1/library',
+        '/api/v1/queue',
+        '/api/v1/extensions',
+        '/api/v1/settings',
+        '/api/v1/system/summary',
+        '/api-docs',
+      ]) {
+        final response = await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse('http://localhost:8090$route'),
+            headers: apiKeyHeaders,
+          ),
+        );
+        expect(response.statusCode, 403, reason: 'route=$route');
+        expect(
+          (jsonDecode(await response.readAsString())
+              as Map<String, Object?>)['error'],
+          containsPair('code', 'api_key_scope_denied'),
+          reason: 'route=$route',
+        );
+      }
+
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse('http://localhost:8090/api/v1/system/summary'),
+            headers: sessionHeaders,
+          ),
+        )).statusCode,
+        200,
+      );
+
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse('http://localhost:8090/api/v1/system/status'),
+            headers: apiKeyHeaders,
+          ),
+        )).statusCode,
+        200,
+      );
+
+      final overrideResp = await app.handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('http://localhost:8090/api/v1/requests'),
+          headers: <String, String>{
+            ...apiKeyHeaders,
+            'content-type': 'application/json',
+          },
+          body: jsonEncode(const <String, Object?>{
+            'externalId': 'RJ01',
+            'title': 'Override Attempt',
+            'requestedBy': 'uniseerr',
+            'releaseOverride': <String, Object?>{'guid': 'g1', 'indexerId': 1},
+          }),
+        ),
+      );
+      expect(overrideResp.statusCode, 403);
+      expect(
+        (jsonDecode(await overrideResp.readAsString())
+            as Map<String, Object?>)['error'],
+        containsPair('code', 'api_key_release_override_denied'),
+      );
+
+      final create1 = await app.handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('http://localhost:8090/api/v1/requests'),
+          headers: <String, String>{
+            ...apiKeyHeaders,
+            'content-type': 'application/json',
+          },
+          body: jsonEncode(const <String, Object?>{
+            'externalId': 'RJ02',
+            'title': 'Allowed One',
+            'requestedBy': 'uniseerr',
+            'isAdult': true,
+            'translate': true,
+          }),
+        ),
+      );
+      expect(create1.statusCode, 202);
+      final reqId1 =
+          (jsonDecode(await create1.readAsString())
+                  as Map<String, Object?>)['remoteRequestId']
+              as String;
+      expect(db.requests.findById(reqId1)!.isAdult, isTrue);
+
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse('http://localhost:8090/api/v1/requests?ids=$reqId1'),
+            headers: apiKeyHeaders,
+          ),
+        )).statusCode,
+        200,
+      );
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse(
+              'http://localhost:8090/api/v1/requests/status?ids=$reqId1',
+            ),
+            headers: apiKeyHeaders,
+          ),
+        )).statusCode,
+        200,
+      );
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'DELETE',
+            Uri.parse('http://localhost:8090/api/v1/requests/$reqId1'),
+            headers: apiKeyHeaders,
+          ),
+        )).statusCode,
+        200,
+      );
+
+      final create2 = await app.handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('http://localhost:8090/api/v1/requests'),
+          headers: <String, String>{
+            ...apiKeyHeaders,
+            'content-type': 'application/json',
+          },
+          body: jsonEncode(const <String, Object?>{
+            'externalId': 'RJ03',
+            'title': 'Allowed Two',
+            'requestedBy': 'uniseerr',
+          }),
+        ),
+      );
+      expect(create2.statusCode, 202);
+      final reqId2 =
+          (jsonDecode(await create2.readAsString())
+                  as Map<String, Object?>)['remoteRequestId']
+              as String;
+      expect(
+        (await app.handler(
+          shelf.Request(
+            'POST',
+            Uri.parse('http://localhost:8090/api/v1/requests/$reqId2/cancel'),
+            headers: <String, String>{
+              ...apiKeyHeaders,
+              'content-type': 'application/json',
+            },
+            body: '{}',
+          ),
+        )).statusCode,
+        200,
+      );
+    },
+  );
 }

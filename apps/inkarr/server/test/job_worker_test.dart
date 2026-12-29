@@ -2467,5 +2467,1169 @@ void main() {
       );
       expect(oneshotCbzs, hasLength(1));
     });
+
+    test('resolves requests independently across host match, search fallback, Prowlarr, cancellation, and actionable error', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'res_data'));
+      final extDir = Directory(path.join(tempDir.path, 'res_ext'));
+      await extDir.create(recursive: true);
+
+      final bundleFile = File(path.join(extDir.path, 'dlsite.aix'));
+      await bundleFile.writeAsBytes(const <int>[1, 2, 3]);
+      final bundleSha = sha256.convert(const <int>[1, 2, 3]).toString();
+      db.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-1',
+        entry: DiscoveredExtensionInput(
+          id: 'aidoku.dlsite-jp',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'DLsite Reader',
+          version: '1.0.0',
+          downloadUrl: 'https://repo.example.com/dlsite.aix',
+          sha256: bundleSha,
+          languages: const <String>['ja'],
+          contentRating: 'nsfw',
+          allowedHosts: const <String>['dlsite.com'],
+        ),
+      );
+      db.extensions.setInstalledArtifact(
+        id: 'aidoku.dlsite-jp',
+        artifactPath: bundleFile.path,
+        sha256: bundleSha,
+      );
+      db.extensions.approveExtension('aidoku.dlsite-jp', bundleSha);
+
+      final searchQueries = <String>[];
+      final itemExternalIds = <String>[];
+      var cancelOnSearch = false;
+      var activeCancelId = '';
+      var runnerSearchItems = <Map<String, Object?>>[];
+      var prowlarrResults = <Map<String, Object?>>[];
+      Map<String, Object?>? grabbedRelease;
+      List<String>? prowlarrCategories;
+
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'tok',
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-1',
+                'sha256': bundleSha,
+                'sizeBytes': 3,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/search') {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            searchQueries.add(body['query'] as String);
+            if (cancelOnSearch) {
+              db.requests.updateProgress(
+                remoteRequestId: activeCancelId,
+                status: 'cancelled',
+                progressPercent: 0,
+                stage: 'cancelled',
+              );
+            }
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': runnerSearchItems,
+                'hasMore': false,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/item') {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            final extId = body['externalId'] as String;
+            itemExternalIds.add(extId);
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'detail': <String, Object?>{
+                  'providerId': 'aidoku.dlsite-jp',
+                  'externalId': extId,
+                  'title': 'Matched Manga',
+                  'contentRating': 'safe',
+                },
+                'chapters': <Map<String, Object?>>[
+                  <String, Object?>{'chapterId': 'ch-1', 'sourceOrder': 0},
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/pages') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'pages': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'index': 0,
+                    'base64Data': base64Encode(jpegBytes),
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final prowlarrClient = ProwlarrClient(
+        baseUrl: 'http://prowlarr.local:9696',
+        apiKey: 'p-key',
+        httpClient: MockClient((request) async {
+          if (request.method == 'GET') {
+            prowlarrCategories = request.url.queryParametersAll['categories'];
+            return http.Response(jsonEncode(prowlarrResults), 200);
+          }
+          grabbedRelease = jsonDecode(request.body) as Map<String, Object?>;
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(prowlarrClient.close);
+
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: extDir,
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        prowlarrClient: prowlarrClient,
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      void enqueueFulfill(String reqId, Map<String, Object?> req) {
+        db.requests.insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: reqId,
+            providerId: req['providerId'] as String? ?? 'local',
+            externalId: req['externalId'] as String,
+            title: req['title'] as String,
+            requestedBy: 'tester',
+            status: 'queued',
+            progressPercent: 0,
+            stage: 'queued',
+            isAdult: false,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        db.jobs.enqueue(
+          jobType: 'fulfill_request',
+          maxAttempts: 1,
+          nextRunAt: fixedTestUtcNow,
+          payload: <String, Object?>{'remoteRequestId': reqId, 'request': req},
+        );
+      }
+
+      // (a) sourceUrl host match (dlsite.com matches aidoku.dlsite-jp directly).
+      enqueueFulfill('req_host_ok', <String, Object?>{
+        'providerId': 'external-portal',
+        'externalId': 'RJ01000010',
+        'sourceUrl':
+            'https://www.dlsite.com/maniax/work/=/product_id/RJ01000010.html',
+        'title': 'Host Matched Manga',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_host_ok')!.status, 'completed');
+      expect(searchQueries, isEmpty);
+      expect(itemExternalIds.last, 'RJ01000010');
+
+      // (b) notdlsite.com does NOT match aidoku.dlsite-jp; falls through to search
+      // and Prowlarr fails cleanly with actionable TerminalJobError when unmatched.
+      runnerSearchItems = <Map<String, Object?>>[
+        <String, Object?>{
+          'providerId': 'aidoku.dlsite-jp',
+          'externalId': 'unrelated-1',
+          'title': 'Completely Different Work',
+          'contentRating': 'safe',
+        },
+      ];
+      prowlarrResults = <Map<String, Object?>>[
+        <String, Object?>{
+          'guid': 'g-wrong',
+          'indexerId': 1,
+          'title': 'Unrelated Release',
+          'size': 100,
+          'protocol': 'usenet',
+        },
+      ];
+      enqueueFulfill('req_host_neg', <String, Object?>{
+        'providerId': 'external-portal',
+        'externalId': 'EXT-99',
+        'sourceUrl': 'https://notdlsite.com/work/99',
+        'title': 'Unique Unmatched Title',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      final negReq = db.requests.findById('req_host_neg')!;
+      expect(negReq.status, 'failed');
+      expect(
+        negReq.error,
+        contains(
+          'No approved extension or configured Prowlarr indexer could fulfill '
+          '"Unique Unmatched Title" (provider="external-portal").',
+        ),
+      );
+      expect(searchQueries, contains('Unique Unmatched Title'));
+      expect(grabbedRelease, isNull);
+
+      // (c) Search-and-match fallback matches by work code/title and preserves
+      // original request.externalId on the completed record.
+      searchQueries.clear();
+      runnerSearchItems = <Map<String, Object?>>[
+        <String, Object?>{
+          'providerId': 'aidoku.dlsite-jp',
+          'externalId': 'dlsite-slug-777',
+          'title': 'Fallback Title Match',
+          'contentRating': 'safe',
+        },
+      ];
+      enqueueFulfill('req_search_match', <String, Object?>{
+        'providerId': 'anilist',
+        'externalId': 'AL-777',
+        'title': 'Fallback Title Match',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      final matchedReq = db.requests.findById('req_search_match')!;
+      expect(matchedReq.status, 'completed');
+      expect(matchedReq.libraryExternalId, 'AL-777');
+      expect(itemExternalIds.last, 'dlsite-slug-777');
+
+      // (d) Cancellation during search probe stops immediately without Prowlarr.
+      cancelOnSearch = true;
+      activeCancelId = 'req_cancel_probe';
+      prowlarrCategories = null;
+      enqueueFulfill('req_cancel_probe', <String, Object?>{
+        'providerId': 'anilist',
+        'externalId': 'AL-888',
+        'title': 'Cancel Me',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_cancel_probe')!.status, 'cancelled');
+      expect(prowlarrCategories, isNull);
+
+      // (e) Prowlarr fallback grabs matching release on mangaIndexerCategories.
+      cancelOnSearch = false;
+      runnerSearchItems = const <Map<String, Object?>>[];
+      prowlarrResults = <Map<String, Object?>>[
+        <String, Object?>{
+          'guid': 'g-manga-ok',
+          'indexerId': 5,
+          'title': '[Circle] Great Manga [RJ02000020]',
+          'size': 2048,
+          'protocol': 'usenet',
+        },
+      ];
+      enqueueFulfill('req_prowlarr_fb', <String, Object?>{
+        'providerId': 'anilist',
+        'externalId': 'RJ02000020',
+        'title': 'Great Manga',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(prowlarrCategories, <String>['7000', '7030']);
+      expect(grabbedRelease, <String, Object?>{
+        'guid': 'g-manga-ok',
+        'indexerId': 5,
+      });
+      expect(db.requests.findById('req_prowlarr_fb')!.status, 'downloading');
+    });
+
+    test('submits KeigoSub jobs strictly opt-in for oneshot CBZ and series dir, warns when unconfigured, and stays non-fatal on DomainError', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'ks_data'));
+      final oneshotSrc = Directory(path.join(dataDir.path, 'oneshot_src'));
+      final seriesSrc = Directory(path.join(dataDir.path, 'series_src'));
+      await oneshotSrc.create(recursive: true);
+      await seriesSrc.create(recursive: true);
+      await File(path.join(oneshotSrc.path, '01.jpg')).writeAsBytes(jpegBytes);
+      await File(path.join(seriesSrc.path, '01.jpg')).writeAsBytes(jpegBytes);
+
+      final submittedBodies = <Map<String, Object?>>[];
+      var failKeigoSub = false;
+      final configuredKeigoSub = KeigoSubClient(
+        baseUrl: 'http://keigosub.local:8080',
+        apiKey: 'ks-key',
+        httpClient: MockClient((request) async {
+          if (failKeigoSub) {
+            return http.Response('upstream down', 502);
+          }
+          submittedBodies.add(jsonDecode(request.body) as Map<String, Object?>);
+          return http.Response('{"job_id":"ks-1","status":"queued"}', 202);
+        }),
+      );
+      addTearDown(configuredKeigoSub.close);
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final configuredWorker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ks_ext')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        keigoSubClient: configuredKeigoSub,
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      void enqueueImport(
+        String reqId,
+        String sourcePath, {
+        required bool translate,
+        required bool isOneshot,
+      }) {
+        db.requests.insert(
+          FulfillmentRequestRecord(
+            remoteRequestId: reqId,
+            providerId: 'local',
+            externalId: reqId,
+            title: 'Title $reqId',
+            requestedBy: 'tester',
+            status: 'queued',
+            progressPercent: 0,
+            stage: 'queued',
+            isAdult: false,
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        db.jobs.enqueue(
+          jobType: 'import_directory',
+          maxAttempts: 1,
+          nextRunAt: fixedTestUtcNow,
+          payload: <String, Object?>{
+            'remoteRequestId': reqId,
+            'sourcePath': sourcePath,
+            'request': <String, Object?>{
+              'providerId': 'local',
+              'externalId': reqId,
+              'title': 'Title $reqId',
+              'translate': translate,
+              'requestedBy': 'tester',
+              'options': <String, Object?>{'isOneshot': isOneshot},
+            },
+          },
+        );
+      }
+
+      // 1. translate: false skips KeigoSub completely.
+      enqueueImport(
+        'req_ks_skip',
+        'oneshot_src',
+        translate: false,
+        isOneshot: true,
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      expect(submittedBodies, isEmpty);
+
+      // 2. translate: true on oneshot sends CBZ file path and source: 'inkarr'.
+      enqueueImport(
+        'req_ks_one',
+        'oneshot_src',
+        translate: true,
+        isOneshot: true,
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      expect(submittedBodies, hasLength(1));
+      expect(submittedBodies.last['source'], 'inkarr');
+      expect((submittedBodies.last['target_path'] as String), endsWith('.cbz'));
+
+      // 3. translate: true on series sends series directory path (not .cbz file).
+      enqueueImport(
+        'req_ks_series',
+        'series_src',
+        translate: true,
+        isOneshot: false,
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      expect(submittedBodies, hasLength(2));
+      expect(submittedBodies.last['source'], 'inkarr');
+      expect(
+        (submittedBodies.last['target_path'] as String),
+        isNot(endsWith('.cbz')),
+      );
+
+      // 4. DomainError from KeigoSub is non-fatal.
+      failKeigoSub = true;
+      enqueueImport(
+        'req_ks_err',
+        'oneshot_src',
+        translate: true,
+        isOneshot: true,
+      );
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      final errReq = db.requests.findById('req_ks_err')!;
+      expect(errReq.status, 'completed');
+      expect(errReq.message, contains('KeigoSub submission skipped'));
+
+      // 5. translate: true when unconfigured adds warning without failing import.
+      final unconfiguredWorker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'ks_ext2')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+      enqueueImport(
+        'req_ks_unconf',
+        'oneshot_src',
+        translate: true,
+        isOneshot: true,
+      );
+      expect(await unconfiguredWorker.processNextAvailable(), isTrue);
+      final unconfReq = db.requests.findById('req_ks_unconf')!;
+      expect(unconfReq.status, 'completed');
+      expect(
+        unconfReq.message,
+        contains('Translation requested, but KeigoSub is not configured.'),
+      );
+    });
+
+    test('does not match sourceUrl against downloadUrl, id, or name without declared allowedHosts', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'no_host_data'));
+      final extDir = Directory(path.join(tempDir.path, 'no_host_ext'));
+      await extDir.create(recursive: true);
+
+      final bundleFile = File(path.join(extDir.path, 'dlsite.aix'));
+      await bundleFile.writeAsBytes(const <int>[1, 2, 3]);
+      final bundleSha = sha256.convert(const <int>[1, 2, 3]).toString();
+      db.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-1',
+        entry: DiscoveredExtensionInput(
+          id: 'aidoku.dlsite-jp',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'DLsite Reader',
+          version: '1.0.0',
+          downloadUrl: 'https://dlsite.com/ext/dlsite.aix',
+          sha256: bundleSha,
+          languages: const <String>['ja'],
+          contentRating: 'nsfw',
+        ),
+      );
+      db.extensions.setInstalledArtifact(
+        id: 'aidoku.dlsite-jp',
+        artifactPath: bundleFile.path,
+        sha256: bundleSha,
+      );
+      db.extensions.approveExtension('aidoku.dlsite-jp', bundleSha);
+
+      var searchCalls = 0;
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'tok',
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-no-host',
+                'sha256': bundleSha,
+                'sizeBytes': 3,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/search') {
+            searchCalls += 1;
+            return http.Response('{"items":[],"hasMore":false}', 200);
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: extDir,
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_no_declared_host',
+          providerId: 'external-portal',
+          externalId: 'EXT-101',
+          title: 'Unmatched Host Title',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 1,
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_no_declared_host',
+          'request': <String, Object?>{
+            'providerId': 'external-portal',
+            'externalId': 'EXT-101',
+            'sourceUrl': 'https://www.dlsite.com/maniax/work/101',
+            'title': 'Unmatched Host Title',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(searchCalls, greaterThan(0));
+      expect(db.requests.findById('req_no_declared_host')!.status, 'failed');
+    });
+
+    test('rejects single-label and invalid allowedHosts during RunnerCatalogEntry parsing and host matching', () async {
+      for (final invalidHosts in <Object?>[
+        const <String>['com'],
+        const <String>['*.com'],
+        const <String>['localhost'],
+        const <String>['10.0.0.1'],
+        const <String>['.example.com'],
+        const <Object?>['dlsite.com', 42],
+        'dlsite.com',
+      ]) {
+        expect(
+          () => RunnerCatalogEntry.fromJson(<String, Object?>{
+            'id': 'bad-host-ext',
+            'name': 'Bad Host Ext',
+            'version': '1.0.0',
+            'downloadUrl': 'https://repo.example.com/bad.aix',
+            'allowedHosts': invalidHosts,
+          }, defaultEcosystem: ExtensionEcosystem.aidoku),
+          throwsA(isA<FormatException>()),
+          reason: 'Expected allowedHosts=$invalidHosts to throw',
+        );
+      }
+
+      // Legacy DB row with overly broad/invalid allowedHosts must never match via JobWorker.
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'bad_host_data'));
+      final extDir = Directory(path.join(tempDir.path, 'bad_host_ext'));
+      await extDir.create(recursive: true);
+
+      final bundleFile = File(path.join(extDir.path, 'broad.aix'));
+      await bundleFile.writeAsBytes(const <int>[1, 2, 3]);
+      final bundleSha = sha256.convert(const <int>[1, 2, 3]).toString();
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.manager.database.execute(
+        'INSERT INTO installed_extensions ('
+        '  id, repo_id, ecosystem, name, version, download_url, sha256, '
+        '  approved_sha256, status, languages_json, content_rating, '
+        '  api_family, allowed_hosts_json, settings_json, artifact_path, '
+        '  updated_at'
+        ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?);',
+        <Object?>[
+          'aidoku.broad',
+          'repo-1',
+          'aidoku',
+          'Broad Ext',
+          '1.0.0',
+          'https://repo.example.com/broad.aix',
+          bundleSha,
+          bundleSha,
+          'approved',
+          '["ja"]',
+          'safe',
+          jsonEncode(const <String>[
+            'com',
+            '*.com',
+            'localhost',
+            '.example.com',
+          ]),
+          '{}',
+          bundleFile.path,
+          now,
+        ],
+      );
+
+      var getItemCalls = 0;
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'tok',
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-broad',
+                'sha256': bundleSha,
+                'sizeBytes': 3,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/item') {
+            getItemCalls += 1;
+            return http.Response('{}', 404);
+          }
+          if (request.url.path == '/rpc/v1/sessions/search') {
+            return http.Response('{"items":[],"hasMore":false}', 200);
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: extDir,
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_broad_host',
+          providerId: 'external-portal',
+          externalId: 'EXT-202',
+          title: 'Unmatched Broad Host Title',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 1,
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_broad_host',
+          'request': <String, Object?>{
+            'providerId': 'external-portal',
+            'externalId': 'EXT-202',
+            'sourceUrl': 'https://www.dlsite.com/maniax/work/202',
+            'title': 'Unmatched Broad Host Title',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(getItemCalls, 0);
+      expect(db.requests.findById('req_broad_host')!.status, 'failed');
+    });
+
+    test('createRequest + processNextAvailable runs immediately with fixed past clock', () async {
+      final pastClock = DateTime.utc(2020, 1, 2, 3, 4, 5);
+      final db = InkarrDatabase.inMemory(clock: () => pastClock);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'past_clock_data'));
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final extensionService = ExtensionService(
+        database: db,
+        extensionsDirectory: Directory(
+          path.join(tempDir.path, 'past_clock_ext'),
+        ),
+        runnerClient: runnerClient,
+        clock: () => pastClock,
+      );
+      addTearDown(extensionService.close);
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final webhookDispatcher = WebhookDispatcher(
+        webhookUrl: null,
+        webhookSecret: null,
+        instanceId: 'inkarr',
+        clock: () => pastClock,
+      );
+      final fulfillmentService = FulfillmentService(
+        database: db,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        aniListClient: AniListClient(
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
+        ),
+        coverCacheService: CoverCacheService(
+          coversDirectory: Directory(path.join(tempDir.path, 'past_covers')),
+          fetchRunnerMedia: (_) async => throw UnimplementedError(),
+        ),
+        prowlarrClient: null,
+        libraryService: libraryService,
+        metadataHydrator: MetadataHydrator(
+          database: db,
+          cbzPackager: libraryService.cbzPackager,
+          aniListClient: AniListClient(
+            httpClient: MockClient((_) async => http.Response('{}', 200)),
+          ),
+          extensionService: extensionService,
+          runnerClient: runnerClient,
+          komgaNotifier: libraryService.komgaNotifier,
+          clock: () => pastClock,
+        ),
+        webhookDispatcher: webhookDispatcher,
+        anilistEnabled: false,
+        clock: () => pastClock,
+      );
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: webhookDispatcher,
+        anilistEnabled: false,
+        clock: () => pastClock,
+      );
+
+      final created = await fulfillmentService.createRequest(
+        const FulfillmentRequestPayload(
+          providerId: 'local',
+          externalId: 'PAST-1',
+          title: 'Past Clock Work',
+          requestedBy: 'tester',
+        ),
+      );
+      expect(await worker.processNextAvailable(now: pastClock), isTrue);
+      expect(db.requests.findById(created.remoteRequestId)!.status, 'failed');
+    });
+
+    test('step 3 never collides on raw numeric externalId and retries transient runner errors', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'step3_data'));
+      final extDir = Directory(path.join(tempDir.path, 'step3_ext'));
+      await extDir.create(recursive: true);
+
+      final bundleFile = File(path.join(extDir.path, 'ext.aix'));
+      await bundleFile.writeAsBytes(const <int>[4, 5, 6]);
+      final bundleSha = sha256.convert(const <int>[4, 5, 6]).toString();
+      db.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-1',
+        entry: DiscoveredExtensionInput(
+          id: 'ext-one',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'Ext One',
+          version: '1.0.0',
+          downloadUrl: 'https://repo.example.com/ext.aix',
+          sha256: bundleSha,
+          languages: const <String>['en'],
+          contentRating: 'safe',
+        ),
+      );
+      db.extensions.setInstalledArtifact(
+        id: 'ext-one',
+        artifactPath: bundleFile.path,
+        sha256: bundleSha,
+      );
+      db.extensions.approveExtension('ext-one', bundleSha);
+
+      var failSearch = false;
+      var itemCalls = 0;
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'tok',
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-step3',
+                'sha256': bundleSha,
+                'sizeBytes': 3,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/search') {
+            if (failSearch) {
+              return http.Response('bad gateway', 502);
+            }
+            return http.Response(
+              jsonEncode(const <String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'providerId': 'ext-one',
+                    'externalId': '42',
+                    'title': 'Completely Different Manga',
+                    'contentRating': 'safe',
+                  },
+                ],
+                'hasMore': false,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/item') {
+            itemCalls += 1;
+            return http.Response('unexpected item call', 404);
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: extDir,
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+
+      final now = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      // 1. Collision guard on raw numeric externalId "42".
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_id_collision',
+          providerId: 'other-provider',
+          externalId: '42',
+          title: 'Requested Manga Title',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 1,
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_id_collision',
+          'request': <String, Object?>{
+            'providerId': 'other-provider',
+            'externalId': '42',
+            'title': 'Requested Manga Title',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(itemCalls, 0);
+      expect(db.requests.findById('req_id_collision')!.status, 'failed');
+
+      // 2. Transient search error reschedules with backoff instead of failing terminally.
+      failSearch = true;
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_transient_search',
+          providerId: 'other-provider',
+          externalId: 'EXT-77',
+          title: 'Transient Search Manga',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      final retryJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 3,
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_transient_search',
+          'request': <String, Object?>{
+            'providerId': 'other-provider',
+            'externalId': 'EXT-77',
+            'title': 'Transient Search Manga',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final afterRetry = db.jobs.listRecent().firstWhere(
+        (job) => job.id == retryJob.id,
+      );
+      expect(afterRetry.status, 'pending');
+      expect(afterRetry.attempts, 1);
+      expect(db.requests.findById('req_transient_search')!.status, 'queued');
+    });
+
+    test('ratchets isAdult to true on status and webhook when extension detail reports adult rating', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'adult_ratchet_data'));
+      final extDir = Directory(path.join(tempDir.path, 'adult_ratchet_ext'));
+      await extDir.create(recursive: true);
+
+      final bundleFile = File(path.join(extDir.path, 'adult.aix'));
+      await bundleFile.writeAsBytes(const <int>[1, 2, 3]);
+      final bundleSha = sha256.convert(const <int>[1, 2, 3]).toString();
+      db.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-1',
+        entry: DiscoveredExtensionInput(
+          id: 'ext-adult',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'Adult Ext',
+          version: '1.0.0',
+          downloadUrl: 'https://repo.example.com/adult.aix',
+          sha256: bundleSha,
+          languages: const <String>['ja'],
+          contentRating: 'nsfw',
+        ),
+      );
+      db.extensions.setInstalledArtifact(
+        id: 'ext-adult',
+        artifactPath: bundleFile.path,
+        sha256: bundleSha,
+      );
+      db.extensions.approveExtension('ext-adult', bundleSha);
+
+      final webhookEvents = <Map<String, Object?>>[];
+      final webhookDispatcher = WebhookDispatcher(
+        webhookUrl: 'https://portal.example.com/hook',
+        webhookSecret: 'secret',
+        instanceId: 'inkarr',
+        clock: () => fixedTestUtcNow,
+        httpClient: MockClient((request) async {
+          webhookEvents.add(jsonDecode(request.body) as Map<String, Object?>);
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(webhookDispatcher.close);
+
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.internal:8093',
+        token: 'tok',
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-adult',
+                'sha256': bundleSha,
+                'sizeBytes': 3,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/item') {
+            return http.Response(
+              jsonEncode(const <String, Object?>{
+                'detail': <String, Object?>{
+                  'providerId': 'ext-adult',
+                  'externalId': 'AD-1',
+                  'title': 'Adult Discovery',
+                  'contentRating': 'nsfw',
+                },
+                'chapters': <Map<String, Object?>>[
+                  <String, Object?>{'chapterId': 'ch-1', 'sourceOrder': 0},
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/pages') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'pages': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'index': 0,
+                    'base64Data': base64Encode(jpegBytes),
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final extensionService = ExtensionService(
+        database: db,
+        extensionsDirectory: extDir,
+        runnerClient: runnerClient,
+        clock: () => fixedTestUtcNow,
+      );
+      addTearDown(extensionService.close);
+      final libraryService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+      final fulfillmentService = FulfillmentService(
+        database: db,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        aniListClient: AniListClient(
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
+        ),
+        coverCacheService: CoverCacheService(
+          coversDirectory: Directory(path.join(tempDir.path, 'adult_covers')),
+          fetchRunnerMedia: (_) async => throw UnimplementedError(),
+        ),
+        prowlarrClient: null,
+        libraryService: libraryService,
+        metadataHydrator: MetadataHydrator(
+          database: db,
+          cbzPackager: libraryService.cbzPackager,
+          aniListClient: AniListClient(
+            httpClient: MockClient((_) async => http.Response('{}', 200)),
+          ),
+          extensionService: extensionService,
+          runnerClient: runnerClient,
+          komgaNotifier: libraryService.komgaNotifier,
+          clock: () => fixedTestUtcNow,
+        ),
+        webhookDispatcher: webhookDispatcher,
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: extensionService,
+        runnerClient: runnerClient,
+        libraryService: libraryService,
+        webhookDispatcher: webhookDispatcher,
+        anilistEnabled: false,
+        clock: () => fixedTestUtcNow,
+      );
+
+      final created = await fulfillmentService.createRequest(
+        const FulfillmentRequestPayload(
+          providerId: 'ext-adult',
+          externalId: 'AD-1',
+          title: 'Initially Safe Request',
+          isAdult: false,
+          requestedBy: 'tester',
+        ),
+      );
+      expect(created.isAdult, isFalse);
+
+      expect(await worker.processNextAvailable(now: fixedTestUtcNow), isTrue);
+      final statuses = fulfillmentService.getRequestsStatus(<String>[
+        created.remoteRequestId,
+      ]);
+      expect(statuses.single.status, 'completed');
+      expect(statuses.single.isAdult, isTrue);
+      expect(statuses.single.toJson()['isAdult'], isTrue);
+      expect(webhookEvents.last['isAdult'], isTrue);
+
+      // Ratchet prevents downgrading true -> false.
+      db.requests.updateProgress(
+        remoteRequestId: created.remoteRequestId,
+        status: 'completed',
+        progressPercent: 100,
+        stage: 'completed',
+        isAdult: false,
+      );
+      expect(
+        fulfillmentService
+            .getRequestsStatus(<String>[created.remoteRequestId])
+            .single
+            .isAdult,
+        isTrue,
+      );
+    });
   });
 }

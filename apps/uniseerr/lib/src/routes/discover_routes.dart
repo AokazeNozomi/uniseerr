@@ -8,8 +8,8 @@ import '../services/discover_service.dart';
 import '../services/portal_serializers.dart';
 import 'route_registry.dart';
 
-/// Registers discovery, omnisearch, provider browse, item detail, release
-/// search, and adult-isolated opaque cover proxy routes.
+/// Registers discovery, omnisearch, provider browse, item detail, and
+/// adult-isolated opaque cover proxy routes.
 void registerDiscoverRoutes(
   RouteRegistry routes, {
   required AuthService authService,
@@ -49,35 +49,6 @@ void registerDiscoverRoutes(
     );
     return jsonResponse(result);
   });
-
-  routes.get(
-    '/api/v1/discover/<mediaType>/<providerId>/<externalId>/releases',
-    (
-      shelf.Request request,
-      String mediaType,
-      String providerId,
-      String externalId,
-    ) async {
-      final auth = authService.requireAuth(
-        authRequestContextFromShelf(request),
-      );
-      final parsedType = PortalSerializers.parseMediaType(
-        decodePathParam(mediaType, 'mediaType'),
-      );
-      final cleanProvider = decodePathParam(providerId, 'providerId');
-      final cleanExternal = decodePathParam(externalId, 'externalId');
-      final queryText = request.url.queryParameters['query'] ?? cleanExternal;
-      final releases = await discoverService.searchReleases(
-        query: queryText,
-        mediaType: parsedType,
-        providerId: cleanProvider,
-        externalId: cleanExternal,
-        serverAllowAdult: auth.serverAllowAdult,
-        userAllowAdult: auth.user.allowAdult,
-      );
-      return jsonResponse(<String, Object?>{'releases': releases});
-    },
-  );
 
   routes.get(
     '/api/v1/discover/<mediaType>/<providerId>/<externalId>',
@@ -129,44 +100,6 @@ void registerDiscoverRoutes(
       userAllowAdult: auth.user.allowAdult,
     );
     return jsonResponse(result);
-  });
-
-  routes.get(
-    '/api/v1/catalog/<mediaType>/<providerId>/<externalId>',
-    (
-      shelf.Request request,
-      String mediaType,
-      String providerId,
-      String externalId,
-    ) => _handleItemDetail(
-      request,
-      mediaType: mediaType,
-      providerId: providerId,
-      externalId: externalId,
-      authService: authService,
-      discoverService: discoverService,
-    ),
-  );
-
-  routes.get('/api/v1/releases/search', (shelf.Request request) async {
-    final auth = authService.requireAuth(authRequestContextFromShelf(request));
-    final query = request.url.queryParameters;
-    final rawMediaType = query['mediaType']?.trim();
-    final mediaType = rawMediaType != null && rawMediaType.isNotEmpty
-        ? PortalSerializers.parseMediaType(rawMediaType)
-        : null;
-    final releases = await discoverService.searchReleases(
-      query: query['query'] ?? '',
-      mediaType: mediaType,
-      providerId: query['providerId'],
-      externalId: query['externalId'],
-      serverAllowAdult: auth.serverAllowAdult,
-      userAllowAdult: auth.user.allowAdult,
-    );
-    return jsonResponse(<String, Object?>{
-      'releases': releases,
-      'items': releases,
-    });
   });
 
   routes.get('/api/v1/covers/token/<token>', (

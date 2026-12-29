@@ -16,12 +16,17 @@ The Swagger UI bundle is compiled into the container image by Vite with:
 
 ## Authentication
 
-All API endpoints (except `/healthz` and `/api/v1/auth/{status,setup,login}`) require either an authenticated browser session cookie, a trusted external proxy header (`AUTH_MODE=external` with `TRUSTED_PROXIES`), or a valid `X-Api-Key` header:
+All API endpoints (except `/healthz` and `/api/v1/auth/{status,setup,login}`) require an authenticated browser session cookie or a trusted external proxy header (`AUTH_MODE=external` with `TRUSTED_PROXIES`):
 
 - `GET /api/v1/auth/status` — check initialization and session state
 - `POST /api/v1/auth/setup` — create the initial administrator account
 - `POST /api/v1/auth/login` — sign in
 - `POST /api/v1/auth/logout` — clear the session
+
+`X-Api-Key` callers are strictly scoped to the Fulfillment Protocol v1 boundary:
+
+- Allowed: `GET /api/v1/system/status` and `/api/v1/requests*` (`POST /api/v1/requests`, `GET /api/v1/requests`, `GET /api/v1/requests/status`, `DELETE /api/v1/requests/{id}`, `POST /api/v1/requests/{id}/cancel`).
+- Denied (`403`): catalog, releases, library, extensions, settings, system summary, `/api-docs`, and `releaseOverride` inside `POST /api/v1/requests`.
 
 ## Core Endpoint Groups
 

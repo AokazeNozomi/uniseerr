@@ -66,16 +66,6 @@ export interface MediaServerLink {
   url: string;
 }
 
-export interface ReleaseOption {
-  id: string;
-  title: string;
-  format?: string;
-  sizeLabel?: string;
-  indexer?: string;
-  instanceId?: string;
-  instanceName?: string;
-}
-
 export interface MediaItem {
   mediaType: MediaDomain;
   providerId: string;
@@ -84,12 +74,12 @@ export interface MediaItem {
   subtitle?: string;
   year?: number;
   coverUrl?: string;
+  canonicalUrl?: string;
   overview?: string;
   rating?: number;
   isAdult?: boolean;
   availabilityStatus?: AvailabilityStatus;
   tags?: string[];
-  supportsReleasePicker?: boolean;
   mediaServerLinks?: MediaServerLink[];
 }
 
@@ -157,16 +147,6 @@ export interface MediaDetail extends MediaItem {
   pageCount?: number;
   durationMinutes?: number;
   playbackUrl?: string;
-}
-
-export type LibrarySort = 'recent' | 'title_asc' | 'title_desc';
-
-export interface LibraryResponse {
-  items: LibraryItem[];
-  total: number;
-  limit: number;
-  offset: number;
-  hasMore: boolean;
 }
 
 export type ExtensionStatus = 'approved' | 'pending_approval' | 'disabled';
@@ -286,62 +266,31 @@ export interface MediaRequest {
   externalId: string;
   title: string;
   coverUrl?: string;
+  sourceUrl?: string;
+  translate?: boolean;
   status: RequestStatus;
   progress?: number;
   isAdult?: boolean;
   requestedBy?: string;
   requestedByUsername?: string;
-  releaseTitle?: string;
   targetInstanceName?: string;
   note?: string;
   createdAt: string;
   updatedAt?: string;
 }
 
-export interface LibraryCapabilities {
-  hydrate?: boolean;
-  generateSubtitles?: boolean;
-  lrcToggle?: boolean;
-  extrasGallery?: boolean;
+export interface LibrarySyncInstanceResult {
+  instanceId: string;
+  instanceName: string;
+  kind: ServiceInstanceKind;
+  ok: boolean;
+  synced: number;
+  message?: string;
 }
 
-export interface LibraryItem {
-  id: string;
-  mediaType: MediaDomain;
-  providerId: string;
-  externalId: string;
-  title: string;
-  coverUrl?: string;
-  isAdult?: boolean;
-  sourceInstanceName?: string;
-  lrcMode?: 'en-only' | 'bilingual';
-  capabilities?: LibraryCapabilities;
-  mediaServerLinks?: MediaServerLink[];
-  addedAt?: string;
-}
-
-export interface ExtraAsset {
-  id: string;
-  title: string;
-  kind: string;
-  url: string;
-  mimeType?: string;
-  sizeBytes?: number;
-}
-
-export interface WatchRule {
-  id: string;
-  name: string;
-  mediaType: MediaDomain;
-  providerId: string;
-  query: string;
-  maxPages: number;
-  isAdult: boolean;
-  autoRequest: boolean;
-  enabled: boolean;
-  autoPaused: boolean;
-  autoPauseReason?: string;
-  lastRunAt?: string;
+export interface LibrarySyncSummary {
+  synced: number;
+  instances?: LibrarySyncInstanceResult[];
 }
 
 export interface PersonalApiKey {
@@ -420,11 +369,6 @@ export const MEDIA_DOMAINS: readonly { value: MediaDomain; label: string }[] = [
   { value: 'anime', label: 'Anime' },
   { value: 'manga', label: 'Manga' },
   { value: 'audio', label: 'Audio' },
-];
-
-export const DISCOVER_FILTERS: readonly { value: DiscoverFilter; label: string }[] = [
-  { value: 'all', label: 'All' },
-  ...MEDIA_DOMAINS,
 ];
 
 export const SERVICE_INSTANCE_KINDS: readonly {

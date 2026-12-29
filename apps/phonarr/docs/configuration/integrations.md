@@ -27,7 +27,7 @@ Phonarr separates secrets (configured strictly via environment variables) from n
 When configured with `KEIGOSUB_URL` and `KEIGOSUB_API_KEY`:
 
 - Each library work displays its live KeigoSub status badge (`none`, `queued`, `processing`, `ready`, `error`, or `unavailable`).
-- Completed ASMR imports automatically submit a non-fatal `POST /api/v1/jobs` request to KeigoSub.
+- Completed ASMR imports submit a non-fatal `POST /api/v1/jobs` request to KeigoSub (with `source: "phonarr"`) strictly when the request sets `translate: true`.
 - **Generate Subs** triggers `POST /api/v1/library/{externalId}/actions/generate_subtitles`.
 - **Toggle EN / Bilingual LRC** switches active sidecar lyrics mode (`en-only` or `bilingual`) via `POST /api/v1/library/{externalId}/actions/set_lrc_mode`.
 

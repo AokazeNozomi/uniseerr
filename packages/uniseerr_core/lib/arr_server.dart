@@ -16,6 +16,8 @@ export 'src/arr_server/fulfillment/archive_extraction_session.dart';
 export 'src/arr_server/fulfillment/arr_download_poller.dart';
 export 'src/arr_server/fulfillment/arr_runner_catalog_client.dart';
 export 'src/arr_server/fulfillment/arr_runner_rpc_transport.dart';
+export 'src/arr_server/fulfillment/host_matching.dart';
+export 'src/arr_server/fulfillment/keigosub_client.dart';
 export 'src/arr_server/fulfillment/webhook_dispatcher.dart';
 export 'src/arr_server/http/http_json.dart';
 export 'src/arr_server/http/route_registry.dart';

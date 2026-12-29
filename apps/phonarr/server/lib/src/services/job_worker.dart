@@ -12,6 +12,7 @@ import '../domain/phonarr_models.dart';
 import '../storage/phonarr_database.dart';
 import 'completed_download_importer.dart';
 import 'extension_service.dart';
+import 'fulfillment_service.dart';
 import 'library_promotion_service.dart';
 import 'runner_download_executor.dart';
 
@@ -46,13 +47,15 @@ final class JobWorker {
     this.maxPollAttempts = defaultMaxPollAttempts,
     SecretRedactor? redactor,
     Logger? logger,
+    DateTime Function()? clock,
   }) : _downloadGate = ConcurrencyGate(maxConcurrentDownloads),
        _transcodeGate = ConcurrencyGate(maxConcurrentTranscodes),
        _maxInFlightJobs =
            maxInFlightJobs ??
            (maxConcurrentDownloads + maxConcurrentTranscodes),
        _redactor = redactor ?? SecretRedactor(),
-       _logger = logger ?? Logger('phonarr.worker') {
+       _logger = logger ?? Logger('phonarr.worker'),
+       _clock = clock ?? DateTime.now {
     if (_maxInFlightJobs <= 0) {
       throw ArgumentError.value(
         _maxInFlightJobs,
@@ -120,6 +123,7 @@ final class JobWorker {
   final int maxPollAttempts;
   final SecretRedactor _redactor;
   final Logger _logger;
+  final DateTime Function() _clock;
 
   late final ArchiveExtractionSession _archiveSession;
   late final CompletedDownloadImporter _completedImporter;
@@ -140,7 +144,9 @@ final class JobWorker {
     }
     _running = true;
     _stopping = false;
-    final recovery = database.jobs.recoverInterruptedJobsWithFailedRequests();
+    final recovery = database.jobs.recoverInterruptedJobsWithFailedRequests(
+      now: _clock(),
+    );
     if (recovery.recoveredCount > 0) {
       _logger.info(
         'Recovered ${recovery.recoveredCount} interrupted job(s) from prior run.',
@@ -283,7 +289,7 @@ final class JobWorker {
     if (_stopping || _inFlight.length >= _maxInFlightJobs) {
       return false;
     }
-    final job = database.jobs.claimNextDue(now: now);
+    final job = database.jobs.claimNextDue(now: now ?? _clock());
     if (job == null) {
       return false;
     }
@@ -351,7 +357,7 @@ final class JobWorker {
         final delay = _computeBackoff(job.attempts);
         database.jobs.reschedule(
           id: job.id,
-          nextRunAt: DateTime.now().toUtc().add(delay),
+          nextRunAt: _clock().toUtc().add(delay),
           error: errorMessage,
         );
       } else {
@@ -387,7 +393,12 @@ final class JobWorker {
         ? request.providerId!.trim()
         : 'local';
 
-    if (request.releaseOverride != null && prowlarrClient != null) {
+    if (request.releaseOverride != null) {
+      if (prowlarrClient == null) {
+        throw const TerminalJobError(
+          'Release override requires Prowlarr to be configured.',
+        );
+      }
       final grabbed = await _downloadGate.run(() async {
         if (_isRequestInactive(remoteRequestId)) {
           return false;
@@ -412,6 +423,7 @@ final class JobWorker {
       if (_isRequestInactive(remoteRequestId)) {
         return;
       }
+      final now = _clock();
       database.jobs.enqueue(
         jobType: 'poll_download',
         payload: <String, Object?>{
@@ -421,7 +433,8 @@ final class JobWorker {
           'releaseTitle': request.title,
           'pollCount': 0,
         },
-        nextRunAt: DateTime.now().toUtc().add(downloadPollDelay),
+        nextRunAt: now.toUtc().add(downloadPollDelay),
+        now: now,
         maxAttempts: 60,
       );
       return;
@@ -434,6 +447,78 @@ final class JobWorker {
       ),
     );
     try {
+      final resolution = await _resolveExtensionTarget(
+        remoteRequestId: remoteRequestId,
+        providerId: providerId,
+        request: request,
+      );
+      if (_isRequestInactive(remoteRequestId)) {
+        return;
+      }
+      final resolved = resolution.match;
+      if (resolved == null) {
+        final matchedRelease = await _searchProwlarrFallback(
+          remoteRequestId: remoteRequestId,
+          request: request,
+        );
+        if (_isRequestInactive(remoteRequestId)) {
+          return;
+        }
+        if (matchedRelease != null) {
+          final grabbed = await _downloadGate.run(() async {
+            if (_isRequestInactive(remoteRequestId)) {
+              return false;
+            }
+            await _downloadPoller.grabRelease(
+              guid: matchedRelease.guid,
+              indexerId: matchedRelease.indexerId,
+            );
+            return true;
+          });
+          if (!grabbed || _isRequestInactive(remoteRequestId)) {
+            return;
+          }
+          await _updateAndNotify(
+            remoteRequestId: remoteRequestId,
+            status: 'downloading',
+            progressPercent: 10,
+            stage: 'downloading',
+            message: 'Release grabbed from Prowlarr.',
+            downloadClient: 'prowlarr',
+          );
+          if (_isRequestInactive(remoteRequestId)) {
+            return;
+          }
+          final now = _clock();
+          database.jobs.enqueue(
+            jobType: 'poll_download',
+            payload: <String, Object?>{
+              'remoteRequestId': remoteRequestId,
+              'request': request.toJson(),
+              'downloadClient': 'prowlarr',
+              'releaseTitle': matchedRelease.title,
+              'pollCount': 0,
+            },
+            nextRunAt: now.toUtc().add(downloadPollDelay),
+            now: now,
+            maxAttempts: 60,
+          );
+          return;
+        }
+        final transientError = resolution.transientError;
+        if (transientError != null) {
+          Error.throwWithStackTrace(
+            transientError,
+            resolution.transientStackTrace ?? StackTrace.current,
+          );
+        }
+        throw TerminalJobError(
+          'No approved extension or configured Prowlarr indexer could fulfill '
+          '"${request.title}" (provider="$providerId"). '
+          'Install/approve a matching extension or configure Prowlarr in Phonarr.',
+        );
+      }
+
       final downloaded = await _downloadGate.run(() async {
         if (_isRequestInactive(remoteRequestId)) {
           return false;
@@ -451,17 +536,12 @@ final class JobWorker {
           'preferLossless',
           defaultValue: true,
         );
-        final extension = database.extensions.getExtension(providerId);
-        if (extension == null || !extension.isApprovedAndMatched) {
-          throw ForbiddenError(
-            'Provider "$providerId" is not approved for execution.',
-          );
-        }
+        final extension = resolved.extension;
         final plan = await extensionService.withStagedExtension(
           extension.id,
           (stagedId) => runnerClient.getDownloadPlan(
             stagedId: stagedId,
-            externalId: request.externalId,
+            externalId: resolved.externalId,
             settings: extension.settings,
           ),
         );
@@ -495,6 +575,159 @@ final class JobWorker {
     } finally {
       await _deleteDirectoryBestEffort(workTempDir);
     }
+  }
+
+  Future<
+    ({
+      ({InstalledExtension extension, String externalId})? match,
+      Object? transientError,
+      StackTrace? transientStackTrace,
+    })
+  >
+  _resolveExtensionTarget({
+    required String remoteRequestId,
+    required String providerId,
+    required FulfillmentRequestPayload request,
+  }) async {
+    // 1. Direct provider match.
+    final direct = database.extensions.getExtension(providerId);
+    if (direct != null && direct.isApprovedAndMatched) {
+      return (
+        match: (extension: direct, externalId: request.externalId),
+        transientError: null,
+        transientStackTrace: null,
+      );
+    }
+
+    final approved = database.extensions
+        .listExtensions(status: ExtensionStatus.approved)
+        .where((extension) => extension.isApprovedAndMatched)
+        .toList(growable: false);
+    if (approved.isEmpty) {
+      return (match: null, transientError: null, transientStackTrace: null);
+    }
+
+    // 2. sourceUrl host match against approved extensions' allowedHosts.
+    final sourceHost = _extractSourceHost(request.sourceUrl);
+    if (sourceHost != null) {
+      for (final extension in approved) {
+        if (matchesAllowedExtensionHost(sourceHost, extension.allowedHosts)) {
+          return (
+            match: (extension: extension, externalId: request.externalId),
+            transientError: null,
+            transientStackTrace: null,
+          );
+        }
+      }
+    }
+
+    // 3. Search-and-match across approved extensions.
+    final workCode =
+        extractWorkCode(request.externalId) ??
+        extractWorkCode(request.sourceUrl ?? '') ??
+        extractWorkCode(request.title);
+    final queries = <String>[
+      ?workCode,
+      if (request.title.trim().isNotEmpty &&
+          (workCode == null ||
+              request.title.trim().toLowerCase() != workCode.toLowerCase()))
+        request.title.trim(),
+      if (workCode == null &&
+          request.title.trim().isEmpty &&
+          request.externalId.trim().isNotEmpty)
+        request.externalId.trim(),
+    ];
+    Object? transientError;
+    StackTrace? transientStackTrace;
+    for (final extension in approved) {
+      for (final query in queries) {
+        if (_isRequestInactive(remoteRequestId)) {
+          return (match: null, transientError: null, transientStackTrace: null);
+        }
+        try {
+          final page = await extensionService.withStagedExtension(
+            extension.id,
+            (stagedId) => runnerClient.search(
+              stagedId: stagedId,
+              query: query,
+              page: 1,
+              limit: 20,
+              settings: extension.settings,
+            ),
+          );
+          if (_isRequestInactive(remoteRequestId)) {
+            return (
+              match: null,
+              transientError: null,
+              transientStackTrace: null,
+            );
+          }
+          final matched = _matchCatalogItem(
+            page.items,
+            request: request,
+            workCode: workCode,
+          );
+          if (matched != null) {
+            return (
+              match: (extension: extension, externalId: matched.externalId),
+              transientError: null,
+              transientStackTrace: null,
+            );
+          }
+        } on Object catch (error, stackTrace) {
+          if (_isRequestInactive(remoteRequestId)) {
+            return (
+              match: null,
+              transientError: null,
+              transientStackTrace: null,
+            );
+          }
+          if (!isTerminalJobError(error) && error is! NotFoundError) {
+            transientError ??= error;
+            transientStackTrace ??= stackTrace;
+          }
+          _logger.warning(
+            'Non-fatal extension resolution search failed on "${extension.id}": '
+            '${_redactor.redactString(error.toString())}',
+          );
+        }
+      }
+    }
+    return (
+      match: null,
+      transientError: transientError,
+      transientStackTrace: transientStackTrace,
+    );
+  }
+
+  Future<FulfillmentReleaseCandidate?> _searchProwlarrFallback({
+    required String remoteRequestId,
+    required FulfillmentRequestPayload request,
+  }) async {
+    final client = prowlarrClient;
+    if (client == null || _isRequestInactive(remoteRequestId)) {
+      return null;
+    }
+    final workCode =
+        extractWorkCode(request.externalId) ??
+        extractWorkCode(request.sourceUrl ?? '') ??
+        extractWorkCode(request.title);
+    final query = workCode ?? request.title.trim();
+    if (query.isEmpty) {
+      return null;
+    }
+    final candidates = await client.search(
+      query: query,
+      categories: FulfillmentService.audioIndexerCategories,
+    );
+    if (_isRequestInactive(remoteRequestId)) {
+      return null;
+    }
+    return _matchReleaseCandidate(
+      candidates,
+      requestTitle: request.title,
+      workCode: workCode,
+    );
   }
 
   Future<bool> _handlePollDownload(JobRecord job) async {
@@ -573,7 +806,7 @@ final class JobWorker {
     database.jobs.rescheduleWithPayload(
       job.id,
       payload: nextPayload,
-      nextRunAt: DateTime.now().toUtc().add(downloadPollDelay),
+      nextRunAt: _clock().toUtc().add(downloadPollDelay),
     );
     return true;
   }
@@ -614,17 +847,22 @@ final class JobWorker {
       request.options['lrcMode'],
       fallback: database.settings.getDefaultLrcMode(),
     );
+    final isAdult = request.isAdult || request.options['isAdult'] == true;
     await _updateAndNotify(
       remoteRequestId: remoteRequestId,
       status: 'importing',
       progressPercent: 80,
       stage: 'importing',
       message: 'Transcoding, tagging, and promoting audio library.',
+      isAdult: isAdult,
     );
     final providerId = (request.providerId?.trim().isNotEmpty ?? false)
         ? request.providerId!.trim()
         : 'local';
-    final workCode = extractWorkCode(request.externalId);
+    final workCode =
+        extractWorkCode(request.externalId) ??
+        extractWorkCode(request.sourceUrl ?? '') ??
+        extractWorkCode(request.title);
     void beforePublish() {
       if (_isRequestInactive(remoteRequestId)) {
         throw const ConflictError('Request no longer active.');
@@ -644,7 +882,7 @@ final class JobWorker {
           circle: request.creators.isNotEmpty ? request.creators.first : null,
           voiceActors: request.creators,
           tags: request.tags,
-          isAdult: request.options['isAdult'] == true,
+          isAdult: isAdult,
           stagingId: remoteRequestId,
           beforePublish: beforePublish,
           sourceDirectory: sourceDirectory,
@@ -655,6 +893,7 @@ final class JobWorker {
               ? request.options['targetLanguage'] as String
               : null,
           lrcMode: effectiveLrcMode,
+          requestTranslation: request.translate,
         ),
       );
     });
@@ -670,6 +909,7 @@ final class JobWorker {
           ? 'Imported into ASMR library.'
           : 'Imported with warnings: ${result.warnings.join('; ')}',
       libraryExternalId: result.workRecord.externalId,
+      isAdult: result.workRecord.isAdult,
     );
   }
 
@@ -718,6 +958,7 @@ final class JobWorker {
     String? libraryExternalId,
     String? downloadClient,
     String? downloadId,
+    bool? isAdult,
   }) async {
     if (_isRequestInactive(remoteRequestId)) {
       return;
@@ -736,6 +977,7 @@ final class JobWorker {
       libraryExternalId: libraryExternalId,
       downloadClient: downloadClient,
       downloadId: downloadId,
+      isAdult: isAdult,
     );
     if (updated != null) {
       await webhookDispatcher.dispatch(
@@ -769,4 +1011,91 @@ final class JobWorker {
     final candidateMs = baseBackoff.inMilliseconds * (1 << exponent);
     return Duration(milliseconds: min(candidateMs, maxBackoff.inMilliseconds));
   }
+
+  static String? _extractSourceHost(String? rawUrl) {
+    if (rawUrl == null || rawUrl.trim().isEmpty) {
+      return null;
+    }
+    final uri = Uri.tryParse(rawUrl.trim());
+    final scheme = uri?.scheme.toLowerCase();
+    if (uri == null ||
+        (scheme != 'http' && scheme != 'https') ||
+        uri.host.isEmpty) {
+      return null;
+    }
+    return uri.host;
+  }
+
+  static FulfillmentCatalogItem? _matchCatalogItem(
+    List<FulfillmentCatalogItem> items, {
+    required FulfillmentRequestPayload request,
+    required String? workCode,
+  }) {
+    final normalizedTitle = _normalizeTitle(request.title);
+    for (final item in items) {
+      if (workCode != null &&
+          (item.externalId.trim().toUpperCase() == workCode ||
+              extractWorkCode(item.externalId) == workCode ||
+              extractWorkCode(item.title) == workCode)) {
+        return item;
+      }
+      if (normalizedTitle.isNotEmpty &&
+          _normalizeTitle(item.title) == normalizedTitle) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  static FulfillmentReleaseCandidate? _matchReleaseCandidate(
+    List<FulfillmentReleaseCandidate> candidates, {
+    required String requestTitle,
+    required String? workCode,
+  }) {
+    if (workCode != null) {
+      final pattern = RegExp(
+        '(?<![A-Za-z0-9])${RegExp.escape(workCode)}(?![A-Za-z0-9])',
+        caseSensitive: false,
+      );
+      for (final candidate in candidates) {
+        if (pattern.hasMatch(candidate.title)) {
+          return candidate;
+        }
+      }
+      return null;
+    }
+    final normalizedTitle = _normalizeTitle(requestTitle);
+    if (normalizedTitle.isEmpty) {
+      return null;
+    }
+    for (final candidate in candidates) {
+      if (_normalizeTitle(candidate.title) == normalizedTitle) {
+        return candidate;
+      }
+    }
+    if (normalizedTitle.length < 3) {
+      return null;
+    }
+    final titleTokens = normalizedTitle
+        .split(' ')
+        .where((token) => token.isNotEmpty)
+        .toList(growable: false);
+    if (titleTokens.isEmpty) {
+      return null;
+    }
+    for (final candidate in candidates) {
+      final candidateTokens = _normalizeTitle(candidate.title)
+          .split(' ')
+          .toSet();
+      if (titleTokens.every(candidateTokens.contains)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  static String _normalizeTitle(String raw) => raw
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9\u3040-\u30ff\u4e00-\u9faf]+'), ' ')
+      .trim();
 }

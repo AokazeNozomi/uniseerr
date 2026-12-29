@@ -221,12 +221,15 @@ void main() {
         title: 'Preserved Movie',
         isAdult: false,
       );
-      initial.createWatchRule(
-        userId: admin.id,
-        name: 'Preserved Rule',
-        mediaType: MediaType.movie,
-        providerId: 'tmdb',
-        query: 'preserved',
+      initial.manager.database.execute(
+        '''
+        INSERT INTO watch_rules (
+          user_id, name, media_type, provider_id, query, max_pages,
+          is_adult, auto_request, enabled, auto_paused, created_at, updated_at
+        ) VALUES (?, 'Preserved Rule', 'movie', 'tmdb', 'preserved', 3, 0, 0, 1, 0,
+                  '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z');
+        ''',
+        <Object?>[admin.id],
       );
       initial.close();
 
@@ -249,9 +252,12 @@ void main() {
         upgradedDb.listLibraryItems(allowAdult: true).map((item) => item.title),
         <String>['Preserved Movie'],
       );
-      expect(upgradedDb.listWatchRules().map((rule) => rule.name), <String>[
-        'Preserved Rule',
-      ]);
+      expect(
+        upgradedDb.manager.database
+            .select('SELECT name FROM watch_rules;')
+            .map((row) => row['name']),
+        <Object?>['Preserved Rule'],
+      );
 
       final first = _createApp(
         configDir: tempDir,
@@ -1956,7 +1962,7 @@ function* provider(operation, input) {
       expect(revoked.showInDiscover, isFalse);
     });
 
-    test('legacy discover rails path skips third-party extension whose manifest media excludes requested or enabled domains', () async {
+    test('extension discover rails path skips third-party extension whose manifest media excludes requested or enabled domains', () async {
       final db = UniseerrDatabase.inMemory();
       addTearDown(db.close);
       db.setSetting('enabledDomains', 'manga');
@@ -2001,7 +2007,9 @@ function* provider(operation, input) {
 
       var thirdPartyCalls = 0;
       final metadataClient = MockClient((request) async {
-        thirdPartyCalls += 1;
+        if (request.url.host == 'movie-only.example.com') {
+          thirdPartyCalls += 1;
+        }
         return http.Response('{"items":[]}', 200);
       });
 
@@ -2056,32 +2064,12 @@ function* provider(operation, input) {
         body: <String, Object?>{'showInDiscover': true},
       );
 
-      final tmdbClient = TmdbClient(
-        apiKey: 'fake-tmdb-key',
-        httpClient: MockClient(
-          (_) async => http.Response('{"results":[]}', 200),
-        ),
-      );
-      addTearDown(tmdbClient.close);
-
-      final legacyDiscover = DiscoverService(
-        database: db,
-        config: UniseerrConfig(
-          configDir: tempDir.path,
-          allowAdultContent: false,
-        ),
-        integrationService: fixture.app.integrationService,
-        coverStore: fixture.app.coverStore,
-        metadataExtensionService: fixture.app.metadataExtensionService,
-        tmdbClient: tmdbClient,
-      );
-
-      await legacyDiscover.discover(
+      await fixture.app.discoverService.discover(
         filter: 'manga',
         serverAllowAdult: false,
         userAllowAdult: false,
       );
-      await legacyDiscover.discover(
+      await fixture.app.discoverService.discover(
         filter: 'all',
         serverAllowAdult: false,
         userAllowAdult: false,

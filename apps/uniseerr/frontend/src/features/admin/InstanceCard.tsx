@@ -71,7 +71,7 @@ export function InstanceCard({
             <AlertTriangle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
             <div>
               <strong>API key missing</strong>
-              <p>Library sync and requests require a Scryer API key.</p>
+              <p>Requests require a Scryer API key.</p>
               <button
                 type="button"
                 className="mt-1 font-semibold text-amber-300 underline hover:text-amber-100"

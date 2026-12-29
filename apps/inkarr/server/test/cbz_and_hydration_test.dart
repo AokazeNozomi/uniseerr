@@ -1269,6 +1269,43 @@ void main() {
       expect(work.coverRef, isNull);
     });
 
+    test('migrates Inkarr.db from v3 to v4 adding allowed_hosts_json defaulting to []', () {
+      final dbFile = File(path.join(tempDir.path, 'inkarr_v3.db'));
+      final manager = SqliteDatabaseManager.open(dbFile.path);
+      manager.migrate(inkarrMigrations.take(3).toList());
+      manager.database.execute(
+        'INSERT INTO installed_extensions ('
+        '  id, repo_id, ecosystem, name, version, download_url, sha256, '
+        '  approved_sha256, status, languages_json, content_rating, '
+        '  api_family, settings_json, artifact_path, updated_at'
+        ') VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, NULL, ?);',
+        <Object?>[
+          'legacy-ext',
+          'repo-1',
+          'aidoku',
+          'Legacy Ext',
+          '1.0.0',
+          'https://repo.example.com/legacy.aix',
+          'a' * 64,
+          'pending_approval',
+          '["en"]',
+          'safe',
+          '{}',
+          formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ],
+      );
+      manager.close();
+
+      final migrated = InkarrDatabase.open(
+        dbFile.path,
+        clock: () => fixedTestUtcNow,
+      );
+      addTearDown(migrated.close);
+      final ext = migrated.extensions.getExtension('legacy-ext')!;
+      expect(ext.allowedHosts, isEmpty);
+      expect(ext.toJson()['allowedHosts'], isEmpty);
+    });
+
     test('LibraryScanner groups nested manga folders, disambiguates duplicate local IDs, and scanLibrary prunes only superseded container rows', () async {
       final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
       addTearDown(db.close);

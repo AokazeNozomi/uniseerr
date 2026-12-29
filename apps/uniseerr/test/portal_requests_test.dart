@@ -383,17 +383,7 @@ Future<void> main() async {
     expect(capturedCalls, contains('POST inkarr/api/v1/requests'));
     expect(capturedCalls, contains('POST phonarr/api/v1/requests'));
 
-    // 5. Extras file proxy preserves sandbox CSP & nosniff.
-    database.upsertLibraryItem(
-      id: CanonicalMediaId(
-        mediaType: MediaType.audio,
-        providerId: testStore.key,
-        externalId: 'RJ123456',
-      ),
-      title: 'Sample Audio',
-      isAdult: false,
-      instanceId: 'phonarr-1',
-    );
+    // 5. Removed extras file proxy route returns 404.
     final extraFile = await app.handler(
       shelf.Request(
         'GET',
@@ -403,13 +393,7 @@ Future<void> main() async {
         headers: <String, String>{'x-api-key': userKey},
       ),
     );
-    expect(extraFile.statusCode, 200);
-    expect(
-      extraFile.headers['content-security-policy'],
-      "default-src 'none'; sandbox",
-    );
-    expect(extraFile.headers['x-content-type-options'], 'nosniff');
-    expect(extraFile.headers['content-type'], 'image/png');
+    expect(extraFile.statusCode, 404);
   });
 
   test('approveRequest and DiscoverService enforce local adult ratcheting', () async {
@@ -512,12 +496,13 @@ Future<void> main() async {
       config: UniseerrConfig(
         configDir: tempDir.path,
         allowAdultContent: true,
+        tmdbApiKey: 'tmdb-key',
         anilistEnabled: false,
       ),
       database: database,
       internalHttpClient: mockInternal,
       notificationHttpClient: mockNotify,
-      tmdbClient: TmdbClient(apiKey: 'tmdb-key', httpClient: mockTmdb),
+      metadataHttpClient: mockTmdb,
     );
     addTearDown(app.close);
 
@@ -757,17 +742,6 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    final adminAdult = database.createInitialAdmin(
-      username: 'admin-adult',
-      displayName: 'Admin Adult',
-      allowAdult: true,
-    );
-    final adminSfw = database.createUser(
-      username: 'admin-sfw',
-      displayName: 'Admin SFW',
-      role: UserRole.admin,
-      allowAdult: false,
-    );
     final memberAdult = database.createUser(
       username: 'member-adult',
       displayName: 'Member Adult',
@@ -783,15 +757,6 @@ Future<void> main() async {
       quotaLimit: 20,
     );
 
-    final adminAdultKey =
-        app.authService.createPersonalApiKey(
-              user: adminAdult,
-              name: 'aa',
-            )['key']
-            as String;
-    final adminSfwKey =
-        app.authService.createPersonalApiKey(user: adminSfw, name: 'as')['key']
-            as String;
     final memberAdultKey =
         app.authService.createPersonalApiKey(
               user: memberAdult,
@@ -875,102 +840,6 @@ Future<void> main() async {
     expect(cancelOtherSfwCode, 'forbidden');
     expect(cancelOtherAdultCode, cancelOtherSfwCode);
     expect(database.getMediaRequestById(otherAdultReq.id)!.isAdult, isFalse);
-
-    // R5-L2: DELETE /api/v1/watch-rules/<id> checks ownership first for non-admins
-    // (uniform 403 'forbidden'), then enforces AdultPolicy for owners/admins.
-    final adultRule = database.createWatchRule(
-      userId: memberAdult.id,
-      name: 'Adult Rule',
-      mediaType: MediaType.manga,
-      providerId: testStore.key,
-      query: 'test',
-      isAdult: true,
-      now: now,
-    );
-    final sfwRule = database.createWatchRule(
-      userId: memberAdult.id,
-      name: 'SFW Rule',
-      mediaType: MediaType.movie,
-      providerId: 'tmdb',
-      query: 'dune',
-      isAdult: false,
-      now: now,
-    );
-
-    final nonOwnerDeleteAdult = await app.handler(
-      shelf.Request(
-        'DELETE',
-        Uri.parse('http://localhost:8080/api/v1/watch-rules/${adultRule.id}'),
-        headers: <String, String>{'x-api-key': memberSfwKey},
-      ),
-    );
-    final nonOwnerDeleteSfw = await app.handler(
-      shelf.Request(
-        'DELETE',
-        Uri.parse('http://localhost:8080/api/v1/watch-rules/${sfwRule.id}'),
-        headers: <String, String>{'x-api-key': memberSfwKey},
-      ),
-    );
-    expect(nonOwnerDeleteAdult.statusCode, 403);
-    expect(nonOwnerDeleteSfw.statusCode, 403);
-    expect(
-      ((jsonDecode(await nonOwnerDeleteAdult.readAsString())
-              as Map<String, Object?>)['error']
-          as Map<String, Object?>)['code'],
-      'forbidden',
-    );
-    expect(
-      ((jsonDecode(await nonOwnerDeleteSfw.readAsString())
-              as Map<String, Object?>)['error']
-          as Map<String, Object?>)['code'],
-      'forbidden',
-    );
-
-    final sfwAdminDeleteAdult = await app.handler(
-      shelf.Request(
-        'DELETE',
-        Uri.parse('http://localhost:8080/api/v1/watch-rules/${adultRule.id}'),
-        headers: <String, String>{'x-api-key': adminSfwKey},
-      ),
-    );
-    expect(sfwAdminDeleteAdult.statusCode, 403);
-    expect(
-      ((jsonDecode(await sfwAdminDeleteAdult.readAsString())
-              as Map<String, Object?>)['error']
-          as Map<String, Object?>)['code'],
-      'adult_policy_denied',
-    );
-    expect(database.getWatchRuleById(adultRule.id), isNotNull);
-
-    // Owner whose adult access was revoked also receives 403 on DELETE.
-    database.updateUser(memberAdult.id, allowAdult: false);
-    final revokedOwnerDelete = await app.handler(
-      shelf.Request(
-        'DELETE',
-        Uri.parse('http://localhost:8080/api/v1/watch-rules/${adultRule.id}'),
-        headers: <String, String>{'x-api-key': memberAdultKey},
-      ),
-    );
-    expect(revokedOwnerDelete.statusCode, 403);
-    expect(
-      ((jsonDecode(await revokedOwnerDelete.readAsString())
-              as Map<String, Object?>)['error']
-          as Map<String, Object?>)['code'],
-      'adult_policy_denied',
-    );
-    expect(database.getWatchRuleById(adultRule.id), isNotNull);
-
-    // Restore adult access and confirm adult admin can delete.
-    database.updateUser(memberAdult.id, allowAdult: true);
-    final adultAdminDelete = await app.handler(
-      shelf.Request(
-        'DELETE',
-        Uri.parse('http://localhost:8080/api/v1/watch-rules/${adultRule.id}'),
-        headers: <String, String>{'x-api-key': adminAdultKey},
-      ),
-    );
-    expect(adultAdminDelete.statusCode, 204);
-    expect(database.getWatchRuleById(adultRule.id), isNull);
 
     // R5-L3: Canonical coverUrl `/api/v1/covers/manga/${testStore.key}/<adultId>` is detected as adult
     // in CoverStore.isCoverUrlAdult and POST /api/v1/requests.
@@ -1340,6 +1209,7 @@ Future<void> main() async {
                       'progressPercent': 100.0,
                       'stage': 'completed',
                       'libraryExternalId': 'M-DONE',
+                      'isAdult': false,
                     },
                   if (ids.contains('rem-adult'))
                     <String, Object?>{
@@ -1464,6 +1334,18 @@ Future<void> main() async {
         fulfillmentInstanceId: 'inkarr-ok',
         remoteRequestId: 'rem-adult',
         now: now,
+      );
+      database.upsertLibraryItem(
+        id: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-ADULT',
+        ),
+        canonicalIds: const <String, String>{'prov': 'M-ADULT'},
+        title: 'Promoted Adult Manga',
+        isAdult: true,
+        instanceId: 'inkarr-ok',
+        updatedAt: now,
       );
       final preserveReq = database.createMediaRequest(
         mediaId: CanonicalMediaId(
@@ -1610,7 +1492,7 @@ Future<void> main() async {
       );
 
       final summary = await app.requestService.pollActiveRequests();
-      expect(summary['errors'], 2);
+      expect(summary['errors'], 1);
       expect(statusBatchSizes, equals(<int>[100, 4]));
       expect(
         database.getMediaRequestById(doneReq.id)!.status,
@@ -1623,14 +1505,9 @@ Future<void> main() async {
           externalId: 'M-DONE',
         ),
       )!;
-      expect(doneItem.canonicalIds['anilist'], '4242');
-      expect(doneItem.subtitle, 'Vol. 1');
-      expect(
-        (doneItem.capabilitiesState['capabilities'] as Map)['hydrate'],
-        isTrue,
-      );
+      expect(doneItem.canonicalIds['prov'], 'M-DONE');
 
-      // Promoted adult library item ratchets request & library item and notifies ONLY adult webhook.
+      // Locally adult library item ratchets request & notifies ONLY adult webhook.
       expect(database.getMediaRequestById(adultReq.id)!.isAdult, isTrue);
       expect(
         database
@@ -1657,10 +1534,11 @@ Future<void> main() async {
         hasLength(2),
       );
 
-      // Non-adult completion whose getLibraryItem fails must fail closed (defer transition).
+      // Without isAdult from a mixed (!instance.isAdult) instance, polling fails closed:
+      // request becomes available, but no unverified is_adult=0 library row is promoted.
       expect(
         database.getMediaRequestById(failClosedReq.id)!.status,
-        RequestStatus.submitted,
+        RequestStatus.available,
       );
       expect(
         database.getLibraryItem(
@@ -1673,7 +1551,7 @@ Future<void> main() async {
         isNull,
       );
 
-      // Failed getLibraryItem preserves same-instance metadata & derived capabilities.
+      // Completion preserves same-instance metadata & derived capabilities.
       expect(
         database.getMediaRequestById(preserveReq.id)!.status,
         RequestStatus.available,
@@ -1712,13 +1590,7 @@ Future<void> main() async {
         hasLength(4),
       );
 
-      // Non-numeric extrasCount must not throw during capability derivation or serialization.
-      final derived = LibrarySyncService.mergeDerivedCapabilities(
-        ServiceInstanceKind.phonarr,
-        const <String, Object?>{'extrasCount': 'invalid'},
-        null,
-      );
-      expect((derived['capabilities'] as Map)['extrasGallery'], isFalse);
+      // Non-numeric extrasCount must not throw during serialization.
       final serialized = PortalSerializers.libraryItem(
         LibraryItemRecord(
           mediaType: MediaType.audio,
@@ -1732,44 +1604,6 @@ Future<void> main() async {
         ),
       );
       expect((serialized['capabilities'] as Map)['extrasGallery'], isNot(true));
-
-      // Transient /system/status failure must not clobber existing same-instance capabilities.
-      final preservedPhonarr = LibrarySyncService.mergeDerivedCapabilities(
-        ServiceInstanceKind.phonarr,
-        const <String, Object?>{'format': 'flac'},
-        null,
-        existingCapabilitiesState: const <String, Object?>{
-          'capabilities': <String, Object?>{
-            'generateSubtitles': true,
-            'lrcToggle': true,
-          },
-        },
-      );
-      final preservedPhonarrCaps = preservedPhonarr['capabilities'] as Map;
-      expect(preservedPhonarrCaps['generateSubtitles'], isTrue);
-      expect(preservedPhonarrCaps['lrcToggle'], isTrue);
-      final preservedInkarr = LibrarySyncService.mergeDerivedCapabilities(
-        ServiceInstanceKind.inkarr,
-        const <String, Object?>{'format': 'cbz'},
-        null,
-        existingCapabilitiesState: const <String, Object?>{
-          'capabilities': <String, Object?>{'hydrate': false},
-        },
-      );
-      expect((preservedInkarr['capabilities'] as Map)['hydrate'], isFalse);
-      // Healthy /system/status lacking 'hydrate' sets hydrate=false (differs from null fallback).
-      final nonHydratingInkarr = LibrarySyncService.mergeDerivedCapabilities(
-        ServiceInstanceKind.inkarr,
-        const <String, Object?>{'format': 'cbz'},
-        const FulfillmentSystemStatus(
-          appName: 'Inkarr',
-          version: '0.5.0',
-          mediaType: 'manga',
-          capabilities: <String>[],
-          providers: <FulfillmentProviderInfo>[],
-        ),
-      );
-      expect((nonHydratingInkarr['capabilities'] as Map)['hydrate'], isFalse);
     });
 
     test('pollActiveRequests ownership reconciliation checks coverStore adult status and ratchets matched library items', () async {
@@ -1950,6 +1784,323 @@ Future<void> main() async {
       );
       expect(
         notifications.where((n) => n.url == 'https://hooks.example.com/adult'),
+        hasLength(1),
+      );
+    });
+
+    test('pollActiveRequests ratchets job.isAdult=true and fails closed when job.isAdult is null on mixed instances', () async {
+      final now = DateTime.utc(2026, 12, 28, 10, 0);
+      final notifications = <({String url, String eventType})>[];
+      final database = UniseerrDatabase.inMemory()
+        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..createInstance(
+          id: 'inkarr-mixed',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Inkarr Mixed',
+          baseUrl: 'http://inkarr-mixed:8091',
+          apiKey: 'ink-mixed-key',
+          mediaTypes: const <MediaType>[MediaType.manga],
+          isAdult: false,
+        )
+        ..createInstance(
+          id: 'inkarr-adult-inst',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Inkarr Adult',
+          baseUrl: 'http://inkarr-adult-inst:8092',
+          apiKey: 'ink-adult-key',
+          mediaTypes: const <MediaType>[MediaType.manga],
+          isAdult: true,
+        );
+
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(
+          configDir: tempDir.path,
+          allowAdultContent: true,
+          anilistEnabled: false,
+        ),
+        database: database,
+        clock: () => now,
+        internalHttpClient: MockClient((request) async {
+          if (request.url.path != '/api/v1/requests/status') {
+            return http.Response('unexpected', 404);
+          }
+          if (request.url.host == 'inkarr-mixed') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'remoteRequestId': 'rem-explicit-adult',
+                    'status': 'completed',
+                    'progressPercent': 100.0,
+                    'stage': 'completed',
+                    'libraryExternalId': 'M-EXP-ADULT',
+                    'isAdult': true,
+                  },
+                  <String, Object?>{
+                    'remoteRequestId': 'rem-unknown-mixed',
+                    'status': 'completed',
+                    'progressPercent': 100.0,
+                    'stage': 'completed',
+                    'libraryExternalId': 'M-UNKNOWN-MIXED',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'inkarr-adult-inst') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'remoteRequestId': 'rem-adult-instance',
+                    'status': 'completed',
+                    'progressPercent': 100.0,
+                    'stage': 'completed',
+                    'libraryExternalId': 'M-ADULT-INST',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response('unexpected', 404);
+        }),
+        notificationHttpClient: MockClient((request) async {
+          final payload = jsonDecode(request.body) as Map<String, Object?>;
+          notifications.add((
+            url: request.url.toString(),
+            eventType: payload['event'] as String,
+          ));
+          return http.Response('{"ok":true}', 200);
+        }),
+      );
+      addTearDown(app.close);
+
+      final explicitAdultId = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: 'prov',
+        externalId: 'M-EXP-ADULT',
+      );
+      final unknownMixedId = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: 'prov',
+        externalId: 'M-UNKNOWN-MIXED',
+      );
+      final adultInstId = CanonicalMediaId(
+        mediaType: MediaType.manga,
+        providerId: 'prov',
+        externalId: 'M-ADULT-INST',
+      );
+
+      final explicitAdultReq = database.createMediaRequest(
+        mediaId: explicitAdultId,
+        title: 'Explicit Adult Via Poll',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-mixed',
+        remoteRequestId: 'rem-explicit-adult',
+        now: now,
+      );
+      final unknownMixedReq = database.createMediaRequest(
+        mediaId: unknownMixedId,
+        title: 'Unknown Adult On Mixed Instance',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-mixed',
+        remoteRequestId: 'rem-unknown-mixed',
+        now: now,
+      );
+      final adultInstReq = database.createMediaRequest(
+        mediaId: adultInstId,
+        title: 'Null Flag On Adult Instance',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-adult-inst',
+        remoteRequestId: 'rem-adult-instance',
+        now: now,
+      );
+
+      await app.requestService.pollActiveRequests();
+
+      // (a) explicit job.isAdult == true ratchets request + library_items and routes ONLY to adultWebhookUrl
+      final reloadedExplicit = database.getMediaRequestById(
+        explicitAdultReq.id,
+      )!;
+      expect(reloadedExplicit.status, RequestStatus.available);
+      expect(reloadedExplicit.isAdult, isTrue);
+      final explicitItem = database.getLibraryItem(explicitAdultId)!;
+      expect(explicitItem.isAdult, isTrue);
+
+      // (b) job.isAdult == null on mixed (!instance.isAdult) instance fails closed:
+      // no is_adult=0 library_items row and no sfwWebhookUrl notification.
+      final reloadedUnknown = database.getMediaRequestById(unknownMixedReq.id)!;
+      expect(reloadedUnknown.status, RequestStatus.available);
+      expect(database.getLibraryItem(unknownMixedId), isNull);
+
+      // (c) job.isAdult == null on dedicated adult (instance.isAdult == true) promotes as adult
+      final reloadedAdultInst = database.getMediaRequestById(adultInstReq.id)!;
+      expect(reloadedAdultInst.status, RequestStatus.available);
+      expect(reloadedAdultInst.isAdult, isTrue);
+      expect(database.getLibraryItem(adultInstId)!.isAdult, isTrue);
+
+      expect(
+        notifications.where((n) => n.url == 'https://hooks.example.com/sfw'),
+        isEmpty,
+      );
+      expect(
+        notifications.where(
+          (n) =>
+              n.url == 'https://hooks.example.com/adult' &&
+              n.eventType == 'request_available',
+        ),
+        hasLength(2),
+      );
+    });
+
+    test('pollActiveRequests fails closed on failed status when job.isAdult is omitted on mixed instance', () async {
+      final now = DateTime.utc(2026, 12, 29, 0, 30);
+      final notifications = <({String url, String eventType})>[];
+      final database = UniseerrDatabase.inMemory()
+        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..createInstance(
+          id: 'inkarr-mixed',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Inkarr Mixed',
+          baseUrl: 'http://inkarr-mixed:8091',
+          apiKey: 'ink-mixed-key',
+          mediaTypes: const <MediaType>[MediaType.manga],
+          isAdult: false,
+        );
+
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(
+          configDir: tempDir.path,
+          allowAdultContent: true,
+          anilistEnabled: false,
+        ),
+        database: database,
+        clock: () => now,
+        internalHttpClient: MockClient((request) async {
+          if (request.url.path != '/api/v1/requests/status') {
+            return http.Response('unexpected', 404);
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'items': <Map<String, Object?>>[
+                <String, Object?>{
+                  'remoteRequestId': 'rem-failed-omitted',
+                  'status': 'failed',
+                  'progressPercent': 0.0,
+                  'stage': 'failed',
+                  'error': 'upstream error',
+                },
+                <String, Object?>{
+                  'remoteRequestId': 'rem-failed-sfw',
+                  'status': 'failed',
+                  'progressPercent': 0.0,
+                  'stage': 'failed',
+                  'error': 'sfw error',
+                  'isAdult': false,
+                },
+                <String, Object?>{
+                  'remoteRequestId': 'rem-failed-adult',
+                  'status': 'failed',
+                  'progressPercent': 0.0,
+                  'stage': 'failed',
+                  'error': 'adult error',
+                  'isAdult': true,
+                },
+              ],
+            }),
+            200,
+          );
+        }),
+        notificationHttpClient: MockClient((request) async {
+          final payload = jsonDecode(request.body) as Map<String, Object?>;
+          notifications.add((
+            url: request.url.toString(),
+            eventType: payload['event'] as String,
+          ));
+          return http.Response('{"ok":true}', 200);
+        }),
+      );
+      addTearDown(app.close);
+
+      final omittedReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-FAIL-OMITTED',
+        ),
+        title: 'Failed Omitted Adult Flag',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-mixed',
+        remoteRequestId: 'rem-failed-omitted',
+        now: now,
+      );
+      final sfwReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-FAIL-SFW',
+        ),
+        title: 'Failed Explicit SFW',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-mixed',
+        remoteRequestId: 'rem-failed-sfw',
+        now: now,
+      );
+      final adultReq = database.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'M-FAIL-ADULT',
+        ),
+        title: 'Failed Explicit Adult',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-mixed',
+        remoteRequestId: 'rem-failed-adult',
+        now: now,
+      );
+
+      await app.requestService.pollActiveRequests();
+
+      expect(
+        database.getMediaRequestById(omittedReq.id)!.status,
+        RequestStatus.failed,
+      );
+      expect(
+        database.getMediaRequestById(sfwReq.id)!.status,
+        RequestStatus.failed,
+      );
+      expect(
+        database.getMediaRequestById(adultReq.id)!.status,
+        RequestStatus.failed,
+      );
+      expect(database.getMediaRequestById(adultReq.id)!.isAdult, isTrue);
+
+      // Omitted job.isAdult on mixed instance must emit zero sfwWebhookUrl notifications.
+      // Only explicit isAdult: false notifies sfwWebhookUrl; explicit isAdult: true notifies adultWebhookUrl.
+      expect(
+        notifications.where(
+          (n) =>
+              n.url == 'https://hooks.example.com/sfw' &&
+              n.eventType == 'request_failed',
+        ),
+        hasLength(1),
+      );
+      expect(
+        notifications.where(
+          (n) =>
+              n.url == 'https://hooks.example.com/adult' &&
+              n.eventType == 'request_failed',
+        ),
         hasLength(1),
       );
     });

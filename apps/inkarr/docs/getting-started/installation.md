@@ -31,4 +31,4 @@ The default Compose stack runs both services with:
 
 ## Environment Variables
 
-See `apps/inkarr/.env.example` for all supported variables, including reverse-proxy trust (`AUTH_MODE=external` and `TRUSTED_PROXIES`), download clients, Komga, AniList hydration, JP proxy settings, and UniSeerr webhooks.
+See `apps/inkarr/.env.example` for all supported variables, including reverse-proxy trust (`AUTH_MODE=external` and `TRUSTED_PROXIES`), download clients, Komga, optional KeigoSub (`KEIGOSUB_URL` / `KEIGOSUB_API_KEY`), AniList hydration, JP proxy settings, and UniSeerr webhooks.

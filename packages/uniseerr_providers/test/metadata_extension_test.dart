@@ -919,6 +919,51 @@ function* provider(operation, input) {
           .cast<Map<String, Object?>>();
       expect(mangaItems.single['mediaType'], 'manga');
     });
+
+    test('encodes unencoded bracketed FSR path segments once without double encoding', () async {
+      final pool = ProviderPool(workers: 1);
+      addTearDown(pool.close);
+      Uri? capturedUri;
+      final host = MetadataExtensionHost(
+        id: 'fsr_smoke',
+        script: '''
+function* provider() {
+  const res = yield {
+    host: 'api.example.com',
+    method: 'GET',
+    path: '/home/fsr/ajax/=/language/jp/work_type[0]/MNG/order[0]/trend/page/1',
+  };
+  return res;
+}
+''',
+        manifest: _manifest(
+          id: 'fsr_smoke',
+          hosts: const <String>['api.example.com'],
+        ),
+        pool: pool,
+        client: MockClient((request) async {
+          capturedUri = request.url;
+          return http.Response(
+            '{"ok":true}',
+            200,
+            headers: <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(host.close);
+
+      final result = await host.invoke('browse');
+      expect(result['status'], 200);
+      expect(capturedUri, isNotNull);
+      expect(capturedUri!.scheme, 'https');
+      expect(capturedUri!.host, 'api.example.com');
+      expect(
+        capturedUri!.path,
+        '/home/fsr/ajax/=/language/jp/work_type%5B0%5D/MNG/order%5B0%5D/trend/page/1',
+      );
+      expect(capturedUri!.toString(), isNot(contains('%255B')));
+      expect(capturedUri!.toString(), isNot(contains('%255D')));
+    });
   });
 }
 

@@ -197,11 +197,6 @@ final class PortalSerializers {
         (request.options['coverUrl'] is String
             ? request.options['coverUrl'] as String
             : null);
-    final releaseTitle = request.releaseOverride?['title'] is String
-        ? request.releaseOverride!['title'] as String
-        : (request.options['releaseTitle'] is String
-              ? request.options['releaseTitle'] as String
-              : null);
     final note = request.options['note'] is String
         ? request.options['note'] as String
         : null;
@@ -226,8 +221,6 @@ final class PortalSerializers {
         'fulfillmentInstanceId': request.fulfillmentInstanceId,
       if (targetInstanceName != null && targetInstanceName.isNotEmpty)
         'targetInstanceName': targetInstanceName,
-      if (releaseTitle != null && releaseTitle.isNotEmpty)
-        'releaseTitle': releaseTitle,
       if (note != null && note.isNotEmpty) 'note': note,
       if (request.message != null) 'message': request.message,
       if (request.error != null) 'error': request.error,
@@ -241,7 +234,6 @@ final class PortalSerializers {
     CatalogItem item, {
     String? coverUrl,
     String availabilityStatus = 'none',
-    bool supportsReleasePicker = false,
     List<Map<String, Object?>> mediaServerLinks =
         const <Map<String, Object?>>[],
   }) {
@@ -263,35 +255,16 @@ final class PortalSerializers {
       'year': ?year,
       if (resolvedCover != null && resolvedCover.isNotEmpty)
         'coverUrl': resolvedCover,
+      if (item.canonicalUrl != null && item.canonicalUrl!.isNotEmpty)
+        'canonicalUrl': item.canonicalUrl,
       if (item.overview != null) 'overview': item.overview,
       'rating': ?rating,
       'isAdult': item.isAdult,
       'availabilityStatus': availabilityStatus,
       if (item.tags.isNotEmpty) 'tags': item.tags,
-      'supportsReleasePicker': supportsReleasePicker,
       if (mediaServerLinks.isNotEmpty) 'mediaServerLinks': mediaServerLinks,
     };
   }
-
-  /// Serializes a [WatchRuleRecord] into the frontend `WatchRule` shape.
-  static Map<String, Object?> watchRule(WatchRuleRecord rule) =>
-      <String, Object?>{
-        'id': '${rule.id}',
-        'userId': '${rule.userId}',
-        'name': rule.name,
-        'mediaType': rule.mediaType.wireValue,
-        'providerId': rule.providerId,
-        'query': rule.query,
-        'maxPages': rule.maxPages,
-        'isAdult': rule.isAdult,
-        'autoRequest': rule.autoRequest,
-        'enabled': rule.enabled,
-        'autoPaused': rule.autoPaused,
-        if (rule.autoPaused)
-          'autoPauseReason': 'Paused because adult content access was revoked.',
-        if (rule.lastCheckedAt != null)
-          'lastRunAt': rule.lastCheckedAt!.toUtc().toIso8601String(),
-      };
 
   /// Serializes an [ApiKeyRecord] into the frontend `PersonalApiKey` shape.
   static Map<String, Object?> personalApiKey(ApiKeyRecord record) =>

@@ -6,12 +6,8 @@ const ADULT_SCOPED_QUERY_KEYS = [
   ['discover-providers'],
   ['catalog-browse'],
   ['search'],
-  ['library'],
   ['requests'],
-  ['watch-rules'],
   ['media-detail'],
-  ['media-releases'],
-  ['library-extras'],
 ] as const;
 
 export function invalidateAdultScopedQueries(queryClient: QueryClient): Promise<unknown[]> {

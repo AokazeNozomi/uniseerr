@@ -1,9 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import {
   Compass,
-  Eye,
   Inbox,
-  Library,
   LogOut,
   Menu,
   Puzzle,
@@ -35,9 +33,8 @@ interface NavEntry {
 const PRIMARY_NAV_ITEMS: NavEntry[] = [
   { to: '/', label: 'Discover', icon: Compass },
   { to: '/requests', label: 'Requests', icon: Inbox, showPendingCount: true },
-  { to: '/library', label: 'Library', icon: Library },
-  { to: '/watch-rules', label: 'Watch Rules', icon: Eye },
   { to: '/extensions', label: 'Extensions', icon: Puzzle, adminOnly: true },
+  { to: '/account', label: 'Account', icon: UserCircle2 },
   { to: '/settings', label: 'Settings', icon: Settings, adminOnly: true },
 ];
 
@@ -52,16 +49,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isAdmin = auth.user?.role === 'admin';
   const visibleItems = PRIMARY_NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
-
-  const mobileTabItems: NavEntry[] = [
-    PRIMARY_NAV_ITEMS[0]!,
-    PRIMARY_NAV_ITEMS[1]!,
-    PRIMARY_NAV_ITEMS[2]!,
-    PRIMARY_NAV_ITEMS[3]!,
-    isAdmin
-      ? { to: '/extensions', label: 'Extensions', icon: Puzzle }
-      : { to: '/account', label: 'Account', icon: UserCircle2 },
-  ];
+  const mobileTabItems = visibleItems;
 
   const requestsQuery = useQuery({
     queryKey: ['requests'],
@@ -266,17 +254,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </nav>
 
         <div className="shrink-0 space-y-3 border-t border-slate-800/70 p-4">
-          <NavLink
-            to="/account"
-            onClick={() => setSidebarOpen(false)}
-            className={({ isActive }) =>
-              `block rounded-xl border p-3 transition ${
-                isActive
-                  ? 'border-sky-400/40 bg-sky-500/10'
-                  : 'border-slate-800 bg-slate-900/50 hover:border-slate-700 hover:bg-slate-800/60'
-              }`
-            }
-          >
+          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-3">
             <div className="flex items-center gap-2.5">
               <UserCircle2 className="h-8 w-8 shrink-0 text-slate-400" aria-hidden="true" />
               <div className="min-w-0">
@@ -293,7 +271,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </div>
               </div>
             </div>
-          </NavLink>
+          </div>
 
           {auth.authMode !== 'external' ? (
             <button

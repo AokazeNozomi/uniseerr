@@ -83,6 +83,7 @@ final class FulfillmentRequestRepository {
     String? libraryExternalId,
     String? downloadClient,
     String? downloadId,
+    bool? isAdult,
   }) {
     final now = formatSqliteUtcTimestamp(DateTime.now());
     _manager.database.execute(
@@ -92,6 +93,7 @@ final class FulfillmentRequestRepository {
       '  library_external_id = COALESCE(?, library_external_id), '
       '  download_client = COALESCE(?, download_client), '
       '  download_id = COALESCE(?, download_id), '
+      '  is_adult = CASE WHEN is_adult = 1 OR ? = 1 THEN 1 ELSE 0 END, '
       '  updated_at = ? '
       'WHERE remote_request_id = ?;',
       <Object?>[
@@ -103,6 +105,7 @@ final class FulfillmentRequestRepository {
         libraryExternalId,
         downloadClient,
         downloadId,
+        isAdult == true ? 1 : 0,
         now,
         remoteRequestId,
       ],

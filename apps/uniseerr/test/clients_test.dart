@@ -6,7 +6,6 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:pointycastle/export.dart';
 import 'package:test/test.dart';
-import 'package:uniseerr/src/clients/anilist_client.dart';
 import 'package:uniseerr/src/clients/jellyfin_client.dart';
 import 'package:uniseerr/src/clients/komga_client.dart';
 import 'package:uniseerr/src/clients/notification_client.dart';
@@ -15,7 +14,6 @@ import 'package:uniseerr/src/clients/radarr_client.dart';
 import 'package:uniseerr/src/clients/scryer_client.dart';
 import 'package:uniseerr/src/clients/shoko_client.dart';
 import 'package:uniseerr/src/clients/sonarr_client.dart';
-import 'package:uniseerr/src/clients/tmdb_client.dart';
 import 'package:uniseerr/src/domain/media_identity.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
@@ -199,162 +197,149 @@ void main() {
     });
   });
 
-  group('TmdbClient', () {
-    test(
-      'enforces include_adult=false and filters adult items when disallowed',
-      () async {
-        final requestedIncludeAdult = <String?>[];
-        final client = TmdbClient(
-          apiKey: 'tmdb-key-1234',
-          httpClient: MockClient((request) async {
-            requestedIncludeAdult.add(
-              request.url.queryParameters['include_adult'],
-            );
-            if (request.url.path == '/3/discover/movie') {
-              return http.Response(
-                jsonEncode(<String, Object?>{
-                  'results': <Map<String, Object?>>[
-                    <String, Object?>{
-                      'id': 1,
-                      'title': 'Safe Movie',
-                      'adult': false,
-                      'poster_path': '/safe.jpg',
-                    },
-                    <String, Object?>{
-                      'id': 2,
-                      'title': 'Adult Movie',
-                      'adult': true,
-                      'poster_path': '/adult.jpg',
-                    },
-                  ],
-                }),
-                200,
-              );
-            }
-            if (request.url.path == '/3/search/multi') {
-              return http.Response(
-                jsonEncode(<String, Object?>{
-                  'results': <Map<String, Object?>>[
-                    <String, Object?>{
-                      'id': 10,
-                      'media_type': 'person',
-                      'name': 'Actor',
-                    },
-                    <String, Object?>{
-                      'id': 20,
-                      'media_type': 'tv',
-                      'name': 'Example Show',
-                      'adult': false,
-                    },
-                  ],
-                }),
-                200,
-              );
-            }
-            if (request.url.path == '/3/movie/2') {
-              return http.Response(
-                jsonEncode(<String, Object?>{
-                  'id': 2,
-                  'title': 'Adult Movie',
-                  'adult': true,
-                }),
-                200,
-              );
-            }
-            return http.Response('{}', 404);
-          }),
-        );
-
-        final sfwMovies = await client.discoverMovies();
-        expect(requestedIncludeAdult.first, 'false');
-        expect(sfwMovies.map((item) => item.id.externalId), const <String>[
-          '1',
-        ]);
-
-        final adultAllowedMovies = await client.discoverMovies(
-          allowAdult: true,
-        );
-        expect(requestedIncludeAdult[1], 'true');
-        expect(adultAllowedMovies, hasLength(2));
-        expect(adultAllowedMovies[1].isAdult, isTrue);
-
-        final search = await client.searchMulti(query: 'example');
-        expect(search, hasLength(1));
-        expect(search.first.id.mediaType, MediaType.tv);
-
-        await expectLater(
-          client.getMovieDetail(2, allowAdult: false),
-          throwsA(isA<ForbiddenError>()),
-        );
-        final detail = await client.getMovieDetail(2, allowAdult: true);
-        expect(detail.isAdult, isTrue);
-      },
-    );
-  });
-
-  group('AniListClient', () {
-    test(
-      'gates adult content for anime and manga via GraphQL variables',
-      () async {
-        final capturedVariables = <Map<String, Object?>>[];
-        final client = AniListClient(
-          httpClient: MockClient((request) async {
+  group('Arr, Scryer, and media server clients', () {
+    test('ArrV3Client.ensureTag reuses case-insensitive match and creates missing tags', () async {
+      final calls = <String>[];
+      final tags = <Map<String, Object?>>[
+        <String, Object?>{'id': 7, 'label': 'KeigoSub'},
+      ];
+      final client = RadarrClient(
+        baseUrl: 'http://radarr.internal:7878',
+        apiKey: 'radarr-key',
+        httpClient: MockClient((request) async {
+          calls.add('${request.method} ${request.url.path}');
+          if (request.method == 'GET' && request.url.path == '/api/v3/tag') {
+            return http.Response(jsonEncode(tags), 200);
+          }
+          if (request.method == 'POST' && request.url.path == '/api/v3/tag') {
             final body = jsonDecode(request.body) as Map<String, Object?>;
-            capturedVariables.add(
-              Map<String, Object?>.from(body['variables'] as Map),
-            );
+            expect(body['label'], 'new-tag');
             return http.Response(
-              jsonEncode(<String, Object?>{
-                'data': <String, Object?>{
-                  'Page': <String, Object?>{
-                    'media': <Map<String, Object?>>[
-                      <String, Object?>{
-                        'id': 101,
-                        'type': 'MANGA',
-                        'isAdult': false,
-                        'title': <String, Object?>{'english': 'Safe Manga'},
-                        'coverImage': <String, Object?>{
-                          'large': 'https://s4.anilist.co/safe.jpg',
-                        },
-                      },
-                      <String, Object?>{
-                        'id': 202,
-                        'type': 'MANGA',
-                        'isAdult': true,
-                        'title': <String, Object?>{'english': 'Adult Manga'},
-                      },
-                    ],
-                  },
-                },
-              }),
+              jsonEncode(<String, Object?>{'id': 42, 'label': 'new-tag'}),
+              201,
+            );
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      addTearDown(client.close);
+
+      expect(await client.ensureTag('keigosub'), 7);
+      expect(calls, const <String>['GET /api/v3/tag']);
+
+      expect(await client.ensureTag('  new-tag  '), 42);
+      expect(calls, const <String>[
+        'GET /api/v3/tag',
+        'GET /api/v3/tag',
+        'POST /api/v3/tag',
+      ]);
+
+      await expectLater(
+        () => client.ensureTag('   '),
+        throwsA(isA<ValidationError>()),
+      );
+
+      final malformedClient = SonarrClient(
+        baseUrl: 'http://sonarr.internal:8989',
+        apiKey: 'sonarr-key',
+        httpClient: MockClient((request) async {
+          if (request.method == 'GET') {
+            return http.Response('[]', 200);
+          }
+          return http.Response('{"id":"not-an-int","label":"keigosub"}', 201);
+        }),
+      );
+      addTearDown(malformedClient.close);
+
+      await expectLater(
+        () => malformedClient.ensureTag('keigosub'),
+        throwsA(isA<UpstreamError>()),
+      );
+    });
+
+    test('ArrV3Client.ensureTag recovers from concurrent 400/409 creation races and rethrows genuine 400', () async {
+      // (a) 400 race recovery when a concurrent writer inserted keigosub between GET and POST
+      var getCount400 = 0;
+      final race400Client = RadarrClient(
+        baseUrl: 'http://radarr.internal:7878',
+        apiKey: 'radarr-key',
+        httpClient: MockClient((request) async {
+          if (request.method == 'GET' && request.url.path == '/api/v3/tag') {
+            getCount400 += 1;
+            return http.Response(
+              jsonEncode(
+                getCount400 == 1
+                    ? const <Map<String, Object?>>[]
+                    : const <Map<String, Object?>>[
+                        <String, Object?>{'id': 11, 'label': '  KeigoSub  '},
+                      ],
+              ),
               200,
             );
-          }),
-        );
+          }
+          if (request.method == 'POST' && request.url.path == '/api/v3/tag') {
+            return http.Response('{"message":"Should be unique"}', 400);
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      addTearDown(race400Client.close);
+      expect(await race400Client.ensureTag('keigosub'), 11);
+      expect(getCount400, 2);
 
-        final sfw = await client.discover(mediaType: MediaType.manga);
-        expect(capturedVariables.first['type'], 'MANGA');
-        expect(capturedVariables.first['isAdult'], isFalse);
-        expect(sfw, hasLength(1));
+      // (b) 409 race recovery
+      var getCount409 = 0;
+      final race409Client = SonarrClient(
+        baseUrl: 'http://sonarr.internal:8989',
+        apiKey: 'sonarr-key',
+        httpClient: MockClient((request) async {
+          if (request.method == 'GET' && request.url.path == '/api/v3/tag') {
+            getCount409 += 1;
+            return http.Response(
+              jsonEncode(
+                getCount409 == 1
+                    ? const <Map<String, Object?>>[]
+                    : const <Map<String, Object?>>[
+                        <String, Object?>{'id': 23, 'label': 'keigosub'},
+                      ],
+              ),
+              200,
+            );
+          }
+          if (request.method == 'POST' && request.url.path == '/api/v3/tag') {
+            return http.Response('{"message":"Conflict"}', 409);
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      addTearDown(race409Client.close);
+      expect(await race409Client.ensureTag('keigosub'), 23);
+      expect(getCount409, 2);
 
-        final adultAllowed = await client.search(
-          mediaType: MediaType.anime,
-          query: 'test',
-          allowAdult: true,
-        );
-        expect(capturedVariables[1]['type'], 'ANIME');
-        expect(capturedVariables[1].containsKey('isAdult'), isFalse);
-        expect(adultAllowed, hasLength(2));
+      // (c) genuine 400 rethrow when tag is still missing on re-fetch
+      var getCountMissing = 0;
+      final missingClient = RadarrClient(
+        baseUrl: 'http://radarr.internal:7878',
+        apiKey: 'radarr-key',
+        httpClient: MockClient((request) async {
+          if (request.method == 'GET' && request.url.path == '/api/v3/tag') {
+            getCountMissing += 1;
+            return http.Response('[]', 200);
+          }
+          if (request.method == 'POST' && request.url.path == '/api/v3/tag') {
+            return http.Response('{"message":"Invalid label"}', 400);
+          }
+          return http.Response('{}', 404);
+        }),
+      );
+      addTearDown(missingClient.close);
+      await expectLater(
+        () => missingClient.ensureTag('keigosub'),
+        throwsA(isA<ValidationError>()),
+      );
+      expect(getCountMissing, 2);
+    });
 
-        await expectLater(
-          client.discover(mediaType: MediaType.movie),
-          throwsA(isA<ValidationError>()),
-        );
-      },
-    );
-  });
-
-  group('Arr, Scryer, and media server clients', () {
     test('RadarrClient, SonarrClient, and ScryerClient call expected endpoints and auth headers', () async {
       final radarr = RadarrClient(
         baseUrl: 'http://radarr.internal:7878',

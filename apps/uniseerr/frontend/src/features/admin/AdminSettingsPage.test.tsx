@@ -83,6 +83,20 @@ describe('AdminSettingsPage Instances & Users', () => {
       if (url.endsWith('/api/v1/instances/jf-1/test')) {
         return Response.json({ ok: false, message: 'Connection refused' });
       }
+      if (url.endsWith('/api/v1/library/sync') && init?.method === 'POST') {
+        return Response.json({
+          synced: 14,
+          instances: [
+            {
+              instanceId: 'jf-1',
+              instanceName: 'Main Jellyfin',
+              kind: 'jellyfin',
+              ok: true,
+              synced: 14,
+            },
+          ],
+        });
+      }
       if (url.endsWith('/api/v1/users/u2') && init?.method === 'PATCH') {
         return new Promise<Response>((resolve) => {
           resolveBobPatch = resolve;
@@ -126,6 +140,18 @@ describe('AdminSettingsPage Instances & Users', () => {
     expect(await screen.findByText('Primary Inkarr')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Acquisition' })).toBeVisible();
     expect(screen.getByRole('heading', { name: 'Media Servers' })).toBeVisible();
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes('/api/v1/instances/capabilities')),
+    ).toBe(false);
+
+    // Sync Media Servers triggers POST /api/v1/library/sync and reports count.
+    await user.click(screen.getByRole('button', { name: 'Sync Media Servers' }));
+    expect(await screen.findByText('Synced 14 items')).toBeVisible();
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => String(url).endsWith('/api/v1/library/sync') && init?.method === 'POST',
+      ),
+    ).toBe(true);
 
     // Test All shows live pass/fail summary.
     await user.click(screen.getByRole('button', { name: 'Test All' }));

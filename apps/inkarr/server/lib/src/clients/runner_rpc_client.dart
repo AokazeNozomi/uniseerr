@@ -5,6 +5,21 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/inkarr_models.dart';
 
+/// Validates, trims, lowercases, strips trailing dots, deduplicates, and sorts
+/// declared extension hosts via [canonicalizeAllowedHosts].
+///
+/// Returns an empty list when [rawHosts] is empty or contains only blank
+/// entries. Throws [ValidationError] on invalid entries (including
+/// single-label domains, bare wildcards, reserved internal domains, leading
+/// dots, or non-public IP literals).
+List<String> normalizeDeclaredHosts(List<String> rawHosts) {
+  final hasNonBlank = rawHosts.any((entry) => entry.trim().isNotEmpty);
+  if (!hasNonBlank) {
+    return const <String>[];
+  }
+  return canonicalizeAllowedHosts(rawHosts);
+}
+
 /// Extension entry parsed from a multi-ecosystem repository index by
 /// `inkarr-runner`.
 @immutable
@@ -19,6 +34,7 @@ final class RunnerCatalogEntry {
     this.languages = const <String>[],
     this.contentRating = 'unknown',
     this.apiFamily,
+    this.allowedHosts = const <String>[],
   });
 
   factory RunnerCatalogEntry.fromJson(
@@ -48,6 +64,31 @@ final class RunnerCatalogEntry {
         : const <String>[];
     final rawRating = json['contentRating'] ?? json['content_rating'];
     final rawApiFamily = json['apiFamily'] ?? json['api_family'];
+    final rawAllowedHosts =
+        json['allowedHosts'] ?? json['allowed_hosts'] ?? json['hosts'];
+    final List<String> allowedHosts;
+    if (rawAllowedHosts == null) {
+      allowedHosts = const <String>[];
+    } else if (rawAllowedHosts is! List) {
+      throw const FormatException(
+        'Catalog entry allowedHosts must be a list of strings.',
+      );
+    } else {
+      final hostStrings = <String>[];
+      for (final item in rawAllowedHosts) {
+        if (item is! String) {
+          throw const FormatException(
+            'Catalog entry allowedHosts entries must be strings.',
+          );
+        }
+        hostStrings.add(item);
+      }
+      try {
+        allowedHosts = normalizeDeclaredHosts(hostStrings);
+      } on ValidationError catch (error) {
+        throw FormatException(error.message);
+      }
+    }
     return RunnerCatalogEntry(
       id: id.trim(),
       ecosystem: ecosystem,
@@ -62,6 +103,7 @@ final class RunnerCatalogEntry {
       apiFamily: rawApiFamily is String && rawApiFamily.trim().isNotEmpty
           ? rawApiFamily.trim()
           : null,
+      allowedHosts: allowedHosts,
     );
   }
 
@@ -74,6 +116,7 @@ final class RunnerCatalogEntry {
   final List<String> languages;
   final String contentRating;
   final String? apiFamily;
+  final List<String> allowedHosts;
 }
 
 /// Chapter descriptor returned by `inkarr-runner` for a manga item.

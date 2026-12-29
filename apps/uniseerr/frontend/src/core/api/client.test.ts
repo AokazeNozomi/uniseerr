@@ -68,7 +68,7 @@ describe('apiFetch', () => {
       }),
     );
 
-    await expect(apiFetch('/api/v1/library')).rejects.toBeInstanceOf(ApiError);
+    await expect(apiFetch('/api/v1/requests')).rejects.toBeInstanceOf(ApiError);
     expect(listener).toHaveBeenCalledTimes(1);
     window.removeEventListener('uniseerr:unauthorized', listener);
   });

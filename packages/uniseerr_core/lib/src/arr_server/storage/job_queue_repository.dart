@@ -20,6 +20,7 @@ final class JobQueueRepository {
     required Map<String, Object?> payload,
     int maxAttempts = 3,
     DateTime? nextRunAt,
+    DateTime? now,
   }) {
     return _manager.runInImmediateTransaction(
       (database) => enqueueInTransaction(
@@ -28,6 +29,7 @@ final class JobQueueRepository {
         payload: payload,
         maxAttempts: maxAttempts,
         nextRunAt: nextRunAt,
+        now: now,
       ),
     );
   }
@@ -39,9 +41,10 @@ final class JobQueueRepository {
     required Map<String, Object?> payload,
     int maxAttempts = 3,
     DateTime? nextRunAt,
+    DateTime? now,
   }) {
-    final nowUtc = DateTime.now().toUtc();
-    final now = formatSqliteUtcTimestamp(nowUtc);
+    final nowUtc = (now ?? DateTime.now()).toUtc();
+    final createdAt = formatSqliteUtcTimestamp(nowUtc);
     final scheduled = formatSqliteUtcTimestamp(nextRunAt ?? nowUtc);
     database.execute(
       'INSERT INTO job_queue ('
@@ -54,8 +57,8 @@ final class JobQueueRepository {
         'pending',
         maxAttempts,
         scheduled,
-        now,
-        now,
+        createdAt,
+        createdAt,
       ],
     );
     final id = database.lastInsertRowId;

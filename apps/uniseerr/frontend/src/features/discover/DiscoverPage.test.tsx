@@ -1,7 +1,7 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthGate } from '../../app/AuthGate';
 import { ToastProvider } from '../../core/ui/ToastProvider';
@@ -34,9 +34,13 @@ function renderRoute(
                 <Route path="/" element={<DiscoverPage />} />
                 <Route
                   path="/media/:mediaType/:providerId/:externalId"
-                  element={<MediaDetailPage />}
+                  element={
+                    <>
+                      <MediaDetailPage />
+                      <Link to="/media/audio/sample/NEXT999">Next Item</Link>
+                    </>
+                  }
                 />
-                <Route path="/watch-rules" element={<div>Watch Rules Destination</div>} />
                 <Route path="/extensions" element={<div>Extensions Destination</div>} />
               </Routes>
             </AuthGate>
@@ -124,10 +128,50 @@ describe('DiscoverPage & MediaDetailPage', () => {
     renderRoute('/?q=mixed&provider=anilist&mediaType=manga');
     expect(await screen.findByText('Mixed Search Hit')).toBeInTheDocument();
     expect(screen.getByText('anilist')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Watch this search' })).toHaveAttribute(
-      'href',
-      '/watch-rules?query=mixed&providerId=anilist&mediaType=manga',
-    );
+    expect(screen.queryByRole('link', { name: 'Watch this search' })).not.toBeInTheDocument();
+  });
+
+  it('builds category tabs dynamically from enabled extensions media arrays', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus());
+      }
+      if (url.startsWith('/api/v1/discover/providers')) {
+        return Response.json({
+          items: [
+            {
+              id: 'sample-audio',
+              name: 'Sample Audio',
+              media: ['audio', 'manga'],
+              contentRating: 'safe',
+              languages: ['en'],
+              rails: [],
+              showInDiscover: true,
+              isBuiltin: false,
+            },
+            {
+              id: 'tmdb',
+              name: 'TMDB',
+              media: ['movie'],
+              contentRating: 'safe',
+              languages: ['en'],
+              rails: [],
+              showInDiscover: true,
+              isBuiltin: true,
+            },
+          ],
+        });
+      }
+      return Response.json({ rails: [], items: [], hasMoreRails: false });
+    });
+
+    renderRoute('/');
+    await screen.findByRole('tab', { name: 'Audio' });
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(['All', 'Audio', 'Manga', 'Movies']);
+    expect(screen.queryByRole('tab', { name: 'TV' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Anime' })).not.toBeInTheDocument();
   });
 
   it('supports See all rail browse with stripped rail id, Load more pagination, and failedProviders retry chip', async () => {
@@ -265,22 +309,20 @@ describe('DiscoverPage & MediaDetailPage', () => {
     expect(screen.queryByRole('link', { name: 'Manage Extensions' })).not.toBeInTheDocument();
   });
 
-  it('loads MediaDetailPage hero without eager /releases fetch and hides request note for admins and available items', async () => {
+  it('loads MediaDetailPage without /releases, submits sourceUrl and translate, and resets translate on submit and item change', async () => {
     const user = userEvent.setup();
-    let releaseCalls = 0;
+    const requestBodies: Record<string, unknown>[] = [];
+    const seenUrls: string[] = [];
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
+      seenUrls.push(url);
       if (url.endsWith('/api/v1/auth/status')) {
         return Response.json(makeAuthStatus({ role: 'user', effectiveAllowAdult: true, allowAdult: true }));
       }
-      if (url.includes('/releases')) {
-        releaseCalls += 1;
-        return Response.json({
-          releases: [
-            { id: 'rel-1', title: 'FLAC Lossless Edition', format: 'FLAC', sizeLabel: '420 MB' },
-          ],
-        });
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        requestBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ id: `req-${requestBodies.length}`, status: 'pending' }, { status: 201 });
       }
       if (url.startsWith('/api/v1/discover/manga/sample/EXT000123')) {
         return Response.json({
@@ -289,12 +331,22 @@ describe('DiscoverPage & MediaDetailPage', () => {
           externalId: 'EXT000123',
           title: 'Hero Detail Work',
           overview: 'Catalog overview text.',
+          canonicalUrl: 'https://catalog.example.com/work/EXT000123',
           isAdult: true,
           availabilityStatus: 'none',
-          supportsReleasePicker: true,
           mediaServerLinks: [
             { label: 'Open in Komga', service: 'komga', url: 'https://komga.example.com/series/1' },
           ],
+        });
+      }
+      if (url.startsWith('/api/v1/discover/audio/sample/NEXT999')) {
+        return Response.json({
+          mediaType: 'audio',
+          providerId: 'sample',
+          externalId: 'NEXT999',
+          title: 'Next Audio Work',
+          canonicalUrl: 'https://catalog.example.com/work/NEXT999',
+          availabilityStatus: 'none',
         });
       }
       return Response.json({ ok: true });
@@ -310,18 +362,51 @@ describe('DiscoverPage & MediaDetailPage', () => {
       'href',
       'https://komga.example.com/series/1',
     );
-    expect(releaseCalls).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Releases' })).not.toBeInTheDocument();
+    expect(seenUrls.some((url) => url.includes('/releases'))).toBe(false);
     expect(screen.getByRole('button', { name: 'Add note' })).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Releases' }));
-    expect(await screen.findByText('FLAC Lossless Edition')).toBeInTheDocument();
-    expect(releaseCalls).toBe(1);
+    const translateCheckbox = screen.getByRole('checkbox', {
+      name: 'Needs translation (KeigoSub)',
+    });
+    expect(translateCheckbox).not.toBeChecked();
+
+    await user.click(translateCheckbox);
+    expect(translateCheckbox).toBeChecked();
+
+    // Navigating to a different item resets the checkbox to false.
+    await user.click(screen.getByRole('link', { name: 'Next Item' }));
+    expect(await screen.findByRole('heading', { name: 'Next Audio Work' })).toBeInTheDocument();
+    const nextTranslateCheckbox = screen.getByRole('checkbox', {
+      name: 'Needs translation (KeigoSub)',
+    });
+    expect(nextTranslateCheckbox).not.toBeChecked();
+
+    // Submitting with translate checked sends sourceUrl + translate: true and resets checkbox.
+    await user.click(nextTranslateCheckbox);
+    await user.click(screen.getByRole('button', { name: 'Request' }));
+    await waitFor(() => expect(requestBodies).toHaveLength(1));
+    expect(requestBodies[0]).toMatchObject({
+      mediaType: 'audio',
+      providerId: 'sample',
+      externalId: 'NEXT999',
+      sourceUrl: 'https://catalog.example.com/work/NEXT999',
+      translate: true,
+    });
+    expect(requestBodies[0]).not.toHaveProperty('releaseId');
+    expect(requestBodies[0]).not.toHaveProperty('targetInstanceId');
+    expect(requestBodies[0]).not.toHaveProperty('releaseOverride');
+    await waitFor(() => expect(nextTranslateCheckbox).not.toBeChecked());
     unmount();
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.endsWith('/api/v1/auth/status')) {
         return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        requestBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Response.json({ id: 'req-admin', status: 'approved' }, { status: 201 });
       }
       return Response.json({
         mediaType: 'movie',
@@ -335,7 +420,17 @@ describe('DiscoverPage & MediaDetailPage', () => {
     renderRoute('/media/movie/tmdb/55', { role: 'admin' });
     expect(await screen.findByRole('heading', { name: 'Admin Owned Film' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Add note' })).not.toBeInTheDocument();
-    await waitFor(() => expect(releaseCalls).toBe(1));
+    expect(screen.getByRole('checkbox', { name: 'Needs translation (KeigoSub)' })).not.toBeChecked();
+    await user.click(screen.getByRole('button', { name: 'Request' }));
+    await waitFor(() => expect(requestBodies).toHaveLength(2));
+    expect(requestBodies[1]).toMatchObject({
+      mediaType: 'movie',
+      providerId: 'tmdb',
+      externalId: '55',
+      translate: false,
+    });
+    expect(requestBodies[1]).not.toHaveProperty('sourceUrl');
+    expect(seenUrls.some((url) => url.includes('/releases'))).toBe(false);
   });
 
   it('shows error banner on failed Load more batch and retries the same railOffset instead of skipping rails', async () => {
@@ -349,7 +444,20 @@ describe('DiscoverPage & MediaDetailPage', () => {
         return Response.json(makeAuthStatus());
       }
       if (url.startsWith('/api/v1/discover/providers')) {
-        return Response.json({ items: [] });
+        return Response.json({
+          items: [
+            {
+              id: 'ext',
+              name: 'Ext',
+              media: ['movie'],
+              contentRating: 'safe',
+              languages: ['en'],
+              rails: [],
+              showInDiscover: true,
+              isBuiltin: false,
+            },
+          ],
+        });
       }
       if (url.startsWith('/api/v1/discover?')) {
         const parsed = new URL(url, 'http://localhost');
@@ -462,5 +570,68 @@ describe('DiscoverPage & MediaDetailPage', () => {
 
     await user.click(screen.getByRole('button', { name: 'Load more' }));
     expect(await screen.findByText('Later Batch Movie')).toBeInTheDocument();
+  });
+
+  it('recovers from stale ?mediaType= query param once providers finish loading', async () => {
+    const discoverUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus());
+      }
+      if (url.startsWith('/api/v1/discover/providers')) {
+        return Response.json({
+          items: [
+            {
+              id: 'tmdb',
+              name: 'TMDB',
+              media: ['movie', 'tv'],
+              contentRating: 'safe',
+              languages: ['en'],
+              rails: [],
+              showInDiscover: true,
+              isBuiltin: true,
+            },
+          ],
+        });
+      }
+      if (url.startsWith('/api/v1/discover?')) {
+        discoverUrls.push(url);
+        const parsed = new URL(url, 'http://localhost');
+        if (parsed.searchParams.get('mediaType') === 'anime') {
+          return Response.json({ rails: [], items: [], hasMoreRails: false });
+        }
+        return Response.json({
+          rails: [
+            {
+              id: 'tmdb:trending',
+              title: 'Trending Movies',
+              providerId: 'tmdb',
+              mediaType: 'movie',
+              items: [
+                {
+                  mediaType: 'movie',
+                  providerId: 'tmdb',
+                  externalId: '501',
+                  title: 'Recovered Rail Movie',
+                  availabilityStatus: 'none',
+                },
+              ],
+            },
+          ],
+          hasMoreRails: false,
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderRoute('/?mediaType=anime');
+    expect(await screen.findByText('Recovered Rail Movie')).toBeInTheDocument();
+    expect(screen.queryByText('Nothing to discover yet')).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('tab', { name: 'Anime' })).not.toBeInTheDocument();
+    expect(
+      discoverUrls.some((url) => new URL(url, 'http://localhost').searchParams.get('mediaType') === 'all'),
+    ).toBe(true);
   });
 });

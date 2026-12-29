@@ -43,11 +43,13 @@ it('keeps the missing-key warning after health success and focuses the write-onl
   await user.click(screen.getByText('Test Connection'));
   await waitFor(() => expect(screen.getAllByText(message)).toHaveLength(2));
   expect(screen.getByText('API key missing')).toBeVisible();
+  expect(screen.getByText('Requests require a Scryer API key.')).toBeVisible();
+  expect(screen.queryByText(/Library sync and requests require a Scryer API key/)).toBeNull();
   await user.click(screen.getByText('Add API key'));
   const field = screen.getByLabelText('API Key (write-only)');
   await waitFor(() => expect(field).toHaveFocus());
   expect(field).toHaveAttribute('type', 'password');
-  expect(field).toHaveAccessibleDescription(/library sync and requests/);
+  expect(field).toHaveAccessibleDescription(/requires an API key for requests\./);
   await user.type(field, 'test-value');
   await user.click(screen.getByText('Save Changes'));
   expect(await screen.findByText('API Key Set')).toBeVisible();

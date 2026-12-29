@@ -10,7 +10,6 @@ import 'service_instance_repository.dart';
 import 'settings_repository.dart';
 import 'uniseerr_models.dart';
 import 'user_repository.dart';
-import 'watch_rule_repository.dart';
 
 /// SQLite WAL database and repository facade for UniSeerr.
 class UniseerrDatabase {
@@ -31,7 +30,6 @@ class UniseerrDatabase {
     manager,
     hasAdultRequestForMedia: requests.hasAdultRequestForMedia,
   );
-  late final WatchRuleRepository watchRules = WatchRuleRepository(manager);
   late final MetadataExtensionRepository metadataExtensions =
       MetadataExtensionRepository(manager);
 
@@ -937,95 +935,4 @@ class UniseerrDatabase {
 
   int countQuotaEventsSince(int userId, DateTime sinceUtc) =>
       requests.countQuotaEventsSince(userId, sinceUtc);
-
-  // ---------------------------------------------------------------------------
-  // Watch Rules
-  // ---------------------------------------------------------------------------
-
-  WatchRuleRecord createWatchRule({
-    required int userId,
-    required String name,
-    required MediaType mediaType,
-    required String providerId,
-    required String query,
-    int maxPages = 3,
-    bool isAdult = false,
-    bool autoRequest = false,
-    bool enabled = true,
-    DateTime? now,
-  }) => watchRules.createWatchRule(
-    userId: userId,
-    name: name,
-    mediaType: mediaType,
-    providerId: providerId,
-    query: query,
-    maxPages: maxPages,
-    isAdult: isAdult,
-    autoRequest: autoRequest,
-    enabled: enabled,
-    now: now,
-  );
-
-  WatchRuleRecord? getWatchRuleById(int ruleId) =>
-      watchRules.getWatchRuleById(ruleId);
-
-  WatchRuleRecord? updateWatchRule(
-    int id, {
-    String? name,
-    String? query,
-    int? maxPages,
-    bool? isAdult,
-    bool? autoRequest,
-    bool? enabled,
-    bool? autoPaused,
-    bool resetLastChecked = false,
-    DateTime? now,
-  }) => watchRules.updateWatchRule(
-    id,
-    name: name,
-    query: query,
-    maxPages: maxPages,
-    isAdult: isAdult,
-    autoRequest: autoRequest,
-    enabled: enabled,
-    autoPaused: autoPaused,
-    resetLastChecked: resetLastChecked,
-    now: now,
-  );
-
-  List<WatchRuleRecord> listScheduledCandidateRules() =>
-      watchRules.listScheduledCandidateRules();
-
-  List<WatchRuleMatchCandidate> filterUnseenWatchRuleMatches(
-    int ruleId,
-    List<WatchRuleMatchCandidate> candidates,
-  ) => watchRules.filterUnseenMatches(ruleId, candidates);
-
-  List<WatchRuleMatchCandidate> recordNewWatchRuleMatches(
-    int ruleId,
-    List<WatchRuleMatchCandidate> candidates, {
-    DateTime? now,
-  }) => watchRules.recordNewMatches(ruleId, candidates, now: now);
-
-  void touchWatchRuleChecked(int id, DateTime checkedAt) =>
-      watchRules.touchWatchRuleChecked(id, checkedAt);
-
-  List<WatchRuleRecord> listWatchRules({
-    int? userId,
-    bool? allowAdult,
-    bool? enabledOnly,
-  }) => watchRules.listWatchRules(
-    userId: userId,
-    allowAdult: allowAdult,
-    enabledOnly: enabledOnly,
-  );
-
-  int pauseAdultRulesForUser(int userId, {DateTime? now}) =>
-      watchRules.pauseAdultRulesForUser(userId, now: now);
-
-  int pauseAllAdultRules({DateTime? now}) =>
-      watchRules.pauseAllAdultRules(now: now);
-
-  bool deleteWatchRule(int ruleId, {int? userId}) =>
-      watchRules.deleteWatchRule(ruleId, userId: userId);
 }

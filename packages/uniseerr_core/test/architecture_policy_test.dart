@@ -480,4 +480,410 @@ void main() {
     }
     expect(violations, isEmpty);
   });
+
+  test(
+    'FulfillmentClient stays restricted to status and request operations',
+    () {
+      final file = File(
+        path.join(
+          repoRoot.path,
+          'packages/uniseerr_core/lib/src/fulfillment/fulfillment_client.dart',
+        ),
+      );
+      final stripped = _stripComments(file.readAsStringSync());
+      const forbiddenTokens = <String>[
+        '/catalog',
+        '/releases',
+        '/library',
+        'browseCatalog',
+        'searchCatalog',
+        'getCatalogItem',
+        'fetchCoverBytes',
+        'searchReleases',
+        'listLibrary',
+        'getLibraryItem',
+        'runLibraryAction',
+      ];
+      final violations = <String>[
+        for (final token in forbiddenTokens)
+          if (stripped.contains(token)) token,
+      ];
+      expect(violations, isEmpty);
+    },
+  );
+
+  test('apps/uniseerr/lib excludes removed fulfillment proxy, arr_server, and watch_rule references', () {
+    const forbiddenTokens = <String>[
+      '/api/v1/catalog/browse',
+      '/api/v1/releases/search',
+      'fulfillmentCoverRef',
+      'searchReleases',
+      'arr_server',
+      'watch_rule',
+    ];
+    const allowedPerToken = <String, Set<String>>{
+      // UniSeerr's own extension-backed Discover browse route (not an *arr proxy).
+      '/api/v1/catalog/browse': <String>{
+        'apps/uniseerr/lib/src/routes/discover_routes.dart',
+      },
+      // Historical SQLite migration DDL must stay intact for existing DBs.
+      'watch_rule': <String>{
+        'apps/uniseerr/lib/src/storage/uniseerr_database.dart',
+      },
+    };
+    final libDir = Directory(path.join(repoRoot.path, 'apps/uniseerr/lib'));
+    final violations = <String>[];
+    for (final file in _listFiles(
+      libDir,
+      include: (filePath) => filePath.endsWith('.dart'),
+    )) {
+      final relative = _relativeTo(repoRoot, file);
+      final stripped = _stripComments(file.readAsStringSync());
+      for (final token in forbiddenTokens) {
+        if (!stripped.contains(token)) {
+          continue;
+        }
+        final allowed = allowedPerToken[token];
+        if (allowed != null && allowed.contains(relative)) {
+          continue;
+        }
+        violations.add('$relative -> $token');
+      }
+    }
+    expect(violations, isEmpty);
+  });
+
+  test('Inkarr, Phonarr, and system docs allow X-Api-Key only on Fulfillment status and request routes', () {
+    const scanDirs = <String>[
+      'apps/inkarr/server/lib',
+      'apps/phonarr/server/lib',
+      'packages/uniseerr_core/lib/src/arr_server',
+    ];
+    const registryFile =
+        'packages/uniseerr_core/lib/src/arr_server/http/route_registry.dart';
+    const expectedAllowlisted = <String, Set<(String, String)>>{
+      'packages/uniseerr_core/lib/src/arr_server/extensions/system_docs_routes.dart':
+          <(String, String)>{('GET', '/api/v1/system/status')},
+      'apps/inkarr/server/lib/src/routes/fulfillment_routes.dart':
+          <(String, String)>{
+            ('POST', '/api/v1/requests'),
+            ('GET', '/api/v1/requests'),
+            ('GET', '/api/v1/requests/status'),
+            ('DELETE', '/api/v1/requests/<id>'),
+            ('POST', '/api/v1/requests/<id>/cancel'),
+          },
+      'apps/phonarr/server/lib/src/routes/fulfillment_routes.dart':
+          <(String, String)>{
+            ('POST', '/api/v1/requests'),
+            ('GET', '/api/v1/requests'),
+            ('GET', '/api/v1/requests/status'),
+            ('DELETE', '/api/v1/requests/<id>'),
+            ('POST', '/api/v1/requests/<id>/cancel'),
+          },
+    };
+    final allowApiKeyWordPattern = RegExp(r'\ballowApiKey\b');
+    final allowApiKeyNamedPattern = RegExp(r'\ballowApiKey\s*:');
+    final violations = <String>[];
+
+    for (final scanDir in scanDirs) {
+      final dir = Directory(path.join(repoRoot.path, scanDir));
+      for (final file in _listFiles(
+        dir,
+        include: (filePath) => filePath.endsWith('.dart'),
+      )) {
+        final relative = _relativeTo(repoRoot, file);
+        final stripped = _stripComments(file.readAsStringSync());
+        if (relative == registryFile) {
+          continue;
+        }
+        final expected = expectedAllowlisted[relative];
+        if (expected == null) {
+          if (allowApiKeyWordPattern.hasMatch(stripped)) {
+            violations.add(
+              '$relative: unexpected allowApiKey reference outside allowlisted route files',
+            );
+          }
+          continue;
+        }
+        final calls = _parseProtectedRouteCalls(stripped);
+        final actualAllowed = <(String, String)>{};
+        var parsedNamedArgs = 0;
+        for (final call in calls) {
+          if (call.allowApiKeyLiteral == null) {
+            continue;
+          }
+          parsedNamedArgs += 1;
+          if (call.allowApiKeyLiteral != 'true' &&
+              call.allowApiKeyLiteral != 'false') {
+            violations.add(
+              '$relative: ${call.method} ${call.routePath} must pass boolean literal for allowApiKey (got "${call.allowApiKeyLiteral}")',
+            );
+            continue;
+          }
+          if (call.allowApiKeyLiteral == 'true') {
+            actualAllowed.add((call.method, call.routePath));
+          }
+        }
+        final totalNamedOccurrences = allowApiKeyNamedPattern
+            .allMatches(stripped)
+            .length;
+        if (totalNamedOccurrences != parsedNamedArgs) {
+          violations.add(
+            '$relative: found $totalNamedOccurrences allowApiKey: occurrences but parsed $parsedNamedArgs on addProtected[12]? calls',
+          );
+        }
+        final missing = expected.difference(actualAllowed);
+        final unexpected = actualAllowed.difference(expected);
+        if (missing.isNotEmpty || unexpected.isNotEmpty) {
+          violations.add(
+            '$relative: allowApiKey: true mismatch (missing: $missing, unexpected: $unexpected)',
+          );
+        }
+      }
+    }
+    expect(violations, isEmpty);
+  });
+
+  test('_stripComments preserves raw and triple-quoted Dart strings without desynchronizing', () {
+    const sample = r'''
+final raw = r'not a comment /* keep';
+final rawDouble = r"slash \\"; /* drop me */
+final rawTriple = r"""
+// keep line
+/* keep block
+""";
+final triple = """
+\"keep\" /* keep */
+""";
+final kept = 'after'; // drop trailing
+''';
+    final stripped = _stripComments(sample);
+    expect(stripped, contains("r'not a comment /* keep'"));
+    expect(stripped, contains(r'r"slash \\"'));
+    expect(stripped, isNot(contains('drop me')));
+    expect(stripped, contains('// keep line'));
+    expect(stripped, contains('/* keep block'));
+    expect(stripped, contains('/* keep */'));
+    expect(stripped, contains("final kept = 'after';"));
+    expect(stripped, isNot(contains('drop trailing')));
+  });
+}
+
+bool _isIdentifierChar(int code) {
+  return (code >= 0x61 && code <= 0x7A) ||
+      (code >= 0x41 && code <= 0x5A) ||
+      (code >= 0x30 && code <= 0x39) ||
+      code == 0x5F ||
+      code == 0x24;
+}
+
+int _scanDartStringEnd(String source, int start) {
+  var index = start;
+  var isRaw = false;
+  if (source.codeUnitAt(index) == 0x72 &&
+      index + 1 < source.length &&
+      (source.codeUnitAt(index + 1) == 0x27 ||
+          source.codeUnitAt(index + 1) == 0x22) &&
+      (index == 0 || !_isIdentifierChar(source.codeUnitAt(index - 1)))) {
+    isRaw = true;
+    index++;
+  }
+  final quote = source.codeUnitAt(index);
+  if (quote != 0x27 && quote != 0x22) {
+    return -1;
+  }
+  final isTriple =
+      index + 2 < source.length &&
+      source.codeUnitAt(index + 1) == quote &&
+      source.codeUnitAt(index + 2) == quote;
+  if (isTriple) {
+    final delim = String.fromCharCodes(<int>[quote, quote, quote]);
+    index += 3;
+    while (index < source.length) {
+      if (!isRaw &&
+          source.codeUnitAt(index) == 0x5C &&
+          index + 1 < source.length) {
+        index += 2;
+        continue;
+      }
+      if (source.startsWith(delim, index)) {
+        return index + 3;
+      }
+      index++;
+    }
+    return source.length;
+  }
+  index++;
+  while (index < source.length) {
+    final current = source.codeUnitAt(index);
+    if (!isRaw && current == 0x5C && index + 1 < source.length) {
+      index += 2;
+      continue;
+    }
+    if (current == quote) {
+      return index + 1;
+    }
+    index++;
+  }
+  return source.length;
+}
+
+String _stripComments(String source) {
+  final buffer = StringBuffer();
+  var index = 0;
+  while (index < source.length) {
+    final code = source.codeUnitAt(index);
+    if (code == 0x2F && index + 1 < source.length) {
+      final next = source.codeUnitAt(index + 1);
+      if (next == 0x2F) {
+        final newline = source.indexOf('\n', index + 2);
+        if (newline == -1) {
+          break;
+        }
+        buffer.write('\n');
+        index = newline + 1;
+        continue;
+      }
+      if (next == 0x2A) {
+        final close = source.indexOf('*/', index + 2);
+        if (close == -1) {
+          break;
+        }
+        index = close + 2;
+        continue;
+      }
+    }
+    final stringEnd = _scanDartStringEnd(source, index);
+    if (stringEnd != -1) {
+      buffer.write(source.substring(index, stringEnd));
+      index = stringEnd;
+      continue;
+    }
+    buffer.writeCharCode(code);
+    index++;
+  }
+  return buffer.toString();
+}
+
+final RegExp _addProtectedCallPattern = RegExp(r'\baddProtected[12]?\s*\(');
+final RegExp _stringLiteralPattern = RegExp(
+  r'''^(?:r?'''
+  r"'''"
+  r'''|r?"""|r?'|r")''',
+);
+final RegExp _allowApiKeyArgPattern = RegExp(r'^allowApiKey\s*:\s*([\s\S]*)$');
+
+List<({String method, String routePath, String? allowApiKeyLiteral})>
+_parseProtectedRouteCalls(String strippedSource) {
+  final results =
+      <({String method, String routePath, String? allowApiKeyLiteral})>[];
+  for (final match in _addProtectedCallPattern.allMatches(strippedSource)) {
+    final openParen = match.end - 1;
+    final closeParen = _findMatchingParen(strippedSource, openParen);
+    if (closeParen == -1) {
+      throw StateError(
+        'Unbalanced parenthesis in addProtected call at offset $openParen',
+      );
+    }
+    final argsSource = strippedSource.substring(openParen + 1, closeParen);
+    final args = _splitTopLevelArgs(argsSource);
+    if (args.length < 2) {
+      continue;
+    }
+    final method = _unquoteSimpleDartString(args[0].trim());
+    final routePath = _unquoteSimpleDartString(args[1].trim());
+    if (method == null || routePath == null) {
+      continue;
+    }
+    String? allowApiKeyLiteral;
+    for (var i = 2; i < args.length; i++) {
+      final argMatch = _allowApiKeyArgPattern.firstMatch(args[i].trim());
+      if (argMatch != null) {
+        allowApiKeyLiteral = argMatch.group(1)!.trim();
+      }
+    }
+    results.add((
+      method: method.toUpperCase(),
+      routePath: routePath,
+      allowApiKeyLiteral: allowApiKeyLiteral,
+    ));
+  }
+  return results;
+}
+
+int _findMatchingParen(String source, int openParenIndex) {
+  var depth = 0;
+  var index = openParenIndex;
+  while (index < source.length) {
+    final stringEnd = _scanDartStringEnd(source, index);
+    if (stringEnd != -1) {
+      index = stringEnd;
+      continue;
+    }
+    final code = source.codeUnitAt(index);
+    if (code == 0x28) {
+      depth++;
+    } else if (code == 0x29) {
+      depth--;
+      if (depth == 0) {
+        return index;
+      }
+    }
+    index++;
+  }
+  return -1;
+}
+
+List<String> _splitTopLevelArgs(String argsSource) {
+  final args = <String>[];
+  var parenDepth = 0;
+  var bracketDepth = 0;
+  var braceDepth = 0;
+  var start = 0;
+  var index = 0;
+  while (index < argsSource.length) {
+    final stringEnd = _scanDartStringEnd(argsSource, index);
+    if (stringEnd != -1) {
+      index = stringEnd;
+      continue;
+    }
+    final code = argsSource.codeUnitAt(index);
+    switch (code) {
+      case 0x28:
+        parenDepth++;
+      case 0x29:
+        parenDepth--;
+      case 0x5B:
+        bracketDepth++;
+      case 0x5D:
+        bracketDepth--;
+      case 0x7B:
+        braceDepth++;
+      case 0x7D:
+        braceDepth--;
+      case 0x2C:
+        if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
+          args.add(argsSource.substring(start, index));
+          start = index + 1;
+        }
+    }
+    index++;
+  }
+  if (start < argsSource.length) {
+    args.add(argsSource.substring(start));
+  }
+  return args;
+}
+
+String? _unquoteSimpleDartString(String token) {
+  final prefix = _stringLiteralPattern.firstMatch(token)?.group(0);
+  if (prefix == null) {
+    return null;
+  }
+  final isRaw = prefix.startsWith('r');
+  final quote = isRaw ? prefix.substring(1) : prefix;
+  if (!token.endsWith(quote) || token.length < prefix.length + quote.length) {
+    return null;
+  }
+  return token.substring(prefix.length, token.length - quote.length);
 }

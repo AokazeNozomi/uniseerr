@@ -40,6 +40,7 @@ final class InkarrApp {
     required this.libraryService,
     required this.metadataHydrator,
     required this.komgaNotifier,
+    required this.keigoSubClient,
     required this.webhookDispatcher,
     required this.prowlarrClient,
     required this.sabnzbdClient,
@@ -64,6 +65,7 @@ final class InkarrApp {
     http.Client? coverHttpClient,
     http.Client? runnerHttpClient,
     http.Client? komgaHttpClient,
+    http.Client? keigoSubHttpClient,
     http.Client? prowlarrHttpClient,
     http.Client? sabnzbdHttpClient,
     http.Client? qbittorrentHttpClient,
@@ -104,6 +106,13 @@ final class InkarrApp {
       httpClient: komgaHttpClient,
       redactor: effectiveRedactor,
       logger: effectiveLogger,
+    );
+
+    final keigoSubClient = KeigoSubClient(
+      baseUrl: config.keigosubUrl,
+      apiKey: config.keigosubApiKey,
+      httpClient: keigoSubHttpClient,
+      redactor: effectiveRedactor,
     );
 
     final webhookDispatcher = WebhookDispatcher(
@@ -224,6 +233,7 @@ final class InkarrApp {
       prowlarrClient: prowlarrClient,
       libraryService: libraryService,
       metadataHydrator: metadataHydrator,
+      keigoSubClient: keigoSubClient,
       webhookDispatcher: webhookDispatcher,
       anilistEnabled: config.anilistEnabled,
       clock: clock,
@@ -237,6 +247,7 @@ final class InkarrApp {
       libraryService: libraryService,
       webhookDispatcher: webhookDispatcher,
       metadataHydrator: metadataHydrator,
+      keigoSubClient: keigoSubClient,
       anilistEnabled: config.anilistEnabled,
       prowlarrClient: prowlarrClient,
       sabnzbdClient: sabnzbdClient,
@@ -316,6 +327,7 @@ final class InkarrApp {
       libraryService: libraryService,
       metadataHydrator: metadataHydrator,
       komgaNotifier: komgaNotifier,
+      keigoSubClient: keigoSubClient,
       webhookDispatcher: webhookDispatcher,
       prowlarrClient: prowlarrClient,
       sabnzbdClient: sabnzbdClient,
@@ -339,6 +351,7 @@ final class InkarrApp {
   final LibraryService libraryService;
   final MetadataHydrator metadataHydrator;
   final KomgaNotifier komgaNotifier;
+  final KeigoSubClient keigoSubClient;
   final WebhookDispatcher webhookDispatcher;
   final ProwlarrClient? prowlarrClient;
   final SabnzbdClient? sabnzbdClient;
@@ -352,6 +365,7 @@ final class InkarrApp {
   Future<void> close() async {
     await jobWorker.stop();
     komgaNotifier.dispose();
+    keigoSubClient.close();
     aniListClient.close();
     runnerClient.close();
     webhookDispatcher.close();

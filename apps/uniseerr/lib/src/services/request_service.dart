@@ -14,7 +14,6 @@ import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'cover_store.dart';
 import 'integration_service.dart';
-import 'library_sync_service.dart';
 import 'portal_serializers.dart';
 
 /// Handles media request creation, `AdultPolicy` gating, rolling quota
@@ -90,7 +89,18 @@ class RequestService {
     'note',
     'releaseId',
     'releaseTitle',
+    'sourceUrl',
+    'canonicalUrl',
+    'translate',
   };
+
+  static const Set<String> _fulfillmentOptionAllowlist = <String>{
+    'sourceLanguage',
+    'targetLanguage',
+    'lrcMode',
+  };
+
+  static const Set<String> _allowedLrcModes = <String>{'en-only', 'bilingual'};
 
   /// Creates a new media request enforcing `AdultPolicy`, rolling user quota,
   /// and auto-approval dispatch rules.
@@ -117,6 +127,12 @@ class RequestService {
 
     final coverUrl = PortalSerializers.optionalString(payload, 'coverUrl');
     _validateCoverUrl(coverUrl);
+    final sourceUrl = _parseSourceUrl(payload);
+    final rawTranslate = payload['translate'];
+    if (rawTranslate != null && rawTranslate is! bool) {
+      throw const ValidationError('Field "translate" must be a boolean.');
+    }
+    final translate = rawTranslate == true;
 
     final mediaId = CanonicalMediaId(
       mediaType: mediaType,
@@ -124,17 +140,10 @@ class RequestService {
       externalId: externalId,
     );
 
-    final releaseOverride = _parseReleaseOverride(payload);
-    final rawTargetInstanceId = PortalSerializers.optionalString(
+    final requestedInstanceId = PortalSerializers.optionalString(
       payload,
       'targetInstanceId',
     );
-    final overrideInstanceId = releaseOverride?['instanceId'];
-    final requestedInstanceId =
-        rawTargetInstanceId ??
-        (overrideInstanceId is String && overrideInstanceId.trim().isNotEmpty
-            ? overrideInstanceId.trim()
-            : null);
     ServiceInstanceRecord? targetInstance;
     if (requestedInstanceId != null) {
       targetInstance = database.getInstanceById(requestedInstanceId);
@@ -181,14 +190,15 @@ class RequestService {
           if (entry.key is String && !_reservedOptionKeys.contains(entry.key))
             entry.key as String: entry.value,
     };
+    _validateTranslationOptions(sanitizedOptions);
     final note = PortalSerializers.optionalString(payload, 'note');
-    final releaseId = PortalSerializers.optionalString(payload, 'releaseId');
     final options = <String, Object?>{
       ...sanitizedOptions,
       'coverUrl': ?coverUrl,
       'note': ?note,
       'targetInstanceId': ?requestedInstanceId,
-      'releaseId': ?releaseId,
+      'sourceUrl': ?sourceUrl,
+      'translate': translate,
     };
 
     final shouldAutoApprove =
@@ -218,7 +228,6 @@ class RequestService {
       status: initialStatus,
       fulfillmentInstanceId: requestedInstanceId,
       stage: shouldAutoApprove ? 'approved' : 'pending_approval',
-      releaseOverride: releaseOverride,
       options: options,
       now: now,
     );
@@ -531,6 +540,7 @@ class RequestService {
     bool clearMessage = false,
     String? error,
     bool eventIsAdult = false,
+    bool allowLibraryPromotion = true,
     String? libraryExternalId,
     Map<String, String>? libraryCanonicalIds,
     String? librarySubtitle,
@@ -626,7 +636,9 @@ class RequestService {
       return (record: latest, applied: false);
     }
 
-    if (nextStatus == RequestStatus.available && libraryMediaId != null) {
+    if (nextStatus == RequestStatus.available &&
+        libraryMediaId != null &&
+        allowLibraryPromotion) {
       final sameInstance =
           existingLibrary != null && existingLibrary.instanceId == instance.id;
       final mergedCanonicalIds = <String, String>{
@@ -660,7 +672,16 @@ class RequestService {
       );
     }
 
-    if (nextStatus == RequestStatus.available ||
+    if ((nextStatus == RequestStatus.available ||
+            nextStatus == RequestStatus.failed) &&
+        !allowLibraryPromotion &&
+        !effectiveIsAdult) {
+      _logger.warning(
+        'Skipping unverified library promotion / SFW notification for '
+        'request=${updated.id} status=${nextStatus.wireValue} '
+        'instance=${instance.id} because job.isAdult was omitted.',
+      );
+    } else if (nextStatus == RequestStatus.available ||
         nextStatus == RequestStatus.failed) {
       await sendNotification(
         NotificationEvent(
@@ -726,8 +747,6 @@ class RequestService {
       }
       final remoteIds = byRemoteId.keys.toList(growable: false);
       final client = integrationService.createFulfillmentClient(instance);
-      FulfillmentSystemStatus? systemStatus;
-      var fetchedSystemStatus = false;
       try {
         for (var start = 0; start < remoteIds.length; start += 100) {
           final end = start + 100 < remoteIds.length
@@ -741,77 +760,9 @@ class RequestService {
               continue;
             }
             for (final target in targets) {
-              final nextStatus = parseFulfillmentStatus(job.status);
-              var libraryIsAdult = false;
-              Map<String, String>? libraryCanonicalIds;
-              String? librarySubtitle;
-              Map<String, Object?>? libraryCapabilities;
               final libExternalId = normalizeOptionalText(
                 job.libraryExternalId,
               );
-              if (nextStatus == RequestStatus.available &&
-                  libExternalId != null) {
-                final existingLibraryItem = database.getLibraryItem(
-                  CanonicalMediaId(
-                    mediaType: target.mediaType,
-                    providerId: target.providerId,
-                    externalId: libExternalId,
-                  ),
-                );
-                final alreadyAdult =
-                    _resolveRequestAdult(
-                      target,
-                      overrideTargetInstanceId: instance.id,
-                    ) ||
-                    (existingLibraryItem?.isAdult ?? false);
-                if (!fetchedSystemStatus) {
-                  fetchedSystemStatus = true;
-                  try {
-                    systemStatus = await client.getSystemStatus();
-                  } on Object catch (error) {
-                    _logger.fine(
-                      'Best-effort system status fetch failed after poll '
-                      'completion for instance=${instance.id}: '
-                      '${redactor.redactString(error.toString())}',
-                    );
-                  }
-                }
-                try {
-                  final libItem = await client.getLibraryItem(
-                    libExternalId,
-                    providerId: target.providerId,
-                  );
-                  libraryIsAdult = libItem.isAdult;
-                  libraryCanonicalIds = libItem.canonicalIds;
-                  librarySubtitle = libItem.subtitle;
-                  libraryCapabilities =
-                      LibrarySyncService.mergeDerivedCapabilities(
-                        instance.kind,
-                        libItem.capabilitiesState,
-                        systemStatus,
-                        existingCapabilitiesState:
-                            existingLibraryItem != null &&
-                                existingLibraryItem.instanceId == instance.id
-                            ? existingLibraryItem.capabilitiesState
-                            : null,
-                      );
-                } on Object catch (error) {
-                  if (!alreadyAdult) {
-                    errorCount += 1;
-                    _logger.warning(
-                      'Deferring completion for request=${target.id} because '
-                      'library item fetch failed and adult status cannot be '
-                      'verified: ${redactor.redactString(error.toString())}',
-                    );
-                    continue;
-                  }
-                  _logger.fine(
-                    'Best-effort library fetch failed after poll completion '
-                    'for request=${target.id}: '
-                    '${redactor.redactString(error.toString())}',
-                  );
-                }
-              }
               final outcome = await applyFulfillmentStatusUpdate(
                 target: target,
                 instance: instance,
@@ -821,11 +772,10 @@ class RequestService {
                 stage: job.stage,
                 message: job.message,
                 error: job.error,
-                eventIsAdult: libraryIsAdult,
+                eventIsAdult: job.isAdult == true,
+                allowLibraryPromotion:
+                    job.isAdult != null || instance.isAdult || target.isAdult,
                 libraryExternalId: libExternalId,
-                libraryCanonicalIds: libraryCanonicalIds,
-                librarySubtitle: librarySubtitle,
-                libraryCapabilitiesState: libraryCapabilities,
               );
               if (outcome.applied) {
                 updatedCount += 1;
@@ -1125,11 +1075,15 @@ class RequestService {
         instance,
         client,
       );
+      final tags = request.options['translate'] == true
+          ? <int>[await client.ensureTag('keigosub')]
+          : const <int>[];
       final added = await client.addMovie(
         tmdbId: tmdbId,
         title: request.title,
         rootFolderPath: rootFolder,
         qualityProfileId: profileId,
+        tags: tags,
       );
       return _markSubmitted(
         request,
@@ -1171,12 +1125,16 @@ class RequestService {
         instance,
         client,
       );
+      final tags = request.options['translate'] == true
+          ? <int>[await client.ensureTag('keigosub')]
+          : const <int>[];
       final added = await client.addSeries(
         tvdbId: tvdbId,
         title: request.title,
         rootFolderPath: rootFolder,
         qualityProfileId: profileId,
         seriesType: request.mediaType == MediaType.anime ? 'anime' : 'standard',
+        tags: tags,
       );
       return _markSubmitted(
         request,
@@ -1250,6 +1208,9 @@ class RequestService {
         MediaType.anime => 'anime',
         _ => 'series',
       };
+      final tags = request.options['translate'] == true
+          ? const <String>['keigosub']
+          : const <String>[];
       final result = await client.addTitleAndQueueDownload(
         name: request.title,
         facet: facet,
@@ -1261,6 +1222,7 @@ class RequestService {
             ? request.externalId
             : request.options['anilistId']?.toString(),
         rootFolderPath: instance.defaultRootFolder,
+        tags: tags,
       );
       return _markSubmitted(
         request,
@@ -1317,15 +1279,6 @@ class RequestService {
   }) async {
     final client = integrationService.createFulfillmentClient(instance);
     try {
-      FulfillmentReleaseOverride? override;
-      if (request.releaseOverride != null &&
-          request.releaseOverride!['guid'] is String &&
-          request.releaseOverride!['indexerId'] is int) {
-        override = FulfillmentReleaseOverride(
-          guid: request.releaseOverride!['guid'] as String,
-          indexerId: request.releaseOverride!['indexerId'] as int,
-        );
-      }
       // Fulfillment services can send signed callbacks before POST returns.
       database.transitionIfAccepted(
         request.id,
@@ -1337,16 +1290,26 @@ class RequestService {
         fulfillmentInstanceId: instance.id,
         now: _clock(),
       );
+      final outboundOptions = <String, Object?>{
+        for (final key in _fulfillmentOptionAllowlist)
+          if (request.options[key] != null) key: request.options[key],
+      };
+      final rawSourceUrl = request.options['sourceUrl'];
+      final sourceUrl = rawSourceUrl is String && rawSourceUrl.isNotEmpty
+          ? rawSourceUrl
+          : null;
       final job = await client.createRequest(
         FulfillmentRequestPayload(
           externalId: request.externalId,
           providerId: request.providerId,
+          sourceUrl: sourceUrl,
           title: request.title,
+          isAdult: request.isAdult,
+          translate: request.options['translate'] == true,
           requestedBy: requesterUsername,
           requestedByUserId: request.requestedByUserId,
           uniseerrRequestId: request.id,
-          releaseOverride: override,
-          options: request.options,
+          options: outboundOptions,
         ),
       );
       final nextStatus = parseFulfillmentStatus(job.status);
@@ -1385,11 +1348,17 @@ class RequestService {
     final instance = request.fulfillmentInstanceId != null
         ? database.getInstanceById(request.fulfillmentInstanceId!)
         : null;
-    return PortalSerializers.mediaRequest(
+    final serialized = PortalSerializers.mediaRequest(
       request,
       requestedByUsername: requester?.username,
       targetInstanceName: instance?.name,
     );
+    final sourceUrl = request.options['sourceUrl'];
+    if (sourceUrl is String && sourceUrl.isNotEmpty) {
+      serialized['sourceUrl'] = sourceUrl;
+    }
+    serialized['translate'] = request.options['translate'] == true;
+    return serialized;
   }
 
   bool _resolveRequestAdult(
@@ -1558,27 +1527,60 @@ class RequestService {
     return merged;
   }
 
-  static Map<String, Object?>? _parseReleaseOverride(
-    Map<String, Object?> payload,
-  ) {
-    final raw = payload['releaseOverride'];
-    if (raw is Map) {
-      return Map<String, Object?>.from(raw);
+  static String? _parseSourceUrl(Map<String, Object?> payload) {
+    final String fieldName;
+    final Object? raw;
+    if (payload.containsKey('sourceUrl') && payload['sourceUrl'] != null) {
+      fieldName = 'sourceUrl';
+      raw = payload['sourceUrl'];
+    } else if (payload.containsKey('canonicalUrl') &&
+        payload['canonicalUrl'] != null) {
+      fieldName = 'canonicalUrl';
+      raw = payload['canonicalUrl'];
+    } else {
+      return null;
     }
-    final releaseId = PortalSerializers.optionalString(payload, 'releaseId');
-    if (releaseId != null) {
-      final parts = releaseId.split(':');
-      if (parts.length >= 3) {
-        final indexerId = int.tryParse(parts[1]);
-        if (indexerId != null) {
-          return <String, Object?>{
-            if (parts[0].trim().isNotEmpty) 'instanceId': parts[0].trim(),
-            'indexerId': indexerId,
-            'guid': parts.sublist(2).join(':'),
-          };
-        }
+    if (raw is! String) {
+      throw ValidationError('Field "$fieldName" must be a string.');
+    }
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    final validated = validateStrictPublicHttpUrl(trimmed, httpsOnly: true);
+    if (validated == null) {
+      throw ValidationError(
+        'Field "$fieldName" must be a valid public HTTPS URL.',
+      );
+    }
+    return validated.toString();
+  }
+
+  static void _validateTranslationOptions(Map<String, Object?> options) {
+    for (final langKey in const <String>['sourceLanguage', 'targetLanguage']) {
+      if (!options.containsKey(langKey)) {
+        continue;
+      }
+      final value = options[langKey];
+      if (value == null) {
+        options.remove(langKey);
+      } else if (value is! String || value.trim().isEmpty) {
+        throw ValidationError('Option "$langKey" must be a non-empty string.');
+      } else {
+        options[langKey] = value.trim();
       }
     }
-    return null;
+    if (options.containsKey('lrcMode')) {
+      final value = options['lrcMode'];
+      if (value == null) {
+        options.remove('lrcMode');
+      } else if (value is! String || !_allowedLrcModes.contains(value.trim())) {
+        throw const ValidationError(
+          'Option "lrcMode" must be either "en-only" or "bilingual".',
+        );
+      } else {
+        options['lrcMode'] = value.trim();
+      }
+    }
   }
 }

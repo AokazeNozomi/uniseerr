@@ -2,7 +2,10 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
-import 'package:uniseerr_core/uniseerr_core.dart';
+
+import '../../errors/domain_errors.dart';
+import '../../security/secret_redactor.dart';
+import '../../security/service_http_client.dart';
 
 /// Response returned by KeigoSub when submitting a subtitle generation job.
 @immutable
@@ -87,7 +90,7 @@ final class KeigoSubClient {
   /// Returns `true` when `KEIGOSUB_URL` is configured.
   bool get isConfigured => _serviceClient != null;
 
-  /// Submits a subtitle job via `POST /api/v1/jobs`.
+  /// Submits a subtitle or translation job via `POST /api/v1/jobs`.
   Future<KeigoSubJobResult> submitJob({
     required String externalId,
     required String targetPath,

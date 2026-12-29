@@ -241,6 +241,10 @@ export function RequestsPage() {
       if (request.coverUrl) {
         payload.coverUrl = request.coverUrl;
       }
+      if (request.sourceUrl) {
+        payload.sourceUrl = request.sourceUrl;
+      }
+      payload.translate = Boolean(request.translate);
       if (request.note) {
         payload.note = request.note;
       }
@@ -285,7 +289,6 @@ export function RequestsPage() {
         request.providerId,
         request.requestedByUsername ?? '',
         request.targetInstanceName ?? '',
-        request.releaseTitle ?? '',
         request.note ?? '',
       ]
         .join(' ')
@@ -481,6 +484,7 @@ export function RequestsPage() {
                         {request.title}
                       </Link>
                       <Badge tone="neutral">{mediaDomainLabel(request.mediaType)}</Badge>
+                      {request.translate ? <Badge tone="amber">Translation</Badge> : null}
                       {showAdultBadge ? <Badge tone="rose">18+</Badge> : null}
                       <RequestStatusBadge status={request.status} />
                     </div>
@@ -492,9 +496,6 @@ export function RequestsPage() {
                       ) : null}
                       {request.targetInstanceName ? (
                         <span>Target: {request.targetInstanceName}</span>
-                      ) : null}
-                      {request.releaseTitle ? (
-                        <span className="max-w-xs truncate">Release: {request.releaseTitle}</span>
                       ) : null}
                       {timestampLabel ? <span>{timestampLabel}</span> : null}
                     </div>

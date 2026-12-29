@@ -3,10 +3,10 @@ import 'dart:io';
 import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
+import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/jellyfin_notifier.dart';
-import '../clients/keigosub_client.dart';
 import '../domain/phonarr_models.dart';
 import '../pipeline/asmr_importer.dart';
 import '../storage/phonarr_database.dart';
@@ -30,6 +30,7 @@ final class AsmrImportRequest {
     this.sourceLanguage,
     this.targetLanguage,
     this.lrcMode,
+    this.requestTranslation = false,
   });
 
   final String providerId;
@@ -46,6 +47,7 @@ final class AsmrImportRequest {
   final String? sourceLanguage;
   final String? targetLanguage;
   final String? lrcMode;
+  final bool requestTranslation;
 }
 
 /// Result produced after promoting, indexing, and dispatching notifications for
@@ -164,45 +166,50 @@ final class LibraryPromotionService {
     jellyfinNotifier.scheduleRefresh();
 
     var keigosubSubmitted = false;
-    if (keigoSubClient.isConfigured) {
-      try {
-        final promotedScriptPaths = staged.scriptNames
-            .map(
-              (name) =>
-                  path.join(staged.targetDirectory.path, '_scripts', name),
-            )
-            .toList(growable: false);
-        await keigoSubClient.submitJob(
-          externalId: request.workCode ?? request.externalId,
-          targetPath: staged.targetDirectory.path,
-          title: request.title,
-          groupName: request.circle,
-          castNames: request.voiceActors,
-          scriptPaths: promotedScriptPaths,
-          sourceLanguage: request.sourceLanguage,
-          targetLanguage: request.targetLanguage,
-          lrcMode: effectiveLrcMode,
-        );
-        database.works.updateSubtitleState(
-          providerId: request.providerId,
-          externalId: request.externalId,
-          lrcMode: effectiveLrcMode,
-          subtitlesStatus: 'queued',
-          clearSubtitlesError: true,
-        );
-        keigosubSubmitted = true;
-      } on DomainError catch (error) {
-        database.works.updateSubtitleState(
-          providerId: request.providerId,
-          externalId: request.externalId,
-          subtitlesStatus: 'error',
-          subtitlesError: error.message,
-        );
-        _logger.warning(
-          'KeigoSub job submission failed for ${request.externalId}: '
-          '${error.message}',
-        );
-        warnings.add('KeigoSub submission skipped: ${error.message}');
+    if (request.requestTranslation) {
+      if (keigoSubClient.isConfigured) {
+        try {
+          final promotedScriptPaths = staged.scriptNames
+              .map(
+                (name) =>
+                    path.join(staged.targetDirectory.path, '_scripts', name),
+              )
+              .toList(growable: false);
+          await keigoSubClient.submitJob(
+            externalId: request.workCode ?? request.externalId,
+            targetPath: staged.targetDirectory.path,
+            title: request.title,
+            groupName: request.circle,
+            castNames: request.voiceActors,
+            scriptPaths: promotedScriptPaths,
+            source: 'phonarr',
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            lrcMode: effectiveLrcMode,
+          );
+          database.works.updateSubtitleState(
+            providerId: request.providerId,
+            externalId: request.externalId,
+            lrcMode: effectiveLrcMode,
+            subtitlesStatus: 'queued',
+            clearSubtitlesError: true,
+          );
+          keigosubSubmitted = true;
+        } on DomainError catch (error) {
+          database.works.updateSubtitleState(
+            providerId: request.providerId,
+            externalId: request.externalId,
+            subtitlesStatus: 'error',
+            subtitlesError: error.message,
+          );
+          _logger.warning(
+            'KeigoSub job submission failed for ${request.externalId}: '
+            '${error.message}',
+          );
+          warnings.add('KeigoSub submission skipped: ${error.message}');
+        }
+      } else {
+        warnings.add('Translation requested, but KeigoSub is not configured.');
       }
     }
 

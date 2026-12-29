@@ -120,9 +120,18 @@ void registerFulfillmentRoutes({
     } on FormatException catch (error) {
       throw ValidationError('Invalid request payload: ${error.message}');
     }
+    final principal =
+        request.context[registry.principalContextKey] as AuthPrincipal?;
+    if (principal?.kind == AuthPrincipalKind.apiKey &&
+        payload.releaseOverride != null) {
+      throw const ForbiddenError(
+        'API key callers may not specify releaseOverride.',
+        code: 'api_key_release_override_denied',
+      );
+    }
     final status = await fulfillmentService.createRequest(payload);
     return jsonResponse(202, status.toJson());
-  });
+  }, allowApiKey: true);
 
   registry.addProtected('GET', '/api/v1/requests', (shelf.Request request) {
     final ids = readListQueryParameter(request, 'ids');
@@ -130,7 +139,7 @@ void registerFulfillmentRoutes({
     return jsonResponse(200, <String, Object?>{
       'items': items.map((item) => item.toJson()).toList(growable: false),
     });
-  });
+  }, allowApiKey: true);
 
   registry.addProtected('GET', '/api/v1/requests/status', (
     shelf.Request request,
@@ -140,7 +149,7 @@ void registerFulfillmentRoutes({
     return jsonResponse(200, <String, Object?>{
       'items': items.map((item) => item.toJson()).toList(growable: false),
     });
-  });
+  }, allowApiKey: true);
 
   registry.addProtected1('DELETE', '/api/v1/requests/<id>', (
     shelf.Request request,
@@ -150,7 +159,7 @@ void registerFulfillmentRoutes({
       decodeRouteParam(id, 'id'),
     );
     return jsonResponse(200, status.toJson());
-  });
+  }, allowApiKey: true);
 
   registry.addProtected1('POST', '/api/v1/requests/<id>/cancel', (
     shelf.Request request,
@@ -160,7 +169,7 @@ void registerFulfillmentRoutes({
       decodeRouteParam(id, 'id'),
     );
     return jsonResponse(200, status.toJson());
-  });
+  }, allowApiKey: true);
 
   registry.addProtected('GET', '/api/v1/queue', (shelf.Request request) {
     final limit =

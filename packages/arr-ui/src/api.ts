@@ -124,6 +124,7 @@ export interface ArrBaseCreateRequestInput {
   requestedBy: string;
   providerId?: string;
   sourceUrl?: string | null;
+  translate?: boolean;
   releaseOverride?: { guid: string; indexerId: number };
   options?: Record<string, unknown>;
 }
@@ -468,6 +469,7 @@ export function createArrBaseApi() {
       };
       if (input.providerId) body.providerId = input.providerId;
       if (input.sourceUrl) body.sourceUrl = input.sourceUrl;
+      if (typeof input.translate === 'boolean') body.translate = input.translate;
       if (input.releaseOverride) body.releaseOverride = input.releaseOverride;
       if (input.options) body.options = input.options;
 

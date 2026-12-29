@@ -6,9 +6,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:uniseerr_providers/uniseerr_providers.dart';
 
-import 'clients/anilist_client.dart';
 import 'clients/oidc_client.dart';
-import 'clients/tmdb_client.dart';
 import 'config/uniseerr_config.dart';
 import 'routes/admin_routes.dart';
 import 'routes/auth_routes.dart';
@@ -18,7 +16,6 @@ import 'routes/extension_routes.dart';
 import 'routes/library_routes.dart';
 import 'routes/request_routes.dart';
 import 'routes/route_registry.dart';
-import 'routes/watch_rule_routes.dart';
 import 'routes/webhook_routes.dart';
 import 'services/admin_service.dart';
 import 'services/auth_service.dart';
@@ -29,30 +26,25 @@ import 'services/library_sync_service.dart';
 import 'services/metadata_extension_service.dart';
 import 'services/portal_scheduler.dart';
 import 'services/request_service.dart';
-import 'services/watch_rule_service.dart';
 import 'services/webhook_service.dart';
 import 'storage/uniseerr_database.dart';
 
 /// Explicit outbound HTTP transport policy separating security constraints
-/// across UniSeerr's cover proxy, notifications, OIDC, metadata catalogs,
-/// internal `*arr`/media-server calls, and large extras downloads.
+/// across UniSeerr's cover proxy, notifications, OIDC, and internal
+/// `*arr`/media-server calls.
 final class UniseerrTransports {
   UniseerrTransports({
     required this.coverPublicClient,
     required this.notificationPublicClient,
     required this.oidcPublicClient,
-    required this.catalogPublicClient,
     required this.internalClient,
-    required this.extrasInternalClient,
     List<http.Client> ownedClients = const <http.Client>[],
   }) : _ownedClients = List<http.Client>.unmodifiable(ownedClients);
 
   final http.Client? coverPublicClient;
   final http.Client? notificationPublicClient;
   final http.Client? oidcPublicClient;
-  final http.Client? catalogPublicClient;
   final http.Client internalClient;
-  final http.Client extrasInternalClient;
   final List<http.Client> _ownedClients;
 
   /// Closes every transport owned by this policy object.
@@ -77,14 +69,11 @@ class UniseerrApp {
     required this.discoverService,
     required this.requestService,
     required this.librarySyncService,
-    required this.watchRuleService,
     required this.portalScheduler,
     required this.webhookService,
     required this.adminService,
     required this.routeRegistry,
     required this.handler,
-    this.tmdbClient,
-    this.anilistClient,
     this.oidcClient,
     required this.ownsDatabase,
     this.ownsMetadataExtensionService = true,
@@ -101,14 +90,11 @@ class UniseerrApp {
   final DiscoverService discoverService;
   final RequestService requestService;
   final LibrarySyncService librarySyncService;
-  final WatchRuleService watchRuleService;
   final PortalScheduler portalScheduler;
   final WebhookService webhookService;
   final AdminService adminService;
   final RouteRegistry routeRegistry;
   final shelf.Handler handler;
-  final TmdbClient? tmdbClient;
-  final AniListClient? anilistClient;
   final OidcClient? oidcClient;
   final bool ownsDatabase;
   final bool ownsMetadataExtensionService;
@@ -124,11 +110,8 @@ class UniseerrApp {
     BoundedRateLimiter? loginRateLimiter,
     BoundedRateLimiter? oidcLoginRateLimiter,
     OidcClient? oidcClient,
-    TmdbClient? tmdbClient,
-    AniListClient? anilistClient,
     MetadataExtensionService? metadataExtensionService,
     http.Client? internalHttpClient,
-    http.Client? extrasInternalHttpClient,
     http.Client? publicCoverHttpClient,
     http.Client? notificationHttpClient,
     http.Client? oidcHttpClient,
@@ -150,8 +133,6 @@ class UniseerrApp {
     final ownedHttpClients = <http.Client>[];
     MetadataExtensionService? resolvedMetadataExtensionService;
     CoverStore? coverStore;
-    TmdbClient? resolvedTmdbClient;
-    AniListClient? resolvedAniListClient;
     OidcClient? resolvedOidcClient;
 
     try {
@@ -195,50 +176,17 @@ class UniseerrApp {
         ownedHttpClients.add(resolvedOidcHttpClient);
       }
 
-      final hasLegacyCatalogOverride =
-          tmdbClient != null || anilistClient != null;
-      final pooledCatalogHttpClient =
-          hasLegacyCatalogOverride &&
-              ((tmdbClient == null &&
-                      config.tmdbApiKey != null &&
-                      config.tmdbApiKey!.isNotEmpty) ||
-                  (anilistClient == null && config.anilistEnabled))
-          ? PublicHttpClient(
-              httpsOnly: true,
-              allowedHosts: const <String>{
-                'api.themoviedb.org',
-                'graphql.anilist.co',
-              },
-              maxRedirects: 0,
-            )
-          : null;
-      if (pooledCatalogHttpClient != null) {
-        ownedHttpClients.add(pooledCatalogHttpClient);
-      }
-
       final resolvedInternalHttpClient =
           internalHttpClient ?? NoRedirectHttpClient();
       if (internalHttpClient == null) {
         ownedHttpClients.add(resolvedInternalHttpClient);
       }
 
-      final resolvedExtrasInternalHttpClient =
-          extrasInternalHttpClient ??
-          (internalHttpClient ??
-              NoRedirectHttpClient(
-                maxResponseBytes: LibrarySyncService.defaultMaxExtraFileBytes,
-              ));
-      if (extrasInternalHttpClient == null && internalHttpClient == null) {
-        ownedHttpClients.add(resolvedExtrasInternalHttpClient);
-      }
-
       final transports = UniseerrTransports(
         coverPublicClient: coverPublicClient,
         notificationPublicClient: resolvedNotificationClient,
         oidcPublicClient: resolvedOidcHttpClient,
-        catalogPublicClient: pooledCatalogHttpClient,
         internalClient: resolvedInternalHttpClient,
-        extrasInternalClient: resolvedExtrasInternalHttpClient,
         ownedClients: ownedHttpClients,
       );
 
@@ -252,27 +200,6 @@ class UniseerrApp {
                   httpClient: resolvedOidcHttpClient,
                   redactor: resolvedRedactor,
                   clock: clock,
-                )
-              : null);
-
-      resolvedTmdbClient =
-          tmdbClient ??
-          (hasLegacyCatalogOverride &&
-                  config.tmdbApiKey != null &&
-                  config.tmdbApiKey!.isNotEmpty
-              ? TmdbClient(
-                  apiKey: config.tmdbApiKey!,
-                  httpClient: pooledCatalogHttpClient,
-                  redactor: resolvedRedactor,
-                )
-              : null);
-
-      resolvedAniListClient =
-          anilistClient ??
-          (hasLegacyCatalogOverride && config.anilistEnabled
-              ? AniListClient(
-                  httpClient: pooledCatalogHttpClient,
-                  redactor: resolvedRedactor,
                 )
               : null);
 
@@ -327,8 +254,6 @@ class UniseerrApp {
         integrationService: integrationService,
         coverStore: coverStore,
         metadataExtensionService: resolvedMetadataExtensionService,
-        tmdbClient: resolvedTmdbClient,
-        anilistClient: resolvedAniListClient,
         extensionTimeout:
             discoverExtensionTimeout ?? DiscoverService.defaultExtensionTimeout,
         redactor: resolvedRedactor,
@@ -356,17 +281,6 @@ class UniseerrApp {
         integrationService: integrationService,
         coverStore: coverStore,
         httpClient: resolvedInternalHttpClient,
-        extrasHttpClient: resolvedExtrasInternalHttpClient,
-        redactor: resolvedRedactor,
-        logger: logger,
-        clock: clock,
-      );
-
-      final watchRuleService = WatchRuleService(
-        database: resolvedDatabase,
-        discoverService: discoverService,
-        config: config,
-        requestService: requestService,
         redactor: resolvedRedactor,
         logger: logger,
         clock: clock,
@@ -375,14 +289,12 @@ class UniseerrApp {
       final portalScheduler = PortalScheduler(
         librarySyncService: librarySyncService,
         requestService: requestService,
-        watchRuleService: watchRuleService,
         librarySyncInterval: Duration(
           minutes: config.librarySyncIntervalMinutes,
         ),
         requestPollInterval: Duration(
           seconds: config.requestPollIntervalSeconds,
         ),
-        watchRuleInterval: Duration(minutes: config.watchRuleIntervalMinutes),
         redactor: resolvedRedactor,
         logger: logger,
       );
@@ -400,7 +312,6 @@ class UniseerrApp {
         integrationService: integrationService,
         coverStore: coverStore,
         discoverService: discoverService,
-        watchRuleService: watchRuleService,
         redactor: resolvedRedactor,
       );
 
@@ -427,11 +338,6 @@ class UniseerrApp {
         routeRegistry,
         authService: authService,
         librarySyncService: librarySyncService,
-      );
-      registerWatchRuleRoutes(
-        routeRegistry,
-        authService: authService,
-        watchRuleService: watchRuleService,
       );
       registerAdminRoutes(
         routeRegistry,
@@ -512,14 +418,11 @@ class UniseerrApp {
         discoverService: discoverService,
         requestService: requestService,
         librarySyncService: librarySyncService,
-        watchRuleService: watchRuleService,
         portalScheduler: portalScheduler,
         webhookService: webhookService,
         adminService: adminService,
         routeRegistry: routeRegistry,
         handler: handler,
-        tmdbClient: tmdbClient == null ? resolvedTmdbClient : null,
-        anilistClient: anilistClient == null ? resolvedAniListClient : null,
         oidcClient: oidcClient == null ? resolvedOidcClient : null,
         ownsDatabase: ownsDatabase,
         ownsMetadataExtensionService: metadataExtensionService == null,
@@ -528,12 +431,6 @@ class UniseerrApp {
       coverStore?.close();
       if (metadataExtensionService == null) {
         resolvedMetadataExtensionService?.close();
-      }
-      if (tmdbClient == null) {
-        resolvedTmdbClient?.close();
-      }
-      if (anilistClient == null) {
-        resolvedAniListClient?.close();
       }
       if (oidcClient == null) {
         resolvedOidcClient?.close();
@@ -554,8 +451,6 @@ class UniseerrApp {
     if (ownsMetadataExtensionService) {
       metadataExtensionService.close();
     }
-    tmdbClient?.close();
-    anilistClient?.close();
     oidcClient?.close();
     transports.close();
     if (ownsDatabase) {

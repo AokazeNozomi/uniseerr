@@ -80,6 +80,8 @@ describe('RequestsPage', () => {
               providerId: 'anilist',
               externalId: '300',
               title: 'Failed Manga',
+              sourceUrl: 'https://catalog.example.com/manga/300',
+              translate: true,
               status: 'failed',
               isAdult: false,
               createdAt: '2026-01-04T12:00:00Z',
@@ -94,6 +96,7 @@ describe('RequestsPage', () => {
 
     expect(await screen.findByText('Pending Movie')).toBeVisible();
     expect(screen.getByText('Prefer remux release')).toBeVisible();
+    expect(screen.getAllByText('Translation')).toHaveLength(1);
     expect(screen.getByRole('link', { name: 'Pending Movie' })).toHaveAttribute(
       'href',
       '/media/movie/tmdb/100',
@@ -118,17 +121,20 @@ describe('RequestsPage', () => {
       ).toBe(true);
     });
 
-    // Request Again submits a fresh POST /api/v1/requests for failed rows.
+    // Request Again submits a fresh POST /api/v1/requests preserving sourceUrl and translate.
     await user.click(screen.getByRole('button', { name: 'Request Again' }));
     await waitFor(() => {
-      expect(
-        fetchMock.mock.calls.some(
-          ([url, init]) =>
-            String(url).endsWith('/api/v1/requests') &&
-            init?.method === 'POST' &&
-            String(init.body).includes('"externalId":"300"'),
-        ),
-      ).toBe(true);
+      const retryCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          String(url).endsWith('/api/v1/requests') &&
+          init?.method === 'POST',
+      );
+      expect(retryCall).toBeDefined();
+      expect(JSON.parse(String(retryCall?.[1]?.body))).toMatchObject({
+        externalId: '300',
+        sourceUrl: 'https://catalog.example.com/manga/300',
+        translate: true,
+      });
     });
 
     // Status tab filters correctly.

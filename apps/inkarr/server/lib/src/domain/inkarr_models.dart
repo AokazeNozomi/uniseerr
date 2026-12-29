@@ -76,6 +76,7 @@ final class InstalledExtension {
     required this.languages,
     required this.contentRating,
     this.apiFamily,
+    this.allowedHosts = const <String>[],
     required this.settings,
     this.artifactPath,
     required this.updatedAt,
@@ -93,6 +94,7 @@ final class InstalledExtension {
   final List<String> languages;
   final String contentRating;
   final String? apiFamily;
+  final List<String> allowedHosts;
   final Map<String, Object?> settings;
   final String? artifactPath;
   final String updatedAt;
@@ -118,6 +120,7 @@ final class InstalledExtension {
     'languages': languages,
     'contentRating': contentRating,
     if (apiFamily != null) 'apiFamily': apiFamily,
+    'allowedHosts': allowedHosts,
     'settings': redactSecretSettings(settings),
     'installed': artifactPath != null && artifactPath!.isNotEmpty,
     'updatedAt': updatedAt,

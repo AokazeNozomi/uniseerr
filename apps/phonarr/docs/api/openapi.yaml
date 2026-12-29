@@ -6,11 +6,13 @@ info:
     Self-hosted audio, voicework, and ASMR acquisition and post-processing
     service implementing Fulfillment Protocol v1, isolated `.px` extension
     hosting via TrustGate, and optional KeigoSub subtitle orchestration.
+    `X-Api-Key` callers are restricted to `GET /api/v1/system/status` and
+    `/api/v1/requests*` (and may not specify `releaseOverride`); all other
+    endpoints require an interactive session cookie or trusted external proxy
+    auth and return `403` to API keys.
 servers:
   - url: /
 security:
-  - ApiKeyAuth: []
-  - BearerAuth: []
   - SessionCookieAuth: []
 tags:
   - name: System
@@ -48,6 +50,10 @@ paths:
     get:
       tags: [System]
       summary: Fulfillment Protocol v1 system status
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Service capabilities and enabled providers.
@@ -71,6 +77,8 @@ paths:
                 additionalProperties: true
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api-docs:
     get:
       tags: [System]
@@ -84,6 +92,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api-docs/swagger-init.js:
     get:
       tags: [System]
@@ -97,6 +107,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api-docs/openapi.yaml:
     get:
       tags: [System]
@@ -110,6 +122,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /swagger-ui/{file}:
     get:
       tags: [System]
@@ -133,6 +147,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/auth/status:
@@ -218,6 +234,8 @@ paths:
                     type: boolean
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/v1/catalog/browse:
     get:
       tags: [Catalog]
@@ -269,6 +287,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/v1/catalog/cover:
     get:
       tags: [Catalog]
@@ -300,6 +320,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/catalog/cover/{ref}:
@@ -333,6 +355,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/catalog/{providerId}/{externalId}:
@@ -388,12 +412,21 @@ paths:
                       $ref: '#/components/schemas/FulfillmentReleaseCandidate'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
   /api/v1/requests:
     post:
       tags: [Requests]
       summary: Queue a new fulfillment request
+      description: >-
+        Accepts `X-Api-Key`, Bearer, or session cookie auth. API key callers may
+        not specify `releaseOverride` (`403 api_key_release_override_denied`).
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -411,11 +444,17 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
     get:
       tags: [Requests]
       summary: List fulfillment request statuses (optionally filtered by ids)
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+        - SessionCookieAuth: []
       parameters:
         - $ref: '#/components/parameters/RequestIdsQuery'
       responses:
@@ -431,6 +470,10 @@ paths:
     get:
       tags: [Requests]
       summary: Batch-poll fulfillment request statuses
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+        - SessionCookieAuth: []
       parameters:
         - $ref: '#/components/parameters/RequestIdsQuery'
       responses:
@@ -446,6 +489,10 @@ paths:
     delete:
       tags: [Requests]
       summary: Cancel a fulfillment request
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: id
           in: path
@@ -469,6 +516,10 @@ paths:
     post:
       tags: [Requests]
       summary: Cancel a fulfillment request (Fulfillment Protocol v1)
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: id
           in: path
@@ -510,6 +561,8 @@ paths:
                       additionalProperties: true
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/v1/library:
     get:
       tags: [Library]
@@ -532,6 +585,8 @@ paths:
                       $ref: '#/components/schemas/FulfillmentLibraryItem'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/v1/library/scan:
     post:
       tags: [Library]
@@ -551,6 +606,8 @@ paths:
                     type: integer
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/v1/library/{externalId}/cover:
     get:
       tags: [Library]
@@ -608,6 +665,8 @@ paths:
                 $ref: '#/components/schemas/FulfillmentLibraryItem'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/library/{externalId}/actions:
@@ -634,6 +693,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '503':
@@ -669,6 +730,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '503':
@@ -695,6 +758,8 @@ paths:
                       $ref: '#/components/schemas/ExtraFileEntry'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/library/{externalId}/extras/export.cbz:
@@ -714,6 +779,8 @@ paths:
                 format: binary
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/library/{externalId}/extras/{filePath}:
@@ -774,6 +841,8 @@ paths:
                       $ref: '#/components/schemas/ExtensionRepository'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
     post:
       tags: [Extensions]
       summary: Register an external `.px` extension repository
@@ -803,6 +872,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           $ref: '#/components/responses/Conflict'
   /api/v1/extensions/repos/{repoId}:
@@ -828,6 +899,8 @@ paths:
                     type: boolean
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/extensions/repos/{repoId}/sync:
@@ -849,6 +922,8 @@ paths:
                 $ref: '#/components/schemas/ExtensionListResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/extensions:
@@ -864,6 +939,8 @@ paths:
                 $ref: '#/components/schemas/ExtensionListResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/v1/extensions/{extensionId}/install:
     post:
       tags: [Extensions]
@@ -879,6 +956,8 @@ paths:
                 $ref: '#/components/schemas/InstalledExtension'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -912,6 +991,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -933,6 +1014,8 @@ paths:
                 $ref: '#/components/schemas/InstalledExtension'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/extensions/{extensionId}/settings:
@@ -957,6 +1040,8 @@ paths:
                 $ref: '#/components/schemas/InstalledExtension'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
   /api/v1/settings:
@@ -978,6 +1063,8 @@ paths:
                       type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
     put:
       tags: [Settings]
       summary: Update non-secret persisted settings
@@ -1005,6 +1092,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -1293,6 +1382,13 @@ components:
           type: string
         title:
           type: string
+        isAdult:
+          type: boolean
+          default: false
+        translate:
+          type: boolean
+          default: false
+          description: Opt-in flag to submit a KeigoSub translation job after promotion when configured.
         creators:
           type: array
           items:
@@ -1338,6 +1434,8 @@ components:
           type: string
         libraryExternalId:
           type: string
+        isAdult:
+          type: boolean
         updatedAt:
           type: string
           format: date-time

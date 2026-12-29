@@ -476,12 +476,13 @@ void main() {
     );
     addTearDown(app.close);
 
+    final sessionHeaders = issueTestSessionHeaders(db);
     final missingDigest = await app.handler(
       shelf.Request(
         'POST',
         Uri.parse('http://localhost:8090/api/v1/extensions/route-ext/approve'),
-        headers: const <String, String>{
-          'x-api-key': 'test-api-key',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: '{}',
@@ -493,8 +494,8 @@ void main() {
       shelf.Request(
         'POST',
         Uri.parse('http://localhost:8090/api/v1/extensions/route-ext/approve'),
-        headers: const <String, String>{
-          'x-api-key': 'test-api-key',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: jsonEncode(<String, Object?>{'expectedSha256': '0' * 64}),
@@ -506,8 +507,8 @@ void main() {
       shelf.Request(
         'POST',
         Uri.parse('http://localhost:8090/api/v1/extensions/route-ext/approve'),
-        headers: const <String, String>{
-          'x-api-key': 'test-api-key',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: jsonEncode(<String, Object?>{'expectedSha256': sha}),
@@ -1300,12 +1301,13 @@ void main() {
     for (var depth = 0; depth < 18; depth++) {
       deep = <String, Object?>{'child': deep};
     }
+    final sessionHeaders = issueTestSessionHeaders(db);
     final deepResponse = await app.handler(
       shelf.Request(
         'PUT',
         Uri.parse('http://localhost:8090/api/v1/extensions/ext-one/settings'),
-        headers: const <String, String>{
-          'x-api-key': 'test-api-key',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: jsonEncode(deep),

@@ -28,6 +28,7 @@ final class DownloadImportRunner {
     required this.isRequestInactive,
     required this.updateAndNotify,
     required this.maybeAutoHydrateAniList,
+    this.maybeSubmitKeigoSub,
   });
 
   final InkarrDatabase database;
@@ -51,6 +52,7 @@ final class DownloadImportRunner {
     String? libraryExternalId,
     String? downloadClient,
     String? downloadId,
+    bool? isAdult,
   })
   updateAndNotify;
   final Future<void> Function({
@@ -59,6 +61,13 @@ final class DownloadImportRunner {
     required List<String> warnings,
   })
   maybeAutoHydrateAniList;
+  final Future<void> Function({
+    required FulfillmentRequestPayload request,
+    required MangaWorkRecord workRecord,
+    required File lastCbzFile,
+    required List<String> warnings,
+  })?
+  maybeSubmitKeigoSub;
 
   /// Grabs [request.releaseOverride] from Prowlarr and enqueues a
   /// `poll_download` job matching by release title / work code.
@@ -71,14 +80,29 @@ final class DownloadImportRunner {
         'Release override requires Prowlarr to be configured.',
       );
     }
+    await grabMatchedRelease(
+      remoteRequestId: remoteRequestId,
+      request: request,
+      guid: request.releaseOverride!.guid,
+      indexerId: request.releaseOverride!.indexerId,
+      releaseTitle: request.title,
+    );
+  }
+
+  /// Grabs a Prowlarr release identified by [guid] and [indexerId] and
+  /// enqueues a `poll_download` job matching by [releaseTitle] / work code.
+  Future<void> grabMatchedRelease({
+    required String remoteRequestId,
+    required FulfillmentRequestPayload request,
+    required String guid,
+    required int indexerId,
+    required String releaseTitle,
+  }) async {
     final grabbed = await downloadGate.run(() async {
       if (isRequestInactive(remoteRequestId)) {
         return false;
       }
-      await downloadPoller.grabRelease(
-        guid: request.releaseOverride!.guid,
-        indexerId: request.releaseOverride!.indexerId,
-      );
+      await downloadPoller.grabRelease(guid: guid, indexerId: indexerId);
       return true;
     });
     if (!grabbed || isRequestInactive(remoteRequestId)) {
@@ -102,10 +126,11 @@ final class DownloadImportRunner {
         'remoteRequestId': remoteRequestId,
         'request': request.toJson(),
         'downloadClient': 'prowlarr',
-        'releaseTitle': request.title,
+        'releaseTitle': releaseTitle,
         'pollCount': 0,
       },
       nextRunAt: clock().toUtc().add(downloadPollDelay),
+      now: clock(),
       maxAttempts: 60,
     );
   }
@@ -399,7 +424,7 @@ final class DownloadImportRunner {
               canonicalIds: <String, String>{providerId: request.externalId},
               authors: request.creators,
               tags: request.tags,
-              isAdult: request.options['isAdult'] == true,
+              isAdult: request.isAdult || request.options['isAdult'] == true,
               isOneshot: false,
               beforePublish: () => _assertRequestActive(remoteRequestId),
               sourceDirectory: volumeDirs[i],
@@ -429,6 +454,17 @@ final class DownloadImportRunner {
     if (isRequestInactive(remoteRequestId)) {
       return;
     }
+    if (maybeSubmitKeigoSub != null) {
+      await maybeSubmitKeigoSub!(
+        request: request,
+        workRecord: lastResult.workRecord,
+        lastCbzFile: lastResult.cbzFile,
+        warnings: warnings,
+      );
+      if (isRequestInactive(remoteRequestId)) {
+        return;
+      }
+    }
     await updateAndNotify(
       remoteRequestId: remoteRequestId,
       status: 'completed',
@@ -438,6 +474,7 @@ final class DownloadImportRunner {
           ? 'Packaged into CBZ library.'
           : 'Packaged with warnings: ${warnings.join('; ')}',
       libraryExternalId: lastResult.workRecord.externalId,
+      isAdult: lastResult.workRecord.isAdult,
     );
   }
 
@@ -450,6 +487,7 @@ final class DownloadImportRunner {
     if (isRequestInactive(remoteRequestId)) {
       return;
     }
+    final isAdult = request.isAdult || request.options['isAdult'] == true;
     await updateAndNotify(
       remoteRequestId: remoteRequestId,
       status: 'importing',
@@ -457,6 +495,7 @@ final class DownloadImportRunner {
       stage: 'importing',
       message:
           'Validating raster pages, building CBZ, and injecting ComicInfo.xml.',
+      isAdult: isAdult,
     );
     final providerId = (request.providerId?.trim().isNotEmpty ?? false)
         ? request.providerId!.trim()
@@ -475,7 +514,7 @@ final class DownloadImportRunner {
             canonicalIds: <String, String>{providerId: request.externalId},
             authors: request.creators,
             tags: request.tags,
-            isAdult: request.options['isAdult'] == true,
+            isAdult: request.isAdult || request.options['isAdult'] == true,
             isOneshot: isOneshot,
             beforePublish: () => _assertRequestActive(remoteRequestId),
             sourceDirectory: sourceDirectory,
@@ -499,6 +538,17 @@ final class DownloadImportRunner {
     if (isRequestInactive(remoteRequestId)) {
       return;
     }
+    if (maybeSubmitKeigoSub != null) {
+      await maybeSubmitKeigoSub!(
+        request: request,
+        workRecord: result.workRecord,
+        lastCbzFile: result.cbzFile,
+        warnings: warnings,
+      );
+      if (isRequestInactive(remoteRequestId)) {
+        return;
+      }
+    }
     await updateAndNotify(
       remoteRequestId: remoteRequestId,
       status: 'completed',
@@ -508,6 +558,7 @@ final class DownloadImportRunner {
           ? 'Packaged into CBZ library.'
           : 'Packaged with warnings: ${warnings.join('; ')}',
       libraryExternalId: result.workRecord.externalId,
+      isAdult: result.workRecord.isAdult,
     );
   }
 

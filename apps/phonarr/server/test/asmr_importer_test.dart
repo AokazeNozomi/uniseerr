@@ -125,6 +125,7 @@ void main() {
             circle: 'Quiet Circle',
             voiceActors: const <String>['Alice'],
             sourceDirectory: sourceDir,
+            requestTranslation: true,
           ),
         );
 
@@ -285,6 +286,7 @@ void main() {
             workCode: 'RJ11111111',
             title: 'Prefs Work',
             sourceDirectory: sourceDir,
+            requestTranslation: true,
           ),
         );
         expect(result.workRecord.trackCount, 2);
@@ -359,6 +361,7 @@ void main() {
           workCode: 'RJ22222222',
           title: 'Default Mode Work',
           sourceDirectory: sourceDir,
+          requestTranslation: true,
         ),
       );
       await promotionService.importWork(
@@ -369,6 +372,7 @@ void main() {
           title: 'Normalized Mode Work',
           sourceDirectory: sourceDir,
           lrcMode: ' EN ',
+          requestTranslation: true,
         ),
       );
       expect(submittedModes, <String?>['bilingual', 'en-only']);

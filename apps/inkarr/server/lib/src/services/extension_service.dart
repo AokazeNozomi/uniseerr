@@ -194,6 +194,7 @@ final class ExtensionService {
           languages: entry.languages,
           contentRating: entry.contentRating,
           apiFamily: entry.apiFamily,
+          allowedHosts: normalizeDeclaredHosts(entry.allowedHosts),
         ),
       );
     }

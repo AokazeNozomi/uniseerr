@@ -224,8 +224,7 @@ export function InstanceForm({
           ) : null}
           {values.kind === 'scryer' ? (
             <p id="scryer-key-help" className="mt-1 text-xs text-slate-300">
-              Scryer requires an API key for library sync and requests. Test Connection only checks
-              server health.
+              Scryer requires an API key for requests. Test Connection only checks server health.
             </p>
           ) : null}
         </div>

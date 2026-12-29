@@ -7,7 +7,6 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../clients/jellyfin_notifier.dart';
-import '../clients/keigosub_client.dart';
 import '../clients/runner_rpc_client.dart';
 import '../domain/phonarr_models.dart';
 import '../storage/phonarr_database.dart';
@@ -30,6 +29,7 @@ final class FulfillmentService {
     required this.jellyfinNotifier,
     required this.keigoSubClient,
     required this.webhookDispatcher,
+    this.clock,
   });
 
   /// Standard Newznab audio categories (Audio, Audiobook, Lossless).
@@ -48,6 +48,9 @@ final class FulfillmentService {
   final JellyfinNotifier jellyfinNotifier;
   final KeigoSubClient keigoSubClient;
   final WebhookDispatcher webhookDispatcher;
+  final DateTime Function()? clock;
+
+  DateTime _now() => (clock ?? DateTime.now)();
 
   /// Returns Phonarr's system status, advertised capabilities, and providers.
   Future<FulfillmentSystemStatus> getSystemStatus() async {
@@ -255,9 +258,10 @@ final class FulfillmentService {
     final providerId = (payload.providerId?.trim().isNotEmpty ?? false)
         ? payload.providerId!.trim()
         : 'local';
-    final now = formatSqliteUtcTimestamp(DateTime.now());
+    final nowUtc = _now();
+    final now = formatSqliteUtcTimestamp(nowUtc);
     final remoteRequestId = _generateRequestId();
-    final isAdult = payload.options['isAdult'] == true;
+    final isAdult = payload.isAdult || payload.options['isAdult'] == true;
 
     final record = FulfillmentRequestRecord(
       remoteRequestId: remoteRequestId,
@@ -285,6 +289,8 @@ final class FulfillmentService {
           'request': payload.toJson(),
         },
         maxAttempts: 3,
+        nextRunAt: nowUtc,
+        now: nowUtc,
       );
     });
 

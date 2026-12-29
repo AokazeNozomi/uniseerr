@@ -359,14 +359,15 @@ void main() {
     );
     addTearDown(app.close);
 
+    final sessionHeaders = issueTestSessionHeaders(db);
     // Missing expectedSha256 -> 400, wrong -> 409, matching -> 200.
     expect(
       (await app.handler(
         shelf.Request(
           'POST',
           Uri.parse('http://localhost:8092/api/v1/extensions/my-ext/approve'),
-          headers: const <String, String>{
-            'x-api-key': 'test-api-key',
+          headers: <String, String>{
+            ...sessionHeaders,
             'content-type': 'application/json',
           },
           body: '{}',
@@ -379,8 +380,8 @@ void main() {
         shelf.Request(
           'POST',
           Uri.parse('http://localhost:8092/api/v1/extensions/my-ext/approve'),
-          headers: const <String, String>{
-            'x-api-key': 'test-api-key',
+          headers: <String, String>{
+            ...sessionHeaders,
             'content-type': 'application/json',
           },
           body: jsonEncode(<String, Object?>{'expectedSha256': '0' * 64}),
@@ -393,8 +394,8 @@ void main() {
         shelf.Request(
           'POST',
           Uri.parse('http://localhost:8092/api/v1/extensions/my-ext/approve'),
-          headers: const <String, String>{
-            'x-api-key': 'test-api-key',
+          headers: <String, String>{
+            ...sessionHeaders,
             'content-type': 'application/json',
           },
           body: jsonEncode(<String, Object?>{'expectedSha256': sha}),
@@ -594,14 +595,15 @@ void main() {
       isNot(contains('preexisting-cookie-value-999')),
     );
 
+    final sessionHeaders = issueTestSessionHeaders(db);
     final putResponse = await app.handler(
       shelf.Request(
         'PUT',
         Uri.parse(
           'http://localhost:8092/api/v1/extensions/secret-ext/settings',
         ),
-        headers: const <String, String>{
-          'x-api-key': 'test-api-key',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: jsonEncode(const <String, Object?>{
@@ -623,7 +625,7 @@ void main() {
       shelf.Request(
         'GET',
         Uri.parse('http://localhost:8092/api/v1/extensions'),
-        headers: const <String, String>{'x-api-key': 'test-api-key'},
+        headers: sessionHeaders,
       ),
     );
     expect(listResponse.statusCode, 200);
@@ -647,8 +649,8 @@ void main() {
         Uri.parse(
           'http://localhost:8092/api/v1/extensions/secret-ext/settings',
         ),
-        headers: const <String, String>{
-          'x-api-key': 'test-api-key',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: jsonEncode(const <String, Object?>{
@@ -1097,14 +1099,15 @@ void main() {
       isNot(contains('nested-cookie-456')),
     );
 
+    final sessionHeaders = issueTestSessionHeaders(db);
     final putResponse = await app.handler(
       shelf.Request(
         'PUT',
         Uri.parse(
           'http://localhost:8092/api/v1/extensions/nested-secret-ext/settings',
         ),
-        headers: const <String, String>{
-          'x-api-key': 'test-api-key',
+        headers: <String, String>{
+          ...sessionHeaders,
           'content-type': 'application/json',
         },
         body: jsonEncode(const <String, Object?>{
@@ -1536,5 +1539,219 @@ void main() {
       ),
       throwsA(isA<ConflictError>()),
     );
+  });
+
+  test('syncRepository parses, trims, deduplicates, persists, and serializes optional allowedHosts and hosts', () async {
+    final db = InkarrDatabase.inMemory();
+    addTearDown(db.close);
+    final sha = 'f' * 64;
+
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'tok',
+      httpClient: MockClient((request) async {
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'extensions': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'ext-allowed',
+                'ecosystem': 'aidoku',
+                'name': 'Ext Allowed',
+                'version': '1.0.0',
+                'downloadUrl': 'https://repo.example.com/a.aix',
+                'sha256': sha,
+                'allowedHosts': const <String>[
+                  ' DLSite.com ',
+                  'dlsite.com',
+                  '',
+                  '*.example.com',
+                ],
+              },
+              <String, Object?>{
+                'id': 'ext-hosts',
+                'ecosystem': 'aidoku',
+                'name': 'Ext Hosts',
+                'version': '1.0.0',
+                'downloadUrl': 'https://repo.example.com/b.aix',
+                'sha256': sha,
+                'hosts': const <String>[' Example.org ', 'example.org'],
+              },
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: Directory('${tempDir.path}/hosts_ext'),
+      runnerClient: runnerClient,
+    );
+    addTearDown(service.close);
+
+    final repo = service.addRepository(
+      name: 'Hosts Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/index.json',
+    );
+    await service.syncRepository(repo.id);
+
+    final allowedExt = db.extensions.getExtension('ext-allowed')!;
+    expect(allowedExt.allowedHosts, const <String>[
+      '*.example.com',
+      'dlsite.com',
+    ]);
+    expect(allowedExt.toJson()['allowedHosts'], const <String>[
+      '*.example.com',
+      'dlsite.com',
+    ]);
+
+    final hostsExt = db.extensions.getExtension('ext-hosts')!;
+    expect(hostsExt.allowedHosts, const <String>['example.org']);
+    expect(hostsExt.toJson()['allowedHosts'], const <String>['example.org']);
+  });
+
+  test('mutating or omitting allowedHosts on an approved extension transitions to digest_changed and clears artifact', () async {
+    final db = InkarrDatabase.inMemory();
+    addTearDown(db.close);
+    final extDir = Directory('${tempDir.path}/allowed_hosts_mut');
+    await extDir.create(recursive: true);
+    final bundle = Uint8List.fromList(utf8.encode('host-mut-bundle'));
+    final sha = sha256.convert(bundle).toString();
+
+    List<String>? currentAllowedHosts = <String>['example.com'];
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'tok',
+      httpClient: MockClient((request) async {
+        if (request.url.path == '/rpc/v1/catalogs/fetch') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'host-mut-ext',
+                  'ecosystem': 'aidoku',
+                  'name': 'Host Mut Ext',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/host-mut.aix',
+                  'sha256': sha,
+                  'allowedHosts': ?currentAllowedHosts,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('unexpected', 404);
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: runnerClient,
+      publicHttpClient: MockClient(
+        (_) async => http.Response.bytes(bundle, 200),
+      ),
+    );
+    addTearDown(service.close);
+
+    final repo = service.addRepository(
+      name: 'Host Mut Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/index.json',
+    );
+    await service.syncRepository(repo.id);
+    final installedA = await service.installExtension('host-mut-ext');
+    await service.approveExtension('host-mut-ext', expectedSha256: sha);
+    expect(await File(installedA.artifactPath!).exists(), isTrue);
+
+    // (a) Swapping allowedHosts with unchanged sha256/version/downloadUrl triggers digest_changed.
+    currentAllowedHosts = <String>['dlsite.com'];
+    final swapped = (await service.syncRepository(repo.id)).single;
+    expect(swapped.status, ExtensionStatus.digestChanged);
+    expect(swapped.artifactPath, isNull);
+    expect(swapped.allowedHosts, const <String>['dlsite.com']);
+    expect(await File(installedA.artifactPath!).exists(), isFalse);
+
+    // Re-install and re-approve with ['dlsite.com'].
+    final installedB = await service.installExtension('host-mut-ext');
+    await service.approveExtension('host-mut-ext', expectedSha256: sha);
+    expect(await File(installedB.artifactPath!).exists(), isTrue);
+
+    // (b) Omitting allowedHosts on re-sync also triggers digest_changed and clears artifact.
+    currentAllowedHosts = null;
+    final omitted = (await service.syncRepository(repo.id)).single;
+    expect(omitted.status, ExtensionStatus.digestChanged);
+    expect(omitted.artifactPath, isNull);
+    expect(omitted.allowedHosts, isEmpty);
+    expect(await File(installedB.artifactPath!).exists(), isFalse);
+  });
+
+  test('syncRepository rejects invalid allowedHosts entries and non-list/non-string payloads', () async {
+    final db = InkarrDatabase.inMemory();
+    addTearDown(db.close);
+    final sha = 'f' * 64;
+
+    final cases = <Object?>[
+      const <String>['com'],
+      const <String>['*.com'],
+      const <String>['localhost'],
+      const <String>['10.0.0.1'],
+      const <String>['.example.com'],
+      const <Object?>['dlsite.com', 123],
+      'dlsite.com',
+    ];
+    Object? activeAllowedHosts;
+
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'tok',
+      httpClient: MockClient((request) async {
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'extensions': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'invalid-host-ext',
+                'ecosystem': 'aidoku',
+                'name': 'Invalid Host Ext',
+                'version': '1.0.0',
+                'downloadUrl': 'https://repo.example.com/a.aix',
+                'sha256': sha,
+                'allowedHosts': activeAllowedHosts,
+              },
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: Directory('${tempDir.path}/invalid_hosts_ext'),
+      runnerClient: runnerClient,
+    );
+    addTearDown(service.close);
+
+    final repo = service.addRepository(
+      name: 'Invalid Hosts Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/index.json',
+    );
+
+    for (final rawHosts in cases) {
+      activeAllowedHosts = rawHosts;
+      await expectLater(
+        service.syncRepository(repo.id),
+        throwsA(isA<ValidationError>()),
+        reason: 'Expected allowedHosts=$rawHosts to be rejected',
+      );
+    }
+    expect(db.extensions.listExtensions(), isEmpty);
   });
 }

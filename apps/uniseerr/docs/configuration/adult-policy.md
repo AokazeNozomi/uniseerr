@@ -18,6 +18,5 @@ The `AdultPolicy` check is enforced consistently across:
 - Discover rails and `18+` badges
 - Omnisearch results
 - Library listings
-- Watch rules (including the `isAdult` toggle)
 - Cover proxy endpoints
 - Outbound notification webhooks (separate SFW and Adult destinations)

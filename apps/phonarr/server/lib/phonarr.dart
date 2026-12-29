@@ -6,7 +6,6 @@ export 'package:uniseerr_core/arr_server.dart';
 
 export 'src/app.dart';
 export 'src/clients/jellyfin_notifier.dart';
-export 'src/clients/keigosub_client.dart';
 export 'src/clients/runner_rpc_client.dart';
 export 'src/config/phonarr_config.dart';
 export 'src/domain/phonarr_models.dart';

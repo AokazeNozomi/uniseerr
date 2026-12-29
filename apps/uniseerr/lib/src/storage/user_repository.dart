@@ -2,7 +2,6 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'uniseerr_models.dart';
-import 'watch_rule_repository.dart';
 
 /// SQLite repository for UniSeerr user accounts.
 final class UserRepository {
@@ -152,8 +151,7 @@ final class UserRepository {
     return rows.map(UserRecord.fromRow).toList(growable: false);
   }
 
-  /// Updates mutable user attributes. Automatically pauses adult watch rules
-  /// if [allowAdult] transitions from `true` to `false`.
+  /// Updates mutable user attributes.
   UserRecord updateUser(
     int userId, {
     String? displayName,
@@ -217,13 +215,6 @@ final class UserRepository {
           userId,
         ],
       );
-      if (existing.allowAdult && !nextAllowAdult) {
-        WatchRuleRepository.pauseAdultRulesInTransaction(
-          database,
-          userId,
-          timestamp,
-        );
-      }
       return _selectById(database, userId)!;
     });
   }

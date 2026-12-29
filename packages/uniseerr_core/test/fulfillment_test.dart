@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -64,6 +63,67 @@ void main() {
       );
       expect(parsedPayload.releaseOverride?.guid, 'g1');
       expect(parsedPayload.uniseerrRequestId, 42);
+      expect(parsedPayload.isAdult, isFalse);
+      expect(parsedPayload.translate, isFalse);
+
+      final enriched = FulfillmentRequestPayload.fromJson(<String, Object?>{
+        'externalId': 'RJ010001',
+        'providerId': 'ext-a',
+        'sourceUrl':
+            'https://www.dlsite.com/maniax/work/=/product_id/RJ010001.html',
+        'title': 'Translated Work',
+        'isAdult': true,
+        'translate': true,
+        'requestedBy': 'bob',
+      });
+      expect(enriched.isAdult, isTrue);
+      expect(enriched.translate, isTrue);
+      expect(enriched.toJson(), containsPair('isAdult', true));
+      expect(enriched.toJson(), containsPair('translate', true));
+
+      final fromOptions = FulfillmentRequestPayload.fromJson(<String, Object?>{
+        'externalId': 'RJ010002',
+        'title': 'Options Work',
+        'requestedBy': 'carol',
+        'options': <String, Object?>{'isAdult': true, 'translate': true},
+      });
+      expect(fromOptions.isAdult, isTrue);
+      expect(fromOptions.translate, isTrue);
+
+      expect(
+        () => FulfillmentRequestPayload.fromJson(<String, Object?>{
+          'externalId': 'RJ010003',
+          'title': 'Bad Adult',
+          'requestedBy': 'dave',
+          'isAdult': 'yes',
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => FulfillmentRequestPayload.fromJson(<String, Object?>{
+          'externalId': 'RJ010004',
+          'title': 'Bad Translate',
+          'requestedBy': 'dave',
+          'translate': 1,
+        }),
+        throwsFormatException,
+      );
+      for (final badUrl in <String>[
+        'ftp://example.com/item',
+        'javascript:alert(1)',
+        'not-a-url',
+        'https:///no-host',
+      ]) {
+        expect(
+          () => FulfillmentRequestPayload.fromJson(<String, Object?>{
+            'externalId': 'RJ010005',
+            'title': 'Bad URL',
+            'requestedBy': 'dave',
+            'sourceUrl': badUrl,
+          }),
+          throwsFormatException,
+        );
+      }
 
       const libraryItem = FulfillmentLibraryItem(
         externalId: 'lib-1',
@@ -125,10 +185,26 @@ void main() {
       );
       final statusWithoutTitleJson = statusWithoutTitle.toJson();
       expect(statusWithoutTitleJson.containsKey('title'), isFalse);
+      expect(statusWithoutTitleJson.containsKey('isAdult'), isFalse);
       expect(
         FulfillmentJobStatus.fromJson(statusWithoutTitleJson).title,
         isNull,
       );
+      expect(
+        FulfillmentJobStatus.fromJson(statusWithoutTitleJson).isAdult,
+        isNull,
+      );
+
+      const statusAdult = FulfillmentJobStatus(
+        remoteRequestId: 'req-adult-1',
+        status: 'completed',
+        progressPercent: 100,
+        stage: 'completed',
+        isAdult: true,
+      );
+      final statusAdultJson = statusAdult.toJson();
+      expect(statusAdultJson['isAdult'], isTrue);
+      expect(FulfillmentJobStatus.fromJson(statusAdultJson).isAdult, isTrue);
 
       const record = FulfillmentRequestRecord(
         remoteRequestId: 'req-record-1',
@@ -146,6 +222,24 @@ void main() {
       final recordJobStatus = record.toJobStatus();
       expect(recordJobStatus.title, 'Persisted Title');
       expect(recordJobStatus.toJson()['title'], 'Persisted Title');
+      expect(recordJobStatus.isAdult, isFalse);
+      expect(recordJobStatus.toJson()['isAdult'], isFalse);
+
+      const adultRecord = FulfillmentRequestRecord(
+        remoteRequestId: 'req-record-2',
+        providerId: 'retail',
+        externalId: 'RJ010001',
+        title: 'Adult Title',
+        requestedBy: 'alice',
+        status: 'completed',
+        progressPercent: 100,
+        stage: 'completed',
+        isAdult: true,
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:01:00Z',
+      );
+      expect(adultRecord.toJobStatus().isAdult, isTrue);
+      expect(adultRecord.toJobStatus().toJson()['isAdult'], isTrue);
     });
   });
 
@@ -208,166 +302,108 @@ void main() {
   });
 
   group('FulfillmentClient', () {
-    test('sends X-Api-Key and maps endpoints cleanly', () async {
-      final seenRequests = <http.Request>[];
-      final mockClient = MockClient((request) async {
-        seenRequests.add(request);
-        expect(request.headers['x-api-key'], 'secret-api-key');
+    test(
+      'sends X-Api-Key and maps the 4 fulfillment endpoints cleanly',
+      () async {
+        final seenRequests = <http.Request>[];
+        final mockClient = MockClient((request) async {
+          seenRequests.add(request);
+          expect(request.headers['x-api-key'], 'secret-api-key');
 
-        final path = request.url.path;
-        if (path == '/api/v1/system/status') {
-          return http.Response(
-            jsonEncode(<String, Object?>{
-              'appName': 'Phonarr',
-              'version': '1.0.0',
-              'mediaType': 'asmr',
-              'capabilities': <String>['audio'],
-              'providers': <Object>[],
-            }),
-            200,
-          );
-        }
-        if (path == '/api/v1/catalog/cover') {
-          return http.Response.bytes(
-            Uint8List.fromList(<int>[1, 2, 3, 4]),
-            200,
-          );
-        }
-        if (path == '/api/v1/requests' && request.method == 'POST') {
-          return http.Response(
-            jsonEncode(<String, Object?>{
-              'remoteRequestId': 'job-1',
-              'status': 'queued',
-              'progressPercent': 0,
-              'stage': 'accepted',
-            }),
-            201,
-          );
-        }
-        if (path == '/api/v1/requests/status') {
-          expect(request.url.queryParametersAll['ids'], <String>[
-            'job-1',
-            'job-2',
-          ]);
-          return http.Response(
-            jsonEncode(<Object>[
-              <String, Object?>{
+          final path = request.url.path;
+          if (path == '/api/v1/system/status') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'appName': 'Phonarr',
+                'version': '1.0.0',
+                'mediaType': 'asmr',
+                'capabilities': <String>['requests'],
+                'providers': <Object>[],
+              }),
+              200,
+            );
+          }
+          if (path == '/api/v1/requests' && request.method == 'POST') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
                 'remoteRequestId': 'job-1',
-                'status': 'running',
-                'progressPercent': 45.5,
-                'stage': 'downloading',
-              },
-            ]),
-            200,
-          );
+                'status': 'queued',
+                'progressPercent': 0,
+                'stage': 'accepted',
+              }),
+              202,
+            );
+          }
+          if (path == '/api/v1/requests/status') {
+            expect(request.url.queryParametersAll['ids'], <String>[
+              'job-1',
+              'job-2',
+            ]);
+            return http.Response(
+              jsonEncode(<Object>[
+                <String, Object?>{
+                  'remoteRequestId': 'job-1',
+                  'status': 'running',
+                  'progressPercent': 45.5,
+                  'stage': 'downloading',
+                },
+              ]),
+              200,
+            );
+          }
+          return http.Response('secret-api-key leaked', 401);
+        });
+
+        final client = FulfillmentClient(
+          baseUrl: 'http://inkarr.local:8080',
+          apiKey: 'secret-api-key',
+          httpClient: mockClient,
+        );
+        addTearDown(client.close);
+
+        final status = await client.getSystemStatus();
+        expect(status.appName, 'Phonarr');
+
+        final created = await client.createRequest(
+          const FulfillmentRequestPayload(
+            externalId: 'RJ1',
+            title: 'Work',
+            requestedBy: 'alice',
+          ),
+        );
+        expect(created.remoteRequestId, 'job-1');
+
+        final statuses = await client.getRequestsStatus(<String>[
+          'job-1',
+          'job-2',
+        ]);
+        expect(statuses.single.progressPercent, 45.5);
+
+        // Verify secret redaction in HTTP error mapping.
+        try {
+          await client.cancelRequest('job-missing');
+          fail('Expected UnauthorizedError');
+        } on UnauthorizedError catch (error) {
+          expect(error.message, isNot(contains('secret-api-key')));
+          expect(error.message, contains('[REDACTED]'));
         }
-        if (path == '/api/v1/library/lib-1/actions') {
-          return http.Response(
-            jsonEncode(<String, Object?>{'ok': true, 'message': 'done'}),
-            200,
-          );
-        }
-        return http.Response('secret-api-key leaked', 401);
-      });
-
-      final client = FulfillmentClient(
-        baseUrl: 'http://inkarr.local:8080',
-        apiKey: 'secret-api-key',
-        httpClient: mockClient,
-      );
-      addTearDown(client.close);
-
-      final status = await client.getSystemStatus();
-      expect(status.appName, 'Phonarr');
-
-      final cover = await client.fetchCoverBytes('cov-123');
-      expect(cover, Uint8List.fromList(<int>[1, 2, 3, 4]));
-
-      final created = await client.createRequest(
-        const FulfillmentRequestPayload(
-          externalId: 'RJ1',
-          title: 'Work',
-          requestedBy: 'alice',
-        ),
-      );
-      expect(created.remoteRequestId, 'job-1');
-
-      final statuses = await client.getRequestsStatus(<String>[
-        'job-1',
-        'job-2',
-      ]);
-      expect(statuses.single.progressPercent, 45.5);
-
-      final actionResult = await client.runLibraryAction(
-        'lib-1',
-        'rescan',
-        const <String, Object?>{'force': true},
-      );
-      expect(actionResult.ok, isTrue);
-
-      // Verify secret redaction in HTTP error mapping.
-      try {
-        await client.getLibraryItem('missing');
-        fail('Expected UnauthorizedError');
-      } on UnauthorizedError catch (error) {
-        expect(error.message, isNot(contains('secret-api-key')));
-        expect(error.message, contains('[REDACTED]'));
-      }
-    });
+      },
+    );
 
     test(
-      'encodes canonical IDs once in path segments without double-encoding',
+      'encodes canonical IDs once in cancel path without double-encoding',
       () async {
         final seenPaths = <String>[];
         final mockClient = MockClient((request) async {
           seenPaths.add(request.url.path);
-          if (request.url.pathSegments.contains('catalog')) {
-            return http.Response(
-              jsonEncode(<String, Object?>{
-                'providerId': 'retail',
-                'externalId': 'retail:RJ010000',
-                'canonicalUrl': 'https://example.invalid/work/RJ010000',
-                'title': 'Sample Work',
-                'creators': <String>[],
-                'tags': <String>[],
-                'contentRating': 'adult',
-                'description': 'Summary',
-                'previewRefs': <String>[],
-              }),
-              200,
-            );
-          }
-          if (request.url.pathSegments.last == 'cancel') {
-            expect(
-              request.headers['content-type'],
-              contains('application/json'),
-            );
-            expect(request.body, '{}');
-            return http.Response(
-              jsonEncode(<String, Object?>{
-                'remoteRequestId': 'req:42',
-                'status': 'cancelled',
-                'progressPercent': 0,
-                'stage': 'cancelled',
-              }),
-              200,
-            );
-          }
-          if (request.url.pathSegments.last == 'actions') {
-            return http.Response(
-              jsonEncode(<String, Object?>{'ok': true, 'message': 'done'}),
-              200,
-            );
-          }
+          expect(request.headers['content-type'], contains('application/json'));
+          expect(request.body, '{}');
           return http.Response(
             jsonEncode(<String, Object?>{
-              'externalId': 'retail:RJ010000',
-              'providerId': 'retail',
-              'canonicalIds': <String, String>{'retail': 'RJ010000'},
-              'title': 'Sample Work',
-              'isAdult': true,
-              'capabilitiesState': <String, Object?>{},
-              'updatedAt': '2026-01-02T00:00:00Z',
+              'remoteRequestId': 'req:42',
+              'status': 'cancelled',
+              'progressPercent': 0,
+              'stage': 'cancelled',
             }),
             200,
           );
@@ -380,29 +416,15 @@ void main() {
         );
         addTearDown(client.close);
 
-        await client.getCatalogItem('retail', 'retail:RJ010000');
-        await client.getCatalogItem('source/1', 'item%20with spaces');
         await client.cancelRequest('req:42');
-        await client.getLibraryItem('retail:RJ010000');
-        await client.runLibraryAction(
-          'retail:RJ010000',
-          'rescan',
-          const <String, Object?>{},
-        );
+        await client.cancelRequest('item%20with spaces');
 
         expect(seenPaths, <String>[
-          '/sub/api/v1/catalog/retail/retail%3ARJ010000',
-          '/sub/api/v1/catalog/source%2F1/item%2520with%20spaces',
           '/sub/api/v1/requests/req%3A42/cancel',
-          '/sub/api/v1/library/retail%3ARJ010000',
-          '/sub/api/v1/library/retail%3ARJ010000/actions',
+          '/sub/api/v1/requests/item%2520with%20spaces/cancel',
         ]);
 
         for (final invalidSegment in <String>['', '.', '..', 'bad\nid']) {
-          await expectLater(
-            client.getCatalogItem(invalidSegment, 'ok'),
-            throwsA(isA<ValidationError>()),
-          );
           await expectLater(
             client.cancelRequest(invalidSegment),
             throwsA(isA<ValidationError>()),
@@ -411,65 +433,6 @@ void main() {
         for (final seenPath in seenPaths) {
           expect(seenPath, isNot(contains('%253A')));
         }
-      },
-    );
-
-    test(
-      'emits providerId query param on library calls only when non-blank',
-      () async {
-        final seenUris = <Uri>[];
-        final mockClient = MockClient((request) async {
-          seenUris.add(request.url);
-          if (request.url.pathSegments.last == 'actions') {
-            return http.Response(
-              jsonEncode(<String, Object?>{'ok': true, 'message': 'done'}),
-              200,
-            );
-          }
-          return http.Response(
-            jsonEncode(<String, Object?>{
-              'externalId': 'lib-1',
-              'providerId': 'retail',
-              'canonicalIds': <String, String>{},
-              'title': 'Sample Work',
-              'isAdult': false,
-              'capabilitiesState': <String, Object?>{},
-              'updatedAt': '2026-01-02T00:00:00Z',
-            }),
-            200,
-          );
-        });
-
-        final client = FulfillmentClient(
-          baseUrl: 'http://inkarr.local:8080',
-          apiKey: 'secret-api-key',
-          httpClient: mockClient,
-        );
-        addTearDown(client.close);
-
-        await client.getLibraryItem('lib-1', providerId: '  retail  ');
-        await client.getLibraryItem('lib-1', providerId: '   ');
-        await client.getLibraryItem('lib-1');
-        await client.runLibraryAction(
-          'lib-1',
-          'rescan',
-          const <String, Object?>{},
-          providerId: ' source-a ',
-        );
-        await client.runLibraryAction(
-          'lib-1',
-          'rescan',
-          const <String, Object?>{},
-          providerId: '',
-        );
-
-        expect(
-          seenUris.map((uri) => uri.queryParameters['providerId']),
-          <String?>['retail', null, null, 'source-a', null],
-        );
-        expect(seenUris[1].hasQuery, isFalse);
-        expect(seenUris[2].hasQuery, isFalse);
-        expect(seenUris[4].hasQuery, isFalse);
       },
     );
 

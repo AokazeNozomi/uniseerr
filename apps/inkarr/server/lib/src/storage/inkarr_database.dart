@@ -20,6 +20,7 @@ final class DiscoveredExtensionInput {
     required this.languages,
     required this.contentRating,
     this.apiFamily,
+    this.allowedHosts = const <String>[],
   });
 
   final String id;
@@ -31,6 +32,7 @@ final class DiscoveredExtensionInput {
   final List<String> languages;
   final String contentRating;
   final String? apiFamily;
+  final List<String> allowedHosts;
 }
 
 /// Versioned SQLite migrations for `Inkarr.db`.
@@ -115,6 +117,16 @@ final List<DatabaseMigration> inkarrMigrations = <DatabaseMigration>[
     description: 'Add cover_ref column to manga_works',
     up: (Database database) {
       database.execute('ALTER TABLE manga_works ADD COLUMN cover_ref TEXT;');
+    },
+  ),
+  DatabaseMigration(
+    version: 4,
+    description: 'Add allowed_hosts_json column to installed_extensions',
+    up: (Database database) {
+      database.execute(
+        'ALTER TABLE installed_extensions '
+        "ADD COLUMN allowed_hosts_json TEXT NOT NULL DEFAULT '[]';",
+      );
     },
   ),
 ];
@@ -259,8 +271,8 @@ final class ExtensionRepositoryStore {
   /// - Rejects cross-repository hijacking of an existing extension `id`.
   /// - New extensions always start in [ExtensionStatus.pendingApproval].
   /// - Previously approved extensions whose `sha256`, `downloadUrl`,
-  ///   `ecosystem`, or `apiFamily` changes transition to
-  ///   [ExtensionStatus.digestChanged] and clear `artifact_path` until an
+  ///   `ecosystem`, `apiFamily`, or canonical `allowedHosts` changes transition
+  ///   to [ExtensionStatus.digestChanged] and clear `artifact_path` until an
   ///   administrator explicitly re-installs and re-approves.
   InstalledExtension upsertDiscoveredExtension({
     required String repoId,
@@ -361,6 +373,9 @@ final class ExtensionRepositoryStore {
     final languages = entry.languages;
     final contentRating = entry.contentRating;
     final apiFamily = entry.apiFamily;
+    final normalizedAllowedHosts = entry.allowedHosts.isEmpty
+        ? const <String>[]
+        : canonicalizeAllowedHosts(entry.allowedHosts);
     final existingRows = database.select(
       'SELECT * FROM installed_extensions WHERE id = ? LIMIT 1;',
       <Object?>[id],
@@ -372,8 +387,9 @@ final class ExtensionRepositoryStore {
         'INSERT INTO installed_extensions ('
         '  id, repo_id, ecosystem, name, version, download_url, sha256, '
         '  approved_sha256, status, languages_json, content_rating, '
-        '  api_family, settings_json, artifact_path, updated_at'
-        ') VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?);',
+        '  api_family, allowed_hosts_json, settings_json, artifact_path, '
+        '  updated_at'
+        ') VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?);',
         <Object?>[
           id,
           repoId,
@@ -386,6 +402,7 @@ final class ExtensionRepositoryStore {
           jsonEncode(languages),
           contentRating,
           apiFamily,
+          jsonEncode(normalizedAllowedHosts),
           '{}',
           now,
         ],
@@ -399,6 +416,13 @@ final class ExtensionRepositoryStore {
           'and cannot be overwritten by "$repoId".',
         );
       }
+      final existingAllowedHosts = _canonicalizeExistingAllowedHosts(
+        existing.allowedHosts,
+      );
+      final allowedHostsChanged = !_sameStringList(
+        existingAllowedHosts,
+        normalizedAllowedHosts,
+      );
       final incomingDigestChanged =
           normalizedDigest.isNotEmpty &&
           (existing.sha256 != normalizedDigest ||
@@ -409,6 +433,7 @@ final class ExtensionRepositoryStore {
       final trustChanged =
           incomingDigestChanged ||
           versionChangedWithoutDigest ||
+          allowedHostsChanged ||
           existing.ecosystem != ecosystem ||
           existing.downloadUrl != downloadUrl ||
           (apiFamily != null &&
@@ -428,7 +453,8 @@ final class ExtensionRepositoryStore {
         'UPDATE installed_extensions SET '
         '  repo_id = ?, ecosystem = ?, name = ?, version = ?, download_url = ?, '
         '  sha256 = ?, status = ?, languages_json = ?, content_rating = ?, '
-        '  api_family = ?, artifact_path = ?, updated_at = ? '
+        '  api_family = ?, allowed_hosts_json = ?, artifact_path = ?, '
+        '  updated_at = ? '
         'WHERE id = ?;',
         <Object?>[
           repoId,
@@ -441,6 +467,7 @@ final class ExtensionRepositoryStore {
           jsonEncode(languages),
           contentRating,
           apiFamily ?? existing.apiFamily,
+          jsonEncode(normalizedAllowedHosts),
           nextArtifactPath,
           now,
           id,
@@ -603,6 +630,7 @@ final class ExtensionRepositoryStore {
     languages: _decodeStringList(row['languages_json'] as String),
     contentRating: row['content_rating'] as String,
     apiFamily: row['api_family'] as String?,
+    allowedHosts: _decodeStringList(row['allowed_hosts_json'] as String),
     settings: _decodeObjectMap(row['settings_json'] as String),
     artifactPath: row['artifact_path'] as String?,
     updatedAt: row['updated_at'] as String,
@@ -732,6 +760,43 @@ final class MangaWorkRepository {
     coverRef: row['cover_ref'] as String?,
     updatedAt: row['updated_at'] as String,
   );
+}
+
+List<String> _canonicalizeExistingAllowedHosts(List<String> rawHosts) {
+  if (rawHosts.isEmpty) {
+    return const <String>[];
+  }
+  try {
+    return canonicalizeAllowedHosts(rawHosts);
+  } on ValidationError {
+    final unique = <String>{};
+    for (final rawHost in rawHosts) {
+      var host = rawHost.trim().toLowerCase();
+      if (!host.contains(':')) {
+        while (host.endsWith('.')) {
+          host = host.substring(0, host.length - 1);
+        }
+      }
+      if (host.isEmpty) {
+        continue;
+      }
+      unique.add(host);
+    }
+    final sorted = unique.toList(growable: false)..sort();
+    return List<String>.unmodifiable(sorted);
+  }
+}
+
+bool _sameStringList(List<String> left, List<String> right) {
+  if (left.length != right.length) {
+    return false;
+  }
+  for (var index = 0; index < left.length; index++) {
+    if (left[index] != right[index]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 List<String> _decodeStringList(String raw) {

@@ -10,9 +10,6 @@ import type {
   ExtensionSettingsResponse,
   ExtensionsListResponse,
   InstalledExtension,
-  LibraryResponse,
-  LibrarySort,
-  MediaDomain,
   SearchResponse,
 } from './types';
 
@@ -98,44 +95,6 @@ export function searchCatalog({
     params.set('providerId', providerId);
   }
   return apiFetch<SearchResponse>(`/api/v1/search?${params.toString()}`);
-}
-
-export function getLibrary({
-  mediaType,
-  instanceId,
-  q,
-  sort = 'recent',
-  limit,
-  offset,
-}: {
-  mediaType?: MediaDomain;
-  instanceId?: string;
-  q?: string;
-  sort?: LibrarySort;
-  limit?: number;
-  offset?: number;
-} = {}): Promise<LibraryResponse> {
-  const params = new URLSearchParams();
-  if (mediaType) {
-    params.set('mediaType', mediaType);
-  }
-  if (instanceId) {
-    params.set('instanceId', instanceId);
-  }
-  if (q && q.trim()) {
-    params.set('q', q.trim());
-  }
-  if (sort) {
-    params.set('sort', sort);
-  }
-  if (typeof limit === 'number') {
-    params.set('limit', String(limit));
-  }
-  if (typeof offset === 'number') {
-    params.set('offset', String(offset));
-  }
-  const suffix = params.toString();
-  return apiFetch<LibraryResponse>(`/api/v1/library${suffix ? `?${suffix}` : ''}`);
 }
 
 export function getExtensions(): Promise<ExtensionsListResponse> {

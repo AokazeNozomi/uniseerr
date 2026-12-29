@@ -58,7 +58,6 @@ final class UniseerrConfig {
     Set<String> externalAdminGroups = const <String>{},
     this.librarySyncIntervalMinutes = 15,
     this.requestPollIntervalSeconds = 60,
-    this.watchRuleIntervalMinutes = 60,
     this.staticDir,
   }) : trustedProxies = trustedProxies ?? TrustedProxyPolicy.parse(null),
        oidcAllowedGroups = _normalizeLowercaseSet(oidcAllowedGroups),
@@ -86,13 +85,6 @@ final class UniseerrConfig {
       throw ArgumentError.value(
         requestPollIntervalSeconds,
         'requestPollIntervalSeconds',
-        'Must be >= 0.',
-      );
-    }
-    if (watchRuleIntervalMinutes < 0) {
-      throw ArgumentError.value(
-        watchRuleIntervalMinutes,
-        'watchRuleIntervalMinutes',
         'Must be >= 0.',
       );
     }
@@ -186,11 +178,6 @@ final class UniseerrConfig {
         name: 'REQUEST_POLL_INTERVAL_SECONDS',
         fallback: 60,
       ),
-      watchRuleIntervalMinutes: _parseNonNegativeInt(
-        env['WATCH_RULE_INTERVAL_MINUTES'],
-        name: 'WATCH_RULE_INTERVAL_MINUTES',
-        fallback: 60,
-      ),
       staticDir: _optionalValue(env['STATIC_DIR']),
     );
   }
@@ -218,7 +205,6 @@ final class UniseerrConfig {
   final Set<String> externalAdminGroups;
   final int librarySyncIntervalMinutes;
   final int requestPollIntervalSeconds;
-  final int watchRuleIntervalMinutes;
   final String? staticDir;
 
   /// Path to UniSeerr's SQLite database inside [configDir].
@@ -270,7 +256,6 @@ final class UniseerrConfig {
     'externalAdminGroupCount': externalAdminGroups.length,
     'librarySyncIntervalMinutes': librarySyncIntervalMinutes,
     'requestPollIntervalSeconds': requestPollIntervalSeconds,
-    'watchRuleIntervalMinutes': watchRuleIntervalMinutes,
     'staticDir': staticDir,
   };
 

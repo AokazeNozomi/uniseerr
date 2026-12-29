@@ -5,19 +5,15 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'library_sync_service.dart';
 import 'request_service.dart';
-import 'watch_rule_service.dart';
 
-/// Coordinates periodic background library sync, fallback request status
-/// polling, and scheduled watch-rule evaluation with overlap guards and clean
-/// shutdown awaiting.
+/// Coordinates periodic background library sync and fallback request status
+/// polling with overlap guards and clean shutdown awaiting.
 class PortalScheduler {
   PortalScheduler({
     required this.librarySyncService,
     required this.requestService,
-    required this.watchRuleService,
     this.librarySyncInterval = const Duration(minutes: 15),
     this.requestPollInterval = const Duration(seconds: 60),
-    this.watchRuleInterval = const Duration(minutes: 60),
     SecretRedactor? redactor,
     Logger? logger,
   }) : redactor = redactor ?? SecretRedactor(),
@@ -25,19 +21,15 @@ class PortalScheduler {
 
   final LibrarySyncService librarySyncService;
   final RequestService requestService;
-  final WatchRuleService watchRuleService;
   final Duration librarySyncInterval;
   final Duration requestPollInterval;
-  final Duration watchRuleInterval;
   final SecretRedactor redactor;
   final Logger _logger;
 
   Timer? _syncTimer;
   Timer? _pollTimer;
-  Timer? _watchTimer;
   Future<void>? _syncFuture;
   Future<void>? _pollFuture;
-  Future<void>? _watchFuture;
   bool _started = false;
   bool _stopped = false;
 
@@ -57,12 +49,6 @@ class PortalScheduler {
       _pollTimer = Timer.periodic(
         requestPollInterval,
         (_) => unawaited(runRequestPollTick()),
-      );
-    }
-    if (watchRuleInterval > Duration.zero) {
-      _watchTimer = Timer.periodic(
-        watchRuleInterval,
-        (_) => unawaited(runWatchRulesTick()),
       );
     }
   }
@@ -117,41 +103,14 @@ class PortalScheduler {
     }
   }
 
-  /// Runs one watch-rule evaluation tick if none is currently in flight.
-  Future<void> runWatchRulesTick() async {
-    if (_stopped || _watchFuture != null) {
-      return;
-    }
-    final future = () async {
-      try {
-        await watchRuleService.runScheduledRules();
-      } on Object catch (error) {
-        _logger.warning(
-          'Scheduled watch-rule evaluation failed: '
-          '${redactor.redactString(error.toString())}',
-        );
-      }
-    }();
-    _watchFuture = future;
-    try {
-      await future;
-    } finally {
-      if (identical(_watchFuture, future)) {
-        _watchFuture = null;
-      }
-    }
-  }
-
   /// Cancels all timers and waits for any currently executing ticks to finish.
   Future<void> stop() async {
     _stopped = true;
     _syncTimer?.cancel();
     _pollTimer?.cancel();
-    _watchTimer?.cancel();
     _syncTimer = null;
     _pollTimer = null;
-    _watchTimer = null;
-    final active = <Future<void>>[?_syncFuture, ?_pollFuture, ?_watchFuture];
+    final active = <Future<void>>[?_syncFuture, ?_pollFuture];
     if (active.isNotEmpty) {
       await Future.wait(active);
     }

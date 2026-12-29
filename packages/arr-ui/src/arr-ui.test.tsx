@@ -599,10 +599,195 @@ describe('ArrBrowseView', () => {
       externalId: 'W-1',
       title: 'Sample Work',
       requestedBy: 'bob',
+      translate: false,
       creators: ['Author A'],
       tags: ['slice-of-life'],
       options: { isAdult: false },
     });
+  });
+
+  it('sends translate: false by default and translate: true when Needs translation (KeigoSub) is checked', async () => {
+    window.history.replaceState(null, '', '/browse');
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/system/status') {
+        return new Response(
+          JSON.stringify({
+            providers: [{ id: 'ext-1', name: 'Source One', enabled: true, ecosystem: 'aidoku' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('/api/v1/catalog/browse')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                providerId: 'ext-1',
+                externalId: 'W-1',
+                title: 'Untranslated Work',
+                contentRating: 'safe',
+              },
+              {
+                providerId: 'ext-1',
+                externalId: 'W-2',
+                title: 'Translated Work',
+                contentRating: 'safe',
+              },
+            ],
+            hasMore: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/api/v1/requests' && init?.method === 'POST') {
+        capturedBodies.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ remoteRequestId: 'req-tr' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(
+      <ToastProvider>
+        <ArrBrowseView appName="Inkarr" username="alice" onOpenExtensions={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByText('Untranslated Work')).toBeInTheDocument();
+    const translateCheckbox = screen.getByLabelText('Needs translation (KeigoSub)');
+    expect(translateCheckbox).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Queue Untranslated Work' }));
+    await waitFor(() =>
+      expect(capturedBodies[0]).toMatchObject({
+        externalId: 'W-1',
+        translate: false,
+      }),
+    );
+
+    fireEvent.click(translateCheckbox);
+    expect(translateCheckbox).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Queue Translated Work' }));
+    await waitFor(() =>
+      expect(capturedBodies[1]).toMatchObject({
+        externalId: 'W-2',
+        translate: true,
+      }),
+    );
+    await waitFor(() => expect(translateCheckbox).not.toBeChecked());
+  });
+
+  it('resets Needs translation (KeigoSub) on provider switch, URL change, modal close, and modal Download while sending translate: true', async () => {
+    window.history.replaceState(null, '', '/browse');
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/system/status') {
+        return new Response(
+          JSON.stringify({
+            providers: [
+              { id: 'ext-1', name: 'Source One', enabled: true, ecosystem: 'aidoku' },
+              { id: 'ext-2', name: 'Source Two', enabled: true, ecosystem: 'aidoku' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('/api/v1/catalog/browse')) {
+        const providerId = new URL(url, 'http://localhost').searchParams.get('providerId') ?? 'ext-1';
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                providerId,
+                externalId: `${providerId}-W1`,
+                title: `Work ${providerId}`,
+                contentRating: 'safe',
+              },
+            ],
+            hasMore: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/api/v1/catalog/ext-1/ext-1-W1') {
+        return new Response(
+          JSON.stringify({
+            providerId: 'ext-1',
+            externalId: 'ext-1-W1',
+            title: 'Work ext-1',
+            contentRating: 'safe',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/api/v1/requests' && init?.method === 'POST') {
+        capturedBodies.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ remoteRequestId: 'req-modal-tr' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { rerender } = render(
+      <ToastProvider>
+        <ArrBrowseView appName="Inkarr" username="alice" onOpenExtensions={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByText('Work ext-1')).toBeInTheDocument();
+    const translateCheckbox = screen.getByLabelText('Needs translation (KeigoSub)');
+
+    // 1. Provider dropdown switch resets checkbox.
+    fireEvent.click(translateCheckbox);
+    expect(translateCheckbox).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Provider' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Source Two' }));
+    expect(await screen.findByText('Work ext-2')).toBeInTheDocument();
+    expect(translateCheckbox).not.toBeChecked();
+
+    // 2. External ?provider= URL change resets checkbox.
+    fireEvent.click(translateCheckbox);
+    expect(translateCheckbox).toBeChecked();
+    act(() => {
+      window.history.pushState(null, '', '/browse?provider=ext-1');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    rerender(
+      <ToastProvider>
+        <ArrBrowseView appName="Inkarr" username="alice" onOpenExtensions={vi.fn()} />
+      </ToastProvider>,
+    );
+    expect(await screen.findByText('Work ext-1')).toBeInTheDocument();
+    expect(translateCheckbox).not.toBeChecked();
+
+    // 3. Closing detail modal resets checkbox.
+    fireEvent.click(translateCheckbox);
+    expect(translateCheckbox).toBeChecked();
+    fireEvent.click(screen.getByText('Work ext-1'));
+    const firstDialog = screen.getByRole('dialog');
+    fireEvent.click(await within(firstDialog).findByRole('button', { name: 'Close' }));
+    expect(translateCheckbox).not.toBeChecked();
+
+    // 4. Modal Download sends translate: true and resets checkbox.
+    fireEvent.click(translateCheckbox);
+    expect(translateCheckbox).toBeChecked();
+    fireEvent.click(screen.getByText('Work ext-1'));
+    const secondDialog = screen.getByRole('dialog');
+    fireEvent.click(await within(secondDialog).findByRole('button', { name: 'Download' }));
+    await waitFor(() =>
+      expect(capturedBodies[0]).toMatchObject({
+        externalId: 'ext-1-W1',
+        translate: true,
+      }),
+    );
+    await waitFor(() => expect(translateCheckbox).not.toBeChecked());
   });
 
   it('ignores stale in-flight download resolution when switching items or closing modal', async () => {

@@ -8,7 +8,6 @@ import 'cover_store.dart';
 import 'discover_service.dart';
 import 'integration_service.dart';
 import 'portal_serializers.dart';
-import 'watch_rule_service.dart';
 
 /// Coordinates administrator operations across settings, service instances,
 /// user permissions/quotas, cover-cache ratcheting, and discovery cache
@@ -21,7 +20,6 @@ class AdminService {
     required this.integrationService,
     required this.coverStore,
     required this.discoverService,
-    required this.watchRuleService,
     required this.redactor,
   });
 
@@ -31,7 +29,6 @@ class AdminService {
   final IntegrationService integrationService;
   final CoverStore coverStore;
   final DiscoverService discoverService;
-  final WatchRuleService watchRuleService;
   final SecretRedactor redactor;
 
   /// Returns serialized application settings without leaking write-only secrets.
@@ -40,11 +37,6 @@ class AdminService {
 
   /// Strictly validates and persists global application settings.
   Map<String, Object?> updateSettings(Map<String, Object?> body) {
-    final previousAllowAdult = PortalSerializers.readServerAllowAdult(
-      database,
-      config,
-    );
-
     if (body.containsKey('allowAdultContent')) {
       final rawAllowAdult = body['allowAdultContent'];
       if (rawAllowAdult is! bool) {
@@ -53,9 +45,6 @@ class AdminService {
         );
       }
       database.setSetting('allowAdultContent', rawAllowAdult.toString());
-      if (previousAllowAdult && !rawAllowAdult) {
-        watchRuleService.pauseAllAdultRules();
-      }
       discoverService.invalidateCache();
     }
 
@@ -120,10 +109,6 @@ class AdminService {
   /// Lists all configured service instances (redacted).
   List<Map<String, Object?>> listInstances() =>
       integrationService.listInstances();
-
-  /// Summarizes enabled service capabilities.
-  Future<Map<String, Object?>> getCapabilitiesSummary() =>
-      integrationService.getCapabilitiesSummary();
 
   /// Creates a service instance and invalidates cached discovery results.
   Map<String, Object?> createInstance(Map<String, Object?> body) {

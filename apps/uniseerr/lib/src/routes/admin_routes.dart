@@ -29,12 +29,6 @@ void registerAdminRoutes(
     });
   });
 
-  routes.get('/api/v1/instances/capabilities', (shelf.Request request) async {
-    authService.requireAdmin(authRequestContextFromShelf(request));
-    final summary = await adminService.getCapabilitiesSummary();
-    return jsonResponse(summary);
-  });
-
   routes.post('/api/v1/instances', (shelf.Request request) async {
     authService.requireAdmin(authRequestContextFromShelf(request));
     final body = await readJsonObject(request);

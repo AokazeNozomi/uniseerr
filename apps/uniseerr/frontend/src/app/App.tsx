@@ -6,9 +6,7 @@ import { AdminSettingsPage } from '../features/admin/AdminSettingsPage';
 import { DiscoverPage } from '../features/discover/DiscoverPage';
 import { MediaDetailPage } from '../features/discover/MediaDetailPage';
 import { ExtensionsPage } from '../features/extensions/ExtensionsPage';
-import { LibraryPage } from '../features/library/LibraryPage';
 import { RequestsPage } from '../features/requests/RequestsPage';
-import { WatchRulesPage } from '../features/watch-rules/WatchRulesPage';
 import { AppShell } from './AppShell';
 import { AuthGate } from './AuthGate';
 import { RouteErrorBoundary } from './RouteErrorBoundary';
@@ -37,8 +35,6 @@ export function App() {
                     element={<MediaDetailPage />}
                   />
                   <Route path="/requests" element={<RequestsPage />} />
-                  <Route path="/library" element={<LibraryPage />} />
-                  <Route path="/watch-rules" element={<WatchRulesPage />} />
                   <Route path="/extensions" element={<ExtensionsPage />} />
                   <Route path="/account" element={<AccountPage />} />
                   <Route path="/settings" element={<AdminSettingsPage />} />

@@ -854,6 +854,7 @@ void main() {
     final authService = AuthService(
       config: _TestArrAuthConfig(),
       authRepository: AuthRepository(manager),
+      passwordHasher: _FakePasswordHasher(),
       clock: () => DateTime.utc(2026, 1, 1),
     );
     final router = Router();
@@ -865,11 +866,59 @@ void main() {
       summaryProvider: () => const <String, Object?>{'ok': true},
     );
 
-    final response = await router.call(
+    final session = await authService.setupAdmin(
+      request: shelf.Request(
+        'POST',
+        Uri.parse('https://app.example.com/setup'),
+      ),
+      username: 'admin',
+      password: 'strong-password-123',
+    );
+    final sessionHeaders = <String, String>{
+      'cookie': session.setCookieHeader.split(';').first,
+    };
+
+    final handler = const shelf.Pipeline()
+        .addMiddleware(domainErrorMiddleware())
+        .addHandler(router.call);
+
+    final apiKeyDenied = await handler(
       shelf.Request(
         'GET',
         Uri.parse('https://app.example.com/api-docs'),
         headers: const <String, String>{'x-api-key': 'test-key'},
+      ),
+    );
+    expect(apiKeyDenied.statusCode, 403);
+    expect(
+      (jsonDecode(await apiKeyDenied.readAsString())
+          as Map<String, Object?>)['error'],
+      containsPair('code', 'api_key_scope_denied'),
+    );
+
+    final statusAllowed = await handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('https://app.example.com/api/v1/system/status'),
+        headers: const <String, String>{'x-api-key': 'test-key'},
+      ),
+    );
+    expect(statusAllowed.statusCode, 200);
+
+    final summaryDenied = await handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('https://app.example.com/api/v1/system/summary'),
+        headers: const <String, String>{'x-api-key': 'test-key'},
+      ),
+    );
+    expect(summaryDenied.statusCode, 403);
+
+    final response = await handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('https://app.example.com/api-docs'),
+        headers: sessionHeaders,
       ),
     );
     final html = await response.readAsString();
@@ -888,6 +937,7 @@ void main() {
     final authService = AuthService(
       config: _TestArrAuthConfig(),
       authRepository: AuthRepository(manager),
+      passwordHasher: _FakePasswordHasher(),
       clock: () => DateTime.utc(2026, 1, 1),
     );
     final router = Router();
@@ -913,10 +963,23 @@ void main() {
       saveSettings: settingsRepo.setMany,
     );
 
+    final session = await authService.setupAdmin(
+      request: shelf.Request(
+        'POST',
+        Uri.parse('https://app.example.com/setup'),
+      ),
+      username: 'admin',
+      password: 'strong-password-123',
+    );
+    final sessionHeaders = <String, String>{
+      'cookie': session.setCookieHeader.split(';').first,
+      'content-type': 'application/json',
+    };
+
     final handler = const shelf.Pipeline()
         .addMiddleware(domainErrorMiddleware())
         .addHandler(router.call);
-    final rejected = await handler(
+    final apiKeyDenied = await handler(
       shelf.Request(
         'PUT',
         Uri.parse('https://app.example.com/api/v1/settings'),
@@ -924,6 +987,16 @@ void main() {
           'x-api-key': 'test-key',
           'content-type': 'application/json',
         },
+        body: jsonEncode(<String, Object?>{'theme': 'dark'}),
+      ),
+    );
+    expect(apiKeyDenied.statusCode, 403);
+
+    final rejected = await handler(
+      shelf.Request(
+        'PUT',
+        Uri.parse('https://app.example.com/api/v1/settings'),
+        headers: sessionHeaders,
         body: jsonEncode(<String, Object?>{'authorization': 'secret'}),
       ),
     );
@@ -933,10 +1006,7 @@ void main() {
       shelf.Request(
         'PUT',
         Uri.parse('https://app.example.com/api/v1/settings'),
-        headers: const <String, String>{
-          'x-api-key': 'test-key',
-          'content-type': 'application/json',
-        },
+        headers: sessionHeaders,
         body: jsonEncode(<String, Object?>{'theme': 'dark'}),
       ),
     );
@@ -1257,6 +1327,288 @@ void main() {
       },
     );
   });
+
+  test(
+    'matchesAllowedExtensionHost enforces strict label and wildcard boundaries',
+    () {
+      // Empty inputs always fail closed.
+      expect(
+        matchesAllowedExtensionHost('', const <String>['dlsite.com']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('   ', const <String>['dlsite.com']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('dlsite.com', const <String>[]),
+        isFalse,
+      );
+
+      // Lowercase, trailing dots, and non-wildcard www normalization.
+      expect(
+        matchesAllowedExtensionHost('WWW.DLSITE.COM.', const <String>[
+          'dlsite.com.',
+        ]),
+        isTrue,
+      );
+      expect(
+        matchesAllowedExtensionHost('dlsite.com', const <String>[
+          'www.dlsite.com',
+        ]),
+        isTrue,
+      );
+      expect(
+        matchesAllowedExtensionHost('maniax.dlsite.com', const <String>[
+          'www.dlsite.com',
+        ]),
+        isTrue,
+      );
+
+      // Strict dot-boundary rejection against sibling spoofs and www.<tld>.
+      expect(
+        matchesAllowedExtensionHost('notdlsite.com', const <String>[
+          'dlsite.com',
+        ]),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('evil.com', const <String>['www.com']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('dlsite.com', const <String>['com']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('dlsite.jp', const <String>['jp']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('dlsite.com', const <String>['*.com']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('dlsite.com', const <String>['*.com.']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('sub.localhost', const <String>[
+          'localhost',
+        ]),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('sub.localhost', const <String>[
+          '*.localhost',
+        ]),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('host.local', const <String>['*.local']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('sub.123', const <String>['*.123']),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('sub.example.com', const <String>[
+          '.example.com',
+        ]),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('sub.example.com', const <String>[
+          '*..example.com',
+        ]),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('dlsite.com', const <String>[
+          'dlsite.com:443',
+        ]),
+        isFalse,
+      );
+
+      // Wildcards never widen to apex or grandparent domains.
+      expect(
+        matchesAllowedExtensionHost('a.sub.example.com', const <String>[
+          '*.sub.example.com',
+        ]),
+        isTrue,
+      );
+      expect(
+        matchesAllowedExtensionHost('sub.example.com', const <String>[
+          '*.sub.example.com',
+        ]),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('example.com', const <String>[
+          '*.sub.example.com',
+        ]),
+        isFalse,
+      );
+      expect(
+        matchesAllowedExtensionHost('www.example.com', const <String>[
+          '*.example.com',
+        ]),
+        isTrue,
+      );
+      expect(
+        matchesAllowedExtensionHost('example.com', const <String>['*']),
+        isFalse,
+      );
+
+      // IP literals match only exact IP literals, never wildcards or suffixes.
+      expect(
+        matchesAllowedExtensionHost('1.1.1.1', const <String>['1.1.1.1']),
+        isTrue,
+      );
+      expect(
+        matchesAllowedExtensionHost('1.1.1.1', const <String>['*.1.1']),
+        isFalse,
+      );
+    },
+  );
+
+  test('JobQueueRepository.enqueue honors explicit now and FulfillmentRequestRepository.updateProgress ratchets isAdult', () {
+    final manager = SqliteDatabaseManager.inMemory();
+    addTearDown(manager.close);
+    manager.migrate(<DatabaseMigration>[
+      DatabaseMigration(
+        version: 1,
+        description: 'arr core tables',
+        up: createArrCoreTables,
+      ),
+    ]);
+
+    final fixedPast = DateTime.utc(2020, 3, 4, 5, 6, 7);
+    final fixedPastIso = formatSqliteUtcTimestamp(fixedPast);
+    final jobs = JobQueueRepository(manager);
+    final job = jobs.enqueue(
+      jobType: 'fulfill_request',
+      payload: const <String, Object?>{'remoteRequestId': 'req-clock'},
+      now: fixedPast,
+    );
+    expect(job.createdAt, fixedPastIso);
+    expect(job.updatedAt, fixedPastIso);
+    expect(job.nextRunAt, fixedPast);
+    expect(jobs.claimNextDue(now: fixedPast)?.id, job.id);
+
+    final txJob = manager.runInImmediateTransaction(
+      (database) => jobs.enqueueInTransaction(
+        database,
+        jobType: 'fulfill_request',
+        payload: const <String, Object?>{'remoteRequestId': 'req-tx-clock'},
+        now: fixedPast,
+      ),
+    );
+    expect(txJob.createdAt, fixedPastIso);
+    expect(txJob.updatedAt, fixedPastIso);
+    expect(txJob.nextRunAt, fixedPast);
+
+    final requests = FulfillmentRequestRepository(manager);
+    requests.insert(
+      FulfillmentRequestRecord(
+        remoteRequestId: 'req-adult',
+        providerId: 'ext',
+        externalId: 'W-1',
+        title: 'Ratchet Work',
+        requestedBy: 'alice',
+        status: 'queued',
+        progressPercent: 0,
+        stage: 'queued',
+        isAdult: false,
+        createdAt: fixedPastIso,
+        updatedAt: fixedPastIso,
+      ),
+    );
+    expect(
+      requests
+          .updateProgress(
+            remoteRequestId: 'req-adult',
+            status: 'downloading',
+            progressPercent: 10,
+            stage: 'downloading',
+          )!
+          .isAdult,
+      isFalse,
+    );
+    expect(
+      requests
+          .updateProgress(
+            remoteRequestId: 'req-adult',
+            status: 'downloading',
+            progressPercent: 20,
+            stage: 'downloading',
+            isAdult: false,
+          )!
+          .isAdult,
+      isFalse,
+    );
+    expect(
+      requests
+          .updateProgress(
+            remoteRequestId: 'req-adult',
+            status: 'downloading',
+            progressPercent: 50,
+            stage: 'downloading',
+            isAdult: true,
+          )!
+          .isAdult,
+      isTrue,
+    );
+    // Ratchet never downgrades true -> false or true -> null.
+    expect(
+      requests
+          .updateProgress(
+            remoteRequestId: 'req-adult',
+            status: 'completed',
+            progressPercent: 100,
+            stage: 'completed',
+            isAdult: false,
+          )!
+          .isAdult,
+      isTrue,
+    );
+    expect(
+      requests
+          .updateProgress(
+            remoteRequestId: 'req-adult',
+            status: 'completed',
+            progressPercent: 100,
+            stage: 'completed',
+          )!
+          .isAdult,
+      isTrue,
+    );
+  });
+}
+
+final class _FakePasswordHasher implements PasswordHasher {
+  @override
+  Future<String> hash(String password) async =>
+      'fake:${sha256Hex('salt:$password')}';
+
+  @override
+  Future<bool> verify(String password, String encodedHash) async =>
+      constantTimeEqualsString(
+        encodedHash,
+        'fake:${sha256Hex('salt:$password')}',
+      );
+
+  @override
+  Future<bool> verifyWithDummyTiming({
+    required String password,
+    required String? storedHash,
+  }) async {
+    if (storedHash == null || storedHash.isEmpty) {
+      return false;
+    }
+    return verify(password, storedHash);
+  }
 }
 
 final class _TestArrAuthConfig implements ArrAuthConfig {

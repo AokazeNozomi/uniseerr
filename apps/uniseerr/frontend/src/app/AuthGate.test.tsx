@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -317,13 +317,13 @@ describe('AuthGate', () => {
     );
 
     // 1. Login submit transitions into authenticated shell and clears stale non-auth cache.
-    queryClient.setQueryData(['library'], { items: ['stale'] });
+    queryClient.setQueryData(['media-detail'], { items: ['stale'] });
     await screen.findByRole('button', { name: 'Sign In' });
     await user.type(screen.getByLabelText('Username'), 'alice');
     await user.type(screen.getByLabelText('Password'), 'password-1234');
     await user.click(screen.getByRole('button', { name: 'Sign In' }));
     expect(await screen.findByText('Portal')).toBeInTheDocument();
-    expect(queryClient.getQueryData(['library'])).toBeUndefined();
+    expect(queryClient.getQueryData(['media-detail'])).toBeUndefined();
     expect(
       fetchMock.mock.calls.some(
         ([url, init]) =>
@@ -358,12 +358,12 @@ describe('AuthGate', () => {
     await user.type(screen.getByLabelText('Password'), 'password-1234');
     await user.click(screen.getByRole('button', { name: 'Sign In' }));
     expect(await screen.findByText('Portal')).toBeInTheDocument();
-    queryClient.setQueryData(['watch-rules'], { items: ['secret'] });
+    queryClient.setQueryData(['extensions'], { items: ['secret'] });
     const countBefore = statusRequests.length;
     authenticated = false;
     window.dispatchEvent(new CustomEvent('uniseerr:unauthorized'));
     expect(await screen.findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
-    expect(queryClient.getQueryData(['watch-rules'])).toBeUndefined();
+    expect(queryClient.getQueryData(['extensions'])).toBeUndefined();
     expect(statusRequests.length).toBeGreaterThan(countBefore);
   });
 
@@ -512,5 +512,74 @@ describe('AuthGate', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('shows only Seerr-parity navigation links in sidebar and mobile bar for admins and users', async () => {
+    const adminRender = renderWithAuth(
+      {
+        initialized: true,
+        authMode: 'local',
+        authenticated: true,
+        oidcEnabled: false,
+        user: {
+          id: 'a1',
+          username: 'admin',
+          role: 'admin',
+          allowAdult: false,
+          autoApprove: true,
+          quotaLimit: 0,
+          enabled: true,
+        },
+        effectiveAllowAdult: false,
+      },
+      { renderShell: true },
+    );
+    await screen.findByText('Portal');
+
+    const adminPrimaryLinks = within(screen.getByRole('navigation', { name: 'Primary' }))
+      .getAllByRole('link')
+      .map((el) => el.textContent?.trim());
+    expect(adminPrimaryLinks).toEqual(['Discover', 'Requests', 'Extensions', 'Account', 'Settings']);
+
+    const adminMobileLinks = within(screen.getByRole('navigation', { name: 'Mobile navigation' }))
+      .getAllByRole('link')
+      .map((el) => el.textContent?.trim());
+    expect(adminMobileLinks).toEqual(['Discover', 'Requests', 'Extensions', 'Account', 'Settings']);
+    expect(screen.queryByRole('link', { name: 'Library' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Watch Rules' })).not.toBeInTheDocument();
+    adminRender.unmount();
+
+    renderWithAuth(
+      {
+        initialized: true,
+        authMode: 'local',
+        authenticated: true,
+        oidcEnabled: false,
+        user: {
+          id: 'u1',
+          username: 'member',
+          role: 'user',
+          allowAdult: false,
+          autoApprove: false,
+          quotaLimit: 10,
+          enabled: true,
+        },
+        effectiveAllowAdult: false,
+      },
+      { renderShell: true },
+    );
+    await screen.findByText('Portal');
+
+    const userPrimaryLinks = within(screen.getByRole('navigation', { name: 'Primary' }))
+      .getAllByRole('link')
+      .map((el) => el.textContent?.trim());
+    expect(userPrimaryLinks).toEqual(['Discover', 'Requests', 'Account']);
+
+    const userMobileLinks = within(screen.getByRole('navigation', { name: 'Mobile navigation' }))
+      .getAllByRole('link')
+      .map((el) => el.textContent?.trim());
+    expect(userMobileLinks).toEqual(['Discover', 'Requests', 'Account']);
+    expect(screen.queryByRole('link', { name: 'Library' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Watch Rules' })).not.toBeInTheDocument();
   });
 });

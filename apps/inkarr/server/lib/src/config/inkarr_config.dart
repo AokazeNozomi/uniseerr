@@ -26,6 +26,8 @@ final class InkarrConfig implements ArrAuthConfig {
     this.komgaUsername,
     this.komgaPassword,
     this.komgaLibraryId,
+    this.keigosubUrl,
+    this.keigosubApiKey,
     this.prowlarrUrl,
     this.prowlarrApiKey,
     this.sabnzbdUrl,
@@ -96,6 +98,8 @@ final class InkarrConfig implements ArrAuthConfig {
       komgaUsername: _nonEmpty(env['KOMGA_USERNAME']),
       komgaPassword: _nonEmpty(env['KOMGA_PASSWORD']),
       komgaLibraryId: _nonEmpty(env['KOMGA_LIBRARY_ID']),
+      keigosubUrl: _nonEmpty(env['KEIGOSUB_URL']),
+      keigosubApiKey: _nonEmpty(env['KEIGOSUB_API_KEY']),
       prowlarrUrl: _nonEmpty(env['PROWLARR_URL']),
       prowlarrApiKey: _nonEmpty(env['PROWLARR_API_KEY']),
       sabnzbdUrl: _nonEmpty(env['SABNZBD_URL']),
@@ -134,6 +138,8 @@ final class InkarrConfig implements ArrAuthConfig {
   final String? komgaUsername;
   final String? komgaPassword;
   final String? komgaLibraryId;
+  final String? keigosubUrl;
+  final String? keigosubApiKey;
   final String? prowlarrUrl;
   final String? prowlarrApiKey;
   final String? sabnzbdUrl;
@@ -163,6 +169,7 @@ final class InkarrConfig implements ArrAuthConfig {
       ..register(runnerToken)
       ..register(komgaApiKey)
       ..register(komgaPassword)
+      ..register(keigosubApiKey)
       ..register(prowlarrApiKey)
       ..register(sabnzbdApiKey)
       ..register(qbittorrentPassword)
@@ -190,6 +197,8 @@ final class InkarrConfig implements ArrAuthConfig {
     'komgaUsernameConfigured': _isSet(komgaUsername),
     'komgaPasswordConfigured': _isSet(komgaPassword),
     'komgaLibraryId': komgaLibraryId,
+    'keigosubUrl': keigosubUrl,
+    'keigosubApiKeyConfigured': _isSet(keigosubApiKey),
     'prowlarrUrl': prowlarrUrl,
     'prowlarrApiKeyConfigured': _isSet(prowlarrApiKey),
     'sabnzbdUrl': sabnzbdUrl,

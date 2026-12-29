@@ -74,8 +74,7 @@ Future<void> main() async {
     'UniSeerr listening on http://${server.address.host}:${server.port} '
     '(authMode=${config.authMode.wireValue}, allowAdult=${config.allowAdultContent}, '
     'syncInterval=${config.librarySyncIntervalMinutes}m, '
-    'pollInterval=${config.requestPollIntervalSeconds}s, '
-    'watchInterval=${config.watchRuleIntervalMinutes}m)',
+    'pollInterval=${config.requestPollIntervalSeconds}s)',
   );
 
   var shuttingDown = false;

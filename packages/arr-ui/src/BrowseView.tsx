@@ -100,6 +100,7 @@ export function ArrBrowseView({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [requesting, setRequesting] = useState(false);
+  const [needsTranslation, setNeedsTranslation] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const { addBusyId, removeBusyId, isBusy } = useBusyIds();
@@ -181,6 +182,7 @@ export function ArrBrowseView({
     ) {
       setSelectedProviderId(urlProvider);
       setPage(1);
+      setNeedsTranslation(false);
     }
   }, [providers, selectedProviderId, urlProvider]);
 
@@ -245,6 +247,7 @@ export function ArrBrowseView({
   function handleSelectProvider(providerId: string) {
     setSelectedProviderId(providerId);
     setPage(1);
+    setNeedsTranslation(false);
     updateParams({ provider: providerId }, { replace: true });
     handleCloseModal();
   }
@@ -272,6 +275,7 @@ export function ArrBrowseView({
     setRequesting(false);
     setSelectedItem(null);
     setDetail(null);
+    setNeedsTranslation(false);
   }
 
   async function submitQueueRequest(item: ArrCatalogItem) {
@@ -282,6 +286,7 @@ export function ArrBrowseView({
         externalId: item.externalId,
         title: item.title,
         requestedBy: username ?? 'admin',
+        translate: needsTranslation,
         creators: item.creators ?? [],
         tags: item.tags ?? [],
         options: {
@@ -305,6 +310,7 @@ export function ArrBrowseView({
     addBusyId(key);
     try {
       await submitQueueRequest(item);
+      setNeedsTranslation(false);
       toast.success(`Queued "${item.title}".`);
     } catch (caught) {
       toast.error(caught instanceof ApiError ? caught.message : 'Failed to queue request.');
@@ -363,6 +369,7 @@ export function ArrBrowseView({
       setSelectedItem(null);
       setDetail(null);
       setDetailError(null);
+      setNeedsTranslation(false);
     } catch (caught) {
       if (!isSameModalOpen()) return;
       setDetailError(
@@ -531,6 +538,20 @@ export function ArrBrowseView({
               </div>
             </div>
           </form>
+
+          {!isMetadataOnly ? (
+            <div className="flex items-center justify-end">
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[#1F2638] bg-[#111520] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-[var(--arr-accent-border)]">
+                <input
+                  type="checkbox"
+                  checked={needsTranslation}
+                  onChange={(event) => setNeedsTranslation(event.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-[#263049] bg-[#0B0D14] accent-[var(--arr-accent-btn-bg)]"
+                />
+                Needs translation (KeigoSub)
+              </label>
+            </div>
+          ) : null}
 
           {loadingItems ? (
             <div className="rounded-xl border border-[#1F2638] bg-[#111520] p-10 text-center text-sm text-slate-400">

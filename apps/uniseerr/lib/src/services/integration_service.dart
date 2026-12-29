@@ -372,63 +372,6 @@ class IntegrationService {
     };
   }
 
-  /// Summarizes configured service counts, supported media types, and live
-  /// Fulfillment Protocol v1 capabilities.
-  Future<Map<String, Object?>> getCapabilitiesSummary() async {
-    final instances = database.listInstances(enabled: true);
-    final kindCounts = <String, int>{};
-    final mediaTypes = <String>{};
-    final fulfillmentInstances = <Map<String, Object?>>[];
-
-    for (final instance in instances) {
-      kindCounts[instance.kind.wireValue] =
-          (kindCounts[instance.kind.wireValue] ?? 0) + 1;
-      for (final type in instance.mediaTypes) {
-        mediaTypes.add(type.wireValue);
-      }
-      if (instance.kind == ServiceInstanceKind.inkarr ||
-          instance.kind == ServiceInstanceKind.phonarr) {
-        final entry = <String, Object?>{
-          'id': instance.id,
-          'name': instance.name,
-          'kind': instance.kind.wireValue,
-          'isAdult': instance.isAdult,
-          'capabilities': <String>[],
-          'providers': <String>[],
-        };
-        if (instance.apiKey != null && instance.apiKey!.isNotEmpty) {
-          final client = FulfillmentClient(
-            baseUrl: instance.baseUrl,
-            apiKey: instance.apiKey!,
-            httpClient: httpClient,
-            redactor: redactor,
-          );
-          try {
-            final status = await client.getSystemStatus();
-            entry['capabilities'] = status.capabilities;
-            entry['providers'] = status.providers
-                .where((provider) => provider.enabled)
-                .map((provider) => provider.id)
-                .toList(growable: false);
-          } on Object {
-            entry['unavailable'] = true;
-          } finally {
-            client.close();
-          }
-        }
-        fulfillmentInstances.add(entry);
-      }
-    }
-
-    final sortedDomains = mediaTypes.toList(growable: false)..sort();
-    return <String, Object?>{
-      'enabledInstanceCount': instances.length,
-      'byKind': kindCounts,
-      'mediaTypes': sortedDomains,
-      'fulfillment': fulfillmentInstances,
-    };
-  }
-
   /// Selects the best enabled instance matching [kind] (preferring
   /// `isDefault`, matching adult flag when specified).
   ServiceInstanceRecord? selectPreferredInstance(

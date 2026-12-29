@@ -523,221 +523,139 @@ void main() {
       );
     });
 
-    test('stores collision-free library items and pauses adult watch rules on revocation', () {
-      final movieId = CanonicalMediaId(
-        mediaType: MediaType.movie,
-        providerId: 'tmdb',
-        externalId: '50',
-      );
-      final animeId = CanonicalMediaId(
-        mediaType: MediaType.anime,
-        providerId: 'anilist',
-        externalId: '50',
-      );
-      database
-        ..upsertLibraryItem(id: movieId, title: 'SFW Movie', isAdult: false)
-        ..upsertLibraryItem(id: animeId, title: 'Adult Anime', isAdult: true);
-      expect(database.listLibraryItems(allowAdult: false), hasLength(1));
-      expect(database.listLibraryItems(allowAdult: true), hasLength(2));
+    test(
+      'stores collision-free library items and tracks rolling request quotas',
+      () {
+        final movieId = CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: '50',
+        );
+        final animeId = CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: '50',
+        );
+        database
+          ..upsertLibraryItem(id: movieId, title: 'SFW Movie', isAdult: false)
+          ..upsertLibraryItem(id: animeId, title: 'Adult Anime', isAdult: true);
+        expect(database.listLibraryItems(allowAdult: false), hasLength(1));
+        expect(database.listLibraryItems(allowAdult: true), hasLength(2));
 
-      final userA = database.createUser(
-        username: 'usera',
-        displayName: 'User A',
-        allowAdult: true,
-      );
-      final userB = database.createUser(
-        username: 'userb',
-        displayName: 'User B',
-        allowAdult: true,
-      );
+        final userA = database.createUser(
+          username: 'usera',
+          displayName: 'User A',
+          allowAdult: true,
+        );
 
-      final sfwRule = database.createWatchRule(
-        userId: userA.id,
-        name: 'SFW Watch',
-        mediaType: MediaType.manga,
-        providerId: 'anilist',
-        query: 'fantasy',
-        isAdult: false,
-      );
-      final adultRuleA = database.createWatchRule(
-        userId: userA.id,
-        name: 'Adult Watch A',
-        mediaType: MediaType.manga,
-        providerId: 'retail',
-        query: 'tag',
-        isAdult: true,
-      );
-      final adultRuleB = database.createWatchRule(
-        userId: userB.id,
-        name: 'Adult Watch B',
-        mediaType: MediaType.audio,
-        providerId: 'retail',
-        query: 'voice',
-        isAdult: true,
-      );
+        // Quota tracking window works accurately.
+        final now = DateTime.utc(2026, 2, 1);
+        final req = database.createMediaRequest(
+          mediaId: movieId,
+          title: 'SFW Movie',
+          isAdult: false,
+          requestedByUserId: userA.id,
+          now: now,
+        );
+        database.recordQuotaEvent(
+          userId: userA.id,
+          mediaType: MediaType.movie,
+          requestId: req.id,
+          now: now,
+        );
+        expect(
+          database.countQuotaEventsSince(
+            userA.id,
+            now.subtract(const Duration(days: 7)),
+          ),
+          1,
+        );
+        expect(
+          database.countQuotaEventsSince(
+            userA.id,
+            now.add(const Duration(seconds: 1)),
+          ),
+          0,
+        );
+      },
+    );
 
-      // Revoking userA's allowAdult automatically pauses userA's adult rules only.
-      database.updateUser(userA.id, allowAdult: false);
-      expect(database.getWatchRuleById(sfwRule.id)!.enabled, isTrue);
-      expect(database.getWatchRuleById(adultRuleA.id)!.enabled, isFalse);
-      expect(database.getWatchRuleById(adultRuleA.id)!.autoPaused, isTrue);
-      expect(database.getWatchRuleById(adultRuleB.id)!.enabled, isTrue);
+    test(
+      'supports active/adult media request queries and adult ratcheting',
+      () {
+        final movieId = CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: '777',
+        );
+        final createdAt = DateTime.utc(2026, 3, 1, 10);
+        final sfwRequest = database.createMediaRequest(
+          mediaId: movieId,
+          title: 'Initial Request',
+          isAdult: false,
+          status: RequestStatus.pending,
+          now: createdAt,
+        );
+        database.createMediaRequest(
+          mediaId: movieId,
+          title: 'Cancelled Request',
+          isAdult: false,
+          status: RequestStatus.cancelled,
+          now: createdAt.add(const Duration(minutes: 1)),
+        );
+        database.createMediaRequest(
+          mediaId: movieId,
+          title: 'Denied Request',
+          isAdult: false,
+          status: RequestStatus.denied,
+          now: createdAt.add(const Duration(minutes: 2)),
+        );
 
-      // Global adult revocation pauses remaining adult rules.
-      final pausedCount = database.pauseAllAdultRules();
-      expect(pausedCount, 1);
-      expect(database.getWatchRuleById(adultRuleB.id)!.enabled, isFalse);
-      expect(database.getWatchRuleById(adultRuleB.id)!.autoPaused, isTrue);
+        expect(
+          database.findActiveRequestForMedia(movieId, allowAdult: false)?.id,
+          sfwRequest.id,
+        );
+        expect(database.hasAdultRequestForMedia(movieId), isFalse);
 
-      // Quota tracking window works accurately.
-      final now = DateTime.utc(2026, 2, 1);
-      final req = database.createMediaRequest(
-        mediaId: movieId,
-        title: 'SFW Movie',
-        isAdult: false,
-        requestedByUserId: userA.id,
-        now: now,
-      );
-      database.recordQuotaEvent(
-        userId: userA.id,
-        mediaType: MediaType.movie,
-        requestId: req.id,
-        now: now,
-      );
-      expect(
-        database.countQuotaEventsSince(
-          userA.id,
-          now.subtract(const Duration(days: 7)),
-        ),
-        1,
-      );
-      expect(
-        database.countQuotaEventsSince(
-          userA.id,
-          now.add(const Duration(seconds: 1)),
-        ),
-        0,
-      );
-    });
+        final ratchetTime = createdAt.add(const Duration(minutes: 5));
+        database.ratchetRequestAdult(sfwRequest.id, now: ratchetTime);
+        final ratcheted = database.getMediaRequestById(sfwRequest.id)!;
+        expect(ratcheted.isAdult, isTrue);
+        expect(ratcheted.updatedAt, ratchetTime);
 
-    test('supports active/adult media request queries, adult ratcheting, and watch rule updates', () {
-      final movieId = CanonicalMediaId(
-        mediaType: MediaType.movie,
-        providerId: 'tmdb',
-        externalId: '777',
-      );
-      final createdAt = DateTime.utc(2026, 3, 1, 10);
-      final sfwRequest = database.createMediaRequest(
-        mediaId: movieId,
-        title: 'Initial Request',
-        isAdult: false,
-        status: RequestStatus.pending,
-        now: createdAt,
-      );
-      database.createMediaRequest(
-        mediaId: movieId,
-        title: 'Cancelled Request',
-        isAdult: false,
-        status: RequestStatus.cancelled,
-        now: createdAt.add(const Duration(minutes: 1)),
-      );
-      database.createMediaRequest(
-        mediaId: movieId,
-        title: 'Denied Request',
-        isAdult: false,
-        status: RequestStatus.denied,
-        now: createdAt.add(const Duration(minutes: 2)),
-      );
+        expect(
+          database.findActiveRequestForMedia(movieId, allowAdult: false),
+          isNull,
+        );
+        expect(
+          database.findActiveRequestForMedia(movieId, allowAdult: true)?.id,
+          sfwRequest.id,
+        );
+        expect(database.hasAdultRequestForMedia(movieId), isTrue);
 
-      expect(
-        database.findActiveRequestForMedia(movieId, allowAdult: false)?.id,
-        sfwRequest.id,
-      );
-      expect(database.hasAdultRequestForMedia(movieId), isFalse);
-
-      final ratchetTime = createdAt.add(const Duration(minutes: 5));
-      database.ratchetRequestAdult(sfwRequest.id, now: ratchetTime);
-      final ratcheted = database.getMediaRequestById(sfwRequest.id)!;
-      expect(ratcheted.isAdult, isTrue);
-      expect(ratcheted.updatedAt, ratchetTime);
-
-      expect(
-        database.findActiveRequestForMedia(movieId, allowAdult: false),
-        isNull,
-      );
-      expect(
-        database.findActiveRequestForMedia(movieId, allowAdult: true)?.id,
-        sfwRequest.id,
-      );
-      expect(database.hasAdultRequestForMedia(movieId), isTrue);
-
-      // A cancelled adult request still causes hasAdultRequestForMedia to return true.
-      final cancelledAdultId = CanonicalMediaId(
-        mediaType: MediaType.manga,
-        providerId: 'retail',
-        externalId: 'RJ999',
-      );
-      database.createMediaRequest(
-        mediaId: cancelledAdultId,
-        title: 'Cancelled Adult',
-        isAdult: true,
-        status: RequestStatus.cancelled,
-        now: createdAt,
-      );
-      expect(database.hasAdultRequestForMedia(cancelledAdultId), isTrue);
-      expect(
-        database.findActiveRequestForMedia(cancelledAdultId, allowAdult: true),
-        isNull,
-      );
-
-      final user = database.createUser(
-        username: 'watcher',
-        displayName: 'Watcher',
-        allowAdult: true,
-      );
-      final rule = database.createWatchRule(
-        userId: user.id,
-        name: 'Initial Rule',
-        mediaType: MediaType.manga,
-        providerId: 'anilist',
-        query: 'mystery',
-        maxPages: 2,
-        isAdult: false,
-        enabled: true,
-        now: createdAt,
-      );
-
-      expect(database.updateWatchRule(99999, name: 'Missing'), isNull);
-      expect(
-        () => database.updateWatchRule(rule.id, maxPages: 0),
-        throwsA(isA<ValidationError>()),
-      );
-
-      final updateTime = createdAt.add(const Duration(minutes: 10));
-      final updated = database.updateWatchRule(
-        rule.id,
-        name: 'Updated Rule',
-        query: 'thriller',
-        maxPages: 5,
-        isAdult: true,
-        enabled: false,
-        autoPaused: true,
-        now: updateTime,
-      )!;
-      expect(updated.name, 'Updated Rule');
-      expect(updated.query, 'thriller');
-      expect(updated.maxPages, 5);
-      expect(updated.isAdult, isTrue);
-      expect(updated.enabled, isFalse);
-      expect(updated.autoPaused, isTrue);
-      expect(updated.updatedAt, updateTime);
-
-      final checkedAt = createdAt.add(const Duration(hours: 1));
-      database.touchWatchRuleChecked(rule.id, checkedAt);
-      final touched = database.getWatchRuleById(rule.id)!;
-      expect(touched.lastCheckedAt, checkedAt);
-      expect(touched.updatedAt, checkedAt);
-    });
+        // A cancelled adult request still causes hasAdultRequestForMedia to return true.
+        final cancelledAdultId = CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'retail',
+          externalId: 'RJ999',
+        );
+        database.createMediaRequest(
+          mediaId: cancelledAdultId,
+          title: 'Cancelled Adult',
+          isAdult: true,
+          status: RequestStatus.cancelled,
+          now: createdAt,
+        );
+        expect(database.hasAdultRequestForMedia(cancelledAdultId), isTrue);
+        expect(
+          database.findActiveRequestForMedia(
+            cancelledAdultId,
+            allowAdult: true,
+          ),
+          isNull,
+        );
+      },
+    );
 
     test('ratchetInstanceAdultData marks associated library items and requests adult', () {
       final createdAt = DateTime.utc(2026, 12, 23, 12, 0);
@@ -1365,7 +1283,7 @@ void main() {
       );
     });
 
-    test('migrates v2 database to v3 preserving watch_rules and deduplicating watch_rule_matches', () {
+    test('migrates v2 database through v3+ preserving historical watch_rules schema and rows', () {
       final tempDir = createPackageTestTempDir('uniseerr_v3_mig_');
       final dbPath = path.join(tempDir.path, 'UniSeerr.db');
       final opener = UniseerrDatabase.open(dbPath);
@@ -1373,12 +1291,15 @@ void main() {
         username: 'mig-admin',
         displayName: 'Mig Admin',
       );
-      opener.createWatchRule(
-        userId: u.id,
-        name: 'Legacy Rule',
-        mediaType: MediaType.movie,
-        providerId: 'tmdb',
-        query: 'legacy',
+      opener.manager.database.execute(
+        '''
+        INSERT INTO watch_rules (
+          user_id, name, media_type, provider_id, query, max_pages,
+          is_adult, auto_request, enabled, auto_paused, created_at, updated_at
+        ) VALUES (?, 'Legacy Rule', 'movie', 'tmdb', 'legacy', 3, 0, 0, 1, 0,
+                  '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z');
+        ''',
+        <Object?>[u.id],
       );
       opener.close();
       final rawV2 = sqlite3.open(dbPath);
@@ -1419,65 +1340,33 @@ void main() {
 
       final upgraded = UniseerrDatabase.open(dbPath);
       addTearDown(upgraded.close);
-      final rule = upgraded.listWatchRules().single;
-      expect(rule.name, 'Legacy Rule');
-      expect(rule.autoRequest, isFalse);
-
-      final now = DateTime.utc(2026, 12, 27, 22, 0);
-      final first = upgraded.watchRules.recordNewMatches(
-        rule.id,
-        const <WatchRuleMatchCandidate>[
-          WatchRuleMatchCandidate(
-            mediaType: MediaType.movie,
-            providerId: 'tmdb',
-            externalId: '42',
-            title: 'Answer Movie',
-          ),
-        ],
-        now: now,
+      final rows = upgraded.manager.database.select(
+        'SELECT name, auto_request FROM watch_rules;',
       );
-      expect(first, hasLength(1));
-
-      final second = upgraded.watchRules.recordNewMatches(
-        rule.id,
-        const <WatchRuleMatchCandidate>[
-          WatchRuleMatchCandidate(
-            mediaType: MediaType.movie,
-            providerId: 'tmdb',
-            externalId: '42',
-            title: 'Answer Movie',
-          ),
-          WatchRuleMatchCandidate(
-            mediaType: MediaType.movie,
-            providerId: 'tmdb',
-            externalId: '43',
-            title: 'Sequel Movie',
-          ),
-        ],
-        now: now,
+      expect(rows, hasLength(1));
+      expect(rows.single['name'], 'Legacy Rule');
+      expect(rows.single['auto_request'], 0);
+      final matchTables = upgraded.manager.database.select(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'watch_rule_matches';",
       );
-      expect(second.map((item) => item.externalId), <String>['43']);
+      expect(matchTables, hasLength(1));
     });
 
     test('UniseerrConfig parses scheduler interval env vars and rejects invalid values', () {
       final defaults = UniseerrConfig.fromEnvironment(const <String, String>{});
       expect(defaults.librarySyncIntervalMinutes, 15);
       expect(defaults.requestPollIntervalSeconds, 60);
-      expect(defaults.watchRuleIntervalMinutes, 60);
 
       final disabled = UniseerrConfig.fromEnvironment(const <String, String>{
         'LIBRARY_SYNC_INTERVAL_MINUTES': '0',
         'REQUEST_POLL_INTERVAL_SECONDS': '0',
-        'WATCH_RULE_INTERVAL_MINUTES': '0',
       });
       expect(disabled.librarySyncIntervalMinutes, 0);
       expect(disabled.requestPollIntervalSeconds, 0);
-      expect(disabled.watchRuleIntervalMinutes, 0);
 
       for (final (key, badValue) in const <(String, String)>[
         ('LIBRARY_SYNC_INTERVAL_MINUTES', '-1'),
         ('REQUEST_POLL_INTERVAL_SECONDS', 'abc'),
-        ('WATCH_RULE_INTERVAL_MINUTES', '-5'),
       ]) {
         expect(
           () => UniseerrConfig.fromEnvironment(<String, String>{key: badValue}),

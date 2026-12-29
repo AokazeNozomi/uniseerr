@@ -82,14 +82,6 @@ void main() {
 
     final internal = app.transports.internalClient as NoRedirectHttpClient;
     expect(internal.maxResponseBytes, 10 * 1024 * 1024);
-
-    final extras = app.transports.extrasInternalClient as NoRedirectHttpClient;
-    expect(
-      extras.maxResponseBytes,
-      LibrarySyncService.defaultMaxExtraFileBytes,
-    );
-    expect(extras.maxResponseBytes, 50 * 1024 * 1024);
-    expect(identical(internal, extras), isFalse);
     expect(identical(cover, notify), isFalse);
     expect(identical(cover, oidc), isFalse);
 
@@ -163,26 +155,27 @@ void main() {
     var inkarrCalls = 0;
     final database = UniseerrDatabase.inMemory();
     final app = UniseerrApp.create(
-      config: UniseerrConfig(configDir: tempDir.path, anilistEnabled: false),
-      database: database,
-      tmdbClient: TmdbClient(
-        apiKey: 'tmdb-key',
-        httpClient: MockClient((request) async {
-          tmdbCalls += 1;
-          return http.Response(
-            jsonEncode(<String, Object?>{
-              'results': <Map<String, Object?>>[
-                <String, Object?>{
-                  'id': 1,
-                  'title': 'Sample Movie',
-                  'adult': false,
-                },
-              ],
-            }),
-            200,
-          );
-        }),
+      config: UniseerrConfig(
+        configDir: tempDir.path,
+        tmdbApiKey: 'tmdb-key',
+        anilistEnabled: false,
       ),
+      database: database,
+      metadataHttpClient: MockClient((request) async {
+        tmdbCalls += 1;
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'results': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 1,
+                'title': 'Sample Movie',
+                'adult': false,
+              },
+            ],
+          }),
+          200,
+        );
+      }),
       internalHttpClient: MockClient((request) async {
         inkarrCalls += 1;
         return http.Response('unexpected', 500);
@@ -268,33 +261,33 @@ void main() {
       final warnings = <String>[];
       final database = UniseerrDatabase.inMemory()
         ..createInstance(
-          id: 'radarr-1',
-          kind: ServiceInstanceKind.radarr,
-          name: 'Radarr',
-          baseUrl: 'http://radarr:7878',
-          apiKey: 'r-key',
+          id: 'jellyfin-1',
+          kind: ServiceInstanceKind.jellyfin,
+          name: 'Jellyfin',
+          baseUrl: 'http://jellyfin:8096',
+          apiKey: 'jf-key',
           mediaTypes: const <MediaType>[MediaType.movie],
         );
       final integration = IntegrationService(
         database: database,
         httpClient: MockClient((request) async {
           return http.Response(
-            jsonEncode(<Map<String, Object?>>[
-              <String, Object?>{
-                'id': 1,
-                'title': '   ',
-                'tmdbId': 100,
-                'monitored': true,
-                'hasFile': true,
-              },
-              <String, Object?>{
-                'id': 2,
-                'title': 'Valid Movie',
-                'tmdbId': 200,
-                'monitored': true,
-                'hasFile': true,
-              },
-            ]),
+            jsonEncode(<String, Object?>{
+              'Items': <Map<String, Object?>>[
+                <String, Object?>{
+                  'Id': 'jf-bad',
+                  'Name': '   ',
+                  'Type': 'Movie',
+                  'ProviderIds': <String, Object?>{'Tmdb': '100'},
+                },
+                <String, Object?>{
+                  'Id': 'jf-good',
+                  'Name': 'Valid Movie',
+                  'Type': 'Movie',
+                  'ProviderIds': <String, Object?>{'Tmdb': '200'},
+                },
+              ],
+            }),
             200,
           );
         }),
@@ -434,82 +427,63 @@ void main() {
     expect(database.getMediaRequestById(doneMovie.id)!.isAdult, isFalse);
   });
 
-  test(
-    'Admin and watch-rule routes reject wrong-typed JSON fields with 400',
-    () async {
-      final database = UniseerrDatabase.inMemory();
-      final app = UniseerrApp.create(
-        config: UniseerrConfig(configDir: tempDir.path),
-        database: database,
-      );
-      addTearDown(app.close);
+  test('Admin routes reject wrong-typed JSON fields with 400', () async {
+    final database = UniseerrDatabase.inMemory();
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path),
+      database: database,
+    );
+    addTearDown(app.close);
 
-      final admin = database.createInitialAdmin(
-        username: 'admin',
-        displayName: 'Admin',
-      );
-      final key =
-          app.authService.createPersonalApiKey(user: admin, name: 'adm')['key']
-              as String;
-      final headers = <String, String>{
-        'x-api-key': key,
-        'content-type': 'application/json',
-      };
+    final admin = database.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+    );
+    final key =
+        app.authService.createPersonalApiKey(user: admin, name: 'adm')['key']
+            as String;
+    final headers = <String, String>{
+      'x-api-key': key,
+      'content-type': 'application/json',
+    };
 
-      for (final payload in const <Map<String, Object?>>[
-        <String, Object?>{'allowAdultContent': 'true'},
-        <String, Object?>{'defaultQuota': 'abc'},
-        <String, Object?>{'enabledDomains': 'movie'},
-        <String, Object?>{
-          'enabledDomains': <Object?>[123],
-        },
-        <String, Object?>{'sfwWebhookUrl': 42},
-      ]) {
-        final response = await app.handler(
-          shelf.Request(
-            'PATCH',
-            Uri.parse('http://localhost:8080/api/v1/settings'),
-            headers: headers,
-            body: jsonEncode(payload),
-          ),
-        );
-        expect(response.statusCode, 400, reason: 'Payload $payload must 400');
-      }
-
-      for (final payload in const <Map<String, Object?>>[
-        <String, Object?>{'displayName': ''},
-        <String, Object?>{'allowAdult': 'true'},
-        <String, Object?>{'quotaWindowDays': '7'},
-        <String, Object?>{'autoApprove': 1},
-      ]) {
-        final response = await app.handler(
-          shelf.Request(
-            'PATCH',
-            Uri.parse('http://localhost:8080/api/v1/users/${admin.id}'),
-            headers: headers,
-            body: jsonEncode(payload),
-          ),
-        );
-        expect(response.statusCode, 400, reason: 'Payload $payload must 400');
-      }
-
-      final badWatchRule = await app.handler(
+    for (final payload in const <Map<String, Object?>>[
+      <String, Object?>{'allowAdultContent': 'true'},
+      <String, Object?>{'defaultQuota': 'abc'},
+      <String, Object?>{'enabledDomains': 'movie'},
+      <String, Object?>{
+        'enabledDomains': <Object?>[123],
+      },
+      <String, Object?>{'sfwWebhookUrl': 42},
+    ]) {
+      final response = await app.handler(
         shelf.Request(
-          'POST',
-          Uri.parse('http://localhost:8080/api/v1/watch-rules'),
+          'PATCH',
+          Uri.parse('http://localhost:8080/api/v1/settings'),
           headers: headers,
-          body: jsonEncode(<String, Object?>{
-            'name': 'Bad Pages',
-            'mediaType': 'movie',
-            'providerId': 'tmdb',
-            'query': 'matrix',
-            'maxPages': '5',
-          }),
+          body: jsonEncode(payload),
         ),
       );
-      expect(badWatchRule.statusCode, 400);
-    },
-  );
+      expect(response.statusCode, 400, reason: 'Payload $payload must 400');
+    }
+
+    for (final payload in const <Map<String, Object?>>[
+      <String, Object?>{'displayName': ''},
+      <String, Object?>{'allowAdult': 'true'},
+      <String, Object?>{'quotaWindowDays': '7'},
+      <String, Object?>{'autoApprove': 1},
+    ]) {
+      final response = await app.handler(
+        shelf.Request(
+          'PATCH',
+          Uri.parse('http://localhost:8080/api/v1/users/${admin.id}'),
+          headers: headers,
+          body: jsonEncode(payload),
+        ),
+      );
+      expect(response.statusCode, 400, reason: 'Payload $payload must 400');
+    }
+  });
 
   test('DiscoverService.getItemDetail returns domain_disabled before adult_policy_denied', () async {
     final database = UniseerrDatabase.inMemory();
@@ -558,24 +532,25 @@ void main() {
 
     var upstreamCalled = false;
     final app = UniseerrApp.create(
-      config: UniseerrConfig(configDir: tempDir.path, anilistEnabled: false),
-      database: database,
-      tmdbClient: TmdbClient(
-        apiKey: 'tmdb-key',
-        httpClient: MockClient((request) async {
-          upstreamCalled = true;
-          // Simulate concurrent adult ratchet while upstream fetch is in flight.
-          database.ratchetLibraryItemAdult(movieId);
-          return http.Response(
-            jsonEncode(<String, Object?>{
-              'id': 42,
-              'title': 'Previously SFW Movie',
-              'adult': false,
-            }),
-            200,
-          );
-        }),
+      config: UniseerrConfig(
+        configDir: tempDir.path,
+        tmdbApiKey: 'tmdb-key',
+        anilistEnabled: false,
       ),
+      database: database,
+      metadataHttpClient: MockClient((request) async {
+        upstreamCalled = true;
+        // Simulate concurrent adult ratchet while upstream fetch is in flight.
+        database.ratchetLibraryItemAdult(movieId);
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'id': 42,
+            'title': 'Previously SFW Movie',
+            'adult': false,
+          }),
+          200,
+        );
+      }),
     );
     addTearDown(app.close);
 
@@ -1317,15 +1292,16 @@ void main() {
         apiKey: 'jf-key',
       );
     final app = UniseerrApp.create(
-      config: UniseerrConfig(configDir: tempDir.path, anilistEnabled: false),
-      database: database,
-      tmdbClient: TmdbClient(
-        apiKey: 'tmdb-key',
-        httpClient: MockClient((request) async {
-          queriedProviders.add(request.url.queryParameters['query']);
-          return http.Response('{"results":[]}', 200);
-        }),
+      config: UniseerrConfig(
+        configDir: tempDir.path,
+        tmdbApiKey: 'tmdb-key',
+        anilistEnabled: false,
       ),
+      database: database,
+      metadataHttpClient: MockClient((request) async {
+        queriedProviders.add(request.url.queryParameters['query']);
+        return http.Response('{"results":[]}', 200);
+      }),
       internalHttpClient: MockClient((request) async {
         if (request.url.host == 'scryer' && request.url.path == '/graphql') {
           return http.Response(
@@ -1417,7 +1393,7 @@ void main() {
           externalId: 'sc-1',
         ),
       ),
-      isNotNull,
+      isNull,
     );
     expect(
       database.getLibraryItem(
@@ -1441,7 +1417,7 @@ void main() {
     );
   });
 
-  test('library extras routes enforce authentication before parsing malformed paths', () async {
+  test('removed library extras routes return 404', () async {
     final app = UniseerrApp.create(
       config: UniseerrConfig(configDir: tempDir.path),
       database: UniseerrDatabase.inMemory(),
@@ -1457,7 +1433,7 @@ void main() {
       final resp = await app.handler(
         shelf.Request('GET', Uri.parse('http://localhost:8080$targetPath')),
       );
-      expect(resp.statusCode, 401, reason: 'Expected 401 for $targetPath');
+      expect(resp.statusCode, 404, reason: 'Expected 404 for $targetPath');
     }
   });
 

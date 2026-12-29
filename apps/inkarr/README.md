@@ -19,6 +19,7 @@
 - Mandatory SHA-256 `UnisourceTrustGate` requiring explicit approval (digest, previous digest, ecosystem, version, languages, and content rating) before bundles execute.
 - Streaming `.cbz` packaging and `ComicInfo.xml` injection with one-click re-injection and library rescanning.
 - Scoped AniList metadata hydration and canonical ID tracking directly in the Library view.
+- Optional **KeigoSub** translation integration (`KEIGOSUB_URL` / `KEIGOSUB_API_KEY`) for opt-in (`translate: true`) jobs after CBZ promotion.
 - Interactive Prowlarr manga/comics search, request cancellation, and live queue monitoring in a dark-mode web UI.
 - Self-hosted zero-CDN Swagger UI API reference built directly into `/api-docs`.
 - Lean multi-arch container images for both `linux/amd64` and `linux/arm64` based on `debian:trixie-slim`.

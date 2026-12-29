@@ -20,7 +20,7 @@ Future<void> main() async {
   });
 
   group('Full Adult-Isolation Matrix', () {
-    test('SFW user cannot access adult Discover, Search, Library, Watch Rules, Cover Proxy, or SFW Notification webhook', () async {
+    test('SFW user cannot access adult Discover, Search, Library, Cover Proxy, or SFW Notification webhook', () async {
       final notificationsSent = <Map<String, Object?>>[];
       final mockNotifications = MockClient((request) async {
         notificationsSent.add(<String, Object?>{
@@ -66,9 +66,10 @@ Future<void> main() async {
         config: UniseerrConfig(
           configDir: tempDir.path,
           allowAdultContent: true,
+          tmdbApiKey: 'test-tmdb-key',
         ),
         database: database,
-        tmdbClient: TmdbClient(apiKey: 'test-tmdb-key', httpClient: mockTmdb),
+        metadataHttpClient: mockTmdb,
         notificationHttpClient: mockNotifications,
         passwordHasher: FakePasswordHasher(),
       );
@@ -209,46 +210,7 @@ Future<void> main() async {
       );
       expect(sfwOkCover.headers['x-content-type-options'], 'nosniff');
 
-      // 4. Watch Rules: SFW user gets 403 creating adult rule; admin creates adult rule then global disable auto-pauses it!
-      final sfwCreateAdultRule = await app.handler(
-        shelf.Request(
-          'POST',
-          Uri.parse('http://localhost:8080/api/v1/watch-rules'),
-          headers: <String, String>{
-            'x-api-key': sfwKey,
-            'content-type': 'application/json',
-          },
-          body: jsonEncode(<String, Object?>{
-            'name': 'Blocked Adult Rule',
-            'mediaType': 'manga',
-            'providerId': 'retail',
-            'query': 'test',
-            'isAdult': true,
-          }),
-        ),
-      );
-      expect(sfwCreateAdultRule.statusCode, 403);
-
-      final adminRule = await app.handler(
-        shelf.Request(
-          'POST',
-          Uri.parse('http://localhost:8080/api/v1/watch-rules'),
-          headers: <String, String>{
-            'x-api-key': adultKey,
-            'content-type': 'application/json',
-          },
-          body: jsonEncode(<String, Object?>{
-            'name': 'Admin Adult Rule',
-            'mediaType': 'manga',
-            'providerId': 'retail',
-            'query': 'test',
-            'isAdult': true,
-          }),
-        ),
-      );
-      expect(adminRule.statusCode, 201);
-
-      // 5. Adult request notification routes ONLY to adult webhook (never SFW webhook!).
+      // 4. Adult request notification routes ONLY to adult webhook (never SFW webhook!).
       final adultReq = await app.handler(
         shelf.Request(
           'POST',
@@ -273,7 +235,7 @@ Future<void> main() async {
         'https://hooks.example.com/adult',
       );
 
-      // 6. Disabling server allowAdultContent auto-pauses all adult watch rules!
+      // 5. Disabling server allowAdultContent succeeds and persists.
       final disableAdult = await app.handler(
         shelf.Request(
           'PATCH',
@@ -286,13 +248,11 @@ Future<void> main() async {
         ),
       );
       expect(disableAdult.statusCode, 200);
-      final allRules = database.listWatchRules();
-      expect(allRules.single.enabled, isFalse);
-      expect(allRules.single.autoPaused, isTrue);
+      expect(database.getSetting('allowAdultContent'), 'false');
     });
   });
 
-  group('Request, CoverStore, and WatchRule adult-policy enforcement', () {
+  group('Request and CoverStore adult-policy enforcement', () {
     test('RequestService validates coverUrl and ratchets isAdult from library, prior request, cover token, and instance', () async {
       final database = UniseerrDatabase.inMemory()
         ..setSetting('allowAdultContent', 'true');
@@ -645,98 +605,6 @@ Future<void> main() async {
           userAllowAdult: false,
         ),
         throwsA(isA<ForbiddenError>()),
-      );
-    });
-
-    test('WatchRuleService enforces owner allowAdult on update/run and filters matches by rule.providerId', () async {
-      final mockTmdb = MockClient((request) async {
-        return http.Response(
-          jsonEncode(<String, Object?>{
-            'results': <Map<String, Object?>>[
-              <String, Object?>{
-                'id': 1,
-                'media_type': 'movie',
-                'title': 'Match One',
-                'adult': false,
-              },
-            ],
-          }),
-          200,
-          headers: const <String, String>{'content-type': 'application/json'},
-        );
-      });
-      final database = UniseerrDatabase.inMemory()
-        ..setSetting('allowAdultContent', 'true');
-      final app = UniseerrApp.create(
-        config: UniseerrConfig(
-          configDir: tempDir.path,
-          allowAdultContent: true,
-          anilistEnabled: false,
-        ),
-        database: database,
-        tmdbClient: TmdbClient(apiKey: 'tmdb-key', httpClient: mockTmdb),
-      );
-      addTearDown(app.close);
-
-      final admin = database.createInitialAdmin(
-        username: 'admin',
-        displayName: 'Admin',
-        allowAdult: true,
-      );
-      final user = database.createUser(
-        username: 'member',
-        displayName: 'Member',
-        role: UserRole.user,
-        allowAdult: false,
-      );
-      final rule = database.createWatchRule(
-        userId: user.id,
-        name: 'Member Adult Rule',
-        mediaType: MediaType.manga,
-        providerId: 'retail',
-        query: 'test',
-        isAdult: true,
-        enabled: true,
-      );
-
-      // Admin with allowAdult=true cannot update or run an adult rule owned by SFW user.
-      expect(
-        () => app.watchRuleService.updateRule(
-          actor: admin,
-          serverAllowAdult: true,
-          ruleId: rule.id,
-          payload: <String, Object?>{'name': 'Renamed'},
-        ),
-        throwsA(isA<ForbiddenError>()),
-      );
-      await expectLater(
-        () => app.watchRuleService.runRule(
-          actor: admin,
-          serverAllowAdult: true,
-          ruleId: rule.id,
-        ),
-        throwsA(isA<ForbiddenError>()),
-      );
-      expect(database.getWatchRuleById(rule.id)!.autoPaused, isTrue);
-
-      // SFW watch rule targeting 'anilist' never returns 'tmdb' results.
-      final providerRule = database.createWatchRule(
-        userId: admin.id,
-        name: 'Provider Scoped',
-        mediaType: MediaType.movie,
-        providerId: 'anilist',
-        query: 'match',
-        isAdult: false,
-      );
-      final runResult = await app.watchRuleService.runRule(
-        actor: admin,
-        serverAllowAdult: true,
-        ruleId: providerRule.id,
-      );
-      expect(runResult['matches'], isEmpty);
-      expect(
-        database.getWatchRuleById(providerRule.id)!.lastCheckedAt,
-        isNotNull,
       );
     });
   });

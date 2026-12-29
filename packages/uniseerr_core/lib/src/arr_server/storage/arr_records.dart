@@ -55,6 +55,7 @@ final class FulfillmentRequestRecord {
     message: message,
     error: error,
     libraryExternalId: libraryExternalId,
+    isAdult: isAdult,
     updatedAt: updatedAt,
   );
 }

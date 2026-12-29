@@ -3,8 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
@@ -472,15 +470,7 @@ Future<void> main() async {
       expect(createdUser, isNotNull);
       expect(createdUser!.allowAdult, isTrue);
 
-      // Add adult watch rule, then log in without 'adults' group -> revoked & auto-paused!
-      app.database.createWatchRule(
-        userId: createdUser.id,
-        name: 'Adult Watch',
-        mediaType: MediaType.manga,
-        providerId: 'retail',
-        query: 'test',
-        isAdult: true,
-      );
+      // Log in again without 'adults' group -> adult access revoked.
       oidcFixture.groups = const <String>['users'];
       final login4 = await app.handler(
         shelf.Request(
@@ -509,9 +499,6 @@ Future<void> main() async {
       expect(revoked.statusCode, 302);
       final updatedUser = app.database.getUserById(createdUser.id)!;
       expect(updatedUser.allowAdult, isFalse);
-      final rules = app.database.listWatchRules(userId: createdUser.id);
-      expect(rules.single.enabled, isFalse);
-      expect(rules.single.autoPaused, isTrue);
     });
   });
 
@@ -855,7 +842,7 @@ Future<void> main() async {
       expect(demotedUser.autoApprove, isFalse);
     });
 
-    test('External proxy demotion resets autoApprove and SFW watch rule blocks adult search results', () async {
+    test('External proxy demotion resets autoApprove', () async {
       final externalApp = UniseerrApp.create(
         config: UniseerrConfig(
           configDir: tempDir.path,
@@ -893,71 +880,6 @@ Future<void> main() async {
       );
       expect(demoted.user.role, UserRole.user);
       expect(demoted.user.autoApprove, isFalse);
-
-      // M3: SFW watch rule run by adult user passes userAllowAdult: false.
-      final seenIncludeAdult = <String?>[];
-      final mockTmdb = MockClient((request) async {
-        seenIncludeAdult.add(request.url.queryParameters['include_adult']);
-        final allowAdult =
-            request.url.queryParameters['include_adult'] == 'true';
-        return http.Response(
-          jsonEncode(<String, Object?>{
-            'results': <Map<String, Object?>>[
-              <String, Object?>{
-                'id': 10,
-                'media_type': 'movie',
-                'title': 'SFW Hit',
-                'adult': false,
-              },
-              if (allowAdult)
-                <String, Object?>{
-                  'id': 20,
-                  'media_type': 'movie',
-                  'title': 'Adult Hit',
-                  'adult': true,
-                },
-            ],
-          }),
-          200,
-          headers: const <String, String>{'content-type': 'application/json'},
-        );
-      });
-      final ruleDb = UniseerrDatabase.inMemory()
-        ..setSetting('allowAdultContent', 'true');
-      final ruleApp = UniseerrApp.create(
-        config: UniseerrConfig(
-          configDir: tempDir.path,
-          allowAdultContent: true,
-          anilistEnabled: false,
-        ),
-        database: ruleDb,
-        tmdbClient: TmdbClient(apiKey: 'tmdb-key', httpClient: mockTmdb),
-      );
-      addTearDown(ruleApp.close);
-      final adultUser = ruleDb.createInitialAdmin(
-        username: 'adult-admin',
-        displayName: 'Adult Admin',
-        allowAdult: true,
-      );
-      final sfwRule = ruleDb.createWatchRule(
-        userId: adultUser.id,
-        name: 'SFW Rule',
-        mediaType: MediaType.movie,
-        providerId: 'tmdb',
-        query: 'hit',
-        maxPages: 1,
-        isAdult: false,
-      );
-      final runResult = await ruleApp.watchRuleService.runRule(
-        actor: adultUser,
-        serverAllowAdult: true,
-        ruleId: sfwRule.id,
-      );
-      expect(seenIncludeAdult, contains('false'));
-      expect(seenIncludeAdult, isNot(contains('true')));
-      final matches = runResult['matches'] as List;
-      expect(matches, hasLength(1));
-      expect((matches.single as Map)['externalId'], '10');
     });
 
     test(

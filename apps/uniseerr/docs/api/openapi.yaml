@@ -3,9 +3,9 @@ info:
   title: UniSeerr API
   version: 1.5.0
   description: >
-    Pure-API unified multi-media discovery, request, library ownership, watch
-    rule, and instance-bound fulfillment portal for Movies, TV, Anime,
-    Manga/Comics, and Audio/Voiceworks.
+    Pure-API unified multi-media discovery, request, Media-Server availability,
+    and instance-bound fulfillment portal for Movies, TV, Anime, Manga/Comics,
+    and Audio/Voiceworks.
 servers:
   - url: /
 security:
@@ -18,13 +18,11 @@ tags:
   - name: Auth
     description: Multi-user local Argon2id, OIDC PKCE, external proxy auth, and personal API keys.
   - name: Discover
-    description: Multi-domain discovery, omnisearch, provider browse, release search, and opaque cover proxy.
+    description: Multi-domain extension-only discovery, omnisearch, provider browse, and opaque cover proxy.
   - name: Requests
-    description: Media request lifecycle with adult gating, quotas, approvals, cancellation, and dispatch.
+    description: Media request lifecycle with adult gating, quotas, approvals, cancellation, opt-in KeigoSub translation, and dispatch.
   - name: Library
-    description: Pure-API ownership sync, capability-gated fulfillment actions, and sandboxed extras proxy.
-  - name: Watch Rules
-    description: Automated watch rules with page caps and automatic adult revocation pausing.
+    description: Read-only Media Server availability sync (Jellyfin, Komga, Shoko).
   - name: Admin
     description: Global settings, service instance management, connection testing, and user permissions.
   - name: Extensions
@@ -115,7 +113,7 @@ components:
         tags:
           type: array
           items: { type: string }
-        supportsReleasePicker: { type: boolean }
+        canonicalUrl: { type: string }
     MediaRequest:
       type: object
       required: [id, mediaType, providerId, externalId, title, status, isAdult, createdAt]
@@ -124,6 +122,8 @@ components:
         mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
         providerId: { type: string }
         externalId: { type: string }
+        sourceUrl: { type: string }
+        translate: { type: boolean }
         title: { type: string }
         status: { type: string }
         progress: { type: number }
@@ -155,22 +155,6 @@ components:
         lastTestStatus: { type: string, enum: [ok, error] }
         lastTestMessage: { type: string }
         lastTestedAt: { type: string, format: date-time }
-    WatchRule:
-      type: object
-      required: [id, name, mediaType, providerId, query, maxPages, isAdult, autoRequest, enabled, autoPaused]
-      properties:
-        id: { type: string }
-        name: { type: string }
-        mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
-        providerId: { type: string }
-        query: { type: string }
-        maxPages: { type: integer }
-        isAdult: { type: boolean }
-        autoRequest: { type: boolean }
-        enabled: { type: boolean }
-        autoPaused: { type: boolean }
-        autoPauseReason: { type: string }
-        lastRunAt: { type: string, format: date-time }
     AppSettings:
       type: object
       required: [allowAdultContent, enabledDomains, defaultQuota, sfwWebhookUrlSet, adultWebhookUrlSet, webhookSecretSet]
@@ -389,17 +373,6 @@ paths:
       responses:
         '200': { description: Item detail }
         '403': { description: Restricted by adult policy }
-  /api/v1/discover/{mediaType}/{providerId}/{externalId}/releases:
-    get:
-      tags: [Discover]
-      summary: Interactive release search for a catalog item
-      parameters:
-        - { name: mediaType, in: path, required: true, schema: { type: string } }
-        - { name: providerId, in: path, required: true, schema: { type: string } }
-        - { name: externalId, in: path, required: true, schema: { type: string } }
-        - { name: query, in: query, schema: { type: string } }
-      responses:
-        '200': { description: Candidate releases }
   /api/v1/search:
     get:
       tags: [Discover]
@@ -424,28 +397,6 @@ paths:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
       responses:
         '200': { description: Catalog items }
-  /api/v1/catalog/{mediaType}/{providerId}/{externalId}:
-    get:
-      tags: [Discover]
-      summary: Fetch canonical catalog item detail
-      parameters:
-        - { name: mediaType, in: path, required: true, schema: { type: string } }
-        - { name: providerId, in: path, required: true, schema: { type: string } }
-        - { name: externalId, in: path, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Item detail }
-        '403': { description: Restricted by adult policy }
-  /api/v1/releases/search:
-    get:
-      tags: [Discover]
-      summary: Search candidate releases across Inkarr and Phonarr
-      parameters:
-        - { name: query, in: query, required: true, schema: { type: string } }
-        - { name: mediaType, in: query, schema: { type: string } }
-        - { name: providerId, in: query, schema: { type: string } }
-        - { name: externalId, in: query, schema: { type: string } }
-      responses:
-        '200': { description: Candidate releases }
   /api/v1/covers/token/{token}:
     get:
       tags: [Discover]
@@ -509,14 +460,17 @@ paths:
                 title: { type: string }
                 isAdult: { type: boolean }
                 targetInstanceId: { type: string }
-                releaseId: { type: string }
-                coverUrl: { type: string, description: Relative /api/v1/covers/... path }
-                releaseOverride:
+                sourceUrl: { type: string, format: uri, description: Optional valid public HTTPS canonical URL forwarded to Inkarr or Phonarr for independent resolution (also accepts optional canonicalUrl alias) }
+                canonicalUrl: { type: string, format: uri, description: Optional alias for sourceUrl (valid public HTTPS URL) }
+                translate: { type: boolean, default: false, description: Opt-in KeigoSub translation request (applies "keigosub" tag on Radarr/Sonarr/Whisparr/Scryer or forwards translate to Inkarr/Phonarr) }
+                coverUrl: { type: string, description: Relative /api/v1/covers/... path used locally by UniSeerr (never forwarded to fulfillment services) }
+                note: { type: string }
+                options:
                   type: object
                   properties:
-                    indexerId: { type: integer }
-                    guid: { type: string }
-                note: { type: string }
+                    sourceLanguage: { type: string }
+                    targetLanguage: { type: string }
+                    lrcMode: { type: string, enum: [en-only, bilingual] }
       responses:
         '201': { description: Request created }
         '403': { description: Restricted by adult policy or disabled domain }
@@ -592,139 +546,11 @@ paths:
   /api/v1/library/sync:
     post:
       tags: [Library]
-      summary: Sync ownership across all enabled media servers and fulfillment instances (admin only)
-      description: Triggers an ownership sync across configured media servers and fulfillment instances. Requires administrator privileges.
+      summary: Sync availability across all enabled Media Servers (admin only)
+      description: Triggers an availability sync across configured Media Servers (Jellyfin, Komga, and Shoko) only. Does not query fulfillment services. Requires administrator privileges.
       responses:
         '200': { description: Sync summary }
         '403': { description: Administrator privileges required }
-  /api/v1/library/{mediaType}/{providerId}/{externalId}/actions/{action}:
-    post:
-      tags: [Library]
-      summary: Execute a capability-gated fulfillment action on a library item
-      parameters:
-        - { name: mediaType, in: path, required: true, schema: { type: string } }
-        - { name: providerId, in: path, required: true, schema: { type: string } }
-        - { name: externalId, in: path, required: true, schema: { type: string } }
-        - { name: action, in: path, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Action result }
-        '403': { description: Restricted by adult policy }
-  /api/v1/library/{mediaType}/{providerId}/{externalId}/extras:
-    get:
-      tags: [Library]
-      summary: List bonus extra assets for a library item
-      parameters:
-        - { name: mediaType, in: path, required: true, schema: { type: string } }
-        - { name: providerId, in: path, required: true, schema: { type: string } }
-        - { name: externalId, in: path, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Extra asset descriptors }
-  /api/v1/library/{mediaType}/{providerId}/{externalId}/extras/file:
-    get:
-      tags: [Library]
-      summary: Proxy a bonus extra file with sandbox CSP and safe disposition
-      parameters:
-        - { name: mediaType, in: path, required: true, schema: { type: string } }
-        - { name: providerId, in: path, required: true, schema: { type: string } }
-        - { name: externalId, in: path, required: true, schema: { type: string } }
-        - { name: id, in: query, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Proxied asset bytes }
-  /api/v1/library/{itemKey}/hydrate:
-    post:
-      tags: [Library]
-      summary: Trigger metadata hydration for a composite library item key
-      parameters:
-        - { name: itemKey, in: path, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Action result }
-  /api/v1/library/{itemKey}/subtitles:
-    post:
-      tags: [Library]
-      summary: Trigger subtitle generation for a composite library item key
-      parameters:
-        - { name: itemKey, in: path, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Action result }
-  /api/v1/library/{itemKey}/lrc:
-    post:
-      tags: [Library]
-      summary: Switch lyric mode for a composite library item key (accepts lrcMode "en-only" or "bilingual"; legacy "mode"/"en" aliases supported)
-      parameters:
-        - { name: itemKey, in: path, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Action result }
-        '400': { description: Unsupported LRC mode }
-  /api/v1/library/{itemKey}/extras:
-    get:
-      tags: [Library]
-      summary: List bonus extra assets by composite library item key
-      parameters:
-        - { name: itemKey, in: path, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Extra asset descriptors }
-  /api/v1/library/{itemKey}/extras/file:
-    get:
-      tags: [Library]
-      summary: Proxy bonus extra file by composite library item key (supports nested relative paths under _extras/)
-      parameters:
-        - { name: itemKey, in: path, required: true, schema: { type: string } }
-        - { name: id, in: query, required: true, schema: { type: string } }
-      responses:
-        '200': { description: Proxied asset bytes }
-
-  /api/v1/watch-rules:
-    get:
-      tags: [Watch Rules]
-      summary: List watch rules filtered by adult policy
-      responses:
-        '200': { description: Watch rules list }
-    post:
-      tags: [Watch Rules]
-      summary: Create a watch rule with adult gating
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [name, mediaType, providerId, query]
-              properties:
-                name: { type: string }
-                mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
-                providerId: { type: string }
-                query: { type: string }
-                maxPages: { type: integer, default: 3, minimum: 1, maximum: 20 }
-                isAdult: { type: boolean }
-                autoRequest: { type: boolean, default: false }
-                enabled: { type: boolean }
-      responses:
-        '201': { description: Watch rule created }
-        '403': { description: Adult watch rule denied }
-  /api/v1/watch-rules/{id}:
-    patch:
-      tags: [Watch Rules]
-      summary: Update a watch rule
-      parameters:
-        - { name: id, in: path, required: true, schema: { type: integer } }
-      responses:
-        '200': { description: Watch rule updated }
-    delete:
-      tags: [Watch Rules]
-      summary: Delete a watch rule
-      parameters:
-        - { name: id, in: path, required: true, schema: { type: integer } }
-      responses:
-        '204': { description: Watch rule deleted }
-  /api/v1/watch-rules/{id}/run:
-    post:
-      tags: [Watch Rules]
-      summary: Execute a watch rule across up to maxPages pages
-      parameters:
-        - { name: id, in: path, required: true, schema: { type: integer } }
-      responses:
-        '200': { description: Watch rule scan results }
-        '403': { description: Adult watch rule paused and denied }
 
   /api/v1/settings:
     get:
@@ -738,7 +564,7 @@ paths:
               schema: { $ref: '#/components/schemas/AppSettings' }
     patch:
       tags: [Admin]
-      summary: Update global settings and pause adult rules on revocation (admin only)
+      summary: Update global settings (admin only)
       responses:
         '200': { description: Updated settings object }
   /api/v1/instances:
@@ -777,12 +603,6 @@ paths:
                 enabled: { type: boolean }
       responses:
         '201': { description: Service instance created }
-  /api/v1/instances/capabilities:
-    get:
-      tags: [Admin]
-      summary: Summarize configured service capabilities (admin only)
-      responses:
-        '200': { description: Capability summary }
   /api/v1/instances/{id}:
     patch:
       tags: [Admin]

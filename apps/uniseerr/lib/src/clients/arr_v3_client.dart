@@ -153,5 +153,66 @@ abstract class ArrV3Client {
     ).map(ArrQualityProfile.fromJson).toList(growable: false);
   }
 
+  /// Resolves an existing tag id by case-insensitive label match or creates a
+  /// new tag via `POST /api/v3/tag`, retrying tag lookup once if a concurrent
+  /// writer created the tag between GET and POST (`400`/`409`).
+  Future<int> ensureTag(String label) async {
+    final normalizedLabel = label.trim();
+    if (normalizedLabel.isEmpty) {
+      throw const ValidationError('Tag label must be non-empty.');
+    }
+    final lowerTarget = normalizedLabel.toLowerCase();
+    final existingId = await _findTagId(lowerTarget);
+    if (existingId != null) {
+      return existingId;
+    }
+    final Map<String, Object?> created;
+    try {
+      created = requireArrObject(
+        await client.sendJson(
+          'POST',
+          '/api/v3/tag',
+          headers: headers,
+          body: <String, Object?>{'label': normalizedLabel},
+        ),
+        serviceName,
+      );
+    } on ValidationError {
+      final concurrentId = await _findTagId(lowerTarget);
+      if (concurrentId != null) {
+        return concurrentId;
+      }
+      rethrow;
+    } on ConflictError {
+      final concurrentId = await _findTagId(lowerTarget);
+      if (concurrentId != null) {
+        return concurrentId;
+      }
+      rethrow;
+    }
+    final createdId = created['id'];
+    if (createdId is! int) {
+      throw UpstreamError('Expected integer tag id from $serviceName.');
+    }
+    return createdId;
+  }
+
+  Future<int?> _findTagId(String lowerTarget) async {
+    final existing = requireArrObjectList(
+      await client.sendJson('GET', '/api/v3/tag', headers: headers),
+      serviceName,
+    );
+    for (final entry in existing) {
+      final entryLabel = entry['label'];
+      final entryId = entry['id'];
+      if (entryLabel is String &&
+          entryLabel.trim().toLowerCase() == lowerTarget &&
+          entryId is int) {
+        return entryId;
+      }
+    }
+    return null;
+  }
+
   void close() => client.close();
 }

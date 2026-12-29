@@ -15,15 +15,14 @@
 
 - Unified discovery, omnisearch, and requests across Movies, TV, Anime, Manga, and Audio.
 - Pure-API portal that mounts `/config` only and delegates acquisition to external services.
-- Interactive release picker and direct deep links into Jellyfin, Komga, and Shoko.
+- Extension-only Discover catalog with direct deep links into Jellyfin, Komga, and Shoko.
 - SFW-by-default global and per-user adult policy applied consistently across every surface.
 - Local Argon2id login, OIDC 1.0 PKCE SSO, and trusted-proxy external authentication modes.
-- Automated watch rules with page caps, adult gating, and automatic pause protection.
 - Separate SFW and Adult outbound notification webhooks with write-only secret handling.
-- Capability-gated fulfillment controls for hydration, subtitles, bilingual LRC toggles, and extras.
+- Opt-in **KeigoSub** translation toggle (`translate: true`) per request — applies the `"keigosub"` tag on Radarr/Sonarr/Whisparr/Scryer and forwards translation intent to Inkarr and Phonarr.
 - Authenticated zero-CDN Swagger UI API docs built into every release image.
 
-**KeigoSub** (for automated audio subtitle generation via Phonarr) is an optional companion service currently in development and releasing soon.
+**KeigoSub** (for automated translation and subtitle generation across companion services) is an optional companion service currently in development and releasing soon.
 
 With more features on the way! Check out the [documentation](https://aokazenozomi.github.io/uniseerr/) or the [issue tracker](../../issues).
 

@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -44,110 +43,6 @@ class FulfillmentClient {
     return FulfillmentSystemStatus.fromJson(json);
   }
 
-  /// Browses catalog items across one or all providers.
-  Future<List<FulfillmentCatalogItem>> browseCatalog({
-    String? providerId,
-    String? query,
-    String? sort,
-    int page = 1,
-    int limit = 24,
-    Map<String, String> filters = const <String, String>{},
-  }) async {
-    final parameters = <String, Object?>{
-      'page': '$page',
-      'limit': '$limit',
-      if (providerId != null && providerId.isNotEmpty) 'providerId': providerId,
-      if (query != null && query.isNotEmpty) 'query': query,
-      if (sort != null && sort.isNotEmpty) 'sort': sort,
-      ...filters,
-    };
-    final decoded = await _sendRawJson('GET', const <String>[
-      'api',
-      'v1',
-      'catalog',
-      'browse',
-    ], queryParameters: parameters);
-    return _extractItemList(decoded)
-        .map(FulfillmentCatalogItem.fromJson)
-        .toList(growable: false);
-  }
-
-  /// Searches catalog items for [query].
-  Future<List<FulfillmentCatalogItem>> searchCatalog({
-    required String query,
-    String? providerId,
-    int page = 1,
-    int limit = 24,
-  }) async {
-    final parameters = <String, Object?>{
-      'query': query,
-      'page': '$page',
-      'limit': '$limit',
-      if (providerId != null && providerId.isNotEmpty) 'providerId': providerId,
-    };
-    final decoded = await _sendRawJson('GET', const <String>[
-      'api',
-      'v1',
-      'catalog',
-      'search',
-    ], queryParameters: parameters);
-    return _extractItemList(decoded)
-        .map(FulfillmentCatalogItem.fromJson)
-        .toList(growable: false);
-  }
-
-  /// Fetches full metadata detail for a single catalog item.
-  Future<FulfillmentCatalogDetail> getCatalogItem(
-    String providerId,
-    String externalId,
-  ) async {
-    final json = await _sendJson('GET', <String>[
-      'api',
-      'v1',
-      'catalog',
-      providerId,
-      externalId,
-    ]);
-    return FulfillmentCatalogDetail.fromJson(json);
-  }
-
-  /// Downloads cover image bytes for a catalog [coverRef].
-  Future<Uint8List> fetchCoverBytes(String coverRef) async {
-    final uri = _buildUri(
-      const <String>['api', 'v1', 'catalog', 'cover'],
-      queryParameters: <String, Object?>{'ref': coverRef},
-    );
-    final response = await _send(
-      http.Request('GET', uri)..headers.addAll(_baseHeaders()),
-    );
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw _mapHttpError(response.statusCode, response.body);
-    }
-    return response.bodyBytes;
-  }
-
-  /// Searches indexer releases associated with a catalog query or item.
-  Future<List<FulfillmentReleaseCandidate>> searchReleases({
-    required String query,
-    String? providerId,
-    String? externalId,
-  }) async {
-    final parameters = <String, Object?>{
-      'query': query,
-      if (providerId != null && providerId.isNotEmpty) 'providerId': providerId,
-      if (externalId != null && externalId.isNotEmpty) 'externalId': externalId,
-    };
-    final decoded = await _sendRawJson('GET', const <String>[
-      'api',
-      'v1',
-      'releases',
-      'search',
-    ], queryParameters: parameters);
-    return _extractItemList(decoded)
-        .map(FulfillmentReleaseCandidate.fromJson)
-        .toList(growable: false);
-  }
-
   /// Submits a new fulfillment request.
   Future<FulfillmentJobStatus> createRequest(
     FulfillmentRequestPayload payload,
@@ -187,60 +82,6 @@ class FulfillmentClient {
       'cancel',
     ], body: const <String, Object?>{});
     return FulfillmentJobStatus.fromJson(json);
-  }
-
-  /// Lists promoted library items from the fulfillment service.
-  Future<List<FulfillmentLibraryItem>> listLibrary({
-    int page = 1,
-    int limit = 50,
-  }) async {
-    final decoded = await _sendRawJson(
-      'GET',
-      const <String>['api', 'v1', 'library'],
-      queryParameters: <String, Object?>{'page': '$page', 'limit': '$limit'},
-    );
-    return _extractItemList(decoded)
-        .map(FulfillmentLibraryItem.fromJson)
-        .toList(growable: false);
-  }
-
-  /// Fetches a single promoted library item.
-  Future<FulfillmentLibraryItem> getLibraryItem(
-    String externalId, {
-    String? providerId,
-  }) async {
-    final trimmedProviderId = providerId?.trim();
-    final json = await _sendJson(
-      'GET',
-      <String>['api', 'v1', 'library', externalId],
-      queryParameters: trimmedProviderId != null && trimmedProviderId.isNotEmpty
-          ? <String, Object?>{'providerId': trimmedProviderId}
-          : null,
-    );
-    return FulfillmentLibraryItem.fromJson(json);
-  }
-
-  /// Executes a post-promotion action on a library item.
-  Future<FulfillmentActionResult> runLibraryAction(
-    String externalId,
-    String action,
-    Map<String, Object?> parameters, {
-    String? providerId,
-  }) async {
-    final trimmedProviderId = providerId?.trim();
-    final requestPayload = FulfillmentActionRequest(
-      action: action,
-      parameters: parameters,
-    );
-    final json = await _sendJson(
-      'POST',
-      <String>['api', 'v1', 'library', externalId, 'actions'],
-      queryParameters: trimmedProviderId != null && trimmedProviderId.isNotEmpty
-          ? <String, Object?>{'providerId': trimmedProviderId}
-          : null,
-      body: requestPayload.toJson(),
-    );
-    return FulfillmentActionResult.fromJson(json);
   }
 
   /// Releases underlying HTTP client resources if owned by this instance.

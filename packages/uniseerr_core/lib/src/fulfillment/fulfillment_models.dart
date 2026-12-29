@@ -1,5 +1,6 @@
 import 'package:meta/meta.dart';
 
+import '../security/url_policy.dart';
 import 'json_readers.dart';
 
 /// Provider metadata advertised by a fulfillment service.
@@ -308,7 +309,8 @@ final class FulfillmentReleaseOverride {
   };
 }
 
-/// Request payload dispatched from UniSeerr to a fulfillment service.
+/// Request payload dispatched from UniSeerr or standalone UI to a fulfillment
+/// service.
 @immutable
 final class FulfillmentRequestPayload {
   const FulfillmentRequestPayload({
@@ -316,6 +318,8 @@ final class FulfillmentRequestPayload {
     this.providerId,
     this.sourceUrl,
     required this.title,
+    this.isAdult = false,
+    this.translate = false,
     this.creators = const <String>[],
     this.tags = const <String>[],
     required this.requestedBy,
@@ -327,11 +331,47 @@ final class FulfillmentRequestPayload {
 
   factory FulfillmentRequestPayload.fromJson(Map<String, Object?> json) {
     final overrideRaw = json['releaseOverride'];
+    final options = JsonReaders.objectMap(json['options']);
+    final rawSourceUrl = JsonReaders.optionalString(json, 'sourceUrl');
+    final trimmedSourceUrl = rawSourceUrl?.trim();
+    String? validatedSourceUrl;
+    if (trimmedSourceUrl != null && trimmedSourceUrl.isNotEmpty) {
+      final parsed = Uri.tryParse(trimmedSourceUrl);
+      final scheme = parsed?.scheme.toLowerCase();
+      if (parsed == null ||
+          containsControlCharacters(trimmedSourceUrl) ||
+          (scheme != 'http' && scheme != 'https') ||
+          parsed.host.isEmpty) {
+        throw const FormatException(
+          'Field "sourceUrl" must be a valid http or https URL with a non-empty host.',
+        );
+      }
+      validatedSourceUrl = trimmedSourceUrl;
+    }
+
+    final rawIsAdult = json['isAdult'];
+    if (rawIsAdult != null && rawIsAdult is! bool) {
+      throw const FormatException('Expected bool or null for "isAdult".');
+    }
+    final isAdult = rawIsAdult is bool
+        ? rawIsAdult
+        : options['isAdult'] == true;
+
+    final rawTranslate = json['translate'];
+    if (rawTranslate != null && rawTranslate is! bool) {
+      throw const FormatException('Expected bool or null for "translate".');
+    }
+    final translate = rawTranslate is bool
+        ? rawTranslate
+        : options['translate'] == true;
+
     return FulfillmentRequestPayload(
       externalId: JsonReaders.requireString(json, 'externalId'),
       providerId: JsonReaders.optionalString(json, 'providerId'),
-      sourceUrl: JsonReaders.optionalString(json, 'sourceUrl'),
+      sourceUrl: validatedSourceUrl,
       title: JsonReaders.requireString(json, 'title'),
+      isAdult: isAdult,
+      translate: translate,
       creators: JsonReaders.stringList(json['creators']),
       tags: JsonReaders.stringList(json['tags']),
       requestedBy: JsonReaders.requireString(json, 'requestedBy'),
@@ -342,7 +382,7 @@ final class FulfillmentRequestPayload {
               JsonReaders.requireObjectMap(overrideRaw),
             )
           : null,
-      options: JsonReaders.objectMap(json['options']),
+      options: options,
     );
   }
 
@@ -350,6 +390,8 @@ final class FulfillmentRequestPayload {
   final String? providerId;
   final String? sourceUrl;
   final String title;
+  final bool isAdult;
+  final bool translate;
   final List<String> creators;
   final List<String> tags;
   final String requestedBy;
@@ -363,13 +405,15 @@ final class FulfillmentRequestPayload {
     if (providerId != null) 'providerId': providerId,
     if (sourceUrl != null) 'sourceUrl': sourceUrl,
     'title': title,
-    'creators': creators,
-    'tags': tags,
+    'isAdult': isAdult,
+    'translate': translate,
+    if (creators.isNotEmpty) 'creators': creators,
+    if (tags.isNotEmpty) 'tags': tags,
     'requestedBy': requestedBy,
     if (requestedByUserId != null) 'requestedByUserId': requestedByUserId,
     if (uniseerrRequestId != null) 'uniseerrRequestId': uniseerrRequestId,
     if (releaseOverride != null) 'releaseOverride': releaseOverride!.toJson(),
-    'options': options,
+    if (options.isNotEmpty) 'options': options,
   };
 }
 
@@ -385,6 +429,7 @@ final class FulfillmentJobStatus {
     this.message,
     this.error,
     this.libraryExternalId,
+    this.isAdult,
     this.updatedAt,
   });
 
@@ -398,6 +443,7 @@ final class FulfillmentJobStatus {
       message: JsonReaders.optionalString(json, 'message'),
       error: JsonReaders.optionalString(json, 'error'),
       libraryExternalId: JsonReaders.optionalString(json, 'libraryExternalId'),
+      isAdult: JsonReaders.optionalBool(json, 'isAdult'),
       updatedAt: JsonReaders.optionalString(json, 'updatedAt'),
     );
   }
@@ -410,6 +456,7 @@ final class FulfillmentJobStatus {
   final String? message;
   final String? error;
   final String? libraryExternalId;
+  final bool? isAdult;
   final String? updatedAt;
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -421,6 +468,7 @@ final class FulfillmentJobStatus {
     if (message != null) 'message': message,
     if (error != null) 'error': error,
     if (libraryExternalId != null) 'libraryExternalId': libraryExternalId,
+    if (isAdult != null) 'isAdult': isAdult,
     if (updatedAt != null) 'updatedAt': updatedAt,
   };
 }

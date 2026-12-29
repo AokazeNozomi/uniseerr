@@ -16,6 +16,7 @@ Inkarr separates secrets (configured strictly via environment variables) from no
 | Service | Environment Variables | Purpose |
 | --- | --- | --- |
 | **Komga** | `KOMGA_URL`, `KOMGA_API_KEY`, `KOMGA_LIBRARY_ID` | Triggers library refreshes after atomic `.cbz` import into `MANGA_DIR` or `DOUJINSHI_DIR` |
+| **KeigoSub (Optional)** | `KEIGOSUB_URL`, `KEIGOSUB_API_KEY` | Opt-in translation job submission (`POST /api/v1/jobs` with `source: "inkarr"`) when a request sets `translate: true` |
 | **AniList** | `ANILIST_ENABLED` | Scoped AniList metadata refresh (`POST /api/v1/library/{externalId}/actions/hydrate`) |
 | **UniSeerr Webhook** | `WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_INSTANCE_ID` | Optional HMAC-SHA256 signed Fulfillment Protocol v1 push updates |
 | **Library Directories** | `MANGA_DIR`, `DOUJINSHI_DIR` | Read-only environment-configured destination paths |

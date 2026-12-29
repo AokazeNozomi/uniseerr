@@ -9,6 +9,7 @@ import 'package:path/path.dart' as path;
 import 'package:phonarr/phonarr.dart';
 import 'package:phonarr/src/services/runner_download_executor.dart';
 import 'package:test/test.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'job_worker_fixture.dart';
 import 'test_support.dart';
@@ -755,6 +756,7 @@ void main() {
             'request': <String, Object?>{
               'externalId': entry.$2,
               'title': entry.$1,
+              'translate': true,
               'requestedBy': 'tester',
               'options': entry.$3,
             },
@@ -1057,6 +1059,690 @@ void main() {
       expect(
         destDir.listSync().where((entry) => entry.path.endsWith('.tmp')),
         isEmpty,
+      );
+    });
+
+    test('resolves requests independently via allowedHosts, search fallback, Prowlarr, cancellation, and actionable error', () async {
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+      final extDir = Directory(path.join(tempDir.path, 'res_phonarr_ext'));
+      await extDir.create(recursive: true);
+      final extFile = File(path.join(extDir.path, 'dlsite.px'));
+      const pxBytes = <int>[1, 2, 3];
+      await extFile.writeAsBytes(pxBytes);
+      final sha = sha256.convert(pxBytes).toString();
+
+      db.extensions.upsertDiscoveredExtension(
+        id: 'ext-dlsite',
+        repoId: 'repo-1',
+        name: 'DLsite Audio',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/dlsite.px',
+        sha256: sha,
+        allowedHosts: const <String>['www.dlsite.com', 'audio.example.com'],
+        jpProxyPolicy: JpProxyPolicy.never,
+        contentRating: 'nsfw',
+        capabilities: const <String>['download'],
+      );
+      db.extensions.setArtifactPath('ext-dlsite', extFile.path);
+      db.extensions.approveExtension('ext-dlsite', sha);
+
+      final searchQueries = <String>[];
+      final planExternalIds = <String>[];
+      var cancelOnSearch = false;
+      var activeCancelId = '';
+      var runnerSearchItems = <Map<String, Object?>>[];
+      var prowlarrResults = <Map<String, Object?>>[];
+      Map<String, Object?>? grabbedRelease;
+      List<String>? prowlarrCategories;
+
+      final harness = JobWorkerHarness.create(
+        tempDir: tempDir,
+        name: 'res_phonarr',
+        database: db,
+        runnerHttpClient: MockClient((http.Request request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-1',
+                'sha256': sha,
+                'sizeBytes': pxBytes.length,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/search') {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            searchQueries.add(body['query'] as String);
+            if (cancelOnSearch) {
+              db.requests.updateProgress(
+                remoteRequestId: activeCancelId,
+                status: 'cancelled',
+                progressPercent: 0,
+                stage: 'cancelled',
+              );
+            }
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': runnerSearchItems,
+                'hasMore': false,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/download_plan') {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            planExternalIds.add(body['externalId'] as String);
+            return http.Response(
+              jsonEncode(const <String, Object?>{
+                'kind': 'file_tree',
+                'files': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'relativePath': '01.flac',
+                    'url': 'https://audio.example.com/01.flac',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/media/stream') {
+            final payload = <int>[1, 2, 3, 4];
+            return http.Response.bytes(
+              <int>[
+                ...encodeMediaStreamDataFrame(payload),
+                ...encodeMediaStreamEndFrame(payload.length),
+              ],
+              200,
+              headers: <String, String>{
+                'content-type': 'application/octet-stream',
+                'x-media-content-type': 'audio/flac',
+                mediaStreamFramingHeader: mediaStreamFramingVersion,
+                mediaStreamContentLengthHeader: '${payload.length}',
+              },
+            );
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+
+      final prowlarrClient = ProwlarrClient(
+        baseUrl: 'http://prowlarr.local:9696',
+        apiKey: 'p-key',
+        httpClient: MockClient((http.Request request) async {
+          if (request.method == 'GET') {
+            prowlarrCategories = request.url.queryParametersAll['categories'];
+            return http.Response(jsonEncode(prowlarrResults), 200);
+          }
+          grabbedRelease = jsonDecode(request.body) as Map<String, Object?>;
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(prowlarrClient.close);
+
+      final worker = harness.buildWorker(prowlarrClient: prowlarrClient);
+
+      void enqueueFulfill(String reqId, Map<String, Object?> req) {
+        harness.insertRequest(
+          remoteRequestId: reqId,
+          externalId: req['externalId'] as String,
+          title: req['title'] as String,
+          providerId: req['providerId'] as String? ?? 'local',
+        );
+        db.jobs.enqueue(
+          jobType: 'fulfill_request',
+          maxAttempts: 1,
+          payload: <String, Object?>{'remoteRequestId': reqId, 'request': req},
+        );
+      }
+
+      // (a) sourceUrl subdomain boundary match (maniax.dlsite.com -> www.dlsite.com).
+      enqueueFulfill('req_host_ok', <String, Object?>{
+        'providerId': 'external-portal',
+        'externalId': 'RJ01000010',
+        'sourceUrl': 'https://maniax.dlsite.com/work/RJ01000010',
+        'title': 'Host Matched Audio',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(
+        db.requests.findById('req_host_ok')!.status,
+        'completed',
+        reason: 'error=${db.requests.findById('req_host_ok')!.error}',
+      );
+      expect(searchQueries, isEmpty);
+      expect(planExternalIds.last, 'RJ01000010');
+
+      // (b) notdlsite.com does NOT match dlsite.com; falls through to actionable error.
+      runnerSearchItems = <Map<String, Object?>>[
+        <String, Object?>{
+          'providerId': 'ext-dlsite',
+          'externalId': 'unrelated-1',
+          'title': 'Completely Different Audio',
+          'contentRating': 'safe',
+        },
+      ];
+      prowlarrResults = <Map<String, Object?>>[
+        <String, Object?>{
+          'guid': 'g-wrong',
+          'indexerId': 1,
+          'title': 'Unrelated Release',
+          'size': 100,
+          'protocol': 'usenet',
+        },
+      ];
+      enqueueFulfill('req_host_neg', <String, Object?>{
+        'providerId': 'external-portal',
+        'externalId': 'EXT-99',
+        'sourceUrl': 'https://notdlsite.com/work/99',
+        'title': 'Unique Unmatched Audio',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      final negReq = db.requests.findById('req_host_neg')!;
+      expect(negReq.status, 'failed');
+      expect(
+        negReq.error,
+        contains(
+          'No approved extension or configured Prowlarr indexer could fulfill '
+          '"Unique Unmatched Audio" (provider="external-portal").',
+        ),
+      );
+      expect(searchQueries, contains('Unique Unmatched Audio'));
+      expect(grabbedRelease, isNull);
+
+      // (c) Search-and-match fallback preserves original request.externalId.
+      searchQueries.clear();
+      runnerSearchItems = <Map<String, Object?>>[
+        <String, Object?>{
+          'providerId': 'ext-dlsite',
+          'externalId': 'dl-audio-777',
+          'title': 'Fallback Title Audio',
+          'contentRating': 'safe',
+        },
+      ];
+      enqueueFulfill('req_search_match', <String, Object?>{
+        'providerId': 'external-portal',
+        'externalId': 'EXT-777',
+        'title': 'Fallback Title Audio',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      final matchedReq = db.requests.findById('req_search_match')!;
+      expect(matchedReq.status, 'completed');
+      expect(matchedReq.libraryExternalId, 'EXT-777');
+      expect(planExternalIds.last, 'dl-audio-777');
+
+      // (d) Cancellation during search probe stops immediately without Prowlarr.
+      cancelOnSearch = true;
+      activeCancelId = 'req_cancel_probe';
+      prowlarrCategories = null;
+      enqueueFulfill('req_cancel_probe', <String, Object?>{
+        'providerId': 'external-portal',
+        'externalId': 'EXT-888',
+        'title': 'Cancel Me Audio',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(db.requests.findById('req_cancel_probe')!.status, 'cancelled');
+      expect(prowlarrCategories, isNull);
+
+      // (e) Prowlarr fallback grabs matching release on audioIndexerCategories.
+      cancelOnSearch = false;
+      runnerSearchItems = const <Map<String, Object?>>[];
+      prowlarrResults = <Map<String, Object?>>[
+        <String, Object?>{
+          'guid': 'g-audio-ok',
+          'indexerId': 9,
+          'title': '[Circle] Rainy Night [RJ03000030]',
+          'size': 4096,
+          'protocol': 'usenet',
+        },
+      ];
+      enqueueFulfill('req_prowlarr_fb', <String, Object?>{
+        'providerId': 'external-portal',
+        'externalId': 'RJ03000030',
+        'title': 'Rainy Night',
+        'requestedBy': 'tester',
+      });
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(prowlarrCategories, <String>['3000', '3030', '3040']);
+      expect(grabbedRelease, <String, Object?>{
+        'guid': 'g-audio-ok',
+        'indexerId': 9,
+      });
+      expect(db.requests.findById('req_prowlarr_fb')!.status, 'downloading');
+    });
+
+    test('submits KeigoSub strictly opt-in, warns when unconfigured, and stays non-fatal on DomainError', () async {
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+      final submittedBodies = <Map<String, Object?>>[];
+      var failKeigoSub = false;
+      final configuredKeigoSub = KeigoSubClient(
+        baseUrl: 'http://keigosub.local:8080',
+        apiKey: 'ks-key',
+        httpClient: MockClient((http.Request request) async {
+          if (failKeigoSub) {
+            return http.Response('boom', 502);
+          }
+          submittedBodies.add(jsonDecode(request.body) as Map<String, Object?>);
+          return http.Response('{"job_id":"ks-1","status":"queued"}', 202);
+        }),
+      );
+      addTearDown(configuredKeigoSub.close);
+
+      final harness = JobWorkerHarness.create(
+        tempDir: tempDir,
+        name: 'ks_optin',
+        database: db,
+      );
+      final sourceDir = Directory(path.join(harness.dataDirectory.path, 'src'));
+      await sourceDir.create(recursive: true);
+      await File(path.join(sourceDir.path, '01.flac'))
+          .writeAsBytes(<int>[1, 2]);
+
+      final configuredPromotion = LibraryPromotionService(
+        database: db,
+        asmrImporter: harness.asmrImporter,
+        jellyfinNotifier: harness.jellyfinNotifier,
+        keigoSubClient: configuredKeigoSub,
+      );
+      final configuredWorker = JobWorker(
+        database: db,
+        dataDirectory: harness.dataDirectory,
+        extensionService: harness.extensionService,
+        runnerClient: harness.runnerClient,
+        libraryPromotionService: configuredPromotion,
+        webhookDispatcher: harness.webhookDispatcher,
+        redactor: harness.redactor,
+      );
+
+      void enqueueImport(String reqId, {required bool translate}) {
+        harness.insertRequest(
+          remoteRequestId: reqId,
+          externalId: reqId,
+          title: 'Work $reqId',
+        );
+        db.jobs.enqueue(
+          jobType: 'import_directory',
+          maxAttempts: 1,
+          payload: <String, Object?>{
+            'remoteRequestId': reqId,
+            'sourcePath': 'src',
+            'request': <String, Object?>{
+              'externalId': reqId,
+              'title': 'Work $reqId',
+              'translate': translate,
+              'requestedBy': 'tester',
+            },
+          },
+        );
+      }
+
+      // 1. translate: false skips KeigoSub completely.
+      enqueueImport('req_ks_off', translate: false);
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      expect(submittedBodies, isEmpty);
+
+      // 2. translate: true submits source: 'phonarr'.
+      enqueueImport('req_ks_on', translate: true);
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      expect(submittedBodies, hasLength(1));
+      expect(submittedBodies.single['source'], 'phonarr');
+
+      // 3. DomainError from KeigoSub is non-fatal.
+      failKeigoSub = true;
+      enqueueImport('req_ks_err', translate: true);
+      expect(await configuredWorker.processNextAvailable(), isTrue);
+      final errReq = db.requests.findById('req_ks_err')!;
+      expect(errReq.status, 'completed');
+      expect(errReq.message, contains('KeigoSub submission skipped'));
+
+      // 4. translate: true when unconfigured adds warning without failing import.
+      final unconfiguredWorker = harness.buildWorker();
+      enqueueImport('req_ks_unconf', translate: true);
+      expect(await unconfiguredWorker.processNextAvailable(), isTrue);
+      final unconfReq = db.requests.findById('req_ks_unconf')!;
+      expect(unconfReq.status, 'completed');
+      expect(
+        unconfReq.message,
+        contains('Translation requested, but KeigoSub is not configured.'),
+      );
+    });
+
+    test(
+      'fails releaseOverride terminally when Prowlarr is not configured',
+      () async {
+        final harness = JobWorkerHarness.create(
+          tempDir: tempDir,
+          name: 'override_no_prowlarr',
+        );
+        final worker = harness.buildWorker();
+        harness.insertRequest(
+          remoteRequestId: 'req_override_no_p',
+          externalId: 'RJ099999',
+          title: 'Override Without Prowlarr',
+        );
+        final job = harness.database.jobs.enqueue(
+          jobType: 'fulfill_request',
+          maxAttempts: 3,
+          payload: const <String, Object?>{
+            'remoteRequestId': 'req_override_no_p',
+            'request': <String, Object?>{
+              'providerId': 'local',
+              'externalId': 'RJ099999',
+              'title': 'Override Without Prowlarr',
+              'requestedBy': 'tester',
+              'releaseOverride': <String, Object?>{
+                'guid': 'g-1',
+                'indexerId': 1,
+              },
+            },
+          },
+        );
+        expect(await worker.processNextAvailable(), isTrue);
+        final updatedJob = harness.database.jobs.listRecent().firstWhere(
+          (row) => row.id == job.id,
+        );
+        expect(updatedJob.status, 'failed');
+        expect(updatedJob.attempts, 1);
+        expect(
+          harness.database.requests.findById('req_override_no_p')!.error,
+          'Release override requires Prowlarr to be configured.',
+        );
+      },
+    );
+
+    test('enforces strict wildcard host boundaries, avoids raw externalId collision, extracts workCode from sourceUrl/title, and retries transient step 3 errors', () async {
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+      final extDir = Directory(path.join(tempDir.path, 'batch_a_phonarr_ext'));
+      await extDir.create(recursive: true);
+      final extFile = File(path.join(extDir.path, 'sub.px'));
+      const pxBytes = <int>[9, 8, 7];
+      await extFile.writeAsBytes(pxBytes);
+      final sha = sha256.convert(pxBytes).toString();
+
+      db.extensions.upsertDiscoveredExtension(
+        id: 'ext-sub',
+        repoId: 'repo-1',
+        name: 'Subdomain Audio',
+        version: '1.0.0',
+        downloadUrl: 'https://repo.example.com/sub.px',
+        sha256: sha,
+        allowedHosts: const <String>['*.sub.example.com'],
+        jpProxyPolicy: JpProxyPolicy.never,
+        contentRating: 'safe',
+        capabilities: const <String>['download'],
+      );
+      db.extensions.setArtifactPath('ext-sub', extFile.path);
+      db.extensions.approveExtension('ext-sub', sha);
+
+      var failSearch = false;
+      var planCalls = 0;
+      final harness = JobWorkerHarness.create(
+        tempDir: tempDir,
+        name: 'batch_a_phonarr',
+        database: db,
+        runnerHttpClient: MockClient((http.Request request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'st-sub',
+                'sha256': sha,
+                'sizeBytes': pxBytes.length,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/search') {
+            if (failSearch) {
+              return http.Response('upstream error', 502);
+            }
+            return http.Response(
+              jsonEncode(const <String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'providerId': 'ext-sub',
+                    'externalId': '42',
+                    'title': 'Unrelated Audio Drama',
+                    'contentRating': 'safe',
+                  },
+                ],
+                'hasMore': false,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/download_plan') {
+            planCalls += 1;
+            return http.Response('unexpected plan call', 404);
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      final worker = harness.buildWorker();
+
+      // 1a. *.sub.example.com must NOT match apex sub.example.com or example.com.
+      harness.insertRequest(
+        remoteRequestId: 'req_wildcard_apex',
+        externalId: 'UNIQUE-APEX',
+        title: 'Apex Domain Audio',
+        providerId: 'other-portal',
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 1,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_wildcard_apex',
+          'request': <String, Object?>{
+            'providerId': 'other-portal',
+            'externalId': 'UNIQUE-APEX',
+            'sourceUrl': 'https://sub.example.com/work/apex',
+            'title': 'Apex Domain Audio',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(planCalls, 0);
+      expect(db.requests.findById('req_wildcard_apex')!.status, 'failed');
+
+      // 1b. Step 3 raw numeric externalId "42" must NOT collide across providers.
+      harness.insertRequest(
+        remoteRequestId: 'req_raw_id_collision',
+        externalId: '42',
+        title: 'Completely Different Audio',
+        providerId: 'other-portal',
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 1,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_raw_id_collision',
+          'request': <String, Object?>{
+            'providerId': 'other-portal',
+            'externalId': '42',
+            'sourceUrl': 'https://unrelated.example.org/work/42',
+            'title': 'Completely Different Audio',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(planCalls, 0);
+      expect(db.requests.findById('req_raw_id_collision')!.status, 'failed');
+
+      // 2. Transient search error reschedules job instead of failing terminally.
+      failSearch = true;
+      harness.insertRequest(
+        remoteRequestId: 'req_transient_p',
+        externalId: 'EXT-P1',
+        title: 'Transient Audio',
+        providerId: 'other-portal',
+      );
+      final retryJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 3,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_transient_p',
+          'request': <String, Object?>{
+            'providerId': 'other-portal',
+            'externalId': 'EXT-P1',
+            'title': 'Transient Audio',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      final retried = db.jobs.listRecent().firstWhere(
+        (row) => row.id == retryJob.id,
+      );
+      expect(retried.status, 'pending');
+      expect(retried.attempts, 1);
+      expect(db.requests.findById('req_transient_p')!.status, 'queued');
+
+      // 3. _importAndComplete extracts workCode from sourceUrl/title when externalId lacks it.
+      final srcDir = Directory(path.join(harness.dataDirectory.path, 'wc_src'));
+      await srcDir.create(recursive: true);
+      await File(path.join(srcDir.path, '01.flac')).writeAsBytes(<int>[1, 2]);
+      harness.insertRequest(
+        remoteRequestId: 'req_wc_url',
+        externalId: 'PORTAL-99',
+        title: 'Rainy Afternoon',
+        providerId: 'other-portal',
+      );
+      db.jobs.enqueue(
+        jobType: 'import_directory',
+        maxAttempts: 1,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_wc_url',
+          'sourcePath': 'wc_src',
+          'request': <String, Object?>{
+            'providerId': 'other-portal',
+            'externalId': 'PORTAL-99',
+            'sourceUrl': 'https://www.dlsite.com/maniax/work/=/product_id/RJ01234567.html',
+            'title': 'Rainy Afternoon',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(), isTrue);
+      expect(
+        db.works.findByKey('other-portal', 'PORTAL-99')!.workCode,
+        'RJ01234567',
+      );
+    });
+
+    test('PhonarrApp.create with fixed past clock lets createRequest run immediately via processNextAvailable', () async {
+      final pastClock = DateTime.utc(2020, 1, 2, 3, 4, 5);
+      final dataDir = Directory(path.join(tempDir.path, 'past_app_data'));
+      final configDir = Directory(path.join(tempDir.path, 'past_app_config'));
+      final asmrDir = Directory(path.join(tempDir.path, 'past_app_asmr'));
+      final doujinDir = Directory(path.join(tempDir.path, 'past_app_doujin'));
+      final db = PhonarrDatabase.inMemory();
+      final app = PhonarrApp.create(
+        config: PhonarrConfig(
+          bindHost: '127.0.0.1',
+          port: 8090,
+          authMode: AuthMode.local,
+          configDir: configDir.path,
+          dataDir: dataDir.path,
+          asmrDir: asmrDir.path,
+          doujinshiDir: doujinDir.path,
+          webhookInstanceId: 'phonarr',
+        ),
+        database: db,
+        clock: () => pastClock,
+      );
+      addTearDown(app.close);
+
+      final created = await app.fulfillmentService.createRequest(
+        const FulfillmentRequestPayload(
+          providerId: 'local',
+          externalId: 'PAST-P1',
+          title: 'Past Clock Audio',
+          requestedBy: 'tester',
+        ),
+      );
+      expect(await app.jobWorker.processNextAvailable(now: pastClock), isTrue);
+      expect(db.requests.findById(created.remoteRequestId)!.status, 'failed');
+    });
+
+    test('serializes isAdult on getRequestsStatus and ratchets false -> true without downgrading', () async {
+      final harness = JobWorkerHarness.create(
+        tempDir: tempDir,
+        name: 'adult_status_phonarr',
+      );
+      final db = harness.database;
+      final fulfillmentService = FulfillmentService(
+        database: db,
+        asmrDirectory: harness.asmrDirectory,
+        extensionService: harness.extensionService,
+        runnerClient: harness.runnerClient,
+        coverCacheService: CoverCacheService(
+          coversDirectory: Directory(path.join(tempDir.path, 'as_covers')),
+          fetchRunnerMedia: (_) async => throw UnimplementedError(),
+        ),
+        prowlarrClient: null,
+        libraryPromotionService: harness.libraryPromotionService,
+        extrasService: ExtrasService(
+          asmrDirectory: harness.asmrDirectory,
+          doujinshiDirectory: Directory(path.join(tempDir.path, 'as_doujin')),
+          database: db,
+        ),
+        jellyfinNotifier: harness.jellyfinNotifier,
+        keigoSubClient: harness.keigoSubClient,
+        webhookDispatcher: harness.webhookDispatcher,
+      );
+
+      final created = await fulfillmentService.createRequest(
+        const FulfillmentRequestPayload(
+          providerId: 'local',
+          externalId: 'ADULT-P1',
+          title: 'Adult Status Test',
+          isAdult: false,
+          requestedBy: 'tester',
+        ),
+      );
+      expect(created.isAdult, isFalse);
+      expect(
+        fulfillmentService
+            .getRequestsStatus(<String>[created.remoteRequestId])
+            .single
+            .toJson()['isAdult'],
+        isFalse,
+      );
+
+      db.requests.updateProgress(
+        remoteRequestId: created.remoteRequestId,
+        status: 'importing',
+        progressPercent: 80,
+        stage: 'importing',
+        isAdult: true,
+      );
+      expect(
+        fulfillmentService
+            .getRequestsStatus(<String>[created.remoteRequestId])
+            .single
+            .isAdult,
+        isTrue,
+      );
+
+      db.requests.updateProgress(
+        remoteRequestId: created.remoteRequestId,
+        status: 'completed',
+        progressPercent: 100,
+        stage: 'completed',
+        isAdult: false,
+      );
+      expect(
+        fulfillmentService
+            .getRequestsStatus(<String>[created.remoteRequestId])
+            .single
+            .isAdult,
+        isTrue,
       );
     });
   });

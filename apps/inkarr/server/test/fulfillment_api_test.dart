@@ -137,7 +137,7 @@ Future<void> main() async {
       ),
     );
 
-    const authHeaders = <String, String>{'x-api-key': 'inkarr-api-key-test'};
+    final authHeaders = issueTestSessionHeaders(db);
 
     // OpenAPI 3.1 route & tag coverage gate.
     final report = verifyOpenApiRouteCoverage(
@@ -588,7 +588,7 @@ Future<void> main() async {
       ),
     );
 
-    const authHeaders = <String, String>{'x-api-key': 'inkarr-api-key-test'};
+    final authHeaders = issueTestSessionHeaders(app.database);
     final statusJson = jsonDecode(
       await (await app.handler(
         shelf.Request(
@@ -709,8 +709,8 @@ Future<void> main() async {
       packB.workRecord.copyWith(updatedAt: '2026-01-02T00:00:00.000000Z'),
     );
 
-    const authHeaders = <String, String>{
-      'x-api-key': 'inkarr-api-key-test',
+    final authHeaders = <String, String>{
+      ...issueTestSessionHeaders(db),
       'content-type': 'application/json',
     };
     // Library item GET and actions support ?providerId= query parameter parity
@@ -845,7 +845,7 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      const authHeaders = <String, String>{'x-api-key': 'inkarr-api-key-test'};
+      final authHeaders = issueTestSessionHeaders(app.database);
       final zeroLimit = jsonDecode(
         await (await app.handler(
           shelf.Request(
@@ -958,7 +958,7 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    const authHeaders = <String, String>{'x-api-key': 'inkarr-api-key-test'};
+    final authHeaders = issueTestSessionHeaders(db);
     final browseResponse = await app.handler(
       shelf.Request(
         'GET',
@@ -1130,7 +1130,7 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    const authHeaders = <String, String>{'x-api-key': 'inkarr-api-key-test'};
+    final authHeaders = issueTestSessionHeaders(db);
     final listResp = await app.handler(
       shelf.Request(
         'GET',
@@ -1206,5 +1206,205 @@ Future<void> main() async {
       ),
     );
     expect(missingCoverResp.statusCode, 404);
+  });
+
+  test('enforces X-Api-Key Fulfillment allowlist, denies releaseOverride, and redacts KeigoSub config', () async {
+    final redactor = SecretRedactor();
+    final config = InkarrConfig.fromEnvironment(<String, String>{
+      'CONFIG_DIR': path.join(tempDir.path, 'scope_config'),
+      'DATA_DIR': path.join(tempDir.path, 'scope_data'),
+      'MANGA_DIR': path.join(tempDir.path, 'scope_data', 'manga'),
+      'DOUJINSHI_DIR': path.join(tempDir.path, 'scope_data', 'doujinshi'),
+      'API_KEY': 'inkarr-machine-key',
+      'KEIGOSUB_URL': 'http://keigosub.local:8080',
+      'KEIGOSUB_API_KEY': 'inkarr-keigosub-secret',
+    });
+    final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+    final app = InkarrApp.create(
+      config: config,
+      database: db,
+      redactor: redactor,
+      clock: () => fixedTestUtcNow,
+    );
+    addTearDown(app.close);
+
+    expect(
+      redactor.redactString('leak=inkarr-keigosub-secret'),
+      isNot(contains('inkarr-keigosub-secret')),
+    );
+
+    const apiKeyHeaders = <String, String>{'x-api-key': 'inkarr-machine-key'};
+    final sessionHeaders = issueTestSessionHeaders(db);
+
+    // Non-allowlisted routes return 403 api_key_scope_denied for X-Api-Key.
+    for (final route in const <String>[
+      '/api/v1/catalog/browse',
+      '/api/v1/catalog/search?query=abc',
+      '/api/v1/releases/search?query=abc',
+      '/api/v1/library',
+      '/api/v1/queue',
+      '/api/v1/extensions',
+      '/api/v1/settings',
+      '/api/v1/system/summary',
+      '/api-docs',
+    ]) {
+      final response = await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8092$route'),
+          headers: apiKeyHeaders,
+        ),
+      );
+      expect(response.statusCode, 403, reason: 'route=$route');
+      expect(
+        (jsonDecode(await response.readAsString())
+            as Map<String, Object?>)['error'],
+        containsPair('code', 'api_key_scope_denied'),
+        reason: 'route=$route',
+      );
+    }
+
+    // Session auth still accesses /api/v1/system/summary with redacted KeigoSub fields.
+    final summaryResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8092/api/v1/system/summary'),
+        headers: sessionHeaders,
+      ),
+    );
+    expect(summaryResp.statusCode, 200);
+    final summaryBody = await summaryResp.readAsString();
+    expect(summaryBody, isNot(contains('inkarr-keigosub-secret')));
+    final summaryJson = jsonDecode(summaryBody) as Map<String, Object?>;
+    expect(summaryJson['keigosubUrl'], 'http://keigosub.local:8080');
+    expect(summaryJson['keigosubApiKeyConfigured'], isTrue);
+
+    // X-Api-Key may read /api/v1/system/status (advertising subtitles).
+    final statusResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8092/api/v1/system/status'),
+        headers: apiKeyHeaders,
+      ),
+    );
+    expect(statusResp.statusCode, 200);
+    final statusJson =
+        jsonDecode(await statusResp.readAsString()) as Map<String, Object?>;
+    expect(statusJson['capabilities'], contains('subtitles'));
+
+    // X-Api-Key may NOT send releaseOverride.
+    final overrideResp = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8092/api/v1/requests'),
+        headers: <String, String>{
+          ...apiKeyHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'externalId': 'RJ01',
+          'title': 'Override Attempt',
+          'requestedBy': 'uniseerr',
+          'releaseOverride': <String, Object?>{'guid': 'g1', 'indexerId': 1},
+        }),
+      ),
+    );
+    expect(overrideResp.statusCode, 403);
+    expect(
+      (jsonDecode(await overrideResp.readAsString())
+          as Map<String, Object?>)['error'],
+      containsPair('code', 'api_key_release_override_denied'),
+    );
+
+    // X-Api-Key may create, list, poll status, DELETE, and POST cancel requests.
+    final create1 = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8092/api/v1/requests'),
+        headers: <String, String>{
+          ...apiKeyHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'externalId': 'RJ02',
+          'title': 'Allowed One',
+          'requestedBy': 'uniseerr',
+          'isAdult': true,
+          'translate': true,
+        }),
+      ),
+    );
+    expect(create1.statusCode, 202);
+    final reqId1 =
+        (jsonDecode(await create1.readAsString())
+                as Map<String, Object?>)['remoteRequestId']
+            as String;
+    expect(db.requests.findById(reqId1)!.isAdult, isTrue);
+
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8092/api/v1/requests?ids=$reqId1'),
+          headers: apiKeyHeaders,
+        ),
+      )).statusCode,
+      200,
+    );
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8092/api/v1/requests/status?ids=$reqId1'),
+          headers: apiKeyHeaders,
+        ),
+      )).statusCode,
+      200,
+    );
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'DELETE',
+          Uri.parse('http://localhost:8092/api/v1/requests/$reqId1'),
+          headers: apiKeyHeaders,
+        ),
+      )).statusCode,
+      200,
+    );
+
+    final create2 = await app.handler(
+      shelf.Request(
+        'POST',
+        Uri.parse('http://localhost:8092/api/v1/requests'),
+        headers: <String, String>{
+          ...apiKeyHeaders,
+          'content-type': 'application/json',
+        },
+        body: jsonEncode(const <String, Object?>{
+          'externalId': 'RJ03',
+          'title': 'Allowed Two',
+          'requestedBy': 'uniseerr',
+        }),
+      ),
+    );
+    expect(create2.statusCode, 202);
+    final reqId2 =
+        (jsonDecode(await create2.readAsString())
+                as Map<String, Object?>)['remoteRequestId']
+            as String;
+    expect(
+      (await app.handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('http://localhost:8092/api/v1/requests/$reqId2/cancel'),
+          headers: <String, String>{
+            ...apiKeyHeaders,
+            'content-type': 'application/json',
+          },
+          body: '{}',
+        ),
+      )).statusCode,
+      200,
+    );
   });
 }

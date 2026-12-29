@@ -2,9 +2,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   BookOpen,
-  Check,
-  ChevronDown,
-  ChevronUp,
   ExternalLink,
   Film,
   Headphones,
@@ -28,7 +25,6 @@ import {
   type MediaDetail,
   type MediaDomain,
   type MediaItem,
-  type ReleaseOption,
 } from '../../core/api/types';
 import { AvailabilityBadge, Badge } from '../../core/ui/Badge';
 import { ImageLightbox } from '../../core/ui/ImageLightbox';
@@ -81,20 +77,18 @@ export function MediaDetailPage() {
       ? locationState.item
       : undefined;
 
-  const [selectedReleaseId, setSelectedReleaseId] = useState('');
+  const [needsTranslation, setNeedsTranslation] = useState(false);
   const [note, setNote] = useState('');
   const [noteExpanded, setNoteExpanded] = useState(false);
-  const [releasesExpanded, setReleasesExpanded] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [coverFailed, setCoverFailed] = useState(false);
   const activeKeyRef = useRef(currentKey);
 
   useEffect(() => {
     activeKeyRef.current = currentKey;
-    setSelectedReleaseId('');
+    setNeedsTranslation(false);
     setNote('');
     setNoteExpanded(false);
-    setReleasesExpanded(false);
     setLightboxOpen(false);
     setCoverFailed(false);
   }, [currentKey]);
@@ -114,29 +108,15 @@ export function MediaDetailPage() {
       ? { ...seedItem }
       : null;
 
-  const releasesQuery = useQuery({
-    queryKey: ['media-releases', parsedMediaType, providerId, externalId],
-    enabled: hasValidRoute && releasesExpanded,
-    queryFn: () => {
-      const searchSuffix = detail?.title ? `?query=${encodeURIComponent(detail.title)}` : '';
-      return apiFetch<{ releases: ReleaseOption[] }>(
-        `/api/v1/discover/${encodeURIComponent(parsedMediaType!)}/${encodeURIComponent(providerId)}/${encodeURIComponent(externalId)}/releases${searchSuffix}`,
-      );
-    },
-    retry: false,
-  });
-
-  const releases = releasesQuery.data?.releases ?? [];
-
   const requestMutation = useMutation({
     mutationFn: ({
       snapshot,
-      chosenRelease,
+      translate,
       submittedNote,
     }: {
       submittedKey: string;
       snapshot: MediaDetail;
-      chosenRelease: ReleaseOption | undefined;
+      translate: boolean;
       submittedNote: string;
     }) =>
       apiFetch('/api/v1/requests', {
@@ -148,8 +128,8 @@ export function MediaDetailPage() {
           title: snapshot.title,
           coverUrl: snapshot.coverUrl,
           isAdult: snapshot.isAdult ?? false,
-          releaseId: chosenRelease?.id,
-          targetInstanceId: chosenRelease?.instanceId,
+          sourceUrl: snapshot.canonicalUrl || undefined,
+          translate,
           note: submittedNote || undefined,
         }),
       }),
@@ -158,7 +138,7 @@ export function MediaDetailPage() {
       if (activeKeyRef.current === variables.submittedKey) {
         setNote('');
         setNoteExpanded(false);
-        setSelectedReleaseId('');
+        setNeedsTranslation(false);
       }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['requests'] }),
@@ -421,7 +401,7 @@ export function MediaDetailPage() {
                       requestMutation.mutate({
                         submittedKey: currentKey,
                         snapshot: detail,
-                        chosenRelease: releases.find((entry) => entry.id === selectedReleaseId),
+                        translate: needsTranslation,
                         submittedNote: isAdmin ? '' : note.trim(),
                       })
                     }
@@ -434,6 +414,18 @@ export function MediaDetailPage() {
                     )}
                     Request
                   </button>
+                ) : null}
+
+                {!isAvailable ? (
+                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-700/80 bg-[#141c2f]/80 px-3.5 py-2.5 text-sm font-medium text-slate-200 transition hover:border-slate-600">
+                    <input
+                      type="checkbox"
+                      checked={needsTranslation}
+                      onChange={(event) => setNeedsTranslation(event.target.checked)}
+                      className="h-4 w-4 rounded border-slate-600 bg-[#0b0f19] accent-sky-500"
+                    />
+                    Needs translation (KeigoSub)
+                  </label>
                 ) : null}
 
                 {!isAdmin && !isAvailable ? (
@@ -467,72 +459,6 @@ export function MediaDetailPage() {
             </div>
           </div>
         </div>
-      </section>
-
-      <section className="rounded-2xl border border-slate-800/90 bg-[#141c2f]">
-        <button
-          type="button"
-          aria-expanded={releasesExpanded}
-          onClick={() => setReleasesExpanded((current) => !current)}
-          className="flex w-full items-center justify-between gap-3 px-6 py-4 text-left transition hover:bg-slate-800/40"
-        >
-          <span className="text-base font-semibold text-white">Releases</span>
-          {releasesExpanded ? (
-            <ChevronUp className="h-5 w-5 text-slate-400" aria-hidden="true" />
-          ) : (
-            <ChevronDown className="h-5 w-5 text-slate-400" aria-hidden="true" />
-          )}
-        </button>
-
-        {releasesExpanded ? (
-          <div className="border-t border-slate-800/80 p-6">
-            {releasesQuery.isLoading ? (
-              <div className="flex items-center gap-2 text-sm text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin text-sky-400" aria-hidden="true" />
-                Searching available releases…
-              </div>
-            ) : releasesQuery.isError ? (
-              <QueryErrorBanner
-                error={releasesQuery.error}
-                fallbackMessage="Unable to load available releases."
-                onRetry={() => void releasesQuery.refetch()}
-              />
-            ) : releases.length === 0 ? (
-              <p className="text-sm text-slate-400">No matching releases found.</p>
-            ) : (
-              <div className="space-y-2">
-                {releases.map((release) => {
-                  const selected = selectedReleaseId === release.id;
-                  return (
-                    <button
-                      key={release.id}
-                      type="button"
-                      onClick={() => setSelectedReleaseId(selected ? '' : release.id)}
-                      className={`flex w-full items-start justify-between gap-3 rounded-xl border p-3.5 text-left text-sm transition ${
-                        selected
-                          ? 'border-sky-400/70 bg-sky-500/15 text-white'
-                          : 'border-slate-700/70 bg-[#0b0f19]/70 text-slate-200 hover:border-slate-600'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate font-medium">{release.title}</p>
-                        <div className="mt-1 flex flex-wrap gap-2 text-xs text-slate-400">
-                          {release.format ? <span>{release.format}</span> : null}
-                          {release.sizeLabel ? <span>{release.sizeLabel}</span> : null}
-                          {release.indexer ? <span>{release.indexer}</span> : null}
-                          {release.instanceName ? <span>{release.instanceName}</span> : null}
-                        </div>
-                      </div>
-                      {selected ? (
-                        <Check className="h-4 w-4 shrink-0 text-sky-300" aria-hidden="true" />
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        ) : null}
       </section>
 
       <ImageLightbox

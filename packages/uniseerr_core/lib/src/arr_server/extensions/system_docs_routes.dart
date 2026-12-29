@@ -69,7 +69,7 @@ void registerArrSystemDocsRoutes({
     shelf.Request request,
   ) async {
     return jsonResponse(200, await systemStatusProvider());
-  });
+  }, allowApiKey: true);
 
   registry.addProtected('GET', '/api/v1/system/summary', (
     shelf.Request request,

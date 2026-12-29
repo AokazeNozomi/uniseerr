@@ -28,6 +28,7 @@ final class FulfillmentService {
     required this.libraryService,
     required this.metadataHydrator,
     required this.webhookDispatcher,
+    this.keigoSubClient,
     this.anilistEnabled = true,
     this.clock,
   });
@@ -45,6 +46,7 @@ final class FulfillmentService {
   final LibraryService libraryService;
   final MetadataHydrator metadataHydrator;
   final WebhookDispatcher webhookDispatcher;
+  final KeigoSubClient? keigoSubClient;
   final bool anilistEnabled;
   final DateTime Function()? clock;
 
@@ -63,6 +65,7 @@ final class FulfillmentService {
       'library',
       if (anilistEnabled && installed.containsKey('anilist')) 'hydrate',
       if (prowlarrClient != null) 'releases',
+      if (keigoSubClient?.isConfigured ?? false) 'subtitles',
       if (approvedExtensions.isNotEmpty) 'extensions',
     ];
     final providers = <FulfillmentProviderInfo>[
@@ -269,7 +272,7 @@ final class FulfillmentService {
         : 'local';
     final now = formatSqliteUtcTimestamp(_now());
     final remoteRequestId = _generateRequestId();
-    final isAdult = payload.options['isAdult'] == true;
+    final isAdult = payload.isAdult || payload.options['isAdult'] == true;
 
     final record = FulfillmentRequestRecord(
       remoteRequestId: remoteRequestId,
@@ -297,6 +300,8 @@ final class FulfillmentService {
           'request': payload.toJson(),
         },
         maxAttempts: 3,
+        nextRunAt: _now(),
+        now: _now(),
       );
     });
 

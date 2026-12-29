@@ -13,6 +13,7 @@ import '../storage/inkarr_database.dart';
 import 'download_import_runner.dart';
 import 'extension_fulfillment_runner.dart';
 import 'extension_service.dart';
+import 'fulfillment_service.dart';
 import 'library_service.dart';
 import 'metadata_hydrator.dart';
 
@@ -28,6 +29,7 @@ final class JobWorker {
     required this.libraryService,
     required this.webhookDispatcher,
     this.metadataHydrator,
+    this.keigoSubClient,
     this.anilistEnabled = true,
     ProwlarrClient? prowlarrClient,
     SabnzbdClient? sabnzbdClient,
@@ -90,6 +92,7 @@ final class JobWorker {
       isRequestInactive: _isRequestInactive,
       updateAndNotify: _updateAndNotify,
       maybeAutoHydrateAniList: _maybeAutoHydrateAniList,
+      maybeSubmitKeigoSub: _maybeSubmitKeigoSub,
     );
     _downloadRunner = DownloadImportRunner(
       database: database,
@@ -105,6 +108,7 @@ final class JobWorker {
       isRequestInactive: _isRequestInactive,
       updateAndNotify: _updateAndNotify,
       maybeAutoHydrateAniList: _maybeAutoHydrateAniList,
+      maybeSubmitKeigoSub: _maybeSubmitKeigoSub,
     );
   }
 
@@ -120,6 +124,7 @@ final class JobWorker {
   final LibraryService libraryService;
   final WebhookDispatcher webhookDispatcher;
   final MetadataHydrator? metadataHydrator;
+  final KeigoSubClient? keigoSubClient;
   final bool anilistEnabled;
   final ArchiveQuotas archiveQuotas;
   final int maxArchiveCount;
@@ -369,20 +374,245 @@ final class JobWorker {
       path.join(dataDirectory.path, '.downloads', remoteRequestId),
     );
     try {
-      final extension = database.extensions.getExtension(providerId);
-      if (extension == null || !extension.isApprovedAndMatched) {
-        throw ForbiddenError(
-          'Provider "$providerId" is not approved for execution.',
+      final resolution = await _resolveExtensionTarget(
+        remoteRequestId: remoteRequestId,
+        providerId: providerId,
+        request: request,
+      );
+      if (_isRequestInactive(remoteRequestId)) {
+        return;
+      }
+      final resolved = resolution.match;
+      if (resolved == null) {
+        final matchedRelease = await _searchProwlarrFallback(
+          remoteRequestId: remoteRequestId,
+          request: request,
+        );
+        if (_isRequestInactive(remoteRequestId)) {
+          return;
+        }
+        if (matchedRelease != null) {
+          await _downloadRunner.grabMatchedRelease(
+            remoteRequestId: remoteRequestId,
+            request: request,
+            guid: matchedRelease.guid,
+            indexerId: matchedRelease.indexerId,
+            releaseTitle: matchedRelease.title,
+          );
+          return;
+        }
+        final transientError = resolution.transientError;
+        if (transientError != null) {
+          Error.throwWithStackTrace(
+            transientError,
+            resolution.transientStackTrace ?? StackTrace.current,
+          );
+        }
+        throw TerminalJobError(
+          'No approved extension or configured Prowlarr indexer could fulfill '
+          '"${request.title}" (provider="$providerId"). '
+          'Install/approve a matching extension or configure Prowlarr in Inkarr.',
         );
       }
       await _extensionRunner.run(
         remoteRequestId: remoteRequestId,
         request: request,
-        extension: extension,
+        extension: resolved.extension,
         workTempDir: workTempDir,
+        resolvedExternalId: resolved.externalId,
       );
     } finally {
       await deleteDirectoryBestEffort(workTempDir);
+    }
+  }
+
+  Future<
+    ({
+      ({InstalledExtension extension, String externalId})? match,
+      Object? transientError,
+      StackTrace? transientStackTrace,
+    })
+  >
+  _resolveExtensionTarget({
+    required String remoteRequestId,
+    required String providerId,
+    required FulfillmentRequestPayload request,
+  }) async {
+    // 1. Direct provider match.
+    final direct = database.extensions.getExtension(providerId);
+    if (direct != null && direct.isApprovedAndMatched) {
+      return (
+        match: (extension: direct, externalId: request.externalId),
+        transientError: null,
+        transientStackTrace: null,
+      );
+    }
+
+    final approved = database.extensions
+        .listExtensions(status: ExtensionStatus.approved)
+        .where((extension) => extension.isApprovedAndMatched)
+        .toList(growable: false);
+    if (approved.isEmpty) {
+      return (match: null, transientError: null, transientStackTrace: null);
+    }
+
+    // 2. sourceUrl host match against approved extensions' declared allowedHosts.
+    final sourceHost = _extractSourceHost(request.sourceUrl);
+    if (sourceHost != null) {
+      for (final extension in approved) {
+        if (matchesAllowedExtensionHost(sourceHost, extension.allowedHosts)) {
+          return (
+            match: (extension: extension, externalId: request.externalId),
+            transientError: null,
+            transientStackTrace: null,
+          );
+        }
+      }
+    }
+
+    // 3. Search-and-match across approved extensions.
+    final workCode =
+        extractWorkCode(request.externalId) ??
+        extractWorkCode(request.sourceUrl ?? '') ??
+        extractWorkCode(request.title);
+    final queries = <String>[
+      ?workCode,
+      if (request.title.trim().isNotEmpty &&
+          (workCode == null ||
+              request.title.trim().toLowerCase() != workCode.toLowerCase()))
+        request.title.trim(),
+      if (workCode == null &&
+          request.title.trim().isEmpty &&
+          request.externalId.trim().isNotEmpty)
+        request.externalId.trim(),
+    ];
+    Object? transientError;
+    StackTrace? transientStackTrace;
+    for (final extension in approved) {
+      for (final query in queries) {
+        if (_isRequestInactive(remoteRequestId)) {
+          return (match: null, transientError: null, transientStackTrace: null);
+        }
+        try {
+          final page = await extensionService.withStagedExtension(
+            extension.id,
+            (stagedId) => runnerClient.search(
+              stagedId: stagedId,
+              query: query,
+              page: 1,
+              limit: 20,
+              settings: extension.settings,
+            ),
+          );
+          if (_isRequestInactive(remoteRequestId)) {
+            return (
+              match: null,
+              transientError: null,
+              transientStackTrace: null,
+            );
+          }
+          final matched = _matchCatalogItem(
+            page.items,
+            request: request,
+            workCode: workCode,
+          );
+          if (matched != null) {
+            return (
+              match: (extension: extension, externalId: matched.externalId),
+              transientError: null,
+              transientStackTrace: null,
+            );
+          }
+        } on Object catch (error, stackTrace) {
+          if (_isRequestInactive(remoteRequestId)) {
+            return (
+              match: null,
+              transientError: null,
+              transientStackTrace: null,
+            );
+          }
+          if (!isTerminalJobError(error) && error is! NotFoundError) {
+            transientError ??= error;
+            transientStackTrace ??= stackTrace;
+          }
+          _logger.warning(
+            'Non-fatal extension resolution search failed on "${extension.id}": '
+            '${_redactor.redactString(error.toString())}',
+          );
+        }
+      }
+    }
+    return (
+      match: null,
+      transientError: transientError,
+      transientStackTrace: transientStackTrace,
+    );
+  }
+
+  Future<FulfillmentReleaseCandidate?> _searchProwlarrFallback({
+    required String remoteRequestId,
+    required FulfillmentRequestPayload request,
+  }) async {
+    final client = _downloadRunner.downloadPoller.prowlarrClient;
+    if (client == null || _isRequestInactive(remoteRequestId)) {
+      return null;
+    }
+    final workCode =
+        extractWorkCode(request.externalId) ??
+        extractWorkCode(request.sourceUrl ?? '') ??
+        extractWorkCode(request.title);
+    final query = workCode ?? request.title.trim();
+    if (query.isEmpty) {
+      return null;
+    }
+    final candidates = await client.search(
+      query: query,
+      categories: FulfillmentService.mangaIndexerCategories,
+    );
+    if (_isRequestInactive(remoteRequestId)) {
+      return null;
+    }
+    return _matchReleaseCandidate(
+      candidates,
+      requestTitle: request.title,
+      workCode: workCode,
+    );
+  }
+
+  Future<void> _maybeSubmitKeigoSub({
+    required FulfillmentRequestPayload request,
+    required MangaWorkRecord workRecord,
+    required File lastCbzFile,
+    required List<String> warnings,
+  }) async {
+    if (!request.translate) {
+      return;
+    }
+    final client = keigoSubClient;
+    if (client == null || !client.isConfigured) {
+      warnings.add('Translation requested, but KeigoSub is not configured.');
+      return;
+    }
+    final promotedTargetPath = workRecord.relativePath.startsWith('doujinshi/')
+        ? lastCbzFile.path
+        : lastCbzFile.parent.path;
+    try {
+      await client.submitJob(
+        externalId: workRecord.externalId,
+        targetPath: promotedTargetPath,
+        title: workRecord.title,
+        groupName: workRecord.authors.isNotEmpty
+            ? workRecord.authors.first
+            : null,
+        source: 'inkarr',
+      );
+    } on DomainError catch (error) {
+      final message = _redactor.redactString(error.message);
+      _logger.warning(
+        'Non-fatal KeigoSub submission failed for "${workRecord.externalId}": '
+        '$message',
+      );
+      warnings.add('KeigoSub submission skipped: $message');
     }
   }
 
@@ -421,6 +651,7 @@ final class JobWorker {
     String? libraryExternalId,
     String? downloadClient,
     String? downloadId,
+    bool? isAdult,
   }) async {
     if (_isRequestInactive(remoteRequestId)) {
       return;
@@ -439,6 +670,7 @@ final class JobWorker {
       libraryExternalId: libraryExternalId,
       downloadClient: downloadClient,
       downloadId: downloadId,
+      isAdult: isAdult,
     );
     if (updated != null) {
       await webhookDispatcher.dispatch(
@@ -472,4 +704,91 @@ final class JobWorker {
     final candidateMs = baseBackoff.inMilliseconds * (1 << exponent);
     return Duration(milliseconds: min(candidateMs, maxBackoff.inMilliseconds));
   }
+
+  static String? _extractSourceHost(String? rawUrl) {
+    if (rawUrl == null || rawUrl.trim().isEmpty) {
+      return null;
+    }
+    final uri = Uri.tryParse(rawUrl.trim());
+    final scheme = uri?.scheme.toLowerCase();
+    if (uri == null ||
+        (scheme != 'http' && scheme != 'https') ||
+        uri.host.isEmpty) {
+      return null;
+    }
+    return uri.host;
+  }
+
+  static FulfillmentCatalogItem? _matchCatalogItem(
+    List<FulfillmentCatalogItem> items, {
+    required FulfillmentRequestPayload request,
+    required String? workCode,
+  }) {
+    final normalizedTitle = _normalizeTitle(request.title);
+    for (final item in items) {
+      if (workCode != null &&
+          (item.externalId.trim().toUpperCase() == workCode ||
+              extractWorkCode(item.externalId) == workCode ||
+              extractWorkCode(item.title) == workCode)) {
+        return item;
+      }
+      if (normalizedTitle.isNotEmpty &&
+          _normalizeTitle(item.title) == normalizedTitle) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  static FulfillmentReleaseCandidate? _matchReleaseCandidate(
+    List<FulfillmentReleaseCandidate> candidates, {
+    required String requestTitle,
+    required String? workCode,
+  }) {
+    if (workCode != null) {
+      final pattern = RegExp(
+        '(?<![A-Za-z0-9])${RegExp.escape(workCode)}(?![A-Za-z0-9])',
+        caseSensitive: false,
+      );
+      for (final candidate in candidates) {
+        if (pattern.hasMatch(candidate.title)) {
+          return candidate;
+        }
+      }
+      return null;
+    }
+    final normalizedTitle = _normalizeTitle(requestTitle);
+    if (normalizedTitle.isEmpty) {
+      return null;
+    }
+    for (final candidate in candidates) {
+      if (_normalizeTitle(candidate.title) == normalizedTitle) {
+        return candidate;
+      }
+    }
+    if (normalizedTitle.length < 3) {
+      return null;
+    }
+    final titleTokens = normalizedTitle
+        .split(' ')
+        .where((token) => token.isNotEmpty)
+        .toList(growable: false);
+    if (titleTokens.isEmpty) {
+      return null;
+    }
+    for (final candidate in candidates) {
+      final candidateTokens = _normalizeTitle(candidate.title)
+          .split(' ')
+          .toSet();
+      if (titleTokens.every(candidateTokens.contains)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  static String _normalizeTitle(String raw) => raw
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9\u3040-\u30ff\u4e00-\u9faf]+'), ' ')
+      .trim();
 }

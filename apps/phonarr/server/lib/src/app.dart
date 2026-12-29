@@ -9,7 +9,6 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'clients/jellyfin_notifier.dart';
-import 'clients/keigosub_client.dart';
 import 'clients/runner_rpc_client.dart';
 import 'config/phonarr_config.dart';
 import 'pipeline/asmr_importer.dart';
@@ -218,6 +217,7 @@ final class PhonarrApp {
       jellyfinNotifier: jellyfinNotifier,
       keigoSubClient: keigoSubClient,
       webhookDispatcher: webhookDispatcher,
+      clock: clock,
     );
 
     final jobWorker = JobWorker(
@@ -233,6 +233,7 @@ final class PhonarrApp {
       remotePathMapper: remotePathMapper,
       redactor: effectiveRedactor,
       logger: effectiveLogger,
+      clock: clock,
     );
 
     final router = Router(

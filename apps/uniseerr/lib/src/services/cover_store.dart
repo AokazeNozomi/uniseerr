@@ -33,7 +33,6 @@ final class _CoverMetadata {
     required this.isAdult,
     this.remoteUrl,
     this.instanceId,
-    this.fulfillmentCoverRef,
     this.contentType,
   });
 
@@ -44,7 +43,6 @@ final class _CoverMetadata {
       isAdult: json['isAdult'] == true,
       remoteUrl: json['remoteUrl'] as String?,
       instanceId: json['instanceId'] as String?,
-      fulfillmentCoverRef: json['fulfillmentCoverRef'] as String?,
       contentType: json['contentType'] as String?,
     );
   }
@@ -54,7 +52,6 @@ final class _CoverMetadata {
   final bool isAdult;
   final String? remoteUrl;
   final String? instanceId;
-  final String? fulfillmentCoverRef;
   final String? contentType;
 
   _CoverMetadata withRatchetedAdult(bool nextIsAdult, {String? contentType}) {
@@ -64,7 +61,6 @@ final class _CoverMetadata {
       isAdult: isAdult || nextIsAdult,
       remoteUrl: remoteUrl,
       instanceId: instanceId,
-      fulfillmentCoverRef: fulfillmentCoverRef,
       contentType: contentType ?? this.contentType,
     );
   }
@@ -75,7 +71,6 @@ final class _CoverMetadata {
     'isAdult': isAdult,
     if (remoteUrl != null) 'remoteUrl': remoteUrl,
     if (instanceId != null) 'instanceId': instanceId,
-    if (fulfillmentCoverRef != null) 'fulfillmentCoverRef': fulfillmentCoverRef,
     if (contentType != null) 'contentType': contentType,
   };
 }
@@ -83,11 +78,10 @@ final class _CoverMetadata {
 /// Opaque 64-hex token cover proxy and disk cache under
 /// `<CONFIG_DIR>/image_cache/`.
 ///
-/// Restricts outbound fetches strictly to official clean CDNs
-/// declared by installed providers or
-/// configured `inkarr`/`phonarr`/`jellyfin`/`komga` origins, verifies raster
-/// magic bytes with [detectRasterImage], and enforces [AdultPolicy] BEFORE
-/// fetching or returning image bytes.
+/// Restricts outbound fetches strictly to official clean CDNs declared by
+/// installed metadata extensions or configured `jellyfin`/`komga`/`shoko`
+/// Media Server origins, verifies raster magic bytes with [detectRasterImage],
+/// and enforces [AdultPolicy] BEFORE fetching or returning image bytes.
 class CoverStore {
   static const int defaultMaxImageBytes = 10 * 1024 * 1024;
 
@@ -122,10 +116,9 @@ class CoverStore {
 
   static const Set<ServiceInstanceKind> _allowedInstanceKinds =
       <ServiceInstanceKind>{
-        ServiceInstanceKind.inkarr,
-        ServiceInstanceKind.phonarr,
         ServiceInstanceKind.jellyfin,
         ServiceInstanceKind.komga,
+        ServiceInstanceKind.shoko,
       };
 
   static final RegExp _tokenPattern = RegExp(r'^[0-9a-f]{64}$');
@@ -159,8 +152,8 @@ class CoverStore {
 
   File get _indexFile => File(path.join(cacheDirectory.path, 'index.json'));
 
-  /// Registers a remote cover URL or fulfillment cover reference and returns
-  /// its opaque `/api/v1/covers/token/<64-hex>` URL.
+  /// Registers a remote cover URL or Media Server cover URL and returns its
+  /// opaque `/api/v1/covers/token/<64-hex>` URL.
   ///
   /// Adult classification ratchets monotonically so an adult token can never
   /// be downgraded to SFW.
@@ -169,10 +162,9 @@ class CoverStore {
     required bool isAdult,
     String? remoteUrl,
     String? instanceId,
-    String? fulfillmentCoverRef,
   }) {
     final descriptor = instanceId != null
-        ? '$instanceId|${fulfillmentCoverRef ?? remoteUrl ?? ''}'
+        ? '$instanceId|${remoteUrl ?? ''}'
         : (remoteUrl ?? '');
     if (descriptor.trim().isEmpty) {
       return '/api/v1/covers/${Uri.encodeComponent(mediaId.mediaType.wireValue)}'
@@ -189,7 +181,6 @@ class CoverStore {
             isAdult: isAdult,
             remoteUrl: remoteUrl?.trim(),
             instanceId: instanceId?.trim(),
-            fulfillmentCoverRef: fulfillmentCoverRef?.trim(),
           );
     _putToken(nextMetadata);
     if (isAdult) {
@@ -601,23 +592,6 @@ class CoverStore {
           'Cover origin instance is not configured or not allowed.',
         );
       }
-      if ((instance.kind == ServiceInstanceKind.inkarr ||
-              instance.kind == ServiceInstanceKind.phonarr) &&
-          metadata.fulfillmentCoverRef != null &&
-          metadata.fulfillmentCoverRef!.isNotEmpty) {
-        final client = integrationService.createFulfillmentClient(instance);
-        try {
-          final bytes = await client.fetchCoverBytes(
-            metadata.fulfillmentCoverRef!,
-          );
-          if (bytes.length > maxImageBytes) {
-            throw const UpstreamError('Cover image exceeds size limit.');
-          }
-          return bytes;
-        } finally {
-          client.close();
-        }
-      }
       final remoteUrl = metadata.remoteUrl;
       if (remoteUrl == null || remoteUrl.isEmpty) {
         throw const NotFoundError('Cover reference is missing.');
@@ -644,10 +618,10 @@ class CoverStore {
         if (apiKey != null && apiKey.isNotEmpty) {
           if (instance.kind == ServiceInstanceKind.jellyfin) {
             request.headers['x-emby-token'] = apiKey;
-          } else if (instance.kind == ServiceInstanceKind.komga ||
-              instance.kind == ServiceInstanceKind.inkarr ||
-              instance.kind == ServiceInstanceKind.phonarr) {
+          } else if (instance.kind == ServiceInstanceKind.komga) {
             request.headers['x-api-key'] = apiKey;
+          } else if (instance.kind == ServiceInstanceKind.shoko) {
+            request.headers['apikey'] = apiKey;
           }
         }
         final response = await client.send(request);

@@ -27,6 +27,7 @@ final class ExtensionFulfillmentRunner {
     required this.isRequestInactive,
     required this.updateAndNotify,
     required this.maybeAutoHydrateAniList,
+    this.maybeSubmitKeigoSub,
   });
 
   final ExtensionService extensionService;
@@ -48,6 +49,7 @@ final class ExtensionFulfillmentRunner {
     String? libraryExternalId,
     String? downloadClient,
     String? downloadId,
+    bool? isAdult,
   })
   updateAndNotify;
   final Future<void> Function({
@@ -56,6 +58,13 @@ final class ExtensionFulfillmentRunner {
     required List<String> warnings,
   })
   maybeAutoHydrateAniList;
+  final Future<void> Function({
+    required FulfillmentRequestPayload request,
+    required MangaWorkRecord workRecord,
+    required File lastCbzFile,
+    required List<String> warnings,
+  })?
+  maybeSubmitKeigoSub;
 
   /// Fetches metadata, chapters, and pages from [extension], packages each
   /// chapter into `.cbz` under [workTempDir], and dispatches completion.
@@ -64,12 +73,14 @@ final class ExtensionFulfillmentRunner {
     required FulfillmentRequestPayload request,
     required InstalledExtension extension,
     required Directory workTempDir,
+    String? resolvedExternalId,
   }) async {
+    final targetExternalId = resolvedExternalId ?? request.externalId;
     final detailResult = await extensionService.withStagedExtension(
       extension.id,
       (stagedId) => runnerClient.getItem(
         stagedId: stagedId,
-        externalId: request.externalId,
+        externalId: targetExternalId,
         settings: extension.settings,
       ),
     );
@@ -89,7 +100,7 @@ final class ExtensionFulfillmentRunner {
           ));
     if (chapters.isEmpty) {
       throw TerminalJobError(
-        'No chapters found for "${request.externalId}" on "${extension.id}".',
+        'No chapters found for "$targetExternalId" on "${extension.id}".',
       );
     }
 
@@ -101,12 +112,14 @@ final class ExtensionFulfillmentRunner {
         detailResult.chapters.length == 1 &&
         (explicitOneshot is bool ? explicitOneshot : true);
     final isAdult =
+        request.isAdult ||
         request.options['isAdult'] == true ||
         isAdultContentRating(detailResult.detail.contentRating);
 
     var totalBytesDownloaded = 0;
     final warnings = <String>[];
     final usedLabels = <String>{};
+    RecordedCbzPackage? lastResult;
 
     for (var chapterIndex = 0; chapterIndex < chapters.length; chapterIndex++) {
       if (isRequestInactive(remoteRequestId)) {
@@ -130,6 +143,7 @@ final class ExtensionFulfillmentRunner {
           stage: 'downloading',
           message:
               'Fetching chapter ${chapterIndex + 1} of ${chapters.length}.',
+          isAdult: isAdult,
         );
         if (isRequestInactive(remoteRequestId)) {
           return;
@@ -140,7 +154,7 @@ final class ExtensionFulfillmentRunner {
             extension.id,
             (stagedId) => runnerClient.getPages(
               stagedId: stagedId,
-              externalId: request.externalId,
+              externalId: targetExternalId,
               chapterId: chapter.chapterId,
               chapterTitle: chapter.title,
               chapterUrl: chapter.url,
@@ -283,7 +297,11 @@ final class ExtensionFulfillmentRunner {
                 chapterNumber: chapter.chapterNumber?.toString(),
                 volumeNumber: chapter.volumeNumber?.toInt(),
                 canonicalIds: <String, String>{
-                  extension.id: request.externalId,
+                  if (request.providerId != null &&
+                      request.providerId!.trim().isNotEmpty &&
+                      request.providerId!.trim() != extension.id)
+                    request.providerId!.trim(): request.externalId,
+                  extension.id: targetExternalId,
                 },
                 authors: detailResult.detail.creators.isNotEmpty
                     ? detailResult.detail.creators
@@ -310,6 +328,7 @@ final class ExtensionFulfillmentRunner {
         });
         if (result != null) {
           warnings.addAll(result.warnings);
+          lastResult = result;
         }
       } finally {
         await deleteDirectoryBestEffort(chapterDir);
@@ -327,6 +346,17 @@ final class ExtensionFulfillmentRunner {
     if (isRequestInactive(remoteRequestId)) {
       return;
     }
+    if (lastResult != null && maybeSubmitKeigoSub != null) {
+      await maybeSubmitKeigoSub!(
+        request: request,
+        workRecord: lastResult.workRecord,
+        lastCbzFile: lastResult.cbzFile,
+        warnings: warnings,
+      );
+      if (isRequestInactive(remoteRequestId)) {
+        return;
+      }
+    }
     await updateAndNotify(
       remoteRequestId: remoteRequestId,
       status: 'completed',
@@ -336,6 +366,7 @@ final class ExtensionFulfillmentRunner {
           ? 'Packaged into CBZ library.'
           : 'Packaged with warnings: ${warnings.join('; ')}',
       libraryExternalId: request.externalId,
+      isAdult: isAdult,
     );
   }
 

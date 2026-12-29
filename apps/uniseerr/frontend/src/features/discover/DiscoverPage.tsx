@@ -6,7 +6,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Compass,
-  Eye,
   Loader2,
   Puzzle,
   RefreshCw,
@@ -18,12 +17,13 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../app/AuthGate';
 import { browseCatalog, getDiscover, getDiscoverProviders, searchCatalog } from '../../core/api/extensions';
 import {
-  DISCOVER_FILTERS,
+  MEDIA_DOMAINS,
   mediaItemKey,
   rawRailIdForProvider,
   type DiscoverFilter,
   type DiscoverRail,
   type FailedProvider,
+  type MediaDomain,
   type MediaItem,
 } from '../../core/api/types';
 import { EmptyState } from '../../core/ui/EmptyState';
@@ -36,7 +36,7 @@ const BROWSE_PAGE_SIZE = 24;
 
 function parseDiscoverFilter(raw: string | null): DiscoverFilter {
   const normalized = (raw ?? 'all').trim().toLowerCase();
-  const match = DISCOVER_FILTERS.find((entry) => entry.value === normalized);
+  const match = MEDIA_DOMAINS.find((entry) => entry.value === normalized);
   return match ? match.value : 'all';
 }
 
@@ -167,7 +167,7 @@ export function DiscoverPage() {
   const isAdmin = auth.user?.role === 'admin';
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const activeFilter = parseDiscoverFilter(searchParams.get('mediaType'));
+  const rawActiveFilter = parseDiscoverFilter(searchParams.get('mediaType'));
   const submittedQuery = (searchParams.get('q') ?? '').trim();
   const selectedProviderId = (searchParams.get('provider') ?? '').trim();
   const selectedRailId = (searchParams.get('rail') ?? '').trim();
@@ -179,10 +179,9 @@ export function DiscoverPage() {
   const isDiscoverRails = !isSearching && !isBrowsing;
 
   const [railPaging, setRailPaging] = useState<{ filter: DiscoverFilter; offset: number }>({
-    filter: activeFilter,
+    filter: rawActiveFilter,
     offset: 0,
   });
-  const railOffset = railPaging.filter === activeFilter ? railPaging.offset : 0;
   const [accumulatedRails, setAccumulatedRails] = useState<DiscoverRail[]>([]);
   const [fallbackItems, setFallbackItems] = useState<MediaItem[]>([]);
   const [hasMoreRails, setHasMoreRails] = useState(false);
@@ -203,6 +202,39 @@ export function DiscoverPage() {
     }
     return map;
   }, [providersQuery.data]);
+
+  const discoverFilters = useMemo(() => {
+    const filters: { value: DiscoverFilter; label: string }[] = [{ value: 'all', label: 'All' }];
+    const seen = new Set<MediaDomain>();
+    const labelMap = new Map(MEDIA_DOMAINS.map((entry) => [entry.value, entry.label]));
+    for (const provider of providersQuery.data?.items ?? []) {
+      for (const domain of provider.media ?? []) {
+        const label = labelMap.get(domain);
+        if (label && !seen.has(domain)) {
+          seen.add(domain);
+          filters.push({ value: domain, label });
+        }
+      }
+    }
+    return filters;
+  }, [providersQuery.data]);
+
+  const hasStaleFilter =
+    providersQuery.isSuccess &&
+    isDiscoverRails &&
+    rawActiveFilter !== 'all' &&
+    !discoverFilters.some((filter) => filter.value === rawActiveFilter);
+  const activeFilter: DiscoverFilter = hasStaleFilter ? 'all' : rawActiveFilter;
+  const railOffset = railPaging.filter === activeFilter ? railPaging.offset : 0;
+
+  useEffect(() => {
+    if (!hasStaleFilter) {
+      return;
+    }
+    const next = new URLSearchParams(searchParams);
+    next.delete('mediaType');
+    setSearchParams(next, { replace: true });
+  }, [hasStaleFilter, searchParams, setSearchParams]);
 
   useEffect(() => {
     setRailPaging({ filter: activeFilter, offset: 0 });
@@ -315,17 +347,6 @@ export function DiscoverPage() {
     });
   }
 
-  function buildWatchRuleHref(): string {
-    const params = new URLSearchParams({ query: submittedQuery });
-    if (selectedProviderId) {
-      params.set('providerId', selectedProviderId);
-    }
-    if (activeFilter !== 'all') {
-      params.set('mediaType', activeFilter);
-    }
-    return `/watch-rules?${params.toString()}`;
-  }
-
   const displayedRails = railOffset === 0 ? (discoverQuery.data?.rails ?? accumulatedRails) : accumulatedRails;
   const displayedFallbackItems = railOffset === 0 ? (discoverQuery.data?.items ?? fallbackItems) : fallbackItems;
   const searchResults = searchQuery.data?.items ?? [];
@@ -376,15 +397,6 @@ export function DiscoverPage() {
               <X className="h-3 w-3" aria-hidden="true" />
             </button>
           ) : null}
-          {isSearching ? (
-            <Link
-              to={buildWatchRuleHref()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25"
-            >
-              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-              Watch this search
-            </Link>
-          ) : null}
         </div>
       </div>
 
@@ -393,7 +405,7 @@ export function DiscoverPage() {
         role="tablist"
         aria-label="Media domains"
       >
-        {DISCOVER_FILTERS.map((filter) => {
+        {discoverFilters.map((filter) => {
           const active = activeFilter === filter.value;
           return (
             <button

@@ -45,6 +45,5 @@ services:
       # Optional: Background scheduler intervals (set to 0 to disable)
       # LIBRARY_SYNC_INTERVAL_MINUTES: "15"
       # REQUEST_POLL_INTERVAL_SECONDS: "60"
-      # WATCH_RULE_INTERVAL_MINUTES: "60"
     volumes:
       - "${CONFIG_PATH:-./config}:/config"

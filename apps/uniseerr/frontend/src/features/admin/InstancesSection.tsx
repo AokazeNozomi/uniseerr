@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { Loader2, PlugZap, Plus, Search, Server, X } from 'lucide-react';
+import { Loader2, PlugZap, Plus, RefreshCw, Search, Server, X } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { apiFetch, ApiError } from '../../core/api/client';
 import type {
   InstanceTestResult,
+  LibrarySyncSummary,
   ServiceInstance,
   ServiceInstanceInput,
   ServiceInstanceKind,
@@ -26,13 +27,10 @@ import {
 const INSTANCE_DEPENDENT_QUERY_KEYS = [
   ['admin-instances'],
   ['discover'],
+  ['catalog-browse'],
   ['search'],
-  ['library'],
   ['requests'],
-  ['watch-rules'],
   ['media-detail'],
-  ['media-releases'],
-  ['library-extras'],
 ] as const;
 
 const MEDIA_SERVER_KINDS: ReadonlySet<ServiceInstanceKind> = new Set([
@@ -227,6 +225,38 @@ export function InstancesSection() {
     },
   });
 
+  const syncMediaServersMutation = useMutation({
+    mutationFn: () => apiFetch<LibrarySyncSummary>('/api/v1/library/sync', { method: 'POST' }),
+    onSuccess: async (result) => {
+      const syncedCount = typeof result?.synced === 'number' ? result.synced : 0;
+      const failedInstances = Array.isArray(result?.instances)
+        ? result.instances.filter((entry) => !entry.ok)
+        : [];
+      const itemLabel = syncedCount === 1 ? 'item' : 'items';
+      if (failedInstances.length > 0) {
+        pushToast(
+          `Synced ${syncedCount} ${itemLabel} (${failedInstances.length} failed)`,
+          'error',
+        );
+      } else {
+        pushToast(`Synced ${syncedCount} ${itemLabel}`, 'success');
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['discover'] }),
+        queryClient.invalidateQueries({ queryKey: ['catalog-browse'] }),
+        queryClient.invalidateQueries({ queryKey: ['search'] }),
+        queryClient.invalidateQueries({ queryKey: ['media-detail'] }),
+        queryClient.invalidateQueries({ queryKey: ['requests'] }),
+      ]);
+    },
+    onError: (error) => {
+      pushToast(
+        error instanceof ApiError ? error.message : 'Media server sync failed',
+        'error',
+      );
+    },
+  });
+
   async function runSingleTest(instance: ServiceInstance): Promise<{ ok: boolean; message: string }> {
     setTestingIds((previous) => {
       const next = new Set(previous);
@@ -312,6 +342,9 @@ export function InstancesSection() {
   );
 
   const enabledCount = instances.filter((instance) => instance.enabled).length;
+  const hasEnabledMediaServer = instances.some(
+    (instance) => instance.enabled && MEDIA_SERVER_KINDS.has(instance.kind),
+  );
 
   return (
     <div className="space-y-6">
@@ -470,16 +503,30 @@ export function InstancesSection() {
 
           {mediaServerInstances.length > 0 ? (
             <section className="space-y-3" aria-labelledby="instances-media-servers-heading">
-              <div className="flex items-center gap-2">
-                <h2
-                  id="instances-media-servers-heading"
-                  className="text-xs font-semibold uppercase tracking-wider text-slate-400"
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2
+                    id="instances-media-servers-heading"
+                    className="text-xs font-semibold uppercase tracking-wider text-slate-400"
+                  >
+                    Media Servers
+                  </h2>
+                  <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
+                    {mediaServerInstances.length}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={!hasEnabledMediaServer || syncMediaServersMutation.isPending}
+                  onClick={() => syncMediaServersMutation.mutate()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#141c2f] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
                 >
-                  Media Servers
-                </h2>
-                <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
-                  {mediaServerInstances.length}
-                </span>
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 text-emerald-300 ${syncMediaServersMutation.isPending ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {syncMediaServersMutation.isPending ? 'Syncing…' : 'Sync Media Servers'}
+                </button>
               </div>
               <div className="space-y-3">
                 {mediaServerInstances.map((instance) => (
