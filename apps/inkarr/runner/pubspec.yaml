@@ -1,6 +1,6 @@
 name: inkarr_runner
 description: Isolated egress-sandboxed multi-ecosystem unisource runner sidecar (Aidoku WASM, Paperback QuickJS, Mangayomi JS, Tachi/Mihon JVM) for Inkarr.
-version: 0.6.0
+version: 0.7.0
 repository: https://github.com/AokazeNozomi/uniseerr
 publish_to: none
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Inkarr API
-  version: 0.6.0
+  version: 0.7.0
   description: >-
     Zero-scraper Manga, Comics, and Doujinshi acquisition and CBZ packaging
     service implementing Fulfillment Protocol v1, multi-ecosystem TrustGate
