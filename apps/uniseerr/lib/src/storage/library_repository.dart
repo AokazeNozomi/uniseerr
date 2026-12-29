@@ -122,6 +122,41 @@ final class LibraryRepository {
     return rows.isEmpty ? null : LibraryItemRecord.fromRow(rows.first);
   }
 
+  /// Batch-loads library items matching [mediaIds] in bounded SQLite queries.
+  Map<CanonicalMediaId, LibraryItemRecord> getLibraryItemsByIds(
+    Iterable<CanonicalMediaId> mediaIds,
+  ) {
+    final unique = mediaIds.toSet().toList(growable: false);
+    if (unique.isEmpty) {
+      return const <CanonicalMediaId, LibraryItemRecord>{};
+    }
+    final result = <CanonicalMediaId, LibraryItemRecord>{};
+    const chunkSize = 200;
+    for (var start = 0; start < unique.length; start += chunkSize) {
+      final end = start + chunkSize < unique.length
+          ? start + chunkSize
+          : unique.length;
+      final chunk = unique.sublist(start, end);
+      final tuples = List<String>.filled(chunk.length, '(?, ?, ?)').join(', ');
+      final arguments = <Object?>[
+        for (final id in chunk) ...<Object?>[
+          id.mediaType.wireValue,
+          id.providerId,
+          id.externalId,
+        ],
+      ];
+      final rows = _database.select('''
+        SELECT * FROM library_items
+        WHERE (media_type, provider_id, external_id) IN ($tuples);
+        ''', arguments);
+      for (final row in rows) {
+        final record = LibraryItemRecord.fromRow(row);
+        result[record.id] = record;
+      }
+    }
+    return result;
+  }
+
   /// Internal ownership reconciliation lookup matching exact media keys or
   /// compatible `canonical_ids_json` / `externalIds` (including multi-season
   /// Scryer entries).
@@ -226,15 +261,6 @@ final class LibraryRepository {
         'Query parameter "sort" must be one of: recent, title_asc, title_desc.',
       ),
     };
-  }
-
-  /// Escapes SQL `LIKE` wildcard characters (`\`, `%`, `_`) for use with
-  /// `ESCAPE '\'`.
-  static String escapeSqlLikePattern(String raw) {
-    return raw
-        .replaceAll(r'\', r'\\')
-        .replaceAll('%', r'\%')
-        .replaceAll('_', r'\_');
   }
 
   static (String, List<Object?>) _buildLibraryWhereClause({

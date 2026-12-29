@@ -47,6 +47,7 @@ void createArrCoreTables(Database database) {
         download_client TEXT,
         download_id TEXT,
         is_adult INTEGER NOT NULL DEFAULT 0,
+        translate_requested INTEGER NOT NULL DEFAULT 0 CHECK (translate_requested IN (0, 1)),
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -69,4 +70,19 @@ void createArrCoreTables(Database database) {
       'CREATE INDEX idx_job_queue_status_next_run '
       'ON job_queue (status, next_run_at);',
     );
+}
+
+/// Idempotently adds `translate_requested` to `fulfillment_requests` when
+/// migrating older databases created before the column moved into
+/// [createArrCoreTables].
+void ensureTranslateRequestedColumn(Database database) {
+  final columns = database.select('PRAGMA table_info(fulfillment_requests);');
+  final hasColumn = columns.any((row) => row['name'] == 'translate_requested');
+  if (!hasColumn) {
+    database.execute(
+      'ALTER TABLE fulfillment_requests '
+      'ADD COLUMN translate_requested INTEGER NOT NULL DEFAULT 0 '
+      'CHECK (translate_requested IN (0, 1));',
+    );
+  }
 }

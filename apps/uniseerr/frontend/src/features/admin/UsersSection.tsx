@@ -1,17 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, Search, Users, X } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
-import { apiFetch, ApiError } from '../../core/api/client';
-import { invalidateAdultScopedQueries } from '../../core/api/invalidate';
+import { useAuth } from '../../app/AuthGate';
+import { ApiError } from '../../core/api/client';
+import { invalidateAdultPolicy } from '../../core/api/invalidate';
+import { queryKeys } from '../../core/api/queryKeys';
 import type { UserProfile, UserRole } from '../../core/api/types';
-import { useDebouncedValue } from '../../core/hooks/useDebouncedValue';
+import { listUsers, updateUser } from '../../core/api/users';
+import { ToggleSwitch, useDebouncedValue, useToast } from '@uniseerr/arr-ui/primitives';
 import { EmptyState } from '../../core/ui/EmptyState';
 import { LoadingState } from '../../core/ui/LoadingState';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
-import { ToggleSwitch } from '../../core/ui/ToggleSwitch';
-import { useToast } from '../../core/ui/ToastProvider';
 
 export function UsersSection() {
+  const auth = useAuth();
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
   const [searchInput, setSearchInput] = useState('');
@@ -23,16 +25,13 @@ export function UsersSection() {
   const submittingUserIdsRef = useRef<Set<string>>(new Set());
 
   const usersQuery = useQuery({
-    queryKey: ['admin-users'],
-    queryFn: () => apiFetch<{ items: UserProfile[] }>('/api/v1/users'),
+    queryKey: queryKeys.adminUsers,
+    queryFn: ({ signal }) => listUsers(signal),
   });
 
   const updateMutation = useMutation({
     mutationFn: ({ id, patch }: { id: string; patch: Partial<UserProfile> }) =>
-      apiFetch<UserProfile>(`/api/v1/users/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      }),
+      updateUser(id, patch),
     onMutate: ({ id }) => {
       submittingUserIdsRef.current.add(id);
       setPendingUserIds((previous) => {
@@ -57,10 +56,12 @@ export function UsersSection() {
       }
       pushToast('User updated', 'success');
       const invalidations: Promise<unknown>[] = [
-        queryClient.invalidateQueries({ queryKey: ['admin-users'] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers }),
       ];
       if ('allowAdult' in variables.patch) {
-        invalidations.push(invalidateAdultScopedQueries(queryClient));
+        invalidations.push(invalidateAdultPolicy(queryClient));
+      } else if (variables.id === auth.user?.id) {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: queryKeys.authStatus }));
       }
       await Promise.all(invalidations);
     },

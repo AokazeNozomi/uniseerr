@@ -463,7 +463,7 @@ Future<void> main() async {
         ),
       );
       expect(success.statusCode, 302);
-      final createdUser = app.database.getUserByOidcIdentity(
+      final createdUser = app.database.users.getUserByOidcIdentity(
         issuer: oidcFixture.issuerUrl,
         subject: oidcFixture.subject,
       );
@@ -497,7 +497,7 @@ Future<void> main() async {
         ),
       );
       expect(revoked.statusCode, 302);
-      final updatedUser = app.database.getUserById(createdUser.id)!;
+      final updatedUser = app.database.users.getUserById(createdUser.id)!;
       expect(updatedUser.allowAdult, isFalse);
     });
   });
@@ -717,7 +717,7 @@ Future<void> main() async {
         ),
       );
       expect(okCallback.statusCode, 302);
-      final firstUser = app.database.getUserByOidcIdentity(
+      final firstUser = app.database.users.getUserByOidcIdentity(
         issuer: oidcFixture.issuerUrl,
         subject: oidcFixture.subject,
       )!;
@@ -810,7 +810,7 @@ Future<void> main() async {
         ),
       );
       expect(firstCallback.statusCode, 302);
-      final createdUser = app.database.getUserByUsername('oidc-alice')!;
+      final createdUser = app.database.users.getUserByUsername('oidc-alice')!;
       expect(createdUser.role, UserRole.admin);
       expect(createdUser.autoApprove, isTrue);
 
@@ -837,7 +837,7 @@ Future<void> main() async {
         ),
       );
       expect(secondCallback.statusCode, 302);
-      final demotedUser = app.database.getUserByUsername('oidc-alice')!;
+      final demotedUser = app.database.users.getUserByUsername('oidc-alice')!;
       expect(demotedUser.role, UserRole.user);
       expect(demotedUser.autoApprove, isFalse);
     });
@@ -951,7 +951,7 @@ Future<void> main() async {
           ),
         );
         expect(callback.statusCode, 302);
-        final user = app.database.getUserByOidcIdentity(
+        final user = app.database.users.getUserByOidcIdentity(
           issuer: fixture.issuerUrl,
           subject: fixture.subject,
         )!;

@@ -1,4 +1,3 @@
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 
@@ -10,7 +9,10 @@ import '../config/uniseerr_config.dart';
 import '../domain/adult_policy.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
+import 'oidc_auth_flow.dart';
 import 'portal_serializers.dart';
+
+export 'oidc_auth_flow.dart' show OidcCallbackResult, OidcLoginRedirect;
 
 /// Transport-neutral HTTP request snapshot consumed by [AuthService].
 @immutable
@@ -80,35 +82,10 @@ final class IssuedSession {
   final bool effectiveAllowAdult;
 }
 
-/// OIDC authorization start redirect and browser-binding cookie.
-@immutable
-final class OidcLoginRedirect {
-  const OidcLoginRedirect({
-    required this.authorizationUri,
-    required this.browserBindingCookie,
-  });
-
-  final Uri authorizationUri;
-  final String browserBindingCookie;
-}
-
-/// OIDC callback completion result containing issued session and target path.
-@immutable
-final class OidcCallbackResult {
-  const OidcCallbackResult({
-    required this.session,
-    required this.redirectPath,
-    required this.clearBrowserBindingCookie,
-  });
-
-  final IssuedSession session;
-  final String redirectPath;
-  final String clearBrowserBindingCookie;
-}
-
 /// Handles multi-user authentication, RBAC, Argon2id local credentials, OIDC
-/// PKCE with browser-binding cookies, fail-closed `AUTH_MODE=external` proxy
-/// trust, per-user API keys, and authoritative `AdultPolicy` evaluation.
+/// PKCE with browser-binding cookies (via [OidcAuthFlow]), fail-closed
+/// `AUTH_MODE=external` proxy trust, per-user API keys, and authoritative
+/// `AdultPolicy` evaluation.
 class AuthService {
   AuthService({
     required this.database,
@@ -142,11 +119,37 @@ class AuthService {
              clock: clock,
            ),
        redactor = redactor ?? SecretRedactor(),
-       _clock = clock ?? DateTime.now;
+       _clock = clock ?? DateTime.now {
+    _userLoginRateLimiter = BoundedRateLimiter(
+      maxRequests: min(
+        maxFailedUserAttempts,
+        this.loginRateLimiter.maxRequests,
+      ),
+      window: this.loginRateLimiter.window,
+      maxBuckets: this.loginRateLimiter.maxBuckets,
+      normalizeIpKeys: false,
+      clock: _clock,
+    );
+    _oidcFlow = OidcAuthFlow(
+      database: database,
+      config: config,
+      oidcClient: oidcClient,
+      oidcLoginRateLimiter: this.oidcLoginRateLimiter,
+      oidcStateDuration: oidcStateDuration,
+      clock: _clock,
+      defaultQuotaProvider: () => defaultQuota,
+      shouldUseSecureCookies: _shouldUseSecureCookies,
+      resolveClientIp: _resolveClientIp,
+      extractCookie: _extractCookie,
+      formatCookie: _formatCookie,
+      generateRandomToken: _generateRandomToken,
+      issueSession: _issueSession,
+    );
+  }
 
   static const String sessionCookieName = 'uniseerr_session';
-  static const String oidcBindingCookieName = 'uniseerr_oidc_binding';
-  static const String oidcCallbackPath = '/api/v1/auth/oidc/callback';
+  static const String oidcBindingCookieName = OidcAuthFlow.bindingCookieName;
+  static const String oidcCallbackPath = OidcAuthFlow.callbackPath;
   static const int minimumPasswordLength = 10;
 
   static const Set<String> _forbiddenQueryAuthParams = <String>{
@@ -170,8 +173,8 @@ class AuthService {
   final Duration oidcStateDuration;
   final SecretRedactor redactor;
   final DateTime Function() _clock;
-  final LinkedHashMap<String, Queue<DateTime>> _userLoginAttempts =
-      LinkedHashMap<String, Queue<DateTime>>();
+  late final BoundedRateLimiter _userLoginRateLimiter;
+  late final OidcAuthFlow _oidcFlow;
   @visibleForTesting
   final void Function(String username, int attempt)? beforeCreateExternalUser;
 
@@ -205,10 +208,6 @@ class AuthService {
 
   /// Resolves the authenticated caller for [request], returning `null` when no
   /// credentials are provided.
-  ///
-  /// Throws [UnauthorizedError] (never falling back to session cookies) when:
-  /// - Query-string authentication parameters are supplied.
-  /// - `X-Api-Key` or `Authorization: Bearer` headers are present and invalid.
   AuthContext? resolveOptionalAuth(AuthRequestContext request) {
     for (final key in request.queryParameters.keys) {
       if (_forbiddenQueryAuthParams.contains(key.toLowerCase())) {
@@ -233,13 +232,13 @@ class AuthService {
       return null;
     }
     final tokenHash = sha256Hex(sessionToken);
-    final session = database.getSession(tokenHash, now: _clock());
+    final session = database.auth.getSession(tokenHash, now: _clock());
     if (session == null) {
       return null;
     }
-    final user = database.getUserById(session.userId);
+    final user = database.users.getUserById(session.userId);
     if (user == null || !user.isActive) {
-      database.deleteSession(tokenHash);
+      database.auth.deleteSession(tokenHash);
       return null;
     }
     final serverAllowAdult = PortalSerializers.readServerAllowAdult(
@@ -303,7 +302,7 @@ class AuthService {
     } on UnauthorizedError {
       context = null;
     }
-    final initialized = database.countUsers() > 0;
+    final initialized = database.users.countUsers() > 0;
     final oidcEnabled =
         config.authMode == AuthMode.oidc &&
         config.oidcConfigured &&
@@ -335,7 +334,7 @@ class AuthService {
     final cutoff = _clock().toUtc().subtract(
       Duration(days: user.quotaWindowDays),
     );
-    return database.countQuotaEventsSince(user.id, cutoff);
+    return database.requests.countQuotaEventsSince(user.id, cutoff);
   }
 
   /// Atomically creates the initial administrator account during first-run
@@ -358,14 +357,14 @@ class AuthService {
       );
     }
     _enforcePasswordPolicy(password);
-    if (database.countUsers() > 0) {
+    if (database.users.countUsers() > 0) {
       throw const ConflictError(
         'Initial administrator account has already been created.',
         code: 'setup_already_completed',
       );
     }
     final passwordHash = await passwordHasher.hash(password);
-    final user = database.createInitialAdmin(
+    final user = database.users.createInitialAdmin(
       username: username,
       displayName: (displayName == null || displayName.trim().isEmpty)
           ? username.trim()
@@ -400,18 +399,18 @@ class AuthService {
     final normalizedUsername = username.trim().toLowerCase();
     final throttleKey = '${normalizeRateLimitIp(clientIp)}:$normalizedUsername';
     loginRateLimiter.check(clientIp);
-    _ensureUserLoginAllowed(throttleKey);
+    _userLoginRateLimiter.ensureAllowed(throttleKey);
 
-    final user = database.getUserByUsername(username);
+    final user = database.users.getUserByUsername(username);
     final valid = await passwordHasher.verifyWithDummyTiming(
       password: password,
       storedHash: user?.passwordHash,
     );
     if (!valid || user == null || !user.isActive) {
-      _recordFailedUserLogin(throttleKey);
+      _userLoginRateLimiter.record(throttleKey);
       throw const UnauthorizedError('Invalid username or password.');
     }
-    _userLoginAttempts.remove(throttleKey);
+    _userLoginRateLimiter.reset(throttleKey);
     return _issueSession(user, request);
   }
 
@@ -420,7 +419,7 @@ class AuthService {
   String logout(AuthRequestContext request) {
     final sessionToken = _extractCookie(request, sessionCookieName);
     if (sessionToken != null && sessionToken.isNotEmpty) {
-      database.deleteSession(sha256Hex(sessionToken));
+      database.auth.deleteSession(sha256Hex(sessionToken));
     }
     return _formatCookie(
       name: sessionCookieName,
@@ -431,167 +430,25 @@ class AuthService {
     );
   }
 
-  /// Starts an OIDC Authorization Code + PKCE S256 login flow with a
-  /// SHA-256-bound `HttpOnly` browser cookie.
+  /// Starts an OIDC Authorization Code + PKCE S256 login flow.
   Future<OidcLoginRedirect> startOidcLogin({
     required AuthRequestContext request,
     String? redirectPath,
-  }) async {
-    final client = oidcClient;
-    if (config.authMode != AuthMode.oidc ||
-        !config.oidcConfigured ||
-        client == null) {
-      throw const ServiceUnavailableError(
-        'OIDC authentication is not configured.',
-      );
-    }
+  }) => _oidcFlow.startLogin(request: request, redirectPath: redirectPath);
 
-    oidcLoginRateLimiter.check(_resolveClientIp(request));
-
-    final safeRedirect = _sanitizeRedirectPath(redirectPath);
-    final pkce = OidcClient.generatePkcePair();
-    final state = _generateRandomToken(32);
-    final nonce = _generateRandomToken(24);
-    final browserBinding = _generateRandomToken(32);
-
-    final now = _clock().toUtc();
-    database.insertOidcAuthState(
-      stateHash: sha256Hex(state),
-      nonce: nonce,
-      codeVerifier: pkce.codeVerifier,
-      browserBindingHash: sha256Hex(browserBinding),
-      redirectPath: safeRedirect,
-      expiresAt: now.add(oidcStateDuration),
-      now: now,
-    );
-
-    final redirectUri = _buildOidcCallbackUri(request);
-    final authorizationUri = await client.buildAuthorizationUrl(
-      redirectUri: redirectUri,
-      scopes: config.oidcScopes,
-      state: state,
-      nonce: nonce,
-      codeChallenge: pkce.codeChallenge,
-    );
-
-    final bindingCookie = _formatCookie(
-      name: oidcBindingCookieName,
-      value: browserBinding,
-      path: oidcCallbackPath,
-      maxAgeSeconds: oidcStateDuration.inSeconds,
-      secure: _shouldUseSecureCookies(request),
-    );
-
-    return OidcLoginRedirect(
-      authorizationUri: authorizationUri,
-      browserBindingCookie: bindingCookie,
-    );
-  }
-
-  /// Completes an OIDC callback after consuming the one-time flow state and
-  /// verifying the `browser_binding` cookie in constant time to prevent login
-  /// CSRF.
+  /// Completes an OIDC callback after consuming flow state and verifying
+  /// browser binding.
   Future<OidcCallbackResult> handleOidcCallback({
     required AuthRequestContext request,
     required String? code,
     required String? state,
     required String? error,
-  }) async {
-    final client = oidcClient;
-    if (config.authMode != AuthMode.oidc ||
-        !config.oidcConfigured ||
-        client == null) {
-      throw const ServiceUnavailableError(
-        'OIDC authentication is not configured.',
-      );
-    }
-    if (error != null && error.trim().isNotEmpty) {
-      throw UnauthorizedError('OIDC provider returned error: ${error.trim()}');
-    }
-    if (code == null || code.trim().isEmpty) {
-      throw const UnauthorizedError('Missing OIDC authorization code.');
-    }
-    if (state == null || state.trim().isEmpty) {
-      throw const UnauthorizedError('Missing OIDC state parameter.');
-    }
-
-    final storedState = database.consumeOidcAuthState(
-      sha256Hex(state.trim()),
-      now: _clock(),
-    );
-    if (storedState == null) {
-      throw const UnauthorizedError('Invalid or expired OIDC flow state.');
-    }
-
-    final bindingCookie = _extractCookie(request, oidcBindingCookieName);
-    if (bindingCookie == null || bindingCookie.isEmpty) {
-      throw const UnauthorizedError(
-        'Missing OIDC browser binding cookie.',
-        code: 'oidc_binding_missing',
-      );
-    }
-    if (!constantTimeEqualsString(
-      sha256Hex(bindingCookie),
-      storedState.browserBindingHash,
-    )) {
-      throw const UnauthorizedError(
-        'OIDC browser binding verification failed.',
-        code: 'oidc_binding_mismatch',
-      );
-    }
-
-    final redirectUri = _buildOidcCallbackUri(request);
-    final tokens = await client.exchangeCodeForTokens(
-      code: code.trim(),
-      redirectUri: redirectUri,
-      codeVerifier: storedState.codeVerifier,
-    );
-    final claims = await client.verifyIdToken(
-      idToken: tokens.idToken,
-      expectedNonce: storedState.nonce,
-      accessToken: tokens.accessToken,
-    );
-
-    final userGroups = claims.groups
-        .map((group) => group.trim().toLowerCase())
-        .where((group) => group.isNotEmpty)
-        .toSet();
-    if (config.oidcAllowedGroups.isNotEmpty &&
-        userGroups.intersection(config.oidcAllowedGroups).isEmpty) {
-      throw const ForbiddenError(
-        'Your account is not a member of an authorized group.',
-        code: 'oidc_group_denied',
-      );
-    }
-
-    final hasAdminGroup =
-        config.oidcAdminGroups.isNotEmpty &&
-        userGroups.intersection(config.oidcAdminGroups).isNotEmpty;
-    final hasAdultGroup =
-        config.oidcAdultGroups.isNotEmpty &&
-        userGroups.intersection(config.oidcAdultGroups).isNotEmpty;
-
-    final user = _provisionOrUpdateOidcUser(
-      claims: claims,
-      hasAdminGroup: hasAdminGroup,
-      hasAdultGroup: hasAdultGroup,
-    );
-
-    final session = _issueSession(user, request);
-    final clearBinding = _formatCookie(
-      name: oidcBindingCookieName,
-      value: '',
-      path: oidcCallbackPath,
-      maxAgeSeconds: 0,
-      secure: _shouldUseSecureCookies(request),
-    );
-
-    return OidcCallbackResult(
-      session: session,
-      redirectPath: storedState.redirectPath,
-      clearBrowserBindingCookie: clearBinding,
-    );
-  }
+  }) => _oidcFlow.handleCallback(
+    request: request,
+    code: code,
+    state: state,
+    error: error,
+  );
 
   /// Creates a per-user API key, storing only its SHA-256 digest and returning
   /// the plaintext secret exactly once.
@@ -605,7 +462,7 @@ class AuthService {
     }
     final rawKey = 'us_${_generateRandomToken(32)}';
     final prefix = rawKey.substring(0, 10);
-    final record = database.createApiKey(
+    final record = database.auth.createApiKey(
       userId: user.id,
       name: trimmedName,
       keyPrefix: prefix,
@@ -621,19 +478,19 @@ class AuthService {
 
   /// Lists personal API key metadata for [user].
   List<Map<String, Object?>> listPersonalApiKeys(UserRecord user) => database
+      .auth
       .listApiKeysForUser(user.id)
       .map(PortalSerializers.personalApiKey)
       .toList(growable: false);
 
   /// Revokes a personal API key owned by [user].
   void deletePersonalApiKey({required UserRecord user, required int apiKeyId}) {
-    final deleted = database.deleteApiKey(apiKeyId, userId: user.id);
+    final deleted = database.auth.deleteApiKey(apiKeyId, userId: user.id);
     if (!deleted) {
       throw NotFoundError('API key $apiKeyId was not found.');
     }
   }
 
-  /// Computes whether `Set-Cookie` should emit the `Secure` attribute.
   bool _shouldUseSecureCookies(AuthRequestContext request) {
     final publicUrl = config.publicBaseUrl;
     if (publicUrl != null && publicUrl.toLowerCase().startsWith('https://')) {
@@ -655,15 +512,15 @@ class AuthService {
 
   AuthContext _authenticateApiKey(String rawKey) {
     final keyHash = sha256Hex(rawKey);
-    final record = database.getApiKeyByHash(keyHash);
+    final record = database.auth.getApiKeyByHash(keyHash);
     if (record == null || !constantTimeEqualsString(record.keyHash, keyHash)) {
       throw const UnauthorizedError('Invalid API key.');
     }
-    final user = database.getUserById(record.userId);
+    final user = database.users.getUserById(record.userId);
     if (user == null || !user.isActive) {
       throw const UnauthorizedError('API key account is inactive.');
     }
-    database.touchApiKeyLastUsed(record.id, now: _clock());
+    database.auth.touchApiKeyLastUsed(record.id, now: _clock());
     final serverAllowAdult = PortalSerializers.readServerAllowAdult(
       database,
       config,
@@ -729,7 +586,7 @@ class AuthService {
     required bool isExternalAdmin,
   }) {
     for (var attempt = 0; attempt < 3; attempt++) {
-      final existing = database.getUserByUsername(remoteUser);
+      final existing = database.users.getUserByUsername(remoteUser);
       if (existing != null) {
         if (!existing.isActive) {
           throw const UnauthorizedError('Account is disabled.');
@@ -742,7 +599,7 @@ class AuthService {
         if ((remoteName != null && remoteName != existing.displayName) ||
             (remoteEmail != null && remoteEmail != existing.email) ||
             nextRole != existing.role) {
-          return database.updateUser(
+          return database.users.updateUser(
             existing.id,
             displayName: remoteName,
             email: remoteEmail,
@@ -756,16 +613,16 @@ class AuthService {
 
       try {
         beforeCreateExternalUser?.call(remoteUser, attempt);
-        final isFirstUser = database.countUsers() == 0;
+        final isFirstUser = database.users.countUsers() == 0;
         return !hasExplicitAdminPolicy && isFirstUser
-            ? database.createInitialAdmin(
+            ? database.users.createInitialAdmin(
                 username: remoteUser,
                 displayName: remoteName ?? remoteUser,
                 email: remoteEmail,
                 allowAdult: false,
                 now: _clock(),
               )
-            : database.createUser(
+            : database.users.createUser(
                 username: remoteUser,
                 displayName: remoteName ?? remoteUser,
                 email: remoteEmail,
@@ -784,97 +641,11 @@ class AuthService {
     throw const ConflictError('Unable to provision external user.');
   }
 
-  UserRecord _provisionOrUpdateOidcUser({
-    required OidcClaims claims,
-    required bool hasAdminGroup,
-    required bool hasAdultGroup,
-  }) {
-    for (var attempt = 0; attempt < 3; attempt++) {
-      final existing = database.getUserByOidcIdentity(
-        issuer: claims.issuer,
-        subject: claims.subject,
-      );
-      if (existing != null) {
-        if (!existing.isActive) {
-          throw const UnauthorizedError('Account is disabled.');
-        }
-        final nextRole = config.oidcAdminGroups.isNotEmpty
-            ? (hasAdminGroup ? UserRole.admin : UserRole.user)
-            : existing.role;
-        final demotedToUser =
-            existing.role == UserRole.admin && nextRole == UserRole.user;
-        final nextAllowAdult = config.oidcAdultGroups.isNotEmpty
-            ? hasAdultGroup
-            : existing.allowAdult;
-        return database.updateUser(
-          existing.id,
-          displayName: claims.displayName ?? existing.displayName,
-          email: claims.email,
-          role: nextRole,
-          autoApprove: demotedToUser ? false : null,
-          allowAdult: nextAllowAdult,
-          now: _clock(),
-        );
-      }
-
-      try {
-        final isFirstUser = database.countUsers() == 0;
-        final desiredUsername = _allocateUniqueUsername(claims.username);
-        if (isFirstUser && config.oidcAdminGroups.isEmpty) {
-          return database.createInitialAdmin(
-            username: desiredUsername,
-            displayName: claims.displayName ?? claims.username,
-            email: claims.email,
-            allowAdult: config.oidcAdultGroups.isNotEmpty
-                ? hasAdultGroup
-                : false,
-            oidcIssuer: claims.issuer,
-            oidcSubject: claims.subject,
-            now: _clock(),
-          );
-        }
-        return database.createUser(
-          username: desiredUsername,
-          displayName: claims.displayName ?? claims.username,
-          email: claims.email,
-          role: hasAdminGroup ? UserRole.admin : UserRole.user,
-          autoApprove: hasAdminGroup,
-          allowAdult: config.oidcAdultGroups.isNotEmpty ? hasAdultGroup : false,
-          oidcIssuer: claims.issuer,
-          oidcSubject: claims.subject,
-          quotaLimit: defaultQuota,
-          now: _clock(),
-        );
-      } on ConflictError {
-        if (attempt == 2) {
-          rethrow;
-        }
-      }
-    }
-    throw const ConflictError('Unable to provision OIDC user.');
-  }
-
-  String _allocateUniqueUsername(String baseUsername) {
-    final candidate = baseUsername.trim().isEmpty
-        ? 'user'
-        : baseUsername.trim();
-    if (database.getUserByUsername(candidate) == null) {
-      return candidate;
-    }
-    for (var suffix = 2; suffix < 1000; suffix++) {
-      final numbered = '$candidate-$suffix';
-      if (database.getUserByUsername(numbered) == null) {
-        return numbered;
-      }
-    }
-    return '$candidate-${_generateRandomToken(4)}';
-  }
-
   IssuedSession _issueSession(UserRecord user, AuthRequestContext request) {
     final rawToken = _generateRandomToken(32);
     final now = _clock().toUtc();
-    database.deleteExpiredSessions(now: now);
-    database.createSession(
+    database.auth.deleteExpiredSessions(now: now);
+    database.auth.createSession(
       tokenHash: sha256Hex(rawToken),
       userId: user.id,
       expiresAt: now.add(sessionDuration),
@@ -894,27 +665,6 @@ class AuthService {
     );
   }
 
-  String _buildOidcCallbackUri(AuthRequestContext request) {
-    final origin =
-        config.publicBaseUrl ??
-        extractRequestOrigin(
-          requestUri: request.uri,
-          directHost: request.remoteAddress,
-          forwardedHostLines:
-              request.headersAll['x-forwarded-host'] ?? const <String>[],
-          forwardedProtocolLines:
-              request.headersAll['x-forwarded-proto'] ?? const <String>[],
-          policy: config.trustedProxies,
-          publicBaseUrl: config.publicBaseUrl,
-        );
-    if (origin == null) {
-      throw const ValidationError(
-        'Unable to determine public callback origin for OIDC.',
-      );
-    }
-    return '$origin$oidcCallbackPath';
-  }
-
   String _resolveClientIp(AuthRequestContext request) {
     return extractClientIp(
       directHost: request.remoteAddress,
@@ -922,57 +672,6 @@ class AuthService {
           request.headersAll['x-forwarded-for'] ?? const <String>[],
       policy: config.trustedProxies,
     );
-  }
-
-  int get _effectiveMaxFailedUserAttempts =>
-      min(maxFailedUserAttempts, loginRateLimiter.maxRequests);
-
-  void _ensureUserLoginAllowed(String key) {
-    final now = _clock().toUtc();
-    final window = loginRateLimiter.window;
-    final cutoff = now.subtract(window);
-    final timestamps = _userLoginAttempts.remove(key);
-    if (timestamps == null) {
-      return;
-    }
-    while (timestamps.isNotEmpty && !timestamps.first.isAfter(cutoff)) {
-      timestamps.removeFirst();
-    }
-    if (timestamps.isEmpty) {
-      return;
-    }
-    _userLoginAttempts[key] = timestamps;
-    if (timestamps.length >= _effectiveMaxFailedUserAttempts) {
-      final retryAfter = timestamps.first.add(window).difference(now);
-      throw RateLimitError(
-        'Rate limit exceeded. Try again later.',
-        retryAfter: retryAfter.isNegative ? Duration.zero : retryAfter,
-      );
-    }
-  }
-
-  void _recordFailedUserLogin(String key) {
-    final now = _clock().toUtc();
-    final window = loginRateLimiter.window;
-    final cutoff = now.subtract(window);
-    var timestamps = _userLoginAttempts.remove(key);
-    if (timestamps == null) {
-      if (_userLoginAttempts.length >= loginRateLimiter.maxBuckets) {
-        _userLoginAttempts.removeWhere(
-          (_, bucket) => bucket.isEmpty || !bucket.last.isAfter(cutoff),
-        );
-        if (_userLoginAttempts.length >= loginRateLimiter.maxBuckets) {
-          _userLoginAttempts.remove(_userLoginAttempts.keys.first);
-        }
-      }
-      timestamps = Queue<DateTime>();
-    } else {
-      while (timestamps.isNotEmpty && !timestamps.first.isAfter(cutoff)) {
-        timestamps.removeFirst();
-      }
-    }
-    timestamps.addLast(now);
-    _userLoginAttempts[key] = timestamps;
   }
 
   static void _enforcePasswordPolicy(String password) {
@@ -1028,7 +727,7 @@ class AuthService {
     final candidate = values.first.trim();
     if (candidate.isEmpty ||
         candidate.contains(',') ||
-        _containsControlCharacters(candidate)) {
+        containsControlCharacters(candidate)) {
       return null;
     }
     return candidate;
@@ -1043,7 +742,7 @@ class AuthService {
       return null;
     }
     final candidate = values.first.trim();
-    if (candidate.isEmpty || _containsControlCharacters(candidate)) {
+    if (candidate.isEmpty || containsControlCharacters(candidate)) {
       return null;
     }
     return candidate;
@@ -1056,7 +755,7 @@ class AuthService {
     }
     final groups = <String>{};
     for (final line in values) {
-      if (_containsControlCharacters(line)) {
+      if (containsControlCharacters(line)) {
         return const <String>{};
       }
       for (final token in line.split(',')) {
@@ -1108,30 +807,6 @@ class AuthService {
       buffer.write('; Secure');
     }
     return buffer.toString();
-  }
-
-  static String _sanitizeRedirectPath(String? rawRedirect) {
-    if (rawRedirect == null || rawRedirect.trim().isEmpty) {
-      return '/';
-    }
-    final trimmed = rawRedirect.trim();
-    if (!trimmed.startsWith('/') ||
-        trimmed.startsWith('//') ||
-        trimmed.contains(r'\') ||
-        _containsControlCharacters(trimmed)) {
-      return '/';
-    }
-    return trimmed;
-  }
-
-  static bool _containsControlCharacters(String value) {
-    for (var index = 0; index < value.length; index++) {
-      final codeUnit = value.codeUnitAt(index);
-      if (codeUnit < 0x20 || codeUnit == 0x7f) {
-        return true;
-      }
-    }
-    return false;
   }
 
   static String _generateRandomToken(int byteCount) {

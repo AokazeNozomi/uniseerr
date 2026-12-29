@@ -1,19 +1,38 @@
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { KeyRound, Loader2, LogIn, RefreshCw, ShieldAlert, Sparkles } from 'lucide-react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { apiFetch, ApiError } from '../core/api/client';
+import { useLocation, useSearchParams } from 'react-router-dom';
+import { getAuthStatus, loginLocal, setupAdmin } from '../core/api/auth';
+import { ApiError } from '../core/api/client';
+import { queryKeys } from '../core/api/queryKeys';
 import type { AuthStatus } from '../core/api/types';
 
 const AuthContext = createContext<AuthStatus | null>(null);
 const SessionResetContext = createContext<(() => Promise<void>) | null>(null);
+const inFlightSessionResets = new WeakMap<QueryClient, Promise<void>>();
 
-export async function resetSessionQueries(queryClient: QueryClient): Promise<void> {
-  const nonAuthFilter = { predicate: (query: { queryKey: readonly unknown[] }) => query.queryKey[0] !== 'auth-status' };
-  await queryClient.cancelQueries(nonAuthFilter);
-  queryClient.removeQueries(nonAuthFilter);
-  queryClient.getMutationCache().clear();
-  await queryClient.refetchQueries({ queryKey: ['auth-status'] });
-  queryClient.removeQueries(nonAuthFilter);
+export function resetSessionQueries(queryClient: QueryClient): Promise<void> {
+  const existing = inFlightSessionResets.get(queryClient);
+  if (existing) {
+    return existing;
+  }
+
+  const run = (async () => {
+    const nonAuthFilter = {
+      predicate: (query: { queryKey: readonly unknown[] }) =>
+        query.queryKey[0] !== queryKeys.authStatus[0],
+    };
+    await queryClient.cancelQueries(nonAuthFilter);
+    queryClient.removeQueries(nonAuthFilter);
+    queryClient.getMutationCache().clear();
+    await queryClient.refetchQueries({ queryKey: queryKeys.authStatus });
+    queryClient.removeQueries(nonAuthFilter);
+  })().finally(() => {
+    inFlightSessionResets.delete(queryClient);
+  });
+
+  inFlightSessionResets.set(queryClient, run);
+  return run;
 }
 
 export function useAuth(): AuthStatus {
@@ -50,8 +69,8 @@ export function AuthGate({
 }) {
   const queryClient = useQueryClient();
   const statusQuery = useQuery({
-    queryKey: ['auth-status'],
-    queryFn: () => apiFetch<AuthStatus>('/api/v1/auth/status'),
+    queryKey: queryKeys.authStatus,
+    queryFn: ({ signal }) => getAuthStatus(signal),
     retry: false,
   });
 
@@ -142,6 +161,8 @@ function AuthScreen({
   onRetry: () => void;
   onAuthenticated: () => Promise<void>;
 }) {
+  const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -149,10 +170,8 @@ function AuthScreen({
   const [submitting, setSubmitting] = useState(false);
   const autoRedirectedRef = useRef(false);
 
-  const rawUrlAuthError =
-    typeof window !== 'undefined'
-      ? new URLSearchParams(window.location.search).get('error')?.trim().toLowerCase() ?? null
-      : null;
+  const oidcLoginHref = `${OIDC_LOGIN_PATH}?redirect=${encodeURIComponent(`${location.pathname}${location.search}`)}`;
+  const rawUrlAuthError = searchParams.get('error')?.trim().toLowerCase() ?? null;
   const mappedUrlAuthError =
     rawUrlAuthError && Object.prototype.hasOwnProperty.call(KNOWN_AUTH_ERROR_MESSAGES, rawUrlAuthError)
       ? KNOWN_AUTH_ERROR_MESSAGES[rawUrlAuthError]
@@ -178,9 +197,9 @@ function AuthScreen({
       !autoRedirectedRef.current
     ) {
       autoRedirectedRef.current = true;
-      onRedirect(OIDC_LOGIN_PATH);
+      onRedirect(oidcLoginHref);
     }
-  }, [isOidc, status.oidcAutoLogin, status.allowLocalFallback, authError, onRedirect]);
+  }, [isOidc, status.oidcAutoLogin, status.allowLocalFallback, authError, onRedirect, oidcLoginHref]);
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -193,14 +212,20 @@ function AuthScreen({
 
     setSubmitting(true);
     try {
-      const endpoint = isSetup ? '/api/v1/auth/setup' : '/api/v1/auth/login';
-      const body = isSetup
-        ? { username: username.trim(), email: email.trim() || undefined, password }
-        : { username: username.trim(), password };
-      await apiFetch(endpoint, {
-        method: 'POST',
-        body: JSON.stringify(body),
-      });
+      if (isSetup) {
+        await setupAdmin({
+          username: username.trim(),
+          email: email.trim() || undefined,
+          password,
+        });
+      } else {
+        await loginLocal({ username: username.trim(), password });
+      }
+      if (searchParams.has('error')) {
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.delete('error');
+        setSearchParams(nextParams, { replace: true });
+      }
       await onAuthenticated();
     } catch (error) {
       if (error instanceof ApiError) {
@@ -258,7 +283,7 @@ function AuthScreen({
           <div className="space-y-5">
             {isOidc ? (
               <a
-                href={OIDC_LOGIN_PATH}
+                href={oidcLoginHref}
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500"
               >
                 <KeyRound className="h-4 w-4" />

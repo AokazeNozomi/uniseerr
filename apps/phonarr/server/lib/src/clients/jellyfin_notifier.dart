@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
+import 'package:meta/meta.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Debounced Jellyfin library refresh notifier using `X-Emby-Token`.
@@ -90,6 +91,7 @@ final class JellyfinNotifier {
     }
   }
 
+  @visibleForTesting
   bool get hasPendingRefresh => _pendingRefresh;
 
   void dispose() {

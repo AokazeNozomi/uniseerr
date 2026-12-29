@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ChevronLeft,
   ChevronRight,
@@ -11,15 +13,24 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { isAbortError, useBusyIds, useLatestRequest } from './async';
+import { arrRequestJson, type ArrAuthStatus } from './api';
 import {
   BrowseDetailModal,
   isAdultContentRating,
   type ArrCatalogDetail,
   type ArrCatalogItem,
 } from './BrowseDetailModal';
-import { ApiError, isSafeHttpOrRelativeUrl, requestJson } from './http';
-import { useAppRoute } from './router';
+import { isSafeHttpOrRelativeUrl } from './http';
+import { useBusyIds } from './primitives/hooks';
+import {
+  arrQueryKeys,
+  buildLibraryKeys,
+  buildQueuedKeys,
+  formatActionError,
+  useArrApi,
+  useArrQueue,
+  useArrRequests,
+} from './queries';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 import { useToast } from './Toast';
 import { Badge, ErrorBanner } from './ui';
@@ -39,12 +50,7 @@ export type BrowseViewMode = 'grid' | 'table';
 
 export interface ArrBrowseViewProps {
   appName: string;
-  username?: string | null;
-  onOpenExtensions: () => void;
   aspect?: BrowseAspect;
-  libraryKeys?: ReadonlySet<string>;
-  queuedKeys?: ReadonlySet<string>;
-  onQueued?: (item: ArrCatalogItem) => void;
 }
 
 function itemMediaKey(item: Pick<ArrCatalogItem, 'providerId' | 'externalId'>): string {
@@ -65,59 +71,164 @@ function selectDefaultProvider(providers: readonly ArrCatalogProvider[]): string
   return downloadable?.id ?? providers[0]?.id ?? '';
 }
 
-export function ArrBrowseView({
-  appName,
-  username,
-  onOpenExtensions,
-  aspect = 'portrait',
-  libraryKeys,
-  queuedKeys,
-  onQueued,
-}: ArrBrowseViewProps) {
+export function ArrBrowseView({ appName, aspect = 'portrait' }: ArrBrowseViewProps) {
+  const api = useArrApi();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const toast = useToast();
-  const { searchParams, updateParams } = useAppRoute();
+  const [searchParams, setSearchParams] = useSearchParams();
   const urlProvider = searchParams.get('provider') ?? '';
-
-  const [providers, setProviders] = useState<ArrCatalogProvider[]>([]);
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('');
-  const [loadingProviders, setLoadingProviders] = useState(true);
 
   const [sortMode, setSortMode] = useState<BrowseSortMode>('popular');
   const [viewMode, setViewMode] = useState<BrowseViewMode>('grid');
   const [searchInput, setSearchInput] = useState('');
   const [activeQuery, setActiveQuery] = useState('');
   const [page, setPage] = useState(1);
-
-  const [items, setItems] = useState<ArrCatalogItem[]>([]);
-  const [hasMore, setHasMore] = useState<boolean | undefined>(undefined);
-  const [loadingItems, setLoadingItems] = useState(false);
-  const [locallyQueuedKeys, setLocallyQueuedKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-
-  const [selectedItem, setSelectedItem] = useState<ArrCatalogItem | null>(null);
-  const [detail, setDetail] = useState<ArrCatalogDetail | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
-  const [requesting, setRequesting] = useState(false);
   const [needsTranslation, setNeedsTranslation] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+
+  const [openModal, setOpenModal] = useState<{ item: ArrCatalogItem; sessionId: number } | null>(
+    null,
+  );
+  const [modalError, setModalError] = useState<{ sessionId: number; message: string } | null>(
+    null,
+  );
+  const modalCounterRef = useRef(0);
+  const openModalSessionRef = useRef<number | null>(null);
 
   const { addBusyId, removeBusyId, isBusy } = useBusyIds();
-  const providersRequest = useLatestRequest();
-  const itemsRequest = useLatestRequest();
-  const detailRequest = useLatestRequest();
-  const activeModalRef = useRef<{ generation: number; itemKey: string | null }>({
-    generation: 0,
-    itemKey: null,
+
+  const providersQuery = useQuery({
+    queryKey: arrQueryKeys.catalogProviders,
+    queryFn: async ({ signal }) => {
+      const status = await arrRequestJson<{ providers?: ArrCatalogProvider[] }>(
+        '/api/v1/system/status',
+        { signal },
+      );
+      return (status.providers ?? []).filter((provider) => provider.enabled);
+    },
   });
-  const urlProviderRef = useRef(urlProvider);
+
+  const providers = useMemo(() => providersQuery.data ?? [], [providersQuery.data]);
+
+  const selectedProviderId = useMemo(() => {
+    if (providers.length === 0) return '';
+    if (urlProvider && providers.some((provider) => provider.id === urlProvider)) {
+      return urlProvider;
+    }
+    return selectDefaultProvider(providers);
+  }, [providers, urlProvider]);
 
   useEffect(() => {
-    urlProviderRef.current = urlProvider;
-  }, [urlProvider]);
+    if (!providersQuery.isSuccess || !selectedProviderId || urlProvider === selectedProviderId) {
+      return;
+    }
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.set('provider', selectedProviderId);
+        return next;
+      },
+      { replace: true },
+    );
+  }, [providersQuery.isSuccess, selectedProviderId, setSearchParams, urlProvider]);
+
+  const previousProviderRef = useRef<string>('');
+  useEffect(() => {
+    if (previousProviderRef.current && previousProviderRef.current !== selectedProviderId) {
+      setPage(1);
+      setNeedsTranslation(false);
+    }
+    previousProviderRef.current = selectedProviderId;
+  }, [selectedProviderId]);
 
   const selectedProvider = providers.find((provider) => provider.id === selectedProviderId) ?? null;
+  const isMetadataOnly = selectedProvider?.ecosystem === 'metadata';
+
+  const libraryQuery = useQuery({
+    queryKey: arrQueryKeys.library,
+    queryFn: ({ signal }) => api.getLibrary!(signal),
+    enabled: Boolean(api.getLibrary),
+  });
+  const queueQuery = useArrQueue();
+  const requestsQuery = useArrRequests();
+
+  const libraryKeys = useMemo(() => buildLibraryKeys(libraryQuery.data), [libraryQuery.data]);
+  const queuedKeys = useMemo(
+    () => buildQueuedKeys(queueQuery.data, requestsQuery.data),
+    [queueQuery.data, requestsQuery.data],
+  );
+
+  const trimmedActiveQuery = activeQuery.trim();
+  const itemsQuery = useQuery({
+    queryKey: arrQueryKeys.catalogItems(selectedProviderId, sortMode, trimmedActiveQuery, page),
+    enabled: Boolean(selectedProviderId),
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams({
+        providerId: selectedProviderId,
+        page: String(page),
+      });
+      const endpoint = trimmedActiveQuery
+        ? `/api/v1/catalog/search?${params.toString()}&query=${encodeURIComponent(trimmedActiveQuery)}`
+        : `/api/v1/catalog/browse?${params.toString()}&sort=${encodeURIComponent(sortMode)}`;
+      return arrRequestJson<{ items?: ArrCatalogItem[]; hasMore?: boolean }>(endpoint, {
+        signal,
+      });
+    },
+  });
+
+  const items = itemsQuery.data?.items ?? [];
+  const hasMore =
+    typeof itemsQuery.data?.hasMore === 'boolean' ? itemsQuery.data.hasMore : undefined;
+
+  const selectedItem = openModal?.item ?? null;
+  const detailQuery = useQuery({
+    queryKey: arrQueryKeys.catalogDetail(
+      selectedItem?.providerId ?? '',
+      selectedItem?.externalId ?? '',
+    ),
+    enabled: Boolean(selectedItem),
+    queryFn: ({ signal }) =>
+      arrRequestJson<ArrCatalogDetail>(
+        `/api/v1/catalog/${encodeURIComponent(selectedItem!.providerId)}/${encodeURIComponent(selectedItem!.externalId)}`,
+        { signal },
+      ),
+  });
+
+  const getRequestedBy = () =>
+    queryClient.getQueryData<ArrAuthStatus>(arrQueryKeys.authStatus)?.username ?? 'admin';
+
+  const submitQueueMutation = useMutation({
+    mutationFn: async ({
+      item,
+      translate,
+    }: {
+      item: ArrCatalogItem;
+      translate: boolean;
+      source: 'quick' | 'modal';
+      sessionId?: number;
+    }) => {
+      const response = await arrRequestJson('/api/v1/requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          providerId: item.providerId,
+          externalId: item.externalId,
+          title: item.title,
+          requestedBy: getRequestedBy(),
+          translate,
+          creators: item.creators ?? [],
+          tags: item.tags ?? [],
+          options: {
+            isAdult: isAdultContentRating(item.contentRating),
+          },
+        }),
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: arrQueryKeys.queue }),
+        queryClient.invalidateQueries({ queryKey: arrQueryKeys.requests }),
+      ]);
+      return response;
+    },
+  });
 
   const providerOptions = useMemo<SearchableSelectOption[]>(() => {
     const downloadable = providers
@@ -137,118 +248,32 @@ export function ArrBrowseView({
     return [...downloadable, ...metadataOnly];
   }, [providers]);
 
-  const loadProviders = useCallback(async () => {
-    const handle = providersRequest.begin();
-    setLoadingProviders(true);
-    setError(null);
-    try {
-      const status = await requestJson<{ providers?: ArrCatalogProvider[] }>(
-        '/api/v1/system/status',
-        { signal: handle.signal },
-      );
-      if (!handle.isCurrent()) return;
-      const enabled = (status.providers ?? []).filter((provider) => provider.enabled);
-      setProviders(enabled);
-      const requestedProvider = urlProviderRef.current;
-      const nextProviderId =
-        requestedProvider && enabled.some((provider) => provider.id === requestedProvider)
-          ? requestedProvider
-          : selectDefaultProvider(enabled);
-      setSelectedProviderId(nextProviderId);
-      if (nextProviderId && requestedProvider !== nextProviderId) {
-        updateParams({ provider: nextProviderId }, { replace: true });
-      }
-    } catch (caught) {
-      if (!handle.isCurrent() || isAbortError(caught)) return;
-      setError(
-        caught instanceof ApiError ? caught.message : `Failed to load ${appName} extensions.`,
-      );
-    } finally {
-      if (handle.isCurrent()) {
-        setLoadingProviders(false);
-      }
-    }
-  }, [appName, providersRequest, updateParams]);
-
-  useEffect(() => {
-    void loadProviders();
-  }, [loadProviders]);
-
-  useEffect(() => {
-    if (!urlProvider || providers.length === 0) return;
-    if (
-      urlProvider !== selectedProviderId &&
-      providers.some((provider) => provider.id === urlProvider)
-    ) {
-      setSelectedProviderId(urlProvider);
-      setPage(1);
-      setNeedsTranslation(false);
-    }
-  }, [providers, selectedProviderId, urlProvider]);
-
-  const loadItems = useCallback(async () => {
-    if (!selectedProviderId) {
-      itemsRequest.cancel();
-      setItems([]);
-      setHasMore(undefined);
-      setLoadingItems(false);
-      return;
-    }
-    const handle = itemsRequest.begin();
-    setLoadingItems(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams({
-        providerId: selectedProviderId,
-        page: String(page),
-      });
-      const endpoint = activeQuery.trim()
-        ? `/api/v1/catalog/search?${params.toString()}&query=${encodeURIComponent(activeQuery.trim())}`
-        : `/api/v1/catalog/browse?${params.toString()}&sort=${encodeURIComponent(sortMode)}`;
-      const payload = await requestJson<{ items?: ArrCatalogItem[]; hasMore?: boolean }>(endpoint, {
-        signal: handle.signal,
-      });
-      if (!handle.isCurrent()) return;
-      setItems(payload.items ?? []);
-      setHasMore(typeof payload.hasMore === 'boolean' ? payload.hasMore : undefined);
-    } catch (caught) {
-      if (!handle.isCurrent() || isAbortError(caught)) return;
-      setError(caught instanceof ApiError ? caught.message : 'Failed to load catalog items.');
-      setItems([]);
-      setHasMore(undefined);
-    } finally {
-      if (handle.isCurrent()) {
-        setLoadingItems(false);
-      }
-    }
-  }, [activeQuery, itemsRequest, page, selectedProviderId, sortMode]);
-
-  useEffect(() => {
-    if (loadingProviders) return;
-    if (selectedProviderId) {
-      void loadItems();
-    } else {
-      itemsRequest.cancel();
-      setItems([]);
-      setHasMore(undefined);
-      setLoadingItems(false);
-    }
-  }, [itemsRequest, loadItems, loadingProviders, selectedProviderId]);
-
   function isInLibrary(item: ArrCatalogItem): boolean {
-    return Boolean(libraryKeys?.has(itemMediaKey(item)));
+    return libraryKeys.has(itemMediaKey(item));
   }
 
   function isQueued(item: ArrCatalogItem): boolean {
-    const key = itemMediaKey(item);
-    return Boolean(queuedKeys?.has(key) || locallyQueuedKeys.has(key));
+    return queuedKeys.has(itemMediaKey(item));
+  }
+
+  function handleCloseModal() {
+    openModalSessionRef.current = null;
+    setOpenModal(null);
+    setModalError(null);
+    setNeedsTranslation(false);
   }
 
   function handleSelectProvider(providerId: string) {
-    setSelectedProviderId(providerId);
     setPage(1);
     setNeedsTranslation(false);
-    updateParams({ provider: providerId }, { replace: true });
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.set('provider', providerId);
+        return next;
+      },
+      { replace: true },
+    );
     handleCloseModal();
   }
 
@@ -264,128 +289,89 @@ export function ArrBrowseView({
     setPage(1);
   }
 
-  function handleCloseModal() {
-    activeModalRef.current = {
-      generation: activeModalRef.current.generation + 1,
-      itemKey: null,
-    };
-    detailRequest.cancel();
-    setLoadingDetail(false);
-    setDetailError(null);
-    setRequesting(false);
-    setSelectedItem(null);
-    setDetail(null);
-    setNeedsTranslation(false);
-  }
-
-  async function submitQueueRequest(item: ArrCatalogItem) {
-    await requestJson('/api/v1/requests', {
-      method: 'POST',
-      body: JSON.stringify({
-        providerId: item.providerId,
-        externalId: item.externalId,
-        title: item.title,
-        requestedBy: username ?? 'admin',
-        translate: needsTranslation,
-        creators: item.creators ?? [],
-        tags: item.tags ?? [],
-        options: {
-          isAdult: isAdultContentRating(item.contentRating),
-        },
-      }),
-    });
-    const key = itemMediaKey(item);
-    setLocallyQueuedKeys((current) => {
-      if (current.has(key)) return current;
-      const next = new Set(current);
-      next.add(key);
-      return next;
-    });
-    onQueued?.(item);
-  }
-
   async function handleQuickQueue(item: ArrCatalogItem) {
     const key = itemMediaKey(item);
     if (isBusy(key) || isMetadataOnly || isInLibrary(item) || isQueued(item)) return;
     addBusyId(key);
     try {
-      await submitQueueRequest(item);
+      await submitQueueMutation.mutateAsync({
+        item,
+        translate: needsTranslation,
+        source: 'quick',
+      });
       setNeedsTranslation(false);
       toast.success(`Queued "${item.title}".`);
     } catch (caught) {
-      toast.error(caught instanceof ApiError ? caught.message : 'Failed to queue request.');
+      toast.error(formatActionError(caught, 'Failed to queue request.'));
     } finally {
       removeBusyId(key);
     }
   }
 
-  async function handleOpenItem(item: ArrCatalogItem) {
-    activeModalRef.current = {
-      generation: activeModalRef.current.generation + 1,
-      itemKey: itemMediaKey(item),
-    };
-    const handle = detailRequest.begin();
-    setSelectedItem(item);
-    setDetail(null);
-    setDetailError(null);
-    setRequesting(false);
-    setLoadingDetail(true);
-    try {
-      const loaded = await requestJson<ArrCatalogDetail>(
-        `/api/v1/catalog/${encodeURIComponent(item.providerId)}/${encodeURIComponent(item.externalId)}`,
-        { signal: handle.signal },
-      );
-      if (!handle.isCurrent()) return;
-      setDetail(loaded);
-    } catch (caught) {
-      if (!handle.isCurrent() || isAbortError(caught)) return;
-      setDetailError(caught instanceof ApiError ? caught.message : 'Failed to load item details.');
-    } finally {
-      if (handle.isCurrent()) {
-        setLoadingDetail(false);
-      }
-    }
+  function handleOpenItem(item: ArrCatalogItem) {
+    modalCounterRef.current += 1;
+    const sessionId = modalCounterRef.current;
+    openModalSessionRef.current = sessionId;
+    setModalError(null);
+    setOpenModal({ item, sessionId });
   }
 
   async function handleDownload(target: ArrCatalogDetail) {
-    const targetItemKey = itemMediaKey(target);
-    const requestGeneration = activeModalRef.current.generation;
-    const isSameModalOpen = () =>
-      activeModalRef.current.generation === requestGeneration &&
-      activeModalRef.current.itemKey === targetItemKey;
-
-    setRequesting(true);
-    setDetailError(null);
+    if (!openModal) return;
+    const sessionId = openModal.sessionId;
+    setModalError(null);
     try {
-      await submitQueueRequest(target);
+      await submitQueueMutation.mutateAsync({
+        item: target,
+        translate: needsTranslation,
+        source: 'modal',
+        sessionId,
+      });
       toast.success(`Queued "${target.title}" for download.`);
-      if (!isSameModalOpen()) return;
-      activeModalRef.current = {
-        generation: activeModalRef.current.generation + 1,
-        itemKey: null,
-      };
-      detailRequest.cancel();
-      setRequesting(false);
-      setSelectedItem(null);
-      setDetail(null);
-      setDetailError(null);
-      setNeedsTranslation(false);
+      if (openModalSessionRef.current === sessionId) {
+        openModalSessionRef.current = null;
+        setOpenModal(null);
+        setModalError(null);
+        setNeedsTranslation(false);
+      }
     } catch (caught) {
-      if (!isSameModalOpen()) return;
-      setDetailError(
-        caught instanceof ApiError ? caught.message : 'Failed to queue download request.',
-      );
-    } finally {
-      if (isSameModalOpen()) {
-        setRequesting(false);
+      if (openModalSessionRef.current === sessionId) {
+        setModalError({
+          sessionId,
+          message: formatActionError(caught, 'Failed to queue download request.'),
+        });
       }
     }
   }
 
-  const isMetadataOnly = selectedProvider?.ecosystem === 'metadata';
+  const loadingProviders = providersQuery.isPending;
+  const loadingItems = itemsQuery.isFetching;
+  const browseError = providersQuery.error
+    ? formatActionError(providersQuery.error, `Failed to load ${appName} extensions.`)
+    : itemsQuery.error
+      ? formatActionError(itemsQuery.error, 'Failed to load catalog items.')
+      : null;
+
   const nextDisabled =
-    loadingItems || (hasMore === undefined ? items.length === 0 : !hasMore);
+    itemsQuery.isPending ||
+    itemsQuery.isFetching ||
+    (hasMore === undefined ? items.length === 0 : !hasMore);
+
+  const detail = detailQuery.data ?? null;
   const detailCoverUrl = detail ? resolveCoverUrl(detail.coverRef) : null;
+  const activeModalError =
+    openModal && modalError?.sessionId === openModal.sessionId
+      ? modalError.message
+      : detailQuery.error
+        ? formatActionError(detailQuery.error, 'Failed to load item details.')
+        : null;
+  const modalRequesting = Boolean(
+    openModal &&
+      submitQueueMutation.isPending &&
+      submitQueueMutation.variables?.source === 'modal' &&
+      submitQueueMutation.variables.sessionId === openModal.sessionId,
+  );
+
   const coverAspectClass = aspect === 'portrait' ? 'aspect-[2/3]' : 'aspect-[4/3]';
   const gridColumnsClass =
     aspect === 'portrait'
@@ -398,7 +384,9 @@ export function ArrBrowseView({
         <h1 className="text-2xl font-semibold tracking-tight text-white">Browse</h1>
         <button
           type="button"
-          onClick={() => void (providers.length > 0 ? loadItems() : loadProviders())}
+          onClick={() =>
+            void (providers.length > 0 ? itemsQuery.refetch() : providersQuery.refetch())
+          }
           disabled={loadingProviders || loadingItems}
           className="inline-flex items-center gap-2 rounded-lg border border-[#232B40] bg-[#111520] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-[#192033] disabled:opacity-50"
         >
@@ -409,7 +397,7 @@ export function ArrBrowseView({
         </button>
       </div>
 
-      {error ? <ErrorBanner message={error} /> : null}
+      {browseError ? <ErrorBanner message={browseError} /> : null}
 
       {loadingProviders ? (
         <div className="rounded-xl border border-[#1F2638] bg-[#111520] p-10 text-center text-sm text-slate-400">
@@ -426,7 +414,7 @@ export function ArrBrowseView({
           </p>
           <button
             type="button"
-            onClick={onOpenExtensions}
+            onClick={() => navigate('/extensions')}
             className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-[var(--arr-accent-btn-bg)] px-4 py-2 text-sm font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)]"
           >
             <Puzzle className="h-4 w-4" />
@@ -546,14 +534,14 @@ export function ArrBrowseView({
                   type="checkbox"
                   checked={needsTranslation}
                   onChange={(event) => setNeedsTranslation(event.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-[#263049] bg-[#0B0D14] accent-[var(--arr-accent-btn-bg)]"
+                  className="h-3.5 w-3.5 rounded border-[#263049] bg-[#0B0D14] accent-[var(--arr-accent-500)]"
                 />
                 Needs translation (KeigoSub)
               </label>
             </div>
           ) : null}
 
-          {loadingItems ? (
+          {itemsQuery.isPending ? (
             <div className="rounded-xl border border-[#1F2638] bg-[#111520] p-10 text-center text-sm text-slate-400">
               Loading catalog…
             </div>
@@ -581,7 +569,7 @@ export function ArrBrowseView({
                       >
                         <button
                           type="button"
-                          onClick={() => void handleOpenItem(item)}
+                          onClick={() => handleOpenItem(item)}
                           className="flex flex-1 flex-col text-left"
                         >
                           {coverUrl ? (
@@ -671,7 +659,7 @@ export function ArrBrowseView({
                             <td className="px-4 py-2.5">
                               <button
                                 type="button"
-                                onClick={() => void handleOpenItem(item)}
+                                onClick={() => handleOpenItem(item)}
                                 className="flex items-center gap-3 text-left font-medium text-white hover:text-[var(--arr-accent-text)]"
                               >
                                 {coverUrl ? (
@@ -751,17 +739,17 @@ export function ArrBrowseView({
         </>
       )}
 
-      {selectedItem ? (
+      {openModal ? (
         <BrowseDetailModal
-          selectedItem={selectedItem}
+          selectedItem={openModal.item}
           detail={detail}
           coverUrl={detailCoverUrl}
-          loadingDetail={loadingDetail}
-          detailError={detailError}
-          requesting={requesting}
+          loadingDetail={detailQuery.isPending}
+          detailError={activeModalError}
+          requesting={modalRequesting}
           isMetadataOnly={isMetadataOnly}
-          inLibrary={isInLibrary(selectedItem)}
-          queued={isQueued(selectedItem)}
+          inLibrary={isInLibrary(openModal.item)}
+          queued={isQueued(openModal.item)}
           onClose={handleCloseModal}
           onDownload={(target) => void handleDownload(target)}
         />

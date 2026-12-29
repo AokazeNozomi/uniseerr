@@ -6,9 +6,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/inkarr_models.dart';
 import '../pipeline/cbz_packager.dart';
-import '../pipeline/library_scanner.dart';
 import '../storage/inkarr_database.dart';
-import 'extension_fulfillment_runner.dart';
 import 'library_service.dart';
 
 /// Handles Prowlarr release grabbing, download client polling, cumulative
@@ -300,6 +298,11 @@ final class DownloadImportRunner {
       followLinks: false,
     )) {
       final type = await FileSystemEntity.type(entity.path, followLinks: false);
+      if (type == FileSystemEntityType.link) {
+        throw TerminalJobError(
+          'Refusing to import symlink inside download directory "${entity.path}".',
+        );
+      }
       if (type != FileSystemEntityType.file) {
         continue;
       }

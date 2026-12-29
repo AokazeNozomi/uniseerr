@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 
 import '../errors/domain_errors.dart';
+import 'http_io_helpers.dart';
 import 'public_http_client.dart';
 import 'url_policy.dart';
 
@@ -158,7 +159,7 @@ final class ConfiguredProxyHttpClient extends http.BaseClient {
     }
   }
 
-  static final Object _deadlineZoneKey = Object();
+  static final Object _requestContextZoneKey = Object();
 
   final Uri _proxyUri;
   final bool httpsOnly;
@@ -172,22 +173,25 @@ final class ConfiguredProxyHttpClient extends http.BaseClient {
   final HttpClient _httpClient;
   bool _closed = false;
 
-  Duration _remainingTimeout() {
-    final deadline = Zone.current[_deadlineZoneKey] as DateTime?;
-    if (deadline == null) {
-      return timeout;
-    }
-    final remaining = deadline.difference(DateTime.now());
-    if (remaining <= Duration.zero) {
-      throw const UpstreamError('Outbound proxy request timed out.');
-    }
-    return remaining;
-  }
+  _ProxyRequestContext? get _currentRequestContext =>
+      Zone.current[_requestContextZoneKey] as _ProxyRequestContext?;
+
+  Duration _remainingTimeout() => remainingDeadlineDuration(
+    _currentRequestContext?.deadline,
+    timeout,
+    timeoutMessage: 'Outbound proxy request timed out.',
+  );
 
   Future<List<InternetAddress>> _resolveProxyAddresses(
     String targetHost,
     Duration Function() remainingTimeout,
   ) async {
+    final preResolved = _currentRequestContext?.proxyAddresses;
+    if (preResolved != null &&
+        preResolved.isNotEmpty &&
+        targetHost.trim().toLowerCase() == _proxyUri.host.toLowerCase()) {
+      return preResolved;
+    }
     if (!allowPrivateProxyHost) {
       return assertPublicHostResolution(
         targetHost,
@@ -261,6 +265,32 @@ final class ConfiguredProxyHttpClient extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    return _sendInternal(request);
+  }
+
+  /// Sends [request] reusing already-validated [targetAddresses] and optional
+  /// [proxyAddresses] so callers like `OutboundHttpExecutor` avoid redundant
+  /// DNS lookups on the same hop.
+  Future<http.StreamedResponse> sendWithResolvedHosts(
+    http.BaseRequest request, {
+    required List<InternetAddress> targetAddresses,
+    List<InternetAddress>? proxyAddresses,
+    DateTime? deadline,
+  }) {
+    return _sendInternal(
+      request,
+      targetAlreadyValidated: targetAddresses.isNotEmpty,
+      preResolvedProxyAddresses: proxyAddresses,
+      deadlineOverride: deadline,
+    );
+  }
+
+  Future<http.StreamedResponse> _sendInternal(
+    http.BaseRequest request, {
+    bool targetAlreadyValidated = false,
+    List<InternetAddress>? preResolvedProxyAddresses,
+    DateTime? deadlineOverride,
+  }) async {
     if (_closed) {
       throw StateError('Proxy HTTP client has already been closed.');
     }
@@ -277,36 +307,44 @@ final class ConfiguredProxyHttpClient extends http.BaseClient {
       );
     }
 
-    final deadline = DateTime.now().add(timeout);
+    final deadline = deadlineOverride ?? DateTime.now().add(timeout);
+    final context = _ProxyRequestContext(
+      deadline: deadline,
+      proxyAddresses: preResolvedProxyAddresses,
+    );
     return runZoned(
-      () => _sendWithDeadline(request, validatedUri, deadline),
-      zoneValues: <Object, Object>{_deadlineZoneKey: deadline},
+      () => _sendWithDeadline(
+        request,
+        validatedUri,
+        deadline,
+        targetAlreadyValidated: targetAlreadyValidated,
+      ),
+      zoneValues: <Object, Object>{_requestContextZoneKey: context},
     );
   }
 
   Future<http.StreamedResponse> _sendWithDeadline(
     http.BaseRequest request,
     Uri validatedUri,
-    DateTime deadline,
-  ) async {
-    await assertPublicHostResolution(
-      validatedUri.host,
-      dnsLookup: _dnsLookup,
-      timeout: _remainingTimeout(),
-      label: 'Outbound target host',
-    );
-
-    final openRemaining = _remainingTimeout();
-    final HttpClientRequest ioRequest;
-    final openFuture = _httpClient.openUrl(request.method, validatedUri);
-    try {
-      ioRequest = await openFuture.timeout(openRemaining);
-    } on TimeoutException {
-      unawaited(
-        openFuture.then(abortHttpClientRequest, onError: (Object _) {}),
+    DateTime deadline, {
+    required bool targetAlreadyValidated,
+  }) async {
+    if (!targetAlreadyValidated) {
+      await assertPublicHostResolution(
+        validatedUri.host,
+        dnsLookup: _dnsLookup,
+        timeout: _remainingTimeout(),
+        label: 'Outbound target host',
       );
-      throw const UpstreamError('Outbound proxy request timed out.');
     }
+
+    final ioRequest = await openBoundedHttpRequest(
+      _httpClient,
+      request.method,
+      validatedUri,
+      deadline: deadline,
+      timeoutMessage: 'Outbound proxy request timed out.',
+    );
 
     try {
       ioRequest.followRedirects = false;
@@ -333,35 +371,17 @@ final class ConfiguredProxyHttpClient extends http.BaseClient {
       rethrow;
     }
 
-    final closeRemaining = _remainingTimeout();
-    final HttpClientResponse ioResponse;
-    try {
-      ioResponse = await ioRequest.close().timeout(closeRemaining);
-    } on TimeoutException {
-      abortHttpClientRequest(ioRequest);
-      throw const UpstreamError('Outbound proxy request timed out.');
-    }
-
-    final declaredLength = ioResponse.contentLength >= 0
-        ? ioResponse.contentLength
-        : null;
-    final cappedStream = enforceResponseLimits(
+    final ioResponse = await closeBoundedHttpRequest(
+      ioRequest,
+      deadline: deadline,
+      timeoutMessage: 'Outbound proxy request timed out.',
+    );
+    return buildCappedStreamedResponse(
       ioResponse,
+      request: request,
       maxResponseBytes: maxResponseBytes,
       deadline: deadline,
-      declaredContentLength: declaredLength,
-    );
-    final extracted = extractHttpHeaders(ioResponse.headers);
-    return MultiHeaderStreamedResponse(
-      cappedStream,
-      ioResponse.statusCode,
-      rawHeaders: extracted.rawHeaders,
-      contentLength: declaredLength,
-      request: request,
-      headers: extracted.headers,
-      isRedirect: ioResponse.isRedirect,
       persistentConnection: false,
-      reasonPhrase: ioResponse.reasonPhrase,
     );
   }
 
@@ -373,4 +393,11 @@ final class ConfiguredProxyHttpClient extends http.BaseClient {
     _closed = true;
     _httpClient.close(force: true);
   }
+}
+
+final class _ProxyRequestContext {
+  const _ProxyRequestContext({required this.deadline, this.proxyAddresses});
+
+  final DateTime deadline;
+  final List<InternetAddress>? proxyAddresses;
 }

@@ -7,8 +7,8 @@ import '../storage/issue_repository.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'cover_store.dart';
+import 'notification_service.dart';
 import 'portal_serializers.dart';
-import 'request_service.dart';
 
 /// Handles media issue reporting, comment threads, admin resolution/reopening,
 /// monotonic `AdultPolicy` ratcheting, and adult-isolated notifications.
@@ -16,26 +16,43 @@ class IssueService {
   IssueService({
     required this.database,
     required this.coverStore,
-    required this.requestService,
+    required this.notificationService,
     DateTime Function()? clock,
-  }) : _repository = IssueRepository(database.manager),
-       _clock = clock ?? DateTime.now;
+  }) : _clock = clock ?? DateTime.now;
 
   static const int maxMessageLength = 2000;
+  static const int defaultIssuesPageLimit = 100;
+  static const int maxIssuesPageLimit = 200;
 
   final UniseerrDatabase database;
   final CoverStore coverStore;
-  final RequestService requestService;
-  final IssueRepository _repository;
+  final NotificationService notificationService;
   final DateTime Function() _clock;
 
-  /// Lists visible issues enforcing RBAC ownership and [AdultPolicy].
-  List<Map<String, Object?>> listIssues({
+  IssueRepository get _repository => database.issues;
+
+  /// Lists a paginated slice of visible issues enforcing RBAC ownership,
+  /// [AdultPolicy], and post-ratchet retry so pages do not shrink below
+  /// [limit].
+  Map<String, Object?> listIssues({
     required UserRecord viewer,
     required bool serverAllowAdult,
     String? statusRaw,
     String? issueTypeRaw,
+    String? query,
+    int limit = defaultIssuesPageLimit,
+    int offset = 0,
   }) {
+    if (limit < 1 || limit > maxIssuesPageLimit) {
+      throw const ValidationError(
+        'Query parameter "limit" must be an integer between 1 and $maxIssuesPageLimit.',
+      );
+    }
+    if (offset < 0) {
+      throw const ValidationError(
+        'Query parameter "offset" must be a non-negative integer.',
+      );
+    }
     final statusFilter = statusRaw != null && statusRaw.trim().isNotEmpty
         ? _parseIssueStatus(statusRaw)
         : null;
@@ -46,44 +63,93 @@ class IssueService {
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: viewer.allowAdult,
     );
-    final rows = _repository.listIssues(
-      allowAdult: effectiveAllowAdult,
-      createdByUserId: viewer.role == UserRole.admin ? null : viewer.id,
-      status: statusFilter,
-      issueType: typeFilter,
-    );
-    final visibleRecords = <({MediaIssueRecord record, bool isAdult})>[];
-    for (final record in rows) {
-      final effectiveIsAdult = _resolveIssueAdult(record);
-      var current = record;
-      if (effectiveIsAdult && !record.isAdult) {
-        _repository.ratchetIssueAdult(record.id, now: _clock());
-        coverStore.ratchetCanonicalMediaAdult(record.mediaId);
-        current = _repository.getIssueById(record.id) ?? record;
+    final createdByUserId = viewer.role == UserRole.admin ? null : viewer.id;
+    while (true) {
+      final total = _repository.countIssues(
+        allowAdult: effectiveAllowAdult,
+        createdByUserId: createdByUserId,
+        status: statusFilter,
+        issueType: typeFilter,
+        query: query,
+      );
+      final rows = _repository.listIssues(
+        allowAdult: effectiveAllowAdult,
+        createdByUserId: createdByUserId,
+        status: statusFilter,
+        issueType: typeFilter,
+        query: query,
+        limit: limit,
+        offset: offset,
+      );
+      final mediaIds = rows
+          .map((record) => record.mediaId)
+          .toList(growable: false);
+      final libraryById = database.library.getLibraryItemsByIds(mediaIds);
+      final adultRequestIds = database.requests.findAdultRequestMediaIds(
+        mediaIds,
+      );
+      final instancesById = database.instances.getInstancesByIds(
+        coverStore.instanceIdsForMediaIds(mediaIds),
+      );
+      final visibleRecords = <({MediaIssueRecord record, bool isAdult})>[];
+      var ratchetedAny = false;
+      for (final record in rows) {
+        final effectiveIsAdult =
+            record.isAdult ||
+            adultRequestIds.contains(record.mediaId) ||
+            (libraryById[record.mediaId]?.isAdult ?? false) ||
+            coverStore.isMediaAdult(
+              record.mediaId,
+              instancesById: instancesById,
+            );
+        var current = record;
+        if (effectiveIsAdult && !record.isAdult) {
+          _repository.ratchetIssueAdult(record.id, now: _clock());
+          coverStore.ratchetCanonicalMediaAdult(record.mediaId);
+          ratchetedAny = true;
+          if (effectiveAllowAdult) {
+            current = _repository.getIssueById(record.id) ?? record;
+          }
+        }
+        if (!AdultPolicy.canView(
+          isAdult: effectiveIsAdult,
+          serverAllowAdult: serverAllowAdult,
+          userAllowAdult: viewer.allowAdult,
+        )) {
+          continue;
+        }
+        visibleRecords.add((record: current, isAdult: effectiveIsAdult));
       }
-      if (!AdultPolicy.canView(
-        isAdult: effectiveIsAdult,
-        serverAllowAdult: serverAllowAdult,
-        userAllowAdult: viewer.allowAdult,
-      )) {
+      if (!effectiveAllowAdult && ratchetedAny) {
         continue;
       }
-      visibleRecords.add((record: current, isAdult: effectiveIsAdult));
+      final commentCounts = _repository.countCommentsByIssueIds(
+        visibleRecords.map((entry) => entry.record.id).toList(growable: false),
+      );
+      final usersById = database.users.getUsersByIds(<int>{
+        for (final entry in visibleRecords) ...<int>[
+          ?entry.record.createdByUserId,
+          ?entry.record.resolvedByUserId,
+        ],
+      });
+      final visible = visibleRecords
+          .map(
+            (entry) => _serializeIssue(
+              entry.record,
+              effectiveIsAdult: entry.isAdult,
+              commentCount: commentCounts[entry.record.id] ?? 0,
+              usersById: usersById,
+            ),
+          )
+          .toList(growable: false);
+      return <String, Object?>{
+        'items': visible,
+        'total': total,
+        'limit': limit,
+        'offset': offset,
+        'hasMore': (offset + rows.length) < total,
+      };
     }
-    final commentCounts = _repository.countCommentsByIssueIds(
-      visibleRecords.map((entry) => entry.record.id).toList(growable: false),
-    );
-    final userCache = <int, UserRecord?>{};
-    return visibleRecords
-        .map(
-          (entry) => _serializeIssue(
-            entry.record,
-            effectiveIsAdult: entry.isAdult,
-            commentCount: commentCounts[entry.record.id] ?? 0,
-            userCache: userCache,
-          ),
-        )
-        .toList(growable: false);
   }
 
   /// Creates an issue and its initial comment inside a single transaction.
@@ -120,10 +186,7 @@ class IssueService {
       externalId: externalId,
     );
     final effectiveIsAdult =
-        rawIsAdult ||
-        database.hasAdultRequestForMedia(mediaId) ||
-        (database.getLibraryItem(mediaId)?.isAdult ?? false) ||
-        coverStore.isCanonicalMediaAdult(mediaId);
+        rawIsAdult || coverStore.isCanonicalMediaAdult(mediaId);
 
     if (!AdultPolicy.canView(
       isAdult: effectiveIsAdult,
@@ -151,7 +214,7 @@ class IssueService {
       now: _clock(),
     );
 
-    await requestService.sendNotification(
+    await notificationService.send(
       NotificationEvent(
         eventType: 'issue_created',
         title: 'New ${issueType.wireValue} issue: ${created.issue.title}',
@@ -162,15 +225,15 @@ class IssueService {
       ),
     );
 
-    final userCache = <int, UserRecord?>{reporter.id: reporter};
+    final usersById = <int, UserRecord>{reporter.id: reporter};
     return _serializeIssue(
       created.issue,
       effectiveIsAdult: effectiveIsAdult,
       commentCount: 1,
       comments: <Map<String, Object?>>[
-        _serializeComment(created.comment, userCache: userCache),
+        _serializeComment(created.comment, usersById: usersById),
       ],
-      userCache: userCache,
+      usersById: usersById,
     );
   }
 
@@ -194,15 +257,19 @@ class IssueService {
       throw const ForbiddenError('You can only view your own issues.');
     }
     final comments = _repository.listCommentsForIssue(issueId);
-    final userCache = <int, UserRecord?>{};
+    final usersById = database.users.getUsersByIds(<int>{
+      ?ratcheted.issue.createdByUserId,
+      ?ratcheted.issue.resolvedByUserId,
+      for (final comment in comments) ?comment.userId,
+    });
     return _serializeIssue(
       ratcheted.issue,
       effectiveIsAdult: ratcheted.isAdult,
       commentCount: comments.length,
       comments: comments
-          .map((comment) => _serializeComment(comment, userCache: userCache))
+          .map((comment) => _serializeComment(comment, usersById: usersById))
           .toList(growable: false),
-      userCache: userCache,
+      usersById: usersById,
     );
   }
 
@@ -234,7 +301,7 @@ class IssueService {
       now: _clock(),
     );
 
-    await requestService.sendNotification(
+    await notificationService.send(
       NotificationEvent(
         eventType: 'issue_comment',
         title: 'Issue comment: ${added.issue.title}',
@@ -245,8 +312,8 @@ class IssueService {
       ),
     );
 
-    final userCache = <int, UserRecord?>{actor.id: actor};
-    return _serializeComment(added.comment, userCache: userCache);
+    final usersById = <int, UserRecord>{actor.id: actor};
+    return _serializeComment(added.comment, usersById: usersById);
   }
 
   /// Transitions an issue between `open` and `resolved`. Admin only.
@@ -279,7 +346,7 @@ class IssueService {
     );
 
     if (result.changed && nextStatus == IssueStatus.resolved) {
-      await requestService.sendNotification(
+      await notificationService.send(
         NotificationEvent(
           eventType: 'issue_resolved',
           title: 'Issue resolved: ${result.issue.title}',
@@ -292,12 +359,16 @@ class IssueService {
     }
 
     final counts = _repository.countCommentsByIssueIds(<int>[issueId]);
-    final userCache = <int, UserRecord?>{admin.id: admin};
+    final usersById = database.users.getUsersByIds(<int>{
+      admin.id,
+      ?result.issue.createdByUserId,
+      ?result.issue.resolvedByUserId,
+    });
     return _serializeIssue(
       result.issue,
       effectiveIsAdult: ratcheted.isAdult,
       commentCount: counts[issueId] ?? 0,
-      userCache: userCache,
+      usersById: usersById,
     );
   }
 
@@ -326,11 +397,7 @@ class IssueService {
   }
 
   bool _resolveIssueAdult(MediaIssueRecord record) {
-    final mediaId = record.mediaId;
-    return record.isAdult ||
-        database.hasAdultRequestForMedia(mediaId) ||
-        (database.getLibraryItem(mediaId)?.isAdult ?? false) ||
-        coverStore.isCanonicalMediaAdult(mediaId);
+    return record.isAdult || coverStore.isCanonicalMediaAdult(record.mediaId);
   }
 
   ({MediaIssueRecord issue, bool isAdult}) _enforceIssueAdultPolicy(
@@ -363,10 +430,14 @@ class IssueService {
     required bool effectiveIsAdult,
     int? commentCount,
     List<Map<String, Object?>>? comments,
-    required Map<int, UserRecord?> userCache,
+    required Map<int, UserRecord> usersById,
   }) {
-    final createdBy = _lookupUser(record.createdByUserId, userCache);
-    final resolvedBy = _lookupUser(record.resolvedByUserId, userCache);
+    final createdBy = record.createdByUserId == null
+        ? null
+        : usersById[record.createdByUserId!];
+    final resolvedBy = record.resolvedByUserId == null
+        ? null
+        : usersById[record.resolvedByUserId!];
     return <String, Object?>{
       'id': '${record.id}',
       'mediaType': record.mediaType.wireValue,
@@ -396,9 +467,9 @@ class IssueService {
 
   Map<String, Object?> _serializeComment(
     MediaIssueCommentRecord comment, {
-    required Map<int, UserRecord?> userCache,
+    required Map<int, UserRecord> usersById,
   }) {
-    final user = _lookupUser(comment.userId, userCache);
+    final user = comment.userId == null ? null : usersById[comment.userId!];
     return <String, Object?>{
       'id': '${comment.id}',
       'issueId': '${comment.issueId}',
@@ -408,13 +479,6 @@ class IssueService {
       'message': comment.message,
       'createdAt': comment.createdAt.toUtc().toIso8601String(),
     };
-  }
-
-  UserRecord? _lookupUser(int? userId, Map<int, UserRecord?> cache) {
-    if (userId == null) {
-      return null;
-    }
-    return cache.putIfAbsent(userId, () => database.getUserById(userId));
   }
 
   static IssueType _parseIssueType(String rawValue) {

@@ -552,6 +552,46 @@ void main() {
       );
       expect(proxyHits, 1);
     });
+
+    test('resolves proxy and target hosts only once per hop with owned ConfiguredProxyHttpClient', () async {
+      final proxyServer = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => proxyServer.close(force: true));
+      proxyServer.listen((request) async {
+        request.response.write('once');
+        await request.response.close();
+      });
+
+      final dnsCounts = <String, int>{};
+      final executor = OutboundHttpExecutor(
+        jpProxyUri: Uri.parse('http://proxy.example.com:${proxyServer.port}'),
+        dnsLookup: (host) async {
+          dnsCounts[host] = (dnsCounts[host] ?? 0) + 1;
+          return <InternetAddress>[InternetAddress('93.184.216.34')];
+        },
+        socketConnector: (address, port, {timeout}) {
+          return Socket.connect(
+            InternetAddress.loopbackIPv4,
+            proxyServer.port,
+            timeout: timeout,
+          );
+        },
+      );
+      addTearDown(executor.close);
+
+      final result = await executor.execute(
+        url: 'http://target.example.com/resource',
+        allowedHosts: const <String>['target.example.com'],
+        jpProxyPolicy: JpProxyPolicy.always,
+        maxBytes: 1024,
+      );
+      expect(result.statusCode, 200);
+      expect(utf8.decode(result.bodyBytes), 'once');
+      expect(dnsCounts['proxy.example.com'], 1);
+      expect(dnsCounts['target.example.com'], 1);
+    });
   });
 }
 

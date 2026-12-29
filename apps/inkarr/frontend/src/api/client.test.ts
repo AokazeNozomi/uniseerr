@@ -88,14 +88,14 @@ describe('api client mutating request headers and error parsing', () => {
     }
   });
 
-  it('paginates api.getLibrary() transparently until a page returns fewer than 50 items', async () => {
+  it('paginates api.getLibrary() via shared fetchPaginatedLibrary at limit=200', async () => {
     const requestedUrls: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       requestedUrls.push(url);
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
-          items: Array.from({ length: 50 }, (_, index) => ({
+          items: Array.from({ length: 200 }, (_, index) => ({
             externalId: `work-${index + 1}`,
             providerId: 'local',
             title: `Work ${index + 1}`,
@@ -107,12 +107,12 @@ describe('api client mutating request headers and error parsing', () => {
           })),
         });
       }
-      if (url === '/api/v1/library?page=2&limit=50') {
+      if (url === '/api/v1/library?page=2&limit=200') {
         return jsonResponse({
           items: Array.from({ length: 3 }, (_, index) => ({
-            externalId: `work-${index + 51}`,
+            externalId: `work-${index + 201}`,
             providerId: 'local',
-            title: `Work ${index + 51}`,
+            title: `Work ${index + 201}`,
             capabilitiesState: { chapterCount: 2, pageCount: 20 },
           })),
         });
@@ -122,23 +122,22 @@ describe('api client mutating request headers and error parsing', () => {
 
     const works = await api.getLibrary();
     expect(requestedUrls).toEqual([
-      '/api/v1/library?page=1&limit=50',
-      '/api/v1/library?page=2&limit=50',
+      '/api/v1/library?page=1&limit=200',
+      '/api/v1/library?page=2&limit=200',
     ]);
-    expect(works).toHaveLength(53);
+    expect(works).toHaveLength(203);
     expect(works[0].id).toBe('work-1');
     expect(works[0].relativePath).toBe('Manga/Work 1');
-    expect(works[52].id).toBe('work-53');
+    expect(works[202].id).toBe('work-203');
   });
 
-  it('deduplicates api.getLibrary() items across pages, stops on repeated page, caps at 200 pages, and forwards AbortSignal', async () => {
-    // 1. Repeated full page stops on page 2 without infinite loop.
+  it('deduplicates api.getLibrary() items across pages, stops on repeated page, caps at 50 pages, and forwards AbortSignal', async () => {
     const repeatedUrls: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       repeatedUrls.push(url);
       return jsonResponse({
-        items: Array.from({ length: 50 }, (_, index) => ({
+        items: Array.from({ length: 200 }, (_, index) => ({
           externalId: `dup-${index + 1}`,
           providerId: 'local',
           title: `Dup ${index + 1}`,
@@ -148,17 +147,16 @@ describe('api client mutating request headers and error parsing', () => {
 
     const repeatedWorks = await api.getLibrary();
     expect(repeatedUrls).toEqual([
-      '/api/v1/library?page=1&limit=50',
-      '/api/v1/library?page=2&limit=50',
+      '/api/v1/library?page=1&limit=200',
+      '/api/v1/library?page=2&limit=200',
     ]);
-    expect(repeatedWorks).toHaveLength(50);
+    expect(repeatedWorks).toHaveLength(200);
 
-    // 2. Partial overlap deduplicates while preserving distinct providerId:externalId keys.
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
-          items: Array.from({ length: 50 }, (_, index) => ({
+          items: Array.from({ length: 200 }, (_, index) => ({
             externalId: `shared-${index + 1}`,
             providerId: 'provider-a',
             title: `A ${index + 1}`,
@@ -167,22 +165,21 @@ describe('api client mutating request headers and error parsing', () => {
       }
       return jsonResponse({
         items: [
-          { externalId: 'shared-50', providerId: 'provider-a', title: 'A 50 duplicate' },
-          { externalId: 'shared-50', providerId: 'provider-b', title: 'B 50 distinct' },
+          { externalId: 'shared-200', providerId: 'provider-a', title: 'A 200 duplicate' },
+          { externalId: 'shared-200', providerId: 'provider-b', title: 'B 200 distinct' },
         ],
       });
     });
 
     const overlapWorks = await api.getLibrary();
-    expect(overlapWorks).toHaveLength(51);
+    expect(overlapWorks).toHaveLength(201);
 
-    // 3. Caps pagination at MAX_LIBRARY_PAGES (200) even when every page returns unique items.
     let pageCalls = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
       pageCalls += 1;
       const current = pageCalls;
       return jsonResponse({
-        items: Array.from({ length: 50 }, (_, index) => ({
+        items: Array.from({ length: 200 }, (_, index) => ({
           externalId: `p${current}-item-${index + 1}`,
           providerId: 'local',
           title: `Page ${current} Item ${index + 1}`,
@@ -191,10 +188,9 @@ describe('api client mutating request headers and error parsing', () => {
     });
 
     const cappedWorks = await api.getLibrary();
-    expect(pageCalls).toBe(200);
+    expect(pageCalls).toBe(50);
     expect(cappedWorks).toHaveLength(10_000);
 
-    // 4. Forwards AbortSignal and surfaces AbortError.
     const controller = new AbortController();
     const abortFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
       expect(init?.signal).toBe(controller.signal);

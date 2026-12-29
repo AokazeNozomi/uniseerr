@@ -213,13 +213,12 @@ final class IssueRepository {
   MediaIssueRecord? getIssueById(int issueId) =>
       _selectIssueById(_database, issueId);
 
-  List<MediaIssueRecord> listIssues({
+  static (String, List<Object?>) _buildIssuesWhereClause({
     required bool allowAdult,
     int? createdByUserId,
     IssueStatus? status,
     IssueType? issueType,
-    int limit = 200,
-    int offset = 0,
+    String? query,
   }) {
     final clauses = <String>[];
     final arguments = <Object?>[];
@@ -238,7 +237,63 @@ final class IssueRepository {
       clauses.add('issue_type = ?');
       arguments.add(issueType.wireValue);
     }
+    final trimmedQuery = query?.trim() ?? '';
+    if (trimmedQuery.isNotEmpty) {
+      final escaped = escapeSqlLikePattern(trimmedQuery.toLowerCase());
+      final pattern = '%$escaped%';
+      clauses.add(
+        "(LOWER(title) LIKE ? ESCAPE '\\' "
+        "OR LOWER(provider_id) LIKE ? ESCAPE '\\' "
+        "OR LOWER(external_id) LIKE ? ESCAPE '\\' "
+        'OR EXISTS ('
+        'SELECT 1 FROM media_issue_comments '
+        'WHERE media_issue_comments.issue_id = media_issues.id '
+        "AND LOWER(media_issue_comments.message) LIKE ? ESCAPE '\\'"
+        '))',
+      );
+      arguments.addAll(<Object?>[pattern, pattern, pattern, pattern]);
+    }
     final where = clauses.isEmpty ? '' : 'WHERE ${clauses.join(' AND ')}';
+    return (where, arguments);
+  }
+
+  int countIssues({
+    required bool allowAdult,
+    int? createdByUserId,
+    IssueStatus? status,
+    IssueType? issueType,
+    String? query,
+  }) {
+    final (where, arguments) = _buildIssuesWhereClause(
+      allowAdult: allowAdult,
+      createdByUserId: createdByUserId,
+      status: status,
+      issueType: issueType,
+      query: query,
+    );
+    final rows = _database.select(
+      'SELECT COUNT(*) AS count FROM media_issues $where;',
+      arguments,
+    );
+    return rows.first['count'] as int;
+  }
+
+  List<MediaIssueRecord> listIssues({
+    required bool allowAdult,
+    int? createdByUserId,
+    IssueStatus? status,
+    IssueType? issueType,
+    String? query,
+    int limit = 100,
+    int offset = 0,
+  }) {
+    final (where, arguments) = _buildIssuesWhereClause(
+      allowAdult: allowAdult,
+      createdByUserId: createdByUserId,
+      status: status,
+      issueType: issueType,
+      query: query,
+    );
     arguments
       ..add(limit)
       ..add(offset);
@@ -376,6 +431,31 @@ final class IssueRepository {
       ''',
       <Object?>[sqliteUtcNow(now), issueId],
     );
+  }
+
+  /// Permanently marks all issues matching any ID in [mediaIds] as adult
+  /// inside an existing transaction.
+  static void ratchetMediaIdsInTransaction(
+    Database database,
+    Iterable<CanonicalMediaId> mediaIds,
+    String timestamp,
+  ) {
+    for (final mediaId in mediaIds) {
+      database.execute(
+        '''
+        UPDATE media_issues
+        SET is_adult = 1, updated_at = ?
+        WHERE media_type = ? AND provider_id = ? AND external_id = ?
+          AND is_adult = 0;
+        ''',
+        <Object?>[
+          timestamp,
+          mediaId.mediaType.wireValue,
+          mediaId.providerId,
+          mediaId.externalId,
+        ],
+      );
+    }
   }
 
   static MediaIssueRecord? _selectIssueById(Database database, int issueId) {

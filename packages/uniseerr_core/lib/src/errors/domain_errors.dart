@@ -1,9 +1,4 @@
-import 'dart:convert';
-
 import 'package:meta/meta.dart';
-import 'package:shelf/shelf.dart' as shelf;
-
-import '../security/secret_redactor.dart';
 
 /// Base sealed exception type for typed domain errors mapped to HTTP responses.
 @immutable
@@ -17,27 +12,6 @@ sealed class DomainError implements Exception {
   final int statusCode;
   final String code;
   final String message;
-
-  /// Converts this error into a JSON `shelf.Response` with `no-store` caching.
-  shelf.Response toShelfResponse({SecretRedactor? redactor}) {
-    final safeMessage = redactor != null
-        ? redactor.redactString(message)
-        : message;
-    final payload = jsonEncode(<String, Object?>{
-      'error': <String, Object?>{'code': code, 'message': safeMessage},
-    });
-    return shelf.Response(
-      statusCode,
-      body: payload,
-      headers: _responseHeaders(),
-    );
-  }
-
-  /// Additional response headers emitted by subclasses.
-  Map<String, String> _responseHeaders() => const <String, String>{
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
-  };
 
   @override
   String toString() => '$code ($statusCode): $message';
@@ -90,22 +64,6 @@ final class RateLimitError extends DomainError {
   }) : super(statusCode: 429, message: message);
 
   final Duration? retryAfter;
-
-  @override
-  Map<String, String> _responseHeaders() {
-    final headers = <String, String>{
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    };
-    final duration = retryAfter;
-    if (duration != null) {
-      final seconds = duration.isNegative
-          ? 0
-          : (duration.inMilliseconds + 999) ~/ 1000;
-      headers['retry-after'] = '$seconds';
-    }
-    return headers;
-  }
 }
 
 /// HTTP 502 Bad Gateway.

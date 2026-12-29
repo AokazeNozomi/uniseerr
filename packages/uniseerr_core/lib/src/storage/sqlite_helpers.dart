@@ -298,3 +298,12 @@ String formatSqliteUtcTimestamp(DateTime timestamp) {
   final fraction = microsecondOfSecond.toString().padLeft(6, '0');
   return '$year-$month-${day}T$hour:$minute:$second.${fraction}Z';
 }
+
+/// Escapes SQL `LIKE` wildcard characters (`\`, `%`, `_`) for use with
+/// `ESCAPE '\'`.
+String escapeSqlLikePattern(String input) {
+  return input
+      .replaceAll(r'\', r'\\')
+      .replaceAll('%', r'\%')
+      .replaceAll('_', r'\_');
+}

@@ -1,6 +1,28 @@
 import 'package:meta/meta.dart';
 
+import '../errors/domain_errors.dart';
 import 'json_readers.dart';
+
+final RegExp _stagedIdPattern = RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$');
+
+/// Derives a safe staged identifier capped at 128 characters.
+String deriveStagedArtifactId(
+  String ecosystem,
+  String artifactId,
+  String sha256HexDigest,
+) {
+  final digestPrefix = sha256HexDigest.substring(0, 12);
+  final maxPrefixLength = 128 - digestPrefix.length - 1;
+  final rawPrefix = '${ecosystem}_$artifactId';
+  final safePrefix = rawPrefix.length <= maxPrefixLength
+      ? rawPrefix
+      : rawPrefix.substring(0, maxPrefixLength);
+  final stagedId = '${safePrefix}_$digestPrefix'.trim();
+  if (!_stagedIdPattern.hasMatch(stagedId) || stagedId.contains('..')) {
+    throw ValidationError('Invalid stagedId: "$stagedId".');
+  }
+  return stagedId;
+}
 
 /// Outbound Japanese proxy routing policy for runner media fetches.
 enum JpProxyPolicy {

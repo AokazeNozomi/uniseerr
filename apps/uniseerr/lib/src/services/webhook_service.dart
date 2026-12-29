@@ -34,7 +34,7 @@ class WebhookService {
     required String? timestampHeader,
     required List<int> rawBody,
   }) async {
-    final instance = database.getInstanceById(instanceId);
+    final instance = database.instances.getInstanceById(instanceId);
     final secret = instance?.webhookSecret;
     if (instance == null ||
         !instance.enabled ||
@@ -93,9 +93,9 @@ class WebhookService {
     final normalizedError = normalizeOptionalText(event.error);
 
     final target = event.uniseerrRequestId != null
-        ? database.getMediaRequestById(event.uniseerrRequestId!)
+        ? database.requests.getMediaRequestById(event.uniseerrRequestId!)
         : (normalizedRemoteRequestId != null
-              ? database.getMediaRequestByRemote(
+              ? database.requests.getMediaRequestByRemote(
                   fulfillmentInstanceId: instanceId,
                   remoteRequestId: normalizedRemoteRequestId,
                 )

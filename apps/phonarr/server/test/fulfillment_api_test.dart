@@ -2156,4 +2156,290 @@ Future<void> main() async {
       );
     },
   );
+
+  test('Slice 2 hardening: redact KeigoSub errors, reject symlink targetPath, pass source phonarr, preserve last_synced_at, wrap runner FormatException', () async {
+    const ksSecret = 'ks-super-secret-token-77';
+    final db = PhonarrDatabase.inMemory();
+    addTearDown(db.close);
+
+    // 1. ExtensionRepositoryStore.upsertRepository preserves last_synced_at when null.
+    db.extensions.upsertRepository(
+      const ExtensionRepository(
+        id: 'repo-sync-keep',
+        name: 'Sync Keep',
+        indexUrl: 'https://repo.example.com/keep.json',
+        enabled: true,
+        lastSyncedAt: '2026-12-01T00:00:00.000000Z',
+        createdAt: '2026-11-01T00:00:00.000000Z',
+      ),
+    );
+    db.extensions.upsertRepository(
+      const ExtensionRepository(
+        id: 'repo-sync-keep',
+        name: 'Sync Keep Renamed',
+        indexUrl: 'https://repo.example.com/keep.json',
+        enabled: true,
+        lastSyncedAt: null,
+        createdAt: '2026-11-01T00:00:00.000000Z',
+      ),
+    );
+    expect(
+      db.extensions.getRepository('repo-sync-keep')!.lastSyncedAt,
+      '2026-12-01T00:00:00.000000Z',
+    );
+
+    // 2. RunnerRpcClient wraps FormatException into UpstreamError.
+    final badRunner = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8091',
+      token: 'runner-tok',
+      httpClient: MockClient((_) async => http.Response('{"bad":true}', 200)),
+    );
+    addTearDown(badRunner.close);
+    await expectLater(
+      badRunner.getWorkDetail(stagedId: 'st-1', externalId: 'w-1'),
+      throwsA(isA<UpstreamError>()),
+    );
+    await expectLater(
+      badRunner.getDownloadPlan(stagedId: 'st-1', externalId: 'w-1'),
+      throwsA(isA<UpstreamError>()),
+    );
+
+    // 3. FulfillmentService.runLibraryAction('generate_subtitles') passes source: 'phonarr',
+    // redacts subtitles_error, and rejects symlinked targetPath.
+    final asmrDir = Directory(path.join(tempDir.path, 's2_asmr'))
+      ..createSync(recursive: true);
+    final workDir = Directory(path.join(asmrDir.path, 'work-ok'))
+      ..createSync(recursive: true);
+    await File(path.join(workDir.path, '01.flac')).writeAsBytes(<int>[1, 2]);
+    db.works.upsert(
+      const AsmrWorkRecord(
+        externalId: 'W-OK',
+        providerId: 'local',
+        title: 'Work OK',
+        voiceActors: <String>[],
+        tags: <String>[],
+        isAdult: false,
+        relativePath: 'work-ok',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+    );
+
+    String? seenSource;
+    final redactor = SecretRedactor(<String>[ksSecret]);
+    final ksClient = KeigoSubClient(
+      baseUrl: 'http://keigosub.local:8080',
+      apiKey: ksSecret,
+      redactor: redactor,
+      httpClient: MockClient((http.Request request) async {
+        final body = jsonDecode(request.body) as Map<String, Object?>;
+        seenSource = body['source'] as String?;
+        return http.Response('rejected with $ksSecret', 502);
+      }),
+    );
+    addTearDown(ksClient.close);
+
+    final jellyfin = JellyfinNotifier(baseUrl: null, apiKey: null);
+    addTearDown(jellyfin.dispose);
+    final promotion = LibraryPromotionService(
+      database: db,
+      asmrImporter: AsmrImporter(
+        asmrDirectory: asmrDir,
+        audioProcessor: AudioProcessor(
+          commandRunner: (executable, arguments) async {
+            if (executable == 'ffmpeg') {
+              await File(arguments.last).writeAsBytes(<int>[1, 2, 3]);
+            }
+            return ProcessResult(0, 0, '', '');
+          },
+        ),
+      ),
+      jellyfinNotifier: jellyfin,
+      keigoSubClient: ksClient,
+      redactor: redactor,
+    );
+    final fulfillment = FulfillmentService(
+      database: db,
+      asmrDirectory: asmrDir,
+      extensionService: ExtensionService(
+        database: db,
+        extensionsDirectory: Directory(path.join(tempDir.path, 's2_ext')),
+        runnerClient: badRunner,
+        secretRedactor: redactor,
+      ),
+      runnerClient: badRunner,
+      coverCacheService: CoverCacheService(
+        coversDirectory: Directory(path.join(tempDir.path, 's2_cov')),
+        fetchRunnerMedia: (_) async => throw UnimplementedError(),
+        redactor: redactor,
+      ),
+      prowlarrClient: null,
+      libraryPromotionService: promotion,
+      extrasService: ExtrasService(
+        asmrDirectory: asmrDir,
+        doujinshiDirectory: Directory(path.join(tempDir.path, 's2_doujin')),
+        database: db,
+      ),
+      jellyfinNotifier: jellyfin,
+      keigoSubClient: ksClient,
+      webhookDispatcher: WebhookDispatcher(
+        webhookUrl: null,
+        webhookSecret: null,
+        instanceId: 'phonarr',
+      ),
+      redactor: redactor,
+    );
+
+    await expectLater(
+      fulfillment.runLibraryAction(
+        externalId: 'W-OK',
+        providerId: 'local',
+        action: 'generate_subtitles',
+      ),
+      throwsA(
+        isA<UpstreamError>().having(
+          (error) => error.message,
+          'message',
+          allOf(contains('[REDACTED]'), isNot(contains(ksSecret))),
+        ),
+      ),
+    );
+    expect(seenSource, 'phonarr');
+    final errRow = db.works.findByKey('local', 'W-OK')!;
+    expect(errRow.subtitlesError, contains('[REDACTED]'));
+    expect(errRow.subtitlesError, isNot(contains(ksSecret)));
+
+    // 4. LibraryPromotionService.importWork redacts secret in warnings and DB.
+    final importSrc = Directory(path.join(tempDir.path, 's2_import_src'))
+      ..createSync(recursive: true);
+    await File(path.join(importSrc.path, '01.flac')).writeAsBytes(<int>[1, 2]);
+    final importResult = await promotion.importWork(
+      AsmrImportRequest(
+        providerId: 'local',
+        externalId: 'W-IMP',
+        title: 'Import Redact',
+        sourceDirectory: importSrc,
+        requestTranslation: true,
+      ),
+    );
+    expect(importResult.warnings.join('\n'), isNot(contains(ksSecret)));
+    expect(importResult.warnings.join('\n'), contains('[REDACTED]'));
+    expect(
+      db.works.findByKey('local', 'W-IMP')!.subtitlesError,
+      isNot(contains(ksSecret)),
+    );
+
+    // 5. generate_subtitles rejects symlinked targetPath.
+    final symTarget = Directory(path.join(tempDir.path, 's2_outside'))
+      ..createSync(recursive: true);
+    var createdLink = false;
+    try {
+      await Link(path.join(asmrDir.path, 'work-sym')).create(symTarget.path);
+      createdLink = true;
+    } on FileSystemException {
+      // Windows without Developer Mode/elevation may disallow symlinks.
+    }
+    if (createdLink) {
+      db.works.upsert(
+        const AsmrWorkRecord(
+          externalId: 'W-SYM',
+          providerId: 'local',
+          title: 'Work Sym',
+          voiceActors: <String>[],
+          tags: <String>[],
+          isAdult: false,
+          relativePath: 'work-sym',
+          trackCount: 1,
+          hasScripts: false,
+          hasExtras: false,
+          extrasCount: 0,
+          updatedAt: fixedTimestamp,
+        ),
+      );
+      await expectLater(
+        fulfillment.runLibraryAction(
+          externalId: 'W-SYM',
+          providerId: 'local',
+          action: 'generate_subtitles',
+        ),
+        throwsA(isA<ForbiddenError>()),
+      );
+    }
+  });
+
+  test('getLibraryItem redacts secrets in KeigoSub subtitles_error before persisting and returning (P4-B2)', () async {
+    const leakSecret = 'ks-leak-token-999';
+    final redactor = SecretRedactor()..register(leakSecret);
+    final db = PhonarrDatabase.inMemory();
+    db.works.upsert(
+      const AsmrWorkRecord(
+        externalId: 'RJ08888888',
+        providerId: 'retail',
+        workCode: 'RJ08888888',
+        title: 'Error Redaction Work',
+        voiceActors: <String>[],
+        tags: <String>[],
+        isAdult: false,
+        relativePath: 'work-redact',
+        trackCount: 1,
+        hasScripts: false,
+        hasExtras: false,
+        extrasCount: 0,
+        updatedAt: fixedTimestamp,
+      ),
+    );
+
+    final app = PhonarrApp.create(
+      config: PhonarrConfig(
+        configDir: path.join(tempDir.path, 'redact_cfg'),
+        dataDir: path.join(tempDir.path, 'redact_data'),
+        asmrDir: path.join(tempDir.path, 'redact_data', 'media', 'asmr'),
+        doujinshiDir: path.join(tempDir.path, 'redact_data', 'doujinshi'),
+        apiKey: 'phonarr-api-key-test',
+        runnerUrl: 'http://runner.internal:8091',
+        runnerToken: 'runner-token',
+        keigosubUrl: 'http://keigosub.local:8080',
+        keigosubApiKey: 'ks-key',
+      ),
+      database: db,
+      redactor: redactor,
+      keigoSubHttpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/api/v1/status') {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'status': 'error',
+              'error': 'boom $leakSecret',
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }
+        return http.Response('not found', 404);
+      }),
+    );
+    addTearDown(app.close);
+
+    final authHeaders = issueTestSessionHeaders(db);
+    final response = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8090/api/v1/library/RJ08888888'),
+        headers: authHeaders,
+      ),
+    );
+    expect(response.statusCode, 200);
+    final rawBody = await response.readAsString();
+    expect(rawBody, isNot(contains(leakSecret)));
+    final json = jsonDecode(rawBody) as Map<String, Object?>;
+    final capabilities = json['capabilitiesState'] as Map<String, Object?>;
+    expect(capabilities['subtitlesStatus'], 'error');
+    expect(capabilities['subtitlesError'], contains('[REDACTED]'));
+
+    final persisted = db.works.findByKey('retail', 'RJ08888888')!;
+    expect(persisted.subtitlesError, contains('[REDACTED]'));
+    expect(persisted.subtitlesError, isNot(contains(leakSecret)));
+  });
 }

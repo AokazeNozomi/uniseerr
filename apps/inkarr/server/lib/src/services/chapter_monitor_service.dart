@@ -100,8 +100,13 @@ final class ChapterMonitorService {
        _logger = logger ?? Logger('inkarr.chapter_monitor'),
        _clock = clock ?? DateTime.now;
 
-  static final RegExp _filenameChapterNumberPattern = RegExp(
-    r'(?:^|[\s._\-\[\(])(?:ch(?:apter)?\.?\s*|c)(\d+(?:\.\d+)?)(?=$|[\s._\-\]\)\-])',
+  static final RegExp _explicitChapterNumberPattern = RegExp(
+    r'(?:^|[\s._\-\[\(])ch(?:apter)?\.?\s*(\d+(?:\.\d+)?)(?=$|[\s._\-\]\)\-])',
+    caseSensitive: false,
+  );
+  static final RegExp _bracketedTagPattern = RegExp(r'\([^()]*\)|\[[^\[\]]*\]');
+  static final RegExp _standaloneChapterNumberPattern = RegExp(
+    r'(?:^|[\s._\-])c(\d+(?:\.\d+)?)(?=$|[\s._\-])',
     caseSensitive: false,
   );
   static final RegExp _retryAfterSecondsPattern = RegExp(
@@ -453,13 +458,19 @@ final class ChapterMonitorService {
       );
     }
 
+    final canonicalExternalId = work.canonicalIds[extension.id]?.trim();
+    final targetExternalId =
+        (canonicalExternalId != null && canonicalExternalId.isNotEmpty)
+        ? canonicalExternalId
+        : work.externalId;
+
     final RunnerMangaDetail detailResult;
     try {
       detailResult = await extensionService.withStagedExtension(
         extension.id,
         (stagedId) => runnerClient.getItem(
           stagedId: stagedId,
-          externalId: work.externalId,
+          externalId: targetExternalId,
           settings: extension.settings,
         ),
       );
@@ -630,12 +641,9 @@ final class ChapterMonitorService {
     }
     for (final cbzFile in cbzFiles) {
       final baseName = path.basenameWithoutExtension(cbzFile.path);
-      final match = _filenameChapterNumberPattern.firstMatch(baseName);
-      if (match != null) {
-        final parsed = double.tryParse(match.group(1)!);
-        if (parsed != null) {
-          keys.add(normalizeChapterNumberKey(parsed));
-        }
+      final parsedChapterNumber = _parseFilenameChapterNumber(baseName);
+      if (parsedChapterNumber != null) {
+        keys.add(normalizeChapterNumberKey(parsedChapterNumber));
       }
       try {
         final summary = await inspectCbzFile(cbzFile);
@@ -656,6 +664,26 @@ final class ChapterMonitorService {
       }
     }
     return keys;
+  }
+
+  static double? _parseFilenameChapterNumber(String baseName) {
+    final explicitMatch = _explicitChapterNumberPattern.firstMatch(baseName);
+    if (explicitMatch != null) {
+      return double.tryParse(explicitMatch.group(1)!);
+    }
+    var stripped = baseName;
+    while (true) {
+      final next = stripped.replaceAll(_bracketedTagPattern, ' ');
+      if (next == stripped) {
+        break;
+      }
+      stripped = next;
+    }
+    final fallbackMatch = _standaloneChapterNumberPattern.firstMatch(stripped);
+    if (fallbackMatch != null) {
+      return double.tryParse(fallbackMatch.group(1)!);
+    }
+    return null;
   }
 
   bool _isExtensionInCooldown(String extensionId, DateTime now) {

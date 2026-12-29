@@ -2,6 +2,8 @@
 /// UniSeerr and Inkarr.
 library;
 
-export 'src/catalog.dart';
+export 'src/cookie_header.dart' show formatCookiePairs, parseCookieHeaderPairs;
+export 'src/extension_host.dart';
+export 'src/manifest.dart';
 export 'src/provider.dart';
 export 'src/provider_pool.dart';

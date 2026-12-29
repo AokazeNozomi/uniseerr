@@ -21,7 +21,8 @@ class AdminService {
     required this.coverStore,
     required this.discoverService,
     required this.redactor,
-  });
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now;
 
   final UniseerrDatabase database;
   final UniseerrConfig config;
@@ -30,13 +31,19 @@ class AdminService {
   final CoverStore coverStore;
   final DiscoverService discoverService;
   final SecretRedactor redactor;
+  final DateTime Function() _clock;
 
   /// Returns serialized application settings without leaking write-only secrets.
   Map<String, Object?> getSettings() =>
       PortalSerializers.appSettings(database, config);
 
-  /// Strictly validates and persists global application settings.
+  /// Strictly validates all fields before atomically persisting global
+  /// application settings in a single `IMMEDIATE` transaction.
   Map<String, Object?> updateSettings(Map<String, Object?> body) {
+    final changes = <String, String?>{};
+    final secretsToRegister = <String>[];
+    var shouldInvalidateDiscoverCache = false;
+
     if (body.containsKey('allowAdultContent')) {
       final rawAllowAdult = body['allowAdultContent'];
       if (rawAllowAdult is! bool) {
@@ -44,8 +51,8 @@ class AdminService {
           'Field "allowAdultContent" must be a boolean.',
         );
       }
-      database.setSetting('allowAdultContent', rawAllowAdult.toString());
-      discoverService.invalidateCache();
+      changes['allowAdultContent'] = rawAllowAdult.toString();
+      shouldInvalidateDiscoverCache = true;
     }
 
     if (body.containsKey('enabledDomains')) {
@@ -64,19 +71,19 @@ class AdminService {
         }
         domains.add(PortalSerializers.parseMediaType(raw).wireValue);
       }
-      database.setSetting('enabledDomains', domains.join(','));
-      discoverService.invalidateCache();
+      changes['enabledDomains'] = domains.join(',');
+      shouldInvalidateDiscoverCache = true;
     }
 
     if (body.containsKey('defaultQuota')) {
       final rawQuota = body['defaultQuota'];
       if (rawQuota == null) {
-        database.deleteSetting('defaultQuota');
+        changes['defaultQuota'] = null;
       } else if (rawQuota is int) {
         if (rawQuota < 0) {
           throw const ValidationError('defaultQuota must be non-negative.');
         }
-        database.setSetting('defaultQuota', '$rawQuota');
+        changes['defaultQuota'] = '$rawQuota';
       } else {
         throw const ValidationError(
           'Field "defaultQuota" must be a non-negative integer or null.',
@@ -84,24 +91,38 @@ class AdminService {
       }
     }
 
-    _updateWebhookSetting(
+    _stageWebhookSetting(
       payload: body,
       key: 'sfwWebhookUrl',
       clearKey: 'clearSfwWebhookUrl',
       validatePublicUrl: true,
+      changes: changes,
+      secretsToRegister: secretsToRegister,
     );
-    _updateWebhookSetting(
+    _stageWebhookSetting(
       payload: body,
       key: 'adultWebhookUrl',
       clearKey: 'clearAdultWebhookUrl',
       validatePublicUrl: true,
+      changes: changes,
+      secretsToRegister: secretsToRegister,
     );
-    _updateWebhookSetting(
+    _stageWebhookSetting(
       payload: body,
       key: 'webhookSecret',
       clearKey: 'clearWebhookSecret',
       validatePublicUrl: false,
+      changes: changes,
+      secretsToRegister: secretsToRegister,
     );
+
+    database.settings.applyChanges(changes, now: _clock());
+    for (final secret in secretsToRegister) {
+      redactor.register(secret);
+    }
+    if (shouldInvalidateDiscoverCache) {
+      discoverService.invalidateCache();
+    }
 
     return PortalSerializers.appSettings(database, config);
   }
@@ -117,17 +138,14 @@ class AdminService {
     return PortalSerializers.serviceInstance(created);
   }
 
-  /// Updates a service instance and atomically ratchets cover cache entries
-  /// and invalidates discovery cache when adult classification escalates.
+  /// Updates a service instance and invalidates discovery cache.
+  /// Adult ratcheting (database rows + cover cache) is handled inside
+  /// [IntegrationService.updateInstance].
   Map<String, Object?> updateInstance(
     String instanceId,
     Map<String, Object?> body,
   ) {
-    final previous = database.getInstanceById(instanceId);
     final updated = integrationService.updateInstance(instanceId, body);
-    if (previous != null && !previous.isAdult && updated.isAdult) {
-      coverStore.ratchetInstanceAdult(instanceId);
-    }
     discoverService.invalidateCache();
     return PortalSerializers.serviceInstance(updated);
   }
@@ -150,7 +168,7 @@ class AdminService {
   /// Lists all users with their rolling quota usage.
   List<Map<String, Object?>> listUsers() {
     final defaultQuota = PortalSerializers.readDefaultQuota(database);
-    return database
+    return database.users
         .listUsers()
         .map(
           (user) => PortalSerializers.userProfile(
@@ -168,7 +186,7 @@ class AdminService {
     required int userId,
     required Map<String, Object?> body,
   }) {
-    final existing = database.getUserById(userId);
+    final existing = database.users.getUserById(userId);
     if (existing == null) {
       throw NotFoundError('User $userId was not found.');
     }
@@ -276,7 +294,7 @@ class AdminService {
       nextQuotaWindowDays = rawWindow;
     }
 
-    final updated = database.updateUser(
+    final updated = database.users.updateUser(
       userId,
       displayName: nextDisplayName,
       email: nextEmail,
@@ -288,10 +306,11 @@ class AdminService {
       clearQuotaLimit: clearQuotaLimit,
       quotaWindowDays: nextQuotaWindowDays,
       isActive: nextEnabled,
+      now: _clock(),
     );
 
     if (existing.isActive && !updated.isActive) {
-      database.deleteSessionsForUser(userId);
+      database.auth.deleteSessionsForUser(userId);
     }
     if (existing.allowAdult && !updated.allowAdult) {
       discoverService.invalidateCache();
@@ -305,11 +324,13 @@ class AdminService {
     );
   }
 
-  void _updateWebhookSetting({
+  void _stageWebhookSetting({
     required Map<String, Object?> payload,
     required String key,
     required String clearKey,
     required bool validatePublicUrl,
+    required Map<String, String?> changes,
+    required List<String> secretsToRegister,
   }) {
     if (payload.containsKey(clearKey) && payload[clearKey] is! bool) {
       throw ValidationError('Field "$clearKey" must be a boolean.');
@@ -323,7 +344,7 @@ class AdminService {
           'Cannot simultaneously supply "$key" and "$clearKey".',
         );
       }
-      database.deleteSetting(key);
+      changes[key] = null;
       return;
     }
     if (!payload.containsKey(key)) {
@@ -346,7 +367,7 @@ class AdminService {
         'Field "$key" must be a strict public HTTP or HTTPS URL.',
       );
     }
-    redactor.register(trimmed);
-    database.setSetting(key, trimmed);
+    secretsToRegister.add(trimmed);
+    changes[key] = trimmed;
   }
 }

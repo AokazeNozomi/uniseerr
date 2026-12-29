@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:logging/logging.dart';
 import 'package:shelf/shelf.dart' as shelf;
@@ -11,6 +9,7 @@ import 'package:shelf_router/shelf_router.dart';
 import '../errors/domain_errors.dart';
 import '../fulfillment/media_stream_framing.dart';
 import '../fulfillment/runner_rpc_models.dart';
+import '../http/http_json.dart' as http_json;
 import '../security/constant_time.dart';
 import '../security/secret_redactor.dart';
 import '../security/shelf_security_middleware.dart';
@@ -170,11 +169,12 @@ final class ArrRunnerRpcServer {
     shelf.Request request,
     String stagedId,
   ) async {
-    await onDeleteArtifact(stagedId);
-    return jsonResponse(<String, Object?>{
-      'deleted': true,
-      'stagedId': stagedId,
-    });
+    final safeId = validateSafeIdentifier(
+      http_json.decodeRouteParam(stagedId, 'stagedId'),
+      fieldName: 'stagedId',
+    );
+    await onDeleteArtifact(safeId);
+    return jsonResponse(<String, Object?>{'deleted': true, 'stagedId': safeId});
   }
 
   Future<RunnerFetchMediaRequest> _readFetchMediaRequest(
@@ -262,40 +262,7 @@ final class ArrRunnerRpcServer {
       );
     }
 
-    final declaredLength = request.contentLength;
-    if (declaredLength != null && declaredLength > maxBytes) {
-      throw ValidationError(
-        'Request body exceeds maximum allowed size of $maxBytes bytes.',
-      );
-    }
-
-    final builder = BytesBuilder(copy: false);
-    var totalBytes = 0;
-    await for (final chunk in request.read()) {
-      totalBytes += chunk.length;
-      if (totalBytes > maxBytes) {
-        throw ValidationError(
-          'Request body exceeds maximum allowed size of $maxBytes bytes.',
-        );
-      }
-      builder.add(chunk);
-    }
-
-    final String rawText;
-    try {
-      rawText = utf8.decode(builder.takeBytes(), allowMalformed: false);
-    } on FormatException {
-      throw const ValidationError('Request body must be valid UTF-8.');
-    }
-    if (rawText.trim().isEmpty) {
-      throw const ValidationError('Request body must be a JSON object.');
-    }
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(rawText);
-    } on FormatException {
-      throw const ValidationError('Request body contains invalid JSON.');
-    }
+    final decoded = await http_json.readJsonObject(request, maxBytes: maxBytes);
     try {
       return requireStringKeyMap(decoded, 'body');
     } on FormatException catch (error) {
@@ -308,14 +275,7 @@ final class ArrRunnerRpcServer {
     Map<String, Object?> payload, {
     int statusCode = HttpStatus.ok,
   }) {
-    return shelf.Response(
-      statusCode,
-      body: jsonEncode(payload),
-      headers: const <String, String>{
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-      },
-    );
+    return http_json.jsonResponse(statusCode, payload);
   }
 
   /// Returns the required string value for [key] or throws [ValidationError].

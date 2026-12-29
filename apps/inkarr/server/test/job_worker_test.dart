@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,6 +11,7 @@ import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
+import 'package:uniseerr_providers/uniseerr_providers.dart';
 
 import 'packaging_test_fixtures.dart';
 import 'test_support.dart';
@@ -386,16 +388,23 @@ void main() {
                 }),
                 200,
               );
-            case '/rpc/v1/media/fetch':
+            case '/rpc/v1/media/stream':
               capturedMediaPayload =
                   jsonDecode(request.body) as Map<String, Object?>;
-              return http.Response(
-                jsonEncode(<String, Object?>{
-                  'contentType': 'image/png',
-                  'sizeBytes': pngBytes.length,
-                  'base64Bytes': base64Encode(pngBytes),
-                }),
+              final framedBytes = <int>[
+                for (final frame in encodeMediaStreamDataFrames(pngBytes))
+                  ...frame,
+                ...encodeMediaStreamEndFrame(pngBytes.length),
+              ];
+              return http.Response.bytes(
+                framedBytes,
                 200,
+                headers: <String, String>{
+                  'content-type': 'application/octet-stream',
+                  'x-media-content-type': 'image/png',
+                  mediaStreamFramingHeader: mediaStreamFramingVersion,
+                  mediaStreamContentLengthHeader: '${pngBytes.length}',
+                },
               );
             default:
               return http.Response('unexpected', 404);
@@ -3955,6 +3964,294 @@ void main() {
             .isAdult,
         isTrue,
       );
+    });
+
+    test('marks job terminal when request is missing or already failed and awaits startup recovery webhooks in stop()', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'slice2_worker_data'));
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final webhookStarted = Completer<void>();
+      final webhookRelease = Completer<void>();
+      var webhookFinished = false;
+      final webhookDispatcher = WebhookDispatcher(
+        webhookUrl: 'http://uniseerr.local:3000/api/v1/webhooks/fulfillment',
+        webhookSecret: 'hook-secret',
+        instanceId: 'inkarr',
+        clock: () => fixedTestUtcNow,
+        httpClient: MockClient((_) async {
+          if (!webhookStarted.isCompleted) {
+            webhookStarted.complete();
+          }
+          await webhookRelease.future;
+          webhookFinished = true;
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(webhookDispatcher.close);
+
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'slice2_ext')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: webhookDispatcher,
+        clock: () => fixedTestUtcNow,
+      );
+
+      // 1. Missing request -> job marked cancelled (never stuck running).
+      final orphanJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_missing',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'MISS-1',
+            'title': 'Missing Req',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(now: fixedTestUtcNow), isTrue);
+      expect(
+        db.jobs.listRecent().firstWhere((j) => j.id == orphanJob.id).status,
+        'cancelled',
+      );
+
+      // 2. Already-failed request -> job marked failed (never stuck running).
+      final nowStr = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_already_failed',
+          providerId: 'local',
+          externalId: 'FAIL-1',
+          title: 'Failed Req',
+          requestedBy: 'tester',
+          status: 'failed',
+          progressPercent: 10,
+          stage: 'failed',
+          error: 'prior failure',
+          isAdult: false,
+          createdAt: nowStr,
+          updatedAt: nowStr,
+        ),
+      );
+      final failedJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_already_failed',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'FAIL-1',
+            'title': 'Failed Req',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(await worker.processNextAvailable(now: fixedTestUtcNow), isTrue);
+      expect(
+        db.jobs.listRecent().firstWhere((j) => j.id == failedJob.id).status,
+        'failed',
+      );
+
+      // 3. Startup recovery webhook is awaited by stop().
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_recover',
+          providerId: 'local',
+          externalId: 'REC-1',
+          title: 'Recover Req',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: nowStr,
+          updatedAt: nowStr,
+        ),
+      );
+      final recoverJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        nextRunAt: fixedTestUtcNow,
+        maxAttempts: 1,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_recover',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'REC-1',
+            'title': 'Recover Req',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(db.jobs.claimNextDue(now: fixedTestUtcNow)?.id, recoverJob.id);
+
+      worker.start();
+      await webhookStarted.future;
+      final stopFuture = worker.stop();
+      expect(webhookFinished, isFalse);
+      webhookRelease.complete();
+      await stopFuture;
+      expect(webhookFinished, isTrue);
+    });
+
+    test('DownloadImportRunner rejects symlinks inside completed download directory', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'sym_inner_data'));
+      final releaseDir = Directory(
+        path.join(dataDir.path, 'downloads', 'sym-release'),
+      );
+      await releaseDir.create(recursive: true);
+      final targetFile = File(path.join(tempDir.path, 'outside.jpg'));
+      await targetFile.writeAsBytes(jpegBytes);
+      try {
+        await Link(path.join(releaseDir.path, '01.jpg'))
+            .create(targetFile.path);
+      } on FileSystemException {
+        return;
+      }
+
+      final sabClient = SabnzbdClient(
+        baseUrl: 'http://sabnzbd.local:8080',
+        apiKey: 'sab-key',
+        httpClient: MockClient((_) async {
+          return http.Response(
+            jsonEncode(const <String, Object?>{
+              'history': <String, Object?>{
+                'slots': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'nzo_id': 'nzo-inner-sym',
+                    'name': 'Inner Symlink',
+                    'category': 'manga',
+                    'status': 'Completed',
+                    'storage': 'downloads/sym-release',
+                  },
+                ],
+              },
+            }),
+            200,
+            headers: const <String, String>{'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(sabClient.close);
+
+      final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(path.join(tempDir.path, 'sym_ext')),
+          runnerClient: runnerClient,
+          clock: () => fixedTestUtcNow,
+        ),
+        runnerClient: runnerClient,
+        libraryService: buildTestLibraryService(
+          database: db,
+          dataDirectory: dataDir,
+        ),
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        sabnzbdClient: sabClient,
+        clock: () => fixedTestUtcNow,
+      );
+
+      final nowStr = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_inner_sym',
+          providerId: 'local',
+          externalId: 'SYM-INNER',
+          title: 'Inner Symlink',
+          requestedBy: 'tester',
+          status: 'downloading',
+          progressPercent: 50,
+          stage: 'downloading',
+          isAdult: false,
+          createdAt: nowStr,
+          updatedAt: nowStr,
+        ),
+      );
+      final job = db.jobs.enqueue(
+        jobType: 'poll_download',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_inner_sym',
+          'downloadId': 'nzo-inner-sym',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'SYM-INNER',
+            'title': 'Inner Symlink',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+
+      expect(await worker.processNextAvailable(now: fixedTestUtcNow), isTrue);
+      expect(
+        db.jobs.listRecent().firstWhere((j) => j.id == job.id).status,
+        'failed',
+      );
+      expect(db.requests.findById('req_inner_sym')!.error, contains('symlink'));
+    });
+
+    test('InkarrApp.close closes its owned ProviderPool and leaves an injected pool open (P3-B1)', () async {
+      final ownedConfig = InkarrConfig(
+        configDir: path.join(tempDir.path, 'pool_owned_cfg'),
+        dataDir: path.join(tempDir.path, 'pool_owned_data'),
+        mangaDir: path.join(tempDir.path, 'pool_owned_data', 'media', 'manga'),
+        doujinshiDir: path.join(tempDir.path, 'pool_owned_data', 'doujinshi'),
+        apiKey: 'inkarr-pool-key',
+      );
+      final ownedDb = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      final ownedApp = InkarrApp.create(
+        config: ownedConfig,
+        database: ownedDb,
+        clock: () => fixedTestUtcNow,
+      );
+      expect(ownedApp.providerPool, isNotNull);
+      expect(ownedApp.providerPool!.isClosed, isFalse);
+      expect(ownedApp.ownsProviderPool, isTrue);
+      await ownedApp.close();
+      expect(ownedApp.providerPool!.isClosed, isTrue);
+
+      final injectedPool = ProviderPool(workers: 1);
+      addTearDown(injectedPool.close);
+      final injectedConfig = InkarrConfig(
+        configDir: path.join(tempDir.path, 'pool_inj_cfg'),
+        dataDir: path.join(tempDir.path, 'pool_inj_data'),
+        mangaDir: path.join(tempDir.path, 'pool_inj_data', 'media', 'manga'),
+        doujinshiDir: path.join(tempDir.path, 'pool_inj_data', 'doujinshi'),
+        apiKey: 'inkarr-pool-key',
+      );
+      final injectedDb = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      final injectedApp = InkarrApp.create(
+        config: injectedConfig,
+        database: injectedDb,
+        providerPool: injectedPool,
+        clock: () => fixedTestUtcNow,
+      );
+      expect(identical(injectedApp.providerPool, injectedPool), isTrue);
+      expect(injectedApp.ownsProviderPool, isFalse);
+      await injectedApp.close();
+      expect(injectedPool.isClosed, isFalse);
     });
   });
 }

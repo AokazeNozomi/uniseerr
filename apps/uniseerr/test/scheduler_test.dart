@@ -23,7 +23,7 @@ void main() {
     var syncCalls = 0;
 
     final database = UniseerrDatabase.inMemory()
-      ..createInstance(
+      ..instances.createInstance(
         id: 'jellyfin-1',
         kind: ServiceInstanceKind.jellyfin,
         name: 'Jellyfin',
@@ -83,7 +83,7 @@ void main() {
   test('Removed watch-rules endpoint returns 404 and legacy watch_rules rows open cleanly', () async {
     final dbPath = path.join(tempDir.path, 'legacy_watch_rules.db');
     final created = UniseerrDatabase.open(dbPath);
-    final admin = created.createInitialAdmin(
+    final admin = created.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
     );

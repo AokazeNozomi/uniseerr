@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:path/path.dart' as path;
@@ -29,13 +28,13 @@ final class FulfillmentService {
     required this.jellyfinNotifier,
     required this.keigoSubClient,
     required this.webhookDispatcher,
+    this.redactor,
     this.clock,
   });
 
   /// Standard Newznab audio categories (Audio, Audiobook, Lossless).
   static const List<int> audioIndexerCategories = <int>[3000, 3030, 3040];
   static const int maxCatalogLimit = 100;
-  static final Random _random = Random.secure();
 
   final PhonarrDatabase database;
   final Directory asmrDirectory;
@@ -48,9 +47,17 @@ final class FulfillmentService {
   final JellyfinNotifier jellyfinNotifier;
   final KeigoSubClient keigoSubClient;
   final WebhookDispatcher webhookDispatcher;
+  final SecretRedactor? redactor;
   final DateTime Function()? clock;
 
-  DateTime _now() => (clock ?? DateTime.now)();
+  ArrFulfillmentCoordinator get _coordinator => ArrFulfillmentCoordinator(
+    manager: database.manager,
+    requests: database.requests,
+    jobs: database.jobs,
+    coverCacheService: coverCacheService,
+    webhookDispatcher: webhookDispatcher,
+    clock: clock,
+  );
 
   /// Returns Phonarr's system status, advertised capabilities, and providers.
   Future<FulfillmentSystemStatus> getSystemStatus() async {
@@ -207,7 +214,7 @@ final class FulfillmentService {
 
   /// Lists recent background jobs from the persistent queue.
   List<JobRecord> listQueue({int limit = 100}) =>
-      database.jobs.listRecent(limit: limit.clamp(1, 500));
+      _coordinator.listQueue(limit: limit);
 
   /// Returns non-secret persisted application settings.
   Map<String, String> getSettings() => database.settings.getAll();
@@ -249,117 +256,15 @@ final class FulfillmentService {
   /// the initial queued status snapshot for HTTP `202 Accepted`.
   Future<FulfillmentJobStatus> createRequest(
     FulfillmentRequestPayload payload,
-  ) async {
-    if (payload.externalId.trim().isEmpty || payload.title.trim().isEmpty) {
-      throw const ValidationError(
-        'Request requires non-empty externalId and title.',
-      );
-    }
-    final providerId = (payload.providerId?.trim().isNotEmpty ?? false)
-        ? payload.providerId!.trim()
-        : 'local';
-    final nowUtc = _now();
-    final now = formatSqliteUtcTimestamp(nowUtc);
-    final remoteRequestId = _generateRequestId();
-    final isAdult = payload.isAdult || payload.options['isAdult'] == true;
-
-    final record = FulfillmentRequestRecord(
-      remoteRequestId: remoteRequestId,
-      uniseerrRequestId: payload.uniseerrRequestId,
-      providerId: providerId,
-      externalId: payload.externalId.trim(),
-      title: payload.title.trim(),
-      requestedBy: payload.requestedBy.trim(),
-      requestedByUserId: payload.requestedByUserId,
-      status: 'queued',
-      progressPercent: 0,
-      stage: 'queued',
-      message: 'Request queued for fulfillment.',
-      isAdult: isAdult,
-      createdAt: now,
-      updatedAt: now,
-    );
-    database.manager.runInImmediateTransaction((txDatabase) {
-      database.requests.insert(record);
-      database.jobs.enqueueInTransaction(
-        txDatabase,
-        jobType: 'fulfill_request',
-        payload: <String, Object?>{
-          'remoteRequestId': remoteRequestId,
-          'request': payload.toJson(),
-        },
-        maxAttempts: 3,
-        nextRunAt: nowUtc,
-        now: nowUtc,
-      );
-    });
-
-    final status = record.toJobStatus();
-    await webhookDispatcher.dispatch(
-      FulfillmentWebhookEvent(
-        instanceId: webhookDispatcher.instanceId,
-        remoteRequestId: remoteRequestId,
-        uniseerrRequestId: record.uniseerrRequestId,
-        status: status.status,
-        progressPercent: status.progressPercent,
-        stage: status.stage,
-        isAdult: record.isAdult,
-      ),
-    );
-    return status;
-  }
+  ) => _coordinator.createRequest(payload);
 
   /// Returns fulfillment statuses for [ids] (or recent requests when empty).
-  List<FulfillmentJobStatus> getRequestsStatus(List<String> ids) {
-    final records = ids.isEmpty
-        ? database.requests.listRecent()
-        : database.requests.listByIds(ids);
-    return records
-        .map((record) => record.toJobStatus())
-        .toList(growable: false);
-  }
+  List<FulfillmentJobStatus> getRequestsStatus(List<String> ids) =>
+      _coordinator.getRequestsStatus(ids);
 
   /// Cancels an active fulfillment request and cancels queued jobs for it.
-  Future<FulfillmentJobStatus> cancelRequest(String remoteRequestId) async {
-    final result = database.manager.runInImmediateTransaction((txDatabase) {
-      final existing = database.requests.findById(remoteRequestId);
-      if (existing == null) {
-        throw NotFoundError('Request "$remoteRequestId" was not found.');
-      }
-      if (existing.status == 'cancelled') {
-        return (record: existing, transitioned: false);
-      }
-      if (existing.status == 'completed' || existing.status == 'failed') {
-        throw ConflictError(
-          'Cannot cancel request "${existing.remoteRequestId}" '
-          'because it is already ${existing.status}.',
-        );
-      }
-      database.jobs.cancelForRequestInTransaction(txDatabase, remoteRequestId);
-      final updated = database.requests.updateProgress(
-        remoteRequestId: remoteRequestId,
-        status: 'cancelled',
-        progressPercent: existing.progressPercent,
-        stage: 'cancelled',
-        message: 'Request cancelled by caller.',
-      )!;
-      return (record: updated, transitioned: true);
-    });
-    if (result.transitioned) {
-      await webhookDispatcher.dispatch(
-        FulfillmentWebhookEvent(
-          instanceId: webhookDispatcher.instanceId,
-          remoteRequestId: result.record.remoteRequestId,
-          uniseerrRequestId: result.record.uniseerrRequestId,
-          status: result.record.status,
-          progressPercent: result.record.progressPercent,
-          stage: result.record.stage,
-          isAdult: result.record.isAdult,
-        ),
-      );
-    }
-    return result.record.toJobStatus();
-  }
+  Future<FulfillmentJobStatus> cancelRequest(String remoteRequestId) =>
+      _coordinator.cancelRequest(remoteRequestId);
 
   /// Lists promoted library items.
   List<FulfillmentLibraryItem> listLibrary({int page = 1, int limit = 50}) {
@@ -390,7 +295,7 @@ final class FulfillmentService {
         final isError = status.status.trim().toLowerCase() == 'error';
         final rawError = status.raw['error'];
         final errorMessage = rawError is String && rawError.trim().isNotEmpty
-            ? rawError.trim()
+            ? (redactor ?? SecretRedactor()).redactString(rawError.trim())
             : null;
         database.works.updateSubtitleState(
           providerId: work.providerId,
@@ -531,70 +436,25 @@ final class FulfillmentService {
 
     switch (normalizedAction) {
       case 'generate_subtitles':
-        final scriptsDir = Directory(path.join(targetPath, '_scripts'));
-        final scriptPaths = <String>[];
-        final scriptsDirType = await FileSystemEntity.type(
-          scriptsDir.path,
-          followLinks: false,
-        );
-        if (scriptsDirType == FileSystemEntityType.link) {
-          throw const ForbiddenError(
-            'Refusing to read symlinked _scripts directory.',
-          );
-        }
-        if (scriptsDirType == FileSystemEntityType.directory) {
-          await for (final entity in scriptsDir.list(followLinks: false)) {
-            final entityType = await FileSystemEntity.type(
-              entity.path,
-              followLinks: false,
-            );
-            if (entityType == FileSystemEntityType.link) {
-              throw const ForbiddenError(
-                'Refusing to submit symlinked script file.',
-              );
-            }
-            if (entityType == FileSystemEntityType.file) {
-              scriptPaths.add(entity.path);
-            }
-          }
-          scriptPaths.sort();
-        }
         final effectiveLrcMode = resolveLrcMode(
           parameters['lrcMode'],
           fallback: database.settings.getDefaultLrcMode(),
         );
-        final KeigoSubJobResult result;
-        try {
-          result = await keigoSubClient.submitJob(
-            externalId: work.workCode ?? work.externalId,
-            targetPath: targetPath,
-            title: work.title,
-            groupName: work.circle,
-            castNames: work.voiceActors,
-            scriptPaths: scriptPaths,
-            sourceLanguage: parameters['sourceLanguage'] is String
-                ? parameters['sourceLanguage'] as String
-                : null,
-            targetLanguage: parameters['targetLanguage'] is String
-                ? parameters['targetLanguage'] as String
-                : null,
-            lrcMode: effectiveLrcMode,
-          );
-        } on DomainError catch (error) {
-          database.works.updateSubtitleState(
-            providerId: work.providerId,
-            externalId: work.externalId,
-            subtitlesStatus: 'error',
-            subtitlesError: error.message,
-          );
-          rethrow;
-        }
-        database.works.updateSubtitleState(
+        final result = await libraryPromotionService.submitWorkForTranslation(
           providerId: work.providerId,
           externalId: work.externalId,
+          workCode: work.workCode,
+          targetPath: targetPath,
+          title: work.title,
+          circle: work.circle,
+          voiceActors: work.voiceActors,
+          sourceLanguage: parameters['sourceLanguage'] is String
+              ? parameters['sourceLanguage'] as String
+              : null,
+          targetLanguage: parameters['targetLanguage'] is String
+              ? parameters['targetLanguage'] as String
+              : null,
           lrcMode: effectiveLrcMode,
-          subtitlesStatus: result.status,
-          clearSubtitlesError: true,
         );
         return FulfillmentActionResult(
           ok: true,
@@ -659,83 +519,36 @@ final class FulfillmentService {
   FulfillmentCatalogItem _rewriteItemCover(
     InstalledExtension extension,
     FulfillmentCatalogItem item,
-  ) {
-    final safeCanonicalUrl = _sanitizeCanonicalUrl(item.canonicalUrl);
-    final coverToken = _registerSafeExtensionImage(extension, item.coverRef);
-    return FulfillmentCatalogItem(
-      providerId: extension.id,
-      externalId: item.externalId,
-      canonicalUrl: safeCanonicalUrl,
-      title: item.title,
-      subtitle: item.subtitle,
-      creators: item.creators,
-      tags: item.tags,
-      language: item.language,
-      contentRating: item.contentRating,
-      coverRef: coverToken,
-      metrics: item.metrics,
-    );
-  }
+  ) => ArrFulfillmentCoordinator.rewriteCatalogItemCover(
+    providerId: extension.id,
+    item: item,
+    registerImage: (rawUrl) => _registerSafeExtensionImage(extension, rawUrl),
+  );
 
   FulfillmentCatalogDetail _rewriteDetailCover(
     InstalledExtension extension,
     FulfillmentCatalogDetail detail,
-  ) {
-    final safeCanonicalUrl = _sanitizeCanonicalUrl(detail.canonicalUrl);
-    final coverToken = _registerSafeExtensionImage(extension, detail.coverRef);
-    final safePreviewRefs = <String>[];
-    for (final rawPreview in detail.previewRefs) {
-      final token = _registerSafeExtensionImage(extension, rawPreview);
-      if (token != null) {
-        safePreviewRefs.add(token);
-      }
-    }
-    final safeAudioPreviewRef = _sanitizeAllowedExtensionUrl(
-      extension,
-      detail.audioPreviewRef,
-    );
-    return FulfillmentCatalogDetail(
-      providerId: extension.id,
-      externalId: detail.externalId,
-      canonicalUrl: safeCanonicalUrl,
-      title: detail.title,
-      subtitle: detail.subtitle,
-      creators: detail.creators,
-      tags: detail.tags,
-      language: detail.language,
-      contentRating: detail.contentRating,
-      coverRef: coverToken,
-      metrics: detail.metrics,
-      description: detail.description,
-      previewRefs: safePreviewRefs,
-      audioPreviewRef: safeAudioPreviewRef,
-      unitCount: detail.unitCount,
-      releaseDate: detail.releaseDate,
-    );
-  }
-
-  String? _sanitizeCanonicalUrl(String? rawUrl) {
-    if (rawUrl == null || rawUrl.trim().isEmpty) {
-      return null;
-    }
-    return validateStrictPublicHttpUrl(rawUrl)?.toString();
-  }
+  ) => ArrFulfillmentCoordinator.rewriteCatalogDetailCover(
+    providerId: extension.id,
+    detail: detail,
+    registerImage: (rawUrl) => _registerSafeExtensionImage(extension, rawUrl),
+    sanitizeAudioPreviewUrl: (rawUrl) =>
+        _sanitizeAllowedExtensionUrl(extension, rawUrl),
+  );
 
   String? _sanitizeAllowedExtensionUrl(
     InstalledExtension extension,
     String? rawUrl,
   ) {
-    if (rawUrl == null || rawUrl.trim().isEmpty) {
+    final safeUrl = sanitizePublicCanonicalUrl(rawUrl);
+    if (safeUrl == null) {
       return null;
     }
-    final validated = validateStrictPublicHttpUrl(rawUrl);
-    if (validated == null) {
+    final host = Uri.parse(safeUrl).host;
+    if (!isHostAllowedByPatterns(host, extension.allowedHosts)) {
       return null;
     }
-    if (!isHostAllowedByPatterns(validated.host, extension.allowedHosts)) {
-      return null;
-    }
-    return validated.toString();
+    return safeUrl;
   }
 
   String? _registerSafeExtensionImage(
@@ -753,10 +566,5 @@ final class FulfillmentService {
       jpProxyPolicy: extension.jpProxyPolicy,
       useRunner: true,
     );
-  }
-
-  static String _generateRequestId() {
-    final bytes = List<int>.generate(12, (_) => _random.nextInt(256));
-    return 'req_${bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join()}';
   }
 }

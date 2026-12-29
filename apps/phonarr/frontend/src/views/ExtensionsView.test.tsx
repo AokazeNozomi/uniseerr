@@ -1,12 +1,32 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { ArrExtensionsView, arrQueryKeys, countActionableReviews } from '@uniseerr/arr-ui';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../test/http_fixtures';
-import { ExtensionsView } from './ExtensionsView';
+import { renderWithProviders } from '../test/renderWithProviders';
+
+function renderExtensionsView() {
+  return renderWithProviders(
+    <ArrExtensionsView
+      runnerName="phonarr-runner"
+      trustGateName="TrustGate"
+      repoUrlPlaceholder="https://example.org/phonarr-extensions/index.json"
+      emptyBundlesMessage={
+        <>
+          No extension bundles found. Add a repository above to browse available{' '}
+          <code className="text-amber-300">.px</code> bundles.
+        </>
+      }
+      awaitingReviewHint="Bundles cannot execute inside phonarr-runner until you verify their SHA-256 digest and allowed hosts."
+    />,
+    { initialEntries: ['/extensions'] },
+  );
+}
 
 describe('ExtensionsView (Phonarr vertical slices)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.localStorage.clear();
   });
 
   it('defaults to Installed tab, hides raw SHA on table rows, and approves TrustGate expectedSha256', async () => {
@@ -85,7 +105,7 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<ExtensionsView />);
+    renderExtensionsView();
 
     expect(await screen.findByText('Sample Audio Source')).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /Installed/i })).toHaveAttribute('aria-selected', 'true');
@@ -182,7 +202,7 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<ExtensionsView />);
+    renderExtensionsView();
 
     await user.click(await screen.findByRole('button', { name: 'Settings for Sample Audio Source' }));
     const localeInput = screen.getByLabelText('locale');
@@ -204,9 +224,8 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
     expect(JSON.parse(String(putCall?.[1]?.body))).toEqual({ locale: 'en-US' });
   });
 
-  it('prunes removed uninstalled pending_approval bundles on repo sync while keeping digest_changed bundles and updating review count', async () => {
+  it('prunes removed uninstalled pending_approval bundles on repo sync while keeping digest_changed bundles and updating cached review count', async () => {
     const user = userEvent.setup();
-    const onReviewCountChange = vi.fn();
     const sha = 'd'.repeat(64);
     const prevSha = 'e'.repeat(64);
 
@@ -270,10 +289,10 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<ExtensionsView onReviewCountChange={onReviewCountChange} />);
+    const { queryClient } = renderExtensionsView();
 
     await screen.findByText('Digest Changed Ext');
-    expect(onReviewCountChange).toHaveBeenLastCalledWith(1);
+    expect(countActionableReviews(queryClient.getQueryData(arrQueryKeys.extensions) ?? [])).toBe(1);
 
     await user.click(screen.getByRole('button', { name: /Repositories/i }));
     await user.click(await screen.findByRole('button', { name: 'Sync repository Audio Repo' }));
@@ -283,6 +302,6 @@ describe('ExtensionsView (Phonarr vertical slices)', () => {
       expect(screen.getByText('Kept Pending Ext')).toBeInTheDocument();
       expect(screen.queryByText('Removed Pending Ext')).not.toBeInTheDocument();
     });
-    expect(onReviewCountChange).toHaveBeenLastCalledWith(1);
+    expect(countActionableReviews(queryClient.getQueryData(arrQueryKeys.extensions) ?? [])).toBe(1);
   });
 });

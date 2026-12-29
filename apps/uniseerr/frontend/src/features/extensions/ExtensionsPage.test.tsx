@@ -1,12 +1,13 @@
+import { ToastProvider } from '@uniseerr/arr-ui/primitives';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthGate } from '../../app/AuthGate';
-import { invalidateAdultScopedQueries } from '../../core/api/invalidate';
+import { RequireAdmin } from '../../app/RequireAdmin';
+import { invalidateAdultPolicy, invalidateExtensionMutation } from '../../core/api/invalidate';
 import type { AvailableRepoEntry, InstalledExtension } from '../../core/api/types';
-import { ToastProvider } from '../../core/ui/ToastProvider';
 import { createTestQueryClient, makeAuthStatus } from '../../test/renderWithAuth';
 import { ExtensionsPage } from './ExtensionsPage';
 
@@ -72,16 +73,20 @@ function makeAvailableEntry(index: number, overrides: Partial<AvailableRepoEntry
   };
 }
 
-function renderExtensionsPage() {
+function renderExtensionsPage(initialEntry = '/extensions') {
   const queryClient = createTestQueryClient();
   return {
     queryClient,
     ...render(
       <QueryClientProvider client={queryClient}>
         <ToastProvider>
-          <MemoryRouter initialEntries={['/extensions']}>
+          <MemoryRouter initialEntries={[initialEntry]}>
             <AuthGate>
-              <ExtensionsPage />
+              <Routes>
+                <Route element={<RequireAdmin />}>
+                  <Route path="/extensions" element={<ExtensionsPage />} />
+                </Route>
+              </Routes>
             </AuthGate>
           </MemoryRouter>
         </ToastProvider>
@@ -763,11 +768,11 @@ describe('ExtensionsPage', () => {
     });
   });
 
-  it('invalidates extensions and discover-providers queries when adult policy changes', async () => {
+  it('invalidates extensions, media-detail, and discover-providers queries when adult policy or extensions change', async () => {
     const queryClient = createTestQueryClient();
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
 
-    await invalidateAdultScopedQueries(queryClient);
+    await invalidateAdultPolicy(queryClient);
 
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['extensions'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['discover-providers'] });
@@ -777,6 +782,35 @@ describe('ExtensionsPage', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['issues'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['issue'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['request-options'] });
+
+    invalidateSpy.mockClear();
+    await invalidateExtensionMutation(queryClient, 'tmdb');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['extensions'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['discover-providers'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['media-detail'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['extension-settings', 'tmdb'] });
+  });
+
+  it('hydrates active tab, rating, search, and page filters from URL query params', async () => {
+    const available = Array.from({ length: 55 }, (_, i) => makeAvailableEntry(i + 1));
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin', allowAdult: true, effectiveAllowAdult: true }));
+      }
+      if (url.endsWith('/api/v1/extensions')) {
+        return Response.json({
+          items: [makeInstalledExtension()],
+          available,
+          repos: [],
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    renderExtensionsPage('/extensions?tab=available&page=2');
+    expect(await screen.findByText('Showing 51–55 of 55')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /Available/i })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('shows VPN proxy routing selector, amber hint when unconfigured, and patches useProxy incl. null reset', async () => {
@@ -1079,5 +1113,134 @@ describe('ExtensionsPage', () => {
     });
     await user.click(authSettingsBtn);
     expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('shows Settings gear when proxyConfigured is true, derives live settings target, and drops cleared cookie after in-modal login', async () => {
+    const user = userEvent.setup();
+    let proxyConfigured = false;
+    let savedSettingsPayload: Record<string, unknown> | null = null;
+    let signedIn = true;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/extensions') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          items: [
+            makeInstalledExtension({
+              id: 'proxy-cfg-only',
+              name: 'Proxy Config Only',
+              isBuiltin: false,
+              jpProxyPolicy: 'never',
+              useProxy: null,
+              effectiveUseProxy: false,
+              proxyConfigured: true,
+              settingsSchema: [],
+              settings: [],
+            }),
+            makeInstalledExtension({
+              id: 'live-auth',
+              name: 'Live Auth Ext',
+              isBuiltin: false,
+              jpProxyPolicy: 'preferred',
+              useProxy: null,
+              effectiveUseProxy: false,
+              proxyConfigured,
+              authLogin: {
+                label: 'Account Login',
+                fields: [{ key: 'username', label: 'Username', type: 'text', required: true }],
+                sessionCookieSettingKey: 'sessionCookie',
+                signedIn,
+              },
+              settingsSchema: [
+                {
+                  key: 'sessionCookie',
+                  label: 'Session Cookie',
+                  type: 'string',
+                  secret: true,
+                  required: false,
+                },
+              ],
+              settings: [
+                {
+                  key: 'sessionCookie',
+                  label: 'Session Cookie',
+                  type: 'string',
+                  secret: true,
+                  required: false,
+                  hasValue: signedIn,
+                  usesEnvFallback: false,
+                },
+              ],
+            }),
+          ],
+          available: [],
+          repos: [],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/live-auth/settings') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          extensionId: 'live-auth',
+          fields: [
+            {
+              key: 'sessionCookie',
+              label: 'Session Cookie',
+              type: 'string',
+              secret: true,
+              required: false,
+              hasValue: signedIn,
+              usesEnvFallback: false,
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/extensions/live-auth/settings') && init?.method === 'PUT') {
+        savedSettingsPayload = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({ extensionId: 'live-auth', fields: [] });
+      }
+      if (url.endsWith('/api/v1/extensions/live-auth/auth/logout') && init?.method === 'POST') {
+        signedIn = false;
+        return Response.json({ ok: true, fields: [] });
+      }
+      if (url.endsWith('/api/v1/extensions/live-auth/auth/login') && init?.method === 'POST') {
+        signedIn = true;
+        return Response.json({ ok: true, accountLabel: 'alice', fields: [] });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const { queryClient } = renderExtensionsPage();
+    expect(
+      await screen.findByRole('button', { name: 'Settings for Proxy Config Only' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Settings for Live Auth Ext' }));
+    const dialog = await screen.findByRole('dialog');
+    // Unconfigured proxy hint is initially shown.
+    expect(within(dialog).getByText(/JP_PROXY_URL/i)).toBeInTheDocument();
+
+    // Updating extensions query live hides the unconfigured proxy hint without closing modal.
+    proxyConfigured = true;
+    await queryClient.refetchQueries({ queryKey: ['extensions'] });
+    await waitFor(() => {
+      expect(within(dialog).queryByText(/JP_PROXY_URL/i)).not.toBeInTheDocument();
+    });
+
+    // Mark sessionCookie for clear, then sign out & sign back in inside the modal.
+    await user.click(within(dialog).getByRole('button', { name: 'Clear Session Cookie' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Sign Out' }));
+    await user.type(await within(dialog).findByLabelText(/Username/i), 'alice');
+    await user.click(within(dialog).getByRole('button', { name: 'Sign In' }));
+    expect(await within(dialog).findByText('Signed in')).toBeInTheDocument();
+
+    // Save Settings must NOT send null for sessionCookie after fresh login!
+    await user.click(within(dialog).getByRole('button', { name: 'Save Settings' }));
+    await waitFor(() => expect(savedSettingsPayload).not.toBeNull());
+    const submittedSettings = (
+      savedSettingsPayload as unknown as { settings?: Record<string, unknown> }
+    ).settings;
+    expect(submittedSettings?.sessionCookie).not.toBeNull();
   });
 });

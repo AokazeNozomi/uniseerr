@@ -1,4 +1,4 @@
-import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:shelf/shelf.dart' as shelf;
@@ -39,17 +39,30 @@ AuthRequestContext authRequestContextFromShelf(shelf.Request request) {
   );
 }
 
-/// Registers `shelf_router` handlers while tracking every HTTP route for
-/// OpenAPI parity verification via [verifyOpenApiRouteCoverage].
+/// Registers `shelf_router` handlers declaratively with typed auth wrappers
+/// while tracking every HTTP route for OpenAPI parity verification via
+/// [verifyOpenApiRouteCoverage].
 class RouteRegistry {
-  RouteRegistry({Router? router}) : router = router ?? Router();
+  RouteRegistry({Router? router, this._authService})
+    : router = router ?? Router();
 
   final Router router;
+  final AuthService? _authService;
   final List<RegisteredRoute> _routes = <RegisteredRoute>[];
 
   /// Unmodifiable snapshot of all registered routes.
   List<RegisteredRoute> get routes =>
       List<RegisteredRoute>.unmodifiable(_routes);
+
+  AuthService _requireAuthService() {
+    final service = _authService;
+    if (service == null) {
+      throw StateError(
+        'RouteRegistry requires authService to register authenticated routes.',
+      );
+    }
+    return service;
+  }
 
   /// Registers a route handler for [method] and [routePath].
   void add(String method, String routePath, Function handler) {
@@ -58,114 +71,235 @@ class RouteRegistry {
     router.add(normalizedMethod, routePath, handler);
   }
 
-  void get(String routePath, Function handler) =>
-      add('GET', routePath, handler);
-  void post(String routePath, Function handler) =>
-      add('POST', routePath, handler);
-  void put(String routePath, Function handler) =>
-      add('PUT', routePath, handler);
-  void patch(String routePath, Function handler) =>
-      add('PATCH', routePath, handler);
-  void delete(String routePath, Function handler) =>
-      add('DELETE', routePath, handler);
-}
+  void addPublic(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(shelf.Request request) handler,
+  ) => add(method, routePath, handler);
 
-/// Returns a JSON `shelf.Response` with `no-store` caching.
-shelf.Response jsonResponse(
-  Object? body, {
-  int statusCode = 200,
-  Map<String, Object> extraHeaders = const <String, Object>{},
-}) {
-  return shelf.Response(
-    statusCode,
-    body: jsonEncode(body),
-    headers: <String, Object>{
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      ...extraHeaders,
-    },
-  );
-}
+  void addPublic1(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(shelf.Request request, String param1)
+    handler,
+  ) => add(method, routePath, handler);
 
-/// Returns a `204 No Content` response with optional headers.
-shelf.Response noContentResponse({
-  Map<String, Object> extraHeaders = const <String, Object>{},
-}) {
-  return shelf.Response(204, headers: extraHeaders);
-}
-
-/// Reads and strictly parses a JSON object request body with a size bound.
-Future<Map<String, Object?>> readJsonObject(
-  shelf.Request request, {
-  int maxBytes = 1024 * 1024,
-}) async {
-  final contentLength = request.contentLength;
-  if (contentLength != null && contentLength > maxBytes) {
-    throw const ValidationError('Request body exceeds maximum allowed size.');
-  }
-  final bytes = <int>[];
-  await for (final chunk in request.read()) {
-    bytes.addAll(chunk);
-    if (bytes.length > maxBytes) {
-      throw const ValidationError('Request body exceeds maximum allowed size.');
-    }
-  }
-  if (bytes.isEmpty) {
-    return <String, Object?>{};
-  }
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(utf8.decode(bytes));
-  } on FormatException {
-    throw const ValidationError('Request body must be valid JSON.');
-  }
-  if (decoded is Map<String, Object?>) {
-    return decoded;
-  }
-  if (decoded is Map) {
-    return Map<String, Object?>.from(decoded);
-  }
-  throw const ValidationError('Request body must be a JSON object.');
-}
-
-/// Reads raw request bytes with a strict size limit.
-Future<List<int>> readBoundedBytes(
-  shelf.Request request, {
-  int maxBytes = 1024 * 1024,
-}) async {
-  final contentLength = request.contentLength;
-  if (contentLength != null && contentLength > maxBytes) {
-    throw const ValidationError('Request body exceeds maximum allowed size.');
-  }
-  final bytes = <int>[];
-  await for (final chunk in request.read()) {
-    bytes.addAll(chunk);
-    if (bytes.length > maxBytes) {
-      throw const ValidationError('Request body exceeds maximum allowed size.');
-    }
-  }
-  return bytes;
-}
-
-/// Parses a positive integer route parameter or throws [ValidationError].
-int parsePositiveIntParam(String raw, String name) {
-  final parsed = int.tryParse(raw.trim());
-  if (parsed == null || parsed <= 0) {
-    throw ValidationError(
-      'Route parameter "$name" must be a positive integer.',
+  void addAuth(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(shelf.Request request, AuthContext auth)
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request) => handler(
+        request,
+        service.requireAuth(authRequestContextFromShelf(request)),
+      ),
     );
   }
-  return parsed;
-}
 
-/// Percent-decodes a route path parameter, converting malformed percent
-/// encodings into [ValidationError] (`400`).
-String decodePathParam(String raw, String name) {
-  try {
-    return Uri.decodeComponent(raw);
-  } on ArgumentError {
-    throw ValidationError('Route parameter "$name" has invalid URL encoding.');
-  } on FormatException {
-    throw ValidationError('Route parameter "$name" has invalid URL encoding.');
+  void addAuth1(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(
+      shelf.Request request,
+      AuthContext auth,
+      String param1,
+    )
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request, String param1) => handler(
+        request,
+        service.requireAuth(authRequestContextFromShelf(request)),
+        param1,
+      ),
+    );
+  }
+
+  void addAuth2(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(
+      shelf.Request request,
+      AuthContext auth,
+      String param1,
+      String param2,
+    )
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request, String param1, String param2) => handler(
+        request,
+        service.requireAuth(authRequestContextFromShelf(request)),
+        param1,
+        param2,
+      ),
+    );
+  }
+
+  void addAuth3(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(
+      shelf.Request request,
+      AuthContext auth,
+      String param1,
+      String param2,
+      String param3,
+    )
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request, String param1, String param2, String param3) =>
+          handler(
+            request,
+            service.requireAuth(authRequestContextFromShelf(request)),
+            param1,
+            param2,
+            param3,
+          ),
+    );
+  }
+
+  void addInteractiveAuth(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(shelf.Request request, AuthContext auth)
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request) => handler(
+        request,
+        service.requireInteractiveAuth(authRequestContextFromShelf(request)),
+      ),
+    );
+  }
+
+  void addInteractiveAuth1(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(
+      shelf.Request request,
+      AuthContext auth,
+      String param1,
+    )
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request, String param1) => handler(
+        request,
+        service.requireInteractiveAuth(authRequestContextFromShelf(request)),
+        param1,
+      ),
+    );
+  }
+
+  void addAdmin(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(shelf.Request request, AuthContext auth)
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request) => handler(
+        request,
+        service.requireAdmin(authRequestContextFromShelf(request)),
+      ),
+    );
+  }
+
+  void addAdmin1(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(
+      shelf.Request request,
+      AuthContext auth,
+      String param1,
+    )
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request, String param1) => handler(
+        request,
+        service.requireAdmin(authRequestContextFromShelf(request)),
+        param1,
+      ),
+    );
+  }
+
+  void addAdmin2(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(
+      shelf.Request request,
+      AuthContext auth,
+      String param1,
+      String param2,
+    )
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request, String param1, String param2) => handler(
+        request,
+        service.requireAdmin(authRequestContextFromShelf(request)),
+        param1,
+        param2,
+      ),
+    );
+  }
+
+  void addAdmin3(
+    String method,
+    String routePath,
+    FutureOr<shelf.Response> Function(
+      shelf.Request request,
+      AuthContext auth,
+      String param1,
+      String param2,
+      String param3,
+    )
+    handler,
+  ) {
+    final service = _requireAuthService();
+    add(
+      method,
+      routePath,
+      (shelf.Request request, String param1, String param2, String param3) =>
+          handler(
+            request,
+            service.requireAdmin(authRequestContextFromShelf(request)),
+            param1,
+            param2,
+            param3,
+          ),
+    );
   }
 }

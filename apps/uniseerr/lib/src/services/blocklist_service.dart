@@ -15,58 +15,117 @@ class BlocklistService {
     required this.database,
     required this.coverStore,
     DateTime Function()? clock,
-  }) : _repository = BlocklistRepository(database.manager),
-       _clock = clock ?? DateTime.now;
+  }) : _clock = clock ?? DateTime.now;
 
   static const int maxReasonLength = 500;
+  static const int defaultBlocklistPageLimit = 100;
+  static const int maxBlocklistPageLimit = 200;
 
   final UniseerrDatabase database;
   final CoverStore coverStore;
-  final BlocklistRepository _repository;
   final DateTime Function() _clock;
+
+  BlocklistRepository get _repository => database.blocklist;
 
   /// Returns `true` when [mediaId] is currently present on the blocklist.
   bool isBlocklisted(CanonicalMediaId mediaId) =>
       _repository.isBlocklisted(mediaId);
 
-  /// Lists blocklisted titles visible under [AdultPolicy].
-  List<Map<String, Object?>> listItems({
+  /// Returns the subset of [mediaIds] currently present on the blocklist.
+  Set<CanonicalMediaId> findBlocklistedMediaIds(
+    Iterable<CanonicalMediaId> mediaIds,
+  ) => _repository.findBlocklistedMediaIds(mediaIds);
+
+  /// Lists a paginated slice of blocklisted titles visible under [AdultPolicy],
+  /// retrying after any read-time adult ratchet so pages do not shrink below
+  /// [limit].
+  Map<String, Object?> listItems({
     required UserRecord viewer,
     required bool serverAllowAdult,
     String? query,
+    int limit = defaultBlocklistPageLimit,
+    int offset = 0,
   }) {
+    if (limit < 1 || limit > maxBlocklistPageLimit) {
+      throw const ValidationError(
+        'Query parameter "limit" must be an integer between 1 and $maxBlocklistPageLimit.',
+      );
+    }
+    if (offset < 0) {
+      throw const ValidationError(
+        'Query parameter "offset" must be a non-negative integer.',
+      );
+    }
     final effectiveAllowAdult = AdultPolicy.effectiveAllowAdult(
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: viewer.allowAdult,
     );
-    final rows = _repository.listItems(
-      allowAdult: effectiveAllowAdult,
-      query: query,
-    );
-    final userCache = <int, UserRecord?>{};
-    final results = <Map<String, Object?>>[];
-    for (final record in rows) {
-      final effectiveIsAdult = _resolveAdult(record.mediaId, record.isAdult);
-      if (effectiveIsAdult && !record.isAdult) {
-        _repository.ratchetItemAdult(record.mediaId);
-        coverStore.ratchetCanonicalMediaAdult(record.mediaId);
+    while (true) {
+      final total = _repository.countItems(
+        allowAdult: effectiveAllowAdult,
+        query: query,
+      );
+      final rows = _repository.listItems(
+        allowAdult: effectiveAllowAdult,
+        query: query,
+        limit: limit,
+        offset: offset,
+      );
+      final mediaIds = rows
+          .map((record) => record.mediaId)
+          .toList(growable: false);
+      final libraryById = database.library.getLibraryItemsByIds(mediaIds);
+      final adultRequestIds = database.requests.findAdultRequestMediaIds(
+        mediaIds,
+      );
+      final instancesById = database.instances.getInstancesByIds(
+        coverStore.instanceIdsForMediaIds(mediaIds),
+      );
+      final usersById = database.users.getUsersByIds(
+        rows.map((record) => record.blockedByUserId).whereType<int>(),
+      );
+      final results = <Map<String, Object?>>[];
+      var ratchetedAny = false;
+      for (final record in rows) {
+        final effectiveIsAdult =
+            record.isAdult ||
+            adultRequestIds.contains(record.mediaId) ||
+            (libraryById[record.mediaId]?.isAdult ?? false) ||
+            coverStore.isMediaAdult(
+              record.mediaId,
+              instancesById: instancesById,
+            );
+        if (effectiveIsAdult && !record.isAdult) {
+          _repository.ratchetItemAdult(record.mediaId);
+          coverStore.ratchetCanonicalMediaAdult(record.mediaId);
+          ratchetedAny = true;
+        }
+        if (!AdultPolicy.canView(
+          isAdult: effectiveIsAdult,
+          serverAllowAdult: serverAllowAdult,
+          userAllowAdult: viewer.allowAdult,
+        )) {
+          continue;
+        }
+        results.add(
+          _serializeItem(
+            record,
+            effectiveIsAdult: effectiveIsAdult,
+            usersById: usersById,
+          ),
+        );
       }
-      if (!AdultPolicy.canView(
-        isAdult: effectiveIsAdult,
-        serverAllowAdult: serverAllowAdult,
-        userAllowAdult: viewer.allowAdult,
-      )) {
+      if (!effectiveAllowAdult && ratchetedAny) {
         continue;
       }
-      results.add(
-        _serializeItem(
-          record,
-          effectiveIsAdult: effectiveIsAdult,
-          userCache: userCache,
-        ),
-      );
+      return <String, Object?>{
+        'items': results,
+        'total': total,
+        'limit': limit,
+        'offset': offset,
+        'hasMore': (offset + rows.length) < total,
+      };
     }
-    return results;
   }
 
   /// Adds or updates a blocklisted title. Admin only.
@@ -129,7 +188,7 @@ class BlocklistService {
     return _serializeItem(
       saved,
       effectiveIsAdult: effectiveIsAdult,
-      userCache: <int, UserRecord?>{admin.id: admin},
+      usersById: <int, UserRecord>{admin.id: admin},
     );
   }
 
@@ -168,23 +227,17 @@ class BlocklistService {
   }
 
   bool _resolveAdult(CanonicalMediaId mediaId, bool baseIsAdult) {
-    return baseIsAdult ||
-        database.hasAdultRequestForMedia(mediaId) ||
-        (database.getLibraryItem(mediaId)?.isAdult ?? false) ||
-        coverStore.isCanonicalMediaAdult(mediaId);
+    return baseIsAdult || coverStore.isCanonicalMediaAdult(mediaId);
   }
 
   Map<String, Object?> _serializeItem(
     BlocklistItemRecord record, {
     required bool effectiveIsAdult,
-    required Map<int, UserRecord?> userCache,
+    required Map<int, UserRecord> usersById,
   }) {
     final blockedBy = record.blockedByUserId == null
         ? null
-        : userCache.putIfAbsent(
-            record.blockedByUserId!,
-            () => database.getUserById(record.blockedByUserId!),
-          );
+        : usersById[record.blockedByUserId!];
     return <String, Object?>{
       'mediaType': record.mediaType.wireValue,
       'providerId': record.providerId,

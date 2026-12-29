@@ -75,15 +75,124 @@ final class LibraryPromotionService {
     required this.asmrImporter,
     required this.jellyfinNotifier,
     required this.keigoSubClient,
+    SecretRedactor? redactor,
     Logger? logger,
-  }) : _logger = logger ?? Logger('phonarr.promotion');
+    DateTime Function()? clock,
+  }) : _redactor = redactor ?? SecretRedactor(),
+       _logger = logger ?? Logger('phonarr.promotion'),
+       _clock = clock ?? DateTime.now;
 
   final PhonarrDatabase database;
   final AsmrImporter asmrImporter;
   final JellyfinNotifier jellyfinNotifier;
   final KeigoSubClient keigoSubClient;
+  final SecretRedactor _redactor;
   final Logger _logger;
+  final DateTime Function() _clock;
   final Set<String> _reservedFolders = <String>{};
+
+  /// Single owner of symlink-safe KeigoSub job submission and subtitle-state
+  /// persistence used by [importWork], `FulfillmentService`, and `JobWorker`.
+  Future<KeigoSubJobResult> submitWorkForTranslation({
+    required String providerId,
+    required String externalId,
+    String? workCode,
+    required String targetPath,
+    required String title,
+    String? circle,
+    List<String> voiceActors = const <String>[],
+    List<String>? scriptPaths,
+    String? sourceLanguage,
+    String? targetLanguage,
+    required String lrcMode,
+    String initialSubtitlesStatus = 'queued',
+    bool rethrowAsTerminalJobError = false,
+  }) async {
+    final targetType = await FileSystemEntity.type(
+      targetPath,
+      followLinks: false,
+    );
+    if (targetType == FileSystemEntityType.link) {
+      throw const ForbiddenError(
+        'Refusing to submit symlinked library target to KeigoSub.',
+      );
+    }
+    final resolvedScriptPaths =
+        scriptPaths ?? await _collectSafeScriptPaths(targetPath);
+    final KeigoSubJobResult result;
+    try {
+      result = await keigoSubClient.submitJob(
+        externalId: workCode ?? externalId,
+        targetPath: targetPath,
+        title: title,
+        groupName: circle,
+        castNames: voiceActors,
+        scriptPaths: resolvedScriptPaths,
+        source: 'phonarr',
+        sourceLanguage: sourceLanguage,
+        targetLanguage: targetLanguage,
+        lrcMode: lrcMode,
+      );
+    } on DomainError catch (error) {
+      final safeMessage = _redactor.redactString(error.message);
+      database.works.updateSubtitleState(
+        providerId: providerId,
+        externalId: externalId,
+        subtitlesStatus: 'error',
+        subtitlesError: safeMessage,
+      );
+      if (rethrowAsTerminalJobError) {
+        throw TerminalJobError(safeMessage);
+      }
+      if (safeMessage == error.message) {
+        rethrow;
+      }
+      throw withRedactedDomainErrorMessage(error, safeMessage);
+    }
+    final persistedStatus = initialSubtitlesStatus == 'queued'
+        ? result.status
+        : initialSubtitlesStatus;
+    database.works.updateSubtitleState(
+      providerId: providerId,
+      externalId: externalId,
+      lrcMode: lrcMode,
+      subtitlesStatus: persistedStatus,
+      clearSubtitlesError: true,
+    );
+    return result;
+  }
+
+  Future<List<String>> _collectSafeScriptPaths(String targetPath) async {
+    final scriptsDir = Directory(path.join(targetPath, '_scripts'));
+    final scriptsDirType = await FileSystemEntity.type(
+      scriptsDir.path,
+      followLinks: false,
+    );
+    if (scriptsDirType == FileSystemEntityType.link) {
+      throw const ForbiddenError(
+        'Refusing to read symlinked _scripts directory.',
+      );
+    }
+    final scriptPaths = <String>[];
+    if (scriptsDirType == FileSystemEntityType.directory) {
+      await for (final entity in scriptsDir.list(followLinks: false)) {
+        final entityType = await FileSystemEntity.type(
+          entity.path,
+          followLinks: false,
+        );
+        if (entityType == FileSystemEntityType.link) {
+          throw const ForbiddenError(
+            'Refusing to submit symlinked script file.',
+          );
+        }
+        if (entityType == FileSystemEntityType.file) {
+          scriptPaths.add(entity.path);
+        }
+      }
+      scriptPaths.sort();
+    }
+    return scriptPaths;
+  }
 
   /// Promotes [request] via [asmrImporter], records it in SQLite, schedules a
   /// Jellyfin refresh, and optionally submits a KeigoSub subtitle job.
@@ -155,7 +264,7 @@ final class LibraryPromotionService {
         hasExtras: staged.hasExtras,
         extrasCount: staged.extrasCount,
         audioFormat: staged.audioFormat,
-        updatedAt: formatSqliteUtcTimestamp(DateTime.now()),
+        updatedAt: formatSqliteUtcTimestamp(_clock()),
       );
       database.works.upsert(workRecord);
     } finally {
@@ -175,38 +284,27 @@ final class LibraryPromotionService {
                     path.join(staged.targetDirectory.path, '_scripts', name),
               )
               .toList(growable: false);
-          await keigoSubClient.submitJob(
-            externalId: request.workCode ?? request.externalId,
+          await submitWorkForTranslation(
+            providerId: request.providerId,
+            externalId: request.externalId,
+            workCode: request.workCode,
             targetPath: staged.targetDirectory.path,
             title: request.title,
-            groupName: request.circle,
-            castNames: request.voiceActors,
+            circle: request.circle,
+            voiceActors: request.voiceActors,
             scriptPaths: promotedScriptPaths,
-            source: 'phonarr',
             sourceLanguage: request.sourceLanguage,
             targetLanguage: request.targetLanguage,
             lrcMode: effectiveLrcMode,
           );
-          database.works.updateSubtitleState(
-            providerId: request.providerId,
-            externalId: request.externalId,
-            lrcMode: effectiveLrcMode,
-            subtitlesStatus: 'queued',
-            clearSubtitlesError: true,
-          );
           keigosubSubmitted = true;
         } on DomainError catch (error) {
-          database.works.updateSubtitleState(
-            providerId: request.providerId,
-            externalId: request.externalId,
-            subtitlesStatus: 'error',
-            subtitlesError: error.message,
-          );
+          final safeMessage = _redactor.redactString(error.message);
           _logger.warning(
             'KeigoSub job submission failed for ${request.externalId}: '
-            '${error.message}',
+            '$safeMessage',
           );
-          warnings.add('KeigoSub submission skipped: ${error.message}');
+          warnings.add('KeigoSub submission skipped: $safeMessage');
         }
       } else {
         warnings.add('Translation requested, but KeigoSub is not configured.');
@@ -224,50 +322,52 @@ final class LibraryPromotionService {
     );
   }
 
-  /// Scans `ASMR_DIR` and reconciles discovered folders with `asmr_works`,
-  /// matching existing rows by `relative_path` first and then `external_id` so
-  /// extension-imported works are not duplicated under `provider_id='local'`.
+  /// Scans `ASMR_DIR` and reconciles discovered folders with `asmr_works`
+  /// inside one atomic SQLite transaction, matching existing rows by
+  /// `relative_path` first and then `external_id`.
   Future<int> scanLibrary() async {
     final folders = await asmrImporter.scanWorkFolders();
-    final now = formatSqliteUtcTimestamp(DateTime.now());
-    for (final folder in folders) {
-      final fallbackExternalId =
-          folder.workCode ??
-          sanitizePathSegment(
-            folder.relativePath,
-            fallback: folder.relativePath,
-          );
-      AsmrWorkRecord? existing = database.works.findByRelativePath(
-        folder.relativePath,
-      );
-      if (existing == null) {
-        try {
-          existing = database.works.findByExternalId(fallbackExternalId);
-        } on ConflictError {
-          existing = null;
+    final now = formatSqliteUtcTimestamp(_clock());
+    database.manager.runInImmediateTransaction((_) {
+      for (final folder in folders) {
+        final fallbackExternalId =
+            folder.workCode ??
+            sanitizePathSegment(
+              folder.relativePath,
+              fallback: folder.relativePath,
+            );
+        AsmrWorkRecord? existing = database.works.findByRelativePath(
+          folder.relativePath,
+        );
+        if (existing == null) {
+          try {
+            existing = database.works.findByExternalId(fallbackExternalId);
+          } on ConflictError {
+            existing = null;
+          }
         }
+        database.works.upsert(
+          AsmrWorkRecord(
+            externalId: existing?.externalId ?? fallbackExternalId,
+            providerId: existing?.providerId ?? 'local',
+            workCode: existing?.workCode ?? folder.workCode,
+            title: existing?.title ?? folder.relativePath,
+            circle: existing?.circle,
+            voiceActors: existing?.voiceActors ?? const <String>[],
+            tags: existing?.tags ?? const <String>[],
+            isAdult: existing?.isAdult ?? false,
+            relativePath: folder.relativePath,
+            trackCount: folder.trackCount,
+            hasScripts: folder.hasScripts,
+            hasExtras: folder.hasExtras,
+            extrasCount: folder.extrasCount,
+            audioFormat: folder.audioFormat,
+            jellyfinItemId: existing?.jellyfinItemId,
+            updatedAt: now,
+          ),
+        );
       }
-      database.works.upsert(
-        AsmrWorkRecord(
-          externalId: existing?.externalId ?? fallbackExternalId,
-          providerId: existing?.providerId ?? 'local',
-          workCode: existing?.workCode ?? folder.workCode,
-          title: existing?.title ?? folder.relativePath,
-          circle: existing?.circle,
-          voiceActors: existing?.voiceActors ?? const <String>[],
-          tags: existing?.tags ?? const <String>[],
-          isAdult: existing?.isAdult ?? false,
-          relativePath: folder.relativePath,
-          trackCount: folder.trackCount,
-          hasScripts: folder.hasScripts,
-          hasExtras: folder.hasExtras,
-          extrasCount: folder.extrasCount,
-          audioFormat: folder.audioFormat,
-          jellyfinItemId: existing?.jellyfinItemId,
-          updatedAt: now,
-        ),
-      );
-    }
+    });
     if (folders.isNotEmpty) {
       jellyfinNotifier.scheduleRefresh();
     }

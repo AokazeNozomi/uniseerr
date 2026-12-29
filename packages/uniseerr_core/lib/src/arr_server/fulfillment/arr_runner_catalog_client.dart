@@ -2,6 +2,7 @@ import 'package:meta/meta.dart';
 
 import '../../errors/domain_errors.dart';
 import '../../fulfillment/fulfillment_models.dart';
+import '../../fulfillment/json_readers.dart';
 import '../../security/setting_redaction.dart';
 import 'arr_runner_rpc_transport.dart';
 
@@ -9,14 +10,23 @@ import 'arr_runner_rpc_transport.dart';
 /// operations.
 @immutable
 final class RunnerCatalogPage {
-  const RunnerCatalogPage({required this.items, this.hasMore = false});
+  const RunnerCatalogPage({
+    required this.items,
+    this.hasMore = false,
+    this.nextCursor,
+    this.warnings = const <String>[],
+  });
 
   final List<FulfillmentCatalogItem> items;
   final bool hasMore;
+  final String? nextCursor;
+  final List<String> warnings;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'items': items.map((item) => item.toJson()).toList(growable: false),
     'hasMore': hasMore,
+    if (nextCursor != null) 'nextCursor': nextCursor,
+    if (warnings.isNotEmpty) 'warnings': warnings,
   };
 }
 
@@ -102,16 +112,32 @@ final class ArrRunnerCatalogClient {
       if (rawItem is! Map) {
         continue;
       }
-      items.add(
-        FulfillmentCatalogItem.fromJson(<String, Object?>{
-          for (final entry in rawItem.entries)
-            if (entry.key is String) entry.key as String: entry.value,
-        }),
-      );
+      try {
+        items.add(FulfillmentCatalogItem.fromJson(stringKeyMap(rawItem)));
+      } on FormatException catch (error) {
+        throw UpstreamError(
+          'Malformed catalog item from ${transport.serviceName}: ${error.message}',
+        );
+      }
     }
+    final rawNextCursor = json['nextCursor'];
+    final nextCursor = rawNextCursor is String && rawNextCursor.isNotEmpty
+        ? rawNextCursor
+        : null;
+    final rawWarnings = json['warnings'];
+    final warnings = rawWarnings is List
+        ? List<String>.unmodifiable(
+            rawWarnings
+                .whereType<String>()
+                .where((warning) => warning.trim().isNotEmpty)
+                .map(transport.redactor.redactString),
+          )
+        : const <String>[];
     return RunnerCatalogPage(
       items: List<FulfillmentCatalogItem>.unmodifiable(items),
       hasMore: json['hasMore'] == true,
+      nextCursor: nextCursor,
+      warnings: warnings,
     );
   }
 }

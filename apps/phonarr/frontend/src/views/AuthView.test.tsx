@@ -1,11 +1,12 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from '../App';
+import { PhonarrRoutes } from '../App';
 import { jsonResponse } from '../test/http_fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
 
 function handleEmptyShellFetch(url: string): Response | null {
-  if (url === '/api/v1/library') return jsonResponse({ items: [] });
+  if (url === '/api/v1/library?page=1&limit=200') return jsonResponse({ items: [] });
   if (url === '/api/v1/queue') return jsonResponse({ items: [] });
   if (url === '/api/v1/requests') return jsonResponse({ items: [] });
   if (url === '/api/v1/extensions') return jsonResponse({ items: [] });
@@ -15,7 +16,6 @@ function handleEmptyShellFetch(url: string): Response | null {
 describe('Auth gate', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    window.history.replaceState(null, '', '/');
   });
 
   it('shows setup form when setupRequired is true and creates admin account', async () => {
@@ -36,7 +36,7 @@ describe('Auth gate', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    renderWithProviders(<PhonarrRoutes />, { initialEntries: ['/library'] });
 
     expect(await screen.findByText('Initial administrator setup')).toBeInTheDocument();
     expect(screen.getByPlaceholderText('At least 10 characters')).toBeInTheDocument();
@@ -83,7 +83,7 @@ describe('Auth gate', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    renderWithProviders(<PhonarrRoutes />, { initialEntries: ['/library'] });
 
     expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
     await user.type(screen.getByLabelText('Username'), 'curator');

@@ -11,7 +11,6 @@ export interface ArrSettingsPathItem {
 }
 
 export interface ArrSettingsShellProps {
-  description?: string;
   docsUrl?: string;
   integrations: ArrIntegrationSummary[];
   paths: ArrSettingsPathItem[];
@@ -20,11 +19,10 @@ export interface ArrSettingsShellProps {
   hasData: boolean;
   isDirty?: boolean;
   error: string | null;
-  notice: string | null;
+  notice?: string | null;
   onRefresh: () => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   preferencesTitle: string;
-  preferencesDescription?: string;
   children: ReactNode;
 }
 
@@ -212,7 +210,7 @@ export function ArrSettingsShell({
               ) : null}
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || !isDirty}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--arr-accent-btn-bg)] px-4 py-2 text-sm font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)] disabled:opacity-50"
               >
                 <Save className="h-4 w-4" />

@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:inkarr/inkarr.dart';
+import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -1518,5 +1519,108 @@ void main() {
         isNotNull,
       );
     });
+
+    test(
+      'MetadataHydrator redacts secrets when logging cover cache failures',
+      () async {
+        const secret = 'hydra-cover-secret-9876';
+        final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+        addTearDown(db.close);
+        final dataDir = Directory(path.join(tempDir.path, 'hyd_redact_data'));
+        final mangaDir = Directory(path.join(dataDir.path, 'media', 'manga'));
+        final doujinshiDir = Directory(path.join(dataDir.path, 'doujinshi'));
+        final seriesDir = Directory(path.join(mangaDir.path, 'Redact Work'));
+        await seriesDir.create(recursive: true);
+        await doujinshiDir.create(recursive: true);
+        await File(path.join(seriesDir.path, 'Ch01.cbz')).writeAsBytes(
+          ZipEncoder().encodeBytes(
+            Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+          ),
+        );
+        final packager = CbzPackager(
+          mangaDirectory: mangaDir,
+          doujinshiDirectory: doujinshiDir,
+        );
+        final komgaNotifier = KomgaNotifier(baseUrl: null, apiKey: null);
+        final libraryService = LibraryService(
+          database: db,
+          cbzPackager: packager,
+          libraryScanner: LibraryScanner(
+            mangaDirectory: mangaDir,
+            doujinshiDirectory: doujinshiDir,
+          ),
+          komgaNotifier: komgaNotifier,
+          clock: () => fixedTestUtcNow,
+        );
+        await libraryService.scanLibrary();
+
+        final redactor = SecretRedactor(<String>[secret]);
+        final logs = <String>[];
+        final logger = Logger('inkarr.hydrator.test')
+          ..onRecord.listen((record) => logs.add(record.message));
+        final coverCache = CoverCacheService(
+          coversDirectory: Directory(path.join(tempDir.path, 'hyd_redact_cov')),
+          fetchRunnerMedia: (_) async => throw UpstreamError('boom $secret'),
+          directCoverHostsResolver: () async => const <String>{'s4.anilist.co'},
+          redactor: redactor,
+          publicHttpClient: MockClient(
+            (_) async => throw SocketException('network leak $secret'),
+          ),
+        );
+        addTearDown(coverCache.close);
+        final aniListClient = AniListClient(
+          httpClient: MockClient((_) async {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'data': <String, Object?>{
+                  'Media': <String, Object?>{
+                    'id': 9001,
+                    'isAdult': false,
+                    'siteUrl': 'https://anilist.co/manga/9001',
+                    'countryOfOrigin': 'JP',
+                    'title': <String, Object?>{'english': 'Redact Work'},
+                    'coverImage': <String, Object?>{
+                      'extraLarge': 'https://s4.anilist.co/cover/redact.png',
+                    },
+                  },
+                },
+              }),
+              200,
+            );
+          }),
+        );
+        addTearDown(aniListClient.close);
+        final runnerClient = RunnerRpcClient(baseUrl: null, token: null);
+        final extService = ExtensionService(
+          database: db,
+          extensionsDirectory: Directory(
+            path.join(tempDir.path, 'hyd_redact_e'),
+          ),
+          runnerClient: runnerClient,
+        );
+        addTearDown(extService.close);
+        final hydrator = MetadataHydrator(
+          database: db,
+          cbzPackager: packager,
+          aniListClient: aniListClient,
+          extensionService: extService,
+          runnerClient: runnerClient,
+          komgaNotifier: komgaNotifier,
+          coverCacheService: coverCache,
+          redactor: redactor,
+          logger: logger,
+          clock: () => fixedTestUtcNow,
+        );
+
+        await hydrator.hydrateFromAniList(
+          externalId: 'Redact Work',
+          providerId: 'local',
+          anilistId: 9001,
+        );
+        expect(logs, isNotEmpty);
+        expect(logs.join('\n'), contains('[REDACTED]'));
+        expect(logs.join('\n'), isNot(contains(secret)));
+      },
+    );
   });
 }

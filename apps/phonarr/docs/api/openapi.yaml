@@ -1354,6 +1354,14 @@ components:
             $ref: '#/components/schemas/FulfillmentCatalogItem'
         hasMore:
           type: boolean
+        nextCursor:
+          type: string
+          description: Optional opaque cursor token for fetching the next catalog page.
+        warnings:
+          type: array
+          description: Optional non-fatal redacted warnings returned by the extension host.
+          items:
+            type: string
     FulfillmentReleaseCandidate:
       type: object
       required: [guid, indexerId, title, sizeBytes, protocol]

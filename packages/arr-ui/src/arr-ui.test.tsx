@@ -1,7 +1,9 @@
+import { focusManager, QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { BookOpen } from 'lucide-react';
+import { Navigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createArrBaseApi } from './api';
+import { ARR_UNAUTHORIZED_EVENT, arrRequestJson, createArrBaseApi } from './api';
 import { ArrAppShell } from './AppShell';
 import { ArrSettingsShell } from './ArrSettingsShell';
 import { ArrAuthView } from './AuthView';
@@ -9,16 +11,18 @@ import { ArrBrowseView } from './BrowseView';
 import { ExtensionSettingsModal } from './ExtensionSettingsModal';
 import { ApiError, isSafeHttpOrRelativeUrl, requestJson } from './http';
 import { Layout } from './Layout';
+import { ProwlarrReleaseSearchPanel } from './ProwlarrReleaseSearchPanel';
+import { arrQueryKeys, resetArrSessionQueries } from './queries';
 import { ArrQueueView } from './QueueView';
-import { ToastProvider } from './Toast';
+import { createMockArrApi, createTestQueryClient, renderWithProviders } from './test/renderWithProviders';
 import { Modal } from './ui';
 
 beforeEach(() => {
-  window.history.replaceState(null, '', '/');
   window.localStorage.clear();
 });
 
 afterEach(() => {
+  focusManager.setFocused(undefined);
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -147,41 +151,43 @@ describe('ArrAuthView', () => {
 });
 
 describe('Layout', () => {
-  it('sets aria-current="page", drops Beta badge, widens container, and displays nav counts', () => {
-    const onSelectTab = vi.fn();
-    render(
+  it('renders NavLink anchors with real hrefs, aria-current="page", widened container, and nav counts', async () => {
+    const { router } = renderWithProviders(
       <Layout
         appName="Phonarr"
         AppIcon={BookOpen}
         accent="amber"
-        activeTab="queue"
         queueCount={4}
         reviewCount={1}
-        onSelectTab={onSelectTab}
         username="admin"
         onLogout={vi.fn()}
       >
         <div>Body</div>
       </Layout>,
+      { initialEntries: ['/queue'] },
     );
 
     expect(screen.queryByText('Beta')).not.toBeInTheDocument();
     expect(screen.getByRole('main')).toHaveClass('max-w-[1600px]');
-    const queueButtons = screen.getAllByRole('button', { name: /Queue/ });
-    for (const button of queueButtons) {
-      expect(button).toHaveAttribute('aria-current', 'page');
-      expect(button).toHaveTextContent('4');
+    const queueLinks = screen.getAllByRole('link', { name: /Queue/ });
+    for (const link of queueLinks) {
+      expect(link).toHaveAttribute('href', '/queue');
+      expect(link).toHaveAttribute('aria-current', 'page');
+      expect(link).toHaveTextContent('4');
     }
-    const extensionsButton = screen.getAllByRole('button', { name: /Extensions/ })[0];
-    expect(extensionsButton).toHaveTextContent('1');
-    const settingsButton = screen.getAllByRole('button', { name: 'Settings' })[0];
-    expect(settingsButton).not.toHaveAttribute('aria-current');
-    fireEvent.click(settingsButton);
-    expect(onSelectTab).toHaveBeenCalledWith('settings');
+    const extensionsLink = screen.getAllByRole('link', { name: /Extensions/ })[0];
+    expect(extensionsLink).toHaveAttribute('href', '/extensions');
+    expect(extensionsLink).toHaveTextContent('1');
+    const settingsLink = screen.getAllByRole('link', { name: 'Settings' })[0];
+    expect(settingsLink).toHaveAttribute('href', '/settings');
+    expect(settingsLink).not.toHaveAttribute('aria-current');
+    fireEvent.click(settingsLink);
+    await waitFor(() => expect(router.state.location.pathname).toBe('/settings'));
+    expect(settingsLink).toHaveAttribute('aria-current', 'page');
   });
 });
 
-describe('requestJson', () => {
+describe('requestJson & arrRequestJson', () => {
   it('reads JSON error body once and throws ApiError with status, message, and code', async () => {
     const textSpy = vi.fn().mockResolvedValue(
       JSON.stringify({ error: { code: 'TRUST_GATE', message: 'Extension digest mismatch' } }),
@@ -221,6 +227,31 @@ describe('requestJson', () => {
     expect(caught).toMatchObject({ status: 502, message: 'Bad Gateway' });
     expect(textSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('dispatches arr:unauthorized on 401 outside /api/v1/auth/* and skips auth endpoints', async () => {
+    const listener = vi.fn();
+    window.addEventListener(ARR_UNAUTHORIZED_EVENT, listener);
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        async () =>
+          new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      );
+
+      await expect(arrRequestJson('/api/v1/auth/status')).rejects.toMatchObject({ status: 401 });
+      await expect(arrRequestJson('/api/v1/auth/login', { method: 'POST' })).rejects.toMatchObject({
+        status: 401,
+      });
+      expect(listener).not.toHaveBeenCalled();
+
+      await expect(arrRequestJson('/api/v1/library')).rejects.toMatchObject({ status: 401 });
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(ARR_UNAUTHORIZED_EVENT, listener);
+    }
+  });
 });
 
 describe('isSafeHttpOrRelativeUrl', () => {
@@ -246,8 +277,7 @@ describe('isSafeHttpOrRelativeUrl', () => {
 });
 
 describe('ArrBrowseView', () => {
-  it('shows empty state with Open Extensions button when no providers are enabled', async () => {
-    const onOpenExtensions = vi.fn();
+  it('shows empty state with Open Extensions button navigating to /extensions when no providers are enabled', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ providers: [] }), {
         status: 200,
@@ -255,21 +285,36 @@ describe('ArrBrowseView', () => {
       }),
     );
 
-    render(
-      <ToastProvider>
-        <ArrBrowseView appName="Phonarr" username="alice" onOpenExtensions={onOpenExtensions} />
-      </ToastProvider>,
-    );
+    const { router } = renderWithProviders(<ArrBrowseView appName="Phonarr" />, {
+      initialEntries: ['/browse'],
+    });
 
     expect(await screen.findByText('No enabled extensions')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Open Extensions' }));
-    expect(onOpenExtensions).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(router.state.location.pathname).toBe('/extensions'));
   });
 
-  it('defaults to first non-metadata extension, syncs ?provider=, groups dropdown, switches Popular/Latest & Table/Grid, applies aspect, shows In Library/Queued, supports 1-click + Queue, and hides raw externalId', async () => {
-    window.history.replaceState(null, '', '/browse');
+  it('defaults to first non-metadata extension, syncs ?provider=, groups dropdown, switches Popular/Latest & Table/Grid, applies aspect, derives In Library/Queued from cache, supports 1-click + Queue, and hides raw externalId', async () => {
     const capturedBodies: unknown[] = [];
     const requestedUrls: string[] = [];
+    const createdRequests: Array<{ remoteRequestId: string; libraryExternalId: string; status: string }> = [
+      { remoteRequestId: 'req-2', libraryExternalId: 'source-a:RAW-ID-2', status: 'queued' },
+    ];
+
+    const api = createMockArrApi({
+      getLibrary: vi.fn().mockResolvedValue([
+        { id: 'RAW-ID-1', providerId: 'source-a' },
+      ]),
+      getQueue: vi.fn().mockResolvedValue([]),
+      getRequests: vi.fn().mockImplementation(async () =>
+        createdRequests.map((req) => ({
+          id: req.remoteRequestId,
+          title: req.remoteRequestId,
+          workCode: req.libraryExternalId,
+          status: req.status,
+        })),
+      ),
+    });
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -317,7 +362,13 @@ describe('ArrBrowseView', () => {
         );
       }
       if (url === '/api/v1/requests' && init?.method === 'POST') {
-        capturedBodies.push(JSON.parse(String(init.body)));
+        const body = JSON.parse(String(init.body)) as { providerId: string; externalId: string };
+        capturedBodies.push(body);
+        createdRequests.push({
+          remoteRequestId: 'req-fresh',
+          libraryExternalId: `${body.providerId}:${body.externalId}`,
+          status: 'queued',
+        });
         return new Response(JSON.stringify({ remoteRequestId: 'req-fresh' }), {
           status: 202,
           headers: { 'Content-Type': 'application/json' },
@@ -326,33 +377,26 @@ describe('ArrBrowseView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(
-      <ToastProvider>
-        <ArrBrowseView
-          appName="Inkarr"
-          username="alice"
-          aspect="portrait"
-          libraryKeys={new Set(['source-a:RAW-ID-1'])}
-          queuedKeys={new Set(['source-a:RAW-ID-2'])}
-          onOpenExtensions={vi.fn()}
-        />
-      </ToastProvider>,
+    const { router } = renderWithProviders(
+      <ArrBrowseView appName="Inkarr" aspect="portrait" />,
+      {
+        api,
+        initialEntries: ['/browse'],
+        authStatus: { initialized: true, authenticated: true, username: 'alice' },
+      },
     );
 
     expect(await screen.findByText('Fresh Item')).toBeInTheDocument();
-    expect(window.location.search).toBe('?provider=source-a');
+    expect(router.state.location.search).toBe('?provider=source-a');
     expect(screen.getByText('In Library', { selector: 'span' })).toBeInTheDocument();
     expect(screen.getByText('Queued', { selector: 'span' })).toBeInTheDocument();
 
-    // Raw externalId must not appear on Browse cards.
     expect(screen.queryByText('RAW-ID-1')).not.toBeInTheDocument();
     expect(screen.queryByText('RAW-ID-3')).not.toBeInTheDocument();
 
-    // Portrait aspect applied to cover wrapper.
     const coverImg = screen.getByRole('img', { name: 'Fresh Item' });
     expect(coverImg.parentElement).toHaveClass('aspect-[2/3]');
 
-    // Extension picker groups Downloadable above Metadata Only.
     fireEvent.click(screen.getByRole('button', { name: 'Provider' }));
     const listbox = screen.getByRole('listbox', { name: 'Provider' });
     const headers = within(listbox)
@@ -363,14 +407,12 @@ describe('ArrBrowseView', () => {
       key: 'Escape',
     });
 
-    // Popular -> Latest sends sort=latest.
     fireEvent.click(screen.getByRole('button', { name: 'Latest' }));
     await waitFor(() =>
       expect(requestedUrls.some((url) => url.includes('sort=latest'))).toBe(true),
     );
 
-    // 1-click + Queue on Fresh Item shows toast feedback.
-    fireEvent.click(screen.getByRole('button', { name: 'Queue Fresh Item' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Queue Fresh Item' }));
     await waitFor(() =>
       expect(capturedBodies[0]).toMatchObject({
         providerId: 'source-a',
@@ -381,14 +423,12 @@ describe('ArrBrowseView', () => {
     );
     expect(await screen.findByRole('status')).toHaveTextContent('Queued "Fresh Item".');
 
-    // Toggle to table view and verify raw ID still hidden.
     fireEvent.click(screen.getByRole('button', { name: 'Table view' }));
     expect(screen.getByRole('table')).toBeInTheDocument();
     expect(screen.queryByText('RAW-ID-3')).not.toBeInTheDocument();
   });
 
   it('keeps Previous button visible on empty page 2, supports landscape aspect, and disables Next when hasMore is false', async () => {
-    window.history.replaceState(null, '', '/browse');
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/v1/system/status') {
@@ -425,11 +465,9 @@ describe('ArrBrowseView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(
-      <ToastProvider>
-        <ArrBrowseView appName="Phonarr" aspect="landscape" onOpenExtensions={vi.fn()} />
-      </ToastProvider>,
-    );
+    renderWithProviders(<ArrBrowseView appName="Phonarr" aspect="landscape" />, {
+      initialEntries: ['/browse'],
+    });
     const img = await screen.findByRole('img', { name: 'Page One Item' });
     expect(img.parentElement).toHaveClass('aspect-[4/3]');
 
@@ -446,7 +484,6 @@ describe('ArrBrowseView', () => {
   });
 
   it('ignores out-of-order stale browse responses when switching providers', async () => {
-    window.history.replaceState(null, '', '/browse');
     let resolveSlowFirst!: (response: Response) => void;
     const slowFirstPromise = new Promise<Response>((resolve) => {
       resolveSlowFirst = resolve;
@@ -487,11 +524,7 @@ describe('ArrBrowseView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(
-      <ToastProvider>
-        <ArrBrowseView appName="Inkarr" onOpenExtensions={vi.fn()} />
-      </ToastProvider>,
-    );
+    renderWithProviders(<ArrBrowseView appName="Inkarr" />, { initialEntries: ['/browse'] });
     const providerTrigger = await screen.findByRole('button', { name: 'Provider' });
     fireEvent.click(providerTrigger);
     fireEvent.click(screen.getByRole('option', { name: 'Fast Provider' }));
@@ -520,8 +553,7 @@ describe('ArrBrowseView', () => {
     });
   });
 
-  it('renders detail load and download errors inside the modal and forwards tags', async () => {
-    window.history.replaceState(null, '', '/browse');
+  it('renders detail load and download errors inside the modal, uses rose badge for adult ratings, and forwards tags', async () => {
     let failDetail = true;
     let capturedBody: unknown = null;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -540,7 +572,7 @@ describe('ArrBrowseView', () => {
                 providerId: 'ext-1',
                 externalId: 'W-1',
                 title: 'Sample Work',
-                contentRating: 'safe',
+                contentRating: 'adult',
               },
             ],
             hasMore: false,
@@ -560,7 +592,7 @@ describe('ArrBrowseView', () => {
             providerId: 'ext-1',
             externalId: 'W-1',
             title: 'Sample Work',
-            contentRating: 'safe',
+            contentRating: 'adult',
             creators: ['Author A'],
             tags: ['slice-of-life'],
           }),
@@ -577,11 +609,10 @@ describe('ArrBrowseView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(
-      <ToastProvider>
-        <ArrBrowseView appName="Inkarr" username="bob" onOpenExtensions={vi.fn()} />
-      </ToastProvider>,
-    );
+    renderWithProviders(<ArrBrowseView appName="Inkarr" />, {
+      initialEntries: ['/browse'],
+      authStatus: { initialized: true, authenticated: true, username: 'bob' },
+    });
     fireEvent.click(await screen.findByText('Sample Work'));
 
     const firstDialog = screen.getByRole('dialog');
@@ -591,7 +622,10 @@ describe('ArrBrowseView', () => {
     failDetail = false;
     fireEvent.click(screen.getByText('Sample Work'));
     const secondDialog = screen.getByRole('dialog');
-    fireEvent.click(await within(secondDialog).findByRole('button', { name: 'Download' }));
+    const adultBadge = await within(secondDialog).findByText('adult');
+    expect(adultBadge.className).toContain('rose');
+
+    fireEvent.click(within(secondDialog).getByRole('button', { name: 'Download' }));
 
     expect(await within(secondDialog).findByRole('alert')).toHaveTextContent('Queue is full');
     expect(capturedBody).toEqual({
@@ -602,12 +636,11 @@ describe('ArrBrowseView', () => {
       translate: false,
       creators: ['Author A'],
       tags: ['slice-of-life'],
-      options: { isAdult: false },
+      options: { isAdult: true },
     });
   });
 
   it('sends translate: false by default and translate: true when Needs translation (KeigoSub) is checked', async () => {
-    window.history.replaceState(null, '', '/browse');
     const capturedBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -651,11 +684,10 @@ describe('ArrBrowseView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(
-      <ToastProvider>
-        <ArrBrowseView appName="Inkarr" username="alice" onOpenExtensions={vi.fn()} />
-      </ToastProvider>,
-    );
+    renderWithProviders(<ArrBrowseView appName="Inkarr" />, {
+      initialEntries: ['/browse'],
+      authStatus: { initialized: true, authenticated: true, username: 'alice' },
+    });
 
     expect(await screen.findByText('Untranslated Work')).toBeInTheDocument();
     const translateCheckbox = screen.getByLabelText('Needs translation (KeigoSub)');
@@ -682,7 +714,6 @@ describe('ArrBrowseView', () => {
   });
 
   it('resets Needs translation (KeigoSub) on provider switch, URL change, modal close, and modal Download while sending translate: true', async () => {
-    window.history.replaceState(null, '', '/browse');
     const capturedBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -735,16 +766,14 @@ describe('ArrBrowseView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    const { rerender } = render(
-      <ToastProvider>
-        <ArrBrowseView appName="Inkarr" username="alice" onOpenExtensions={vi.fn()} />
-      </ToastProvider>,
-    );
+    const { router } = renderWithProviders(<ArrBrowseView appName="Inkarr" />, {
+      initialEntries: ['/browse'],
+      authStatus: { initialized: true, authenticated: true, username: 'alice' },
+    });
 
     expect(await screen.findByText('Work ext-1')).toBeInTheDocument();
     const translateCheckbox = screen.getByLabelText('Needs translation (KeigoSub)');
 
-    // 1. Provider dropdown switch resets checkbox.
     fireEvent.click(translateCheckbox);
     expect(translateCheckbox).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Provider' }));
@@ -752,22 +781,14 @@ describe('ArrBrowseView', () => {
     expect(await screen.findByText('Work ext-2')).toBeInTheDocument();
     expect(translateCheckbox).not.toBeChecked();
 
-    // 2. External ?provider= URL change resets checkbox.
     fireEvent.click(translateCheckbox);
     expect(translateCheckbox).toBeChecked();
-    act(() => {
-      window.history.pushState(null, '', '/browse?provider=ext-1');
-      window.dispatchEvent(new PopStateEvent('popstate'));
+    await act(async () => {
+      await router.navigate('/browse?provider=ext-1');
     });
-    rerender(
-      <ToastProvider>
-        <ArrBrowseView appName="Inkarr" username="alice" onOpenExtensions={vi.fn()} />
-      </ToastProvider>,
-    );
     expect(await screen.findByText('Work ext-1')).toBeInTheDocument();
     expect(translateCheckbox).not.toBeChecked();
 
-    // 3. Closing detail modal resets checkbox.
     fireEvent.click(translateCheckbox);
     expect(translateCheckbox).toBeChecked();
     fireEvent.click(screen.getByText('Work ext-1'));
@@ -775,7 +796,6 @@ describe('ArrBrowseView', () => {
     fireEvent.click(await within(firstDialog).findByRole('button', { name: 'Close' }));
     expect(translateCheckbox).not.toBeChecked();
 
-    // 4. Modal Download sends translate: true and resets checkbox.
     fireEvent.click(translateCheckbox);
     expect(translateCheckbox).toBeChecked();
     fireEvent.click(screen.getByText('Work ext-1'));
@@ -791,10 +811,15 @@ describe('ArrBrowseView', () => {
   });
 
   it('ignores stale in-flight download resolution when switching items or closing modal', async () => {
-    window.history.replaceState(null, '', '/browse');
     let resolveFirstRequest!: (response: Response) => void;
     let rejectSecondRequest!: (error: Error) => void;
     let postCount = 0;
+    const queuedItems: Array<{ id: string; title: string; kind: string; status: string; mediaKey: string }> = [];
+
+    const api = createMockArrApi({
+      getQueue: vi.fn().mockImplementation(async () => [...queuedItems]),
+      getRequests: vi.fn().mockResolvedValue([]),
+    });
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -844,7 +869,16 @@ describe('ArrBrowseView', () => {
         postCount += 1;
         if (postCount === 1) {
           return new Promise<Response>((resolve) => {
-            resolveFirstRequest = resolve;
+            resolveFirstRequest = (response) => {
+              queuedItems.push({
+                id: 'job-a',
+                title: 'Item A',
+                kind: 'fulfill_request',
+                status: 'queued',
+                mediaKey: 'ext-1:A',
+              });
+              resolve(response);
+            };
           });
         }
         return new Promise<Response>((_resolve, reject) => {
@@ -854,11 +888,11 @@ describe('ArrBrowseView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(
-      <ToastProvider>
-        <ArrBrowseView appName="Phonarr" username="alice" onOpenExtensions={vi.fn()} />
-      </ToastProvider>,
-    );
+    renderWithProviders(<ArrBrowseView appName="Phonarr" />, {
+      api,
+      initialEntries: ['/browse'],
+      authStatus: { initialized: true, authenticated: true, username: 'alice' },
+    });
 
     fireEvent.click(await screen.findByText('Item A'));
     const dialogA = screen.getByRole('dialog');
@@ -887,7 +921,9 @@ describe('ArrBrowseView', () => {
     fireEvent.click(screen.getByText('Item A'));
     const reopenedDialogA = screen.getByRole('dialog');
     expect(await within(reopenedDialogA).findByText('Details A')).toBeInTheDocument();
-    expect(within(reopenedDialogA).getByRole('button', { name: 'Queued' })).toBeDisabled();
+    await waitFor(() =>
+      expect(within(reopenedDialogA).getByRole('button', { name: 'Queued' })).toBeDisabled(),
+    );
 
     rejectSecondRequest(new ApiError(503, 'Request B failed'));
     await waitFor(() => {
@@ -900,7 +936,6 @@ describe('ArrBrowseView', () => {
   it.each(['erotica', '18+'])(
     'classifies contentRating %s as isAdult: true when queuing download',
     async (contentRating) => {
-      window.history.replaceState(null, '', '/browse');
       let capturedBody: unknown = null;
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const url = typeof input === 'string' ? input : input.toString();
@@ -947,11 +982,10 @@ describe('ArrBrowseView', () => {
         throw new Error(`Unexpected fetch: ${url}`);
       });
 
-      render(
-        <ToastProvider>
-          <ArrBrowseView appName="Inkarr" username="alice" onOpenExtensions={vi.fn()} />
-        </ToastProvider>,
-      );
+      renderWithProviders(<ArrBrowseView appName="Inkarr" />, {
+        initialEntries: ['/browse'],
+        authStatus: { initialized: true, authenticated: true, username: 'alice' },
+      });
       fireEvent.click(await screen.findByText('Adult Work'));
       const dialog = screen.getByRole('dialog');
       fireEvent.click(await within(dialog).findByRole('button', { name: 'Download' }));
@@ -970,6 +1004,7 @@ describe('ExtensionSettingsModal', () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(
       <ExtensionSettingsModal
+        key="sample"
         extensionName="Sample Store"
         settings={{ apiToken: '[REDACTED]', region: 'jp' }}
         saving={false}
@@ -997,9 +1032,10 @@ describe('ExtensionSettingsModal', () => {
     );
   });
 
-  it('resets draft state when extensionName or settings props change', () => {
+  it('resets draft state via keyed remount when switching extensions', () => {
     const { rerender } = render(
       <ExtensionSettingsModal
+        key="ext-1"
         extensionName="Ext One"
         settings={{ region: 'jp' }}
         saving={false}
@@ -1013,6 +1049,7 @@ describe('ExtensionSettingsModal', () => {
 
     rerender(
       <ExtensionSettingsModal
+        key="ext-2"
         extensionName="Ext Two"
         settings={{ region: 'de' }}
         saving={false}
@@ -1030,6 +1067,7 @@ describe('ExtensionSettingsModal', () => {
     const onSave = vi.fn().mockRejectedValue(new Error('Save rejected'));
     const { rerender } = render(
       <ExtensionSettingsModal
+        key="ext-1"
         extensionName="Ext One"
         settings={{ region: 'jp' }}
         saving={false}
@@ -1044,6 +1082,7 @@ describe('ExtensionSettingsModal', () => {
 
     rerender(
       <ExtensionSettingsModal
+        key="ext-1"
         extensionName="Ext One"
         settings={{ region: 'jp' }}
         saving={false}
@@ -1061,6 +1100,7 @@ describe('ExtensionSettingsModal', () => {
     const onClose = vi.fn();
     const { rerender } = render(
       <ExtensionSettingsModal
+        key="ext-1"
         extensionName="Ext One"
         settings={{ region: 'jp' }}
         saving={false}
@@ -1075,6 +1115,7 @@ describe('ExtensionSettingsModal', () => {
 
     rerender(
       <ExtensionSettingsModal
+        key="ext-2"
         extensionName="Ext Two"
         settings={{ region: 'jp' }}
         saving={false}
@@ -1093,6 +1134,7 @@ describe('ExtensionSettingsModal', () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(
       <ExtensionSettingsModal
+        key="typed"
         extensionName="Typed Ext"
         settings={{
           retries: 3,
@@ -1135,6 +1177,7 @@ describe('ExtensionSettingsModal', () => {
     const multilineSecret = { Authorization: 'Bearer abc', 'X-Api-Key': 'secret-1' };
     render(
       <ExtensionSettingsModal
+        key="header"
         extensionName="Header Ext"
         settings={{
           authorization: '[REDACTED]',
@@ -1175,6 +1218,7 @@ describe('ExtensionSettingsModal', () => {
     const onClose = vi.fn();
     render(
       <ExtensionSettingsModal
+        key="saving"
         extensionName="Saving Ext"
         settings={{ region: 'jp' }}
         saving
@@ -1196,36 +1240,343 @@ describe('ExtensionSettingsModal', () => {
   });
 });
 
-describe('ArrAppShell', () => {
-  it('hides the Browse tab when renderBrowse is omitted', async () => {
-    render(
-      <ArrAppShell
-        appName="Inkarr"
-        libraryNoun="manga"
-        AppIcon={BookOpen}
-        getAuthStatus={vi.fn().mockResolvedValue({
-          initialized: true,
-          authenticated: true,
-          username: 'admin',
-        })}
-        setup={vi.fn()}
-        login={vi.fn()}
-        logout={vi.fn()}
-        renderLibrary={() => <div>Library Content</div>}
-        renderQueue={() => <div>Queue Content</div>}
-        renderExtensions={() => <div>Extensions Content</div>}
-        renderSettings={() => <div>Settings Content</div>}
-      />,
-    );
+describe('ArrAppShell auth, deep links, session reset & live badges', () => {
+  it('hides the Browse link when showBrowse is false', async () => {
+    const api = createMockArrApi({
+      getAuthStatus: vi.fn().mockResolvedValue({
+        initialized: true,
+        authenticated: true,
+        username: 'admin',
+      }),
+    });
+
+    renderWithProviders(<div />, {
+      api,
+      initialEntries: ['/library'],
+      routes: [
+        {
+          path: '/',
+          element: (
+            <ArrAppShell
+              appName="Inkarr"
+              libraryNoun="manga"
+              AppIcon={BookOpen}
+              showBrowse={false}
+            />
+          ),
+          children: [{ path: 'library', element: <div>Library Content</div> }],
+        },
+      ],
+    });
 
     expect(await screen.findByText('Library Content')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Browse' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Browse' })).not.toBeInTheDocument();
+  });
+
+  it('preserves deep link location and query params after signing in', async () => {
+    let authenticated = false;
+    const api = createMockArrApi({
+      getAuthStatus: vi.fn().mockImplementation(async () => ({
+        initialized: true,
+        authenticated,
+        username: authenticated ? 'alice' : null,
+      })),
+      login: vi.fn().mockImplementation(async () => {
+        authenticated = true;
+        return { initialized: true, authenticated: true, username: 'alice' };
+      }),
+    });
+
+    const { router } = renderWithProviders(<div />, {
+      api,
+      initialEntries: ['/queue?tab=history'],
+      routes: [
+        {
+          path: '/',
+          element: <ArrAppShell appName="Inkarr" libraryNoun="manga" AppIcon={BookOpen} />,
+          children: [
+            { path: 'library', element: <div>Library Content</div> },
+            { path: 'queue', element: <div>Deep Queue History</div> },
+            { path: '*', element: <Navigate to="/library" replace /> },
+          ],
+        },
+      ],
+    });
+
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'alice' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password-1234' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    expect(await screen.findByText('Deep Queue History')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/queue');
+    expect(router.state.location.search).toBe('?tab=history');
+  });
+
+  it('deduplicates concurrent arr:unauthorized resets and treats logout 401 as already signed out', async () => {
+    const queryClient = createTestQueryClient();
+    const cancelSpy = vi.spyOn(queryClient, 'cancelQueries');
+    const removeSpy = vi.spyOn(queryClient, 'removeQueries');
+    let authenticated = true;
+    const getAuthStatus = vi.fn().mockImplementation(async () => ({
+      initialized: true,
+      authenticated,
+      username: authenticated ? 'alice' : null,
+    }));
+    const api = createMockArrApi({
+      getAuthStatus,
+      logout: vi.fn().mockRejectedValue(new ApiError(401, 'Already expired')),
+    });
+
+    queryClient.setQueryData(arrQueryKeys.queue, [{ id: '1', title: 'Secret', kind: 'dl', status: 'queued' }]);
+
+    await Promise.all([
+      resetArrSessionQueries(queryClient),
+      resetArrSessionQueries(queryClient),
+    ]);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryData(arrQueryKeys.queue)).toBeUndefined();
+
+    queryClient.setQueryData(arrQueryKeys.authStatus, {
+      initialized: true,
+      authenticated: true,
+      username: 'alice',
+    });
+
+    renderWithProviders(<div />, {
+      api,
+      queryClient,
+      initialEntries: ['/library'],
+      routes: [
+        {
+          path: '/',
+          element: <ArrAppShell appName="Phonarr" libraryNoun="audio" AppIcon={BookOpen} />,
+          children: [{ path: 'library', element: <div>Library Content</div> }],
+        },
+      ],
+    });
+
+    expect(await screen.findByText('Library Content')).toBeInTheDocument();
+    authenticated = false;
+    fireEvent.click(screen.getAllByRole('button', { name: /Sign out/i })[0]);
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('polls live queue badges every 3s when active and pauses when unfocused via focusManager', async () => {
+    vi.useFakeTimers();
+    let active = true;
+    const getQueue = vi.fn().mockImplementation(async () => [
+      { id: 'job-1', title: 'Active Job', kind: 'download', status: active ? 'running' : 'completed' },
+    ]);
+    const api = createMockArrApi({
+      getAuthStatus: vi.fn().mockResolvedValue({
+        initialized: true,
+        authenticated: true,
+        username: 'admin',
+      }),
+      getQueue,
+      getRequests: vi.fn().mockResolvedValue([]),
+      getExtensions: vi.fn().mockResolvedValue([]),
+    });
+
+    focusManager.setFocused(true);
+
+    renderWithProviders(<div />, {
+      api,
+      initialEntries: ['/library'],
+      routes: [
+        {
+          path: '/',
+          element: <ArrAppShell appName="Inkarr" libraryNoun="manga" AppIcon={BookOpen} />,
+          children: [{ path: 'library', element: <div>Library Content</div> }],
+        },
+      ],
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(getQueue).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByRole('link', { name: /Queue/ })[0]).toHaveTextContent('1');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(getQueue).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      focusManager.setFocused(false);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(getQueue).toHaveBeenCalledTimes(2);
+
+    active = false;
+    await act(async () => {
+      focusManager.setFocused(true);
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(getQueue).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000);
+    });
+    expect(getQueue).toHaveBeenCalledTimes(3);
+  });
+
+  it('fails closed to the Retry screen and clears stale authStatus when arr:unauthorized refetch returns 502', async () => {
+    let authBehavior: 'authenticated' | 'error' | 'unauthenticated' = 'authenticated';
+    const getAuthStatus = vi.fn().mockImplementation(async () => {
+      if (authBehavior === 'error') {
+        throw new ApiError(502, 'Bad Gateway');
+      }
+      if (authBehavior === 'unauthenticated') {
+        return { initialized: true, authenticated: false, username: null };
+      }
+      return { initialized: true, authenticated: true, username: 'alice' };
+    });
+    const getQueue = vi.fn().mockResolvedValue([]);
+    const api = createMockArrApi({ getAuthStatus, getQueue });
+
+    const { queryClient } = renderWithProviders(<div />, {
+      api,
+      initialEntries: ['/library'],
+      routes: [
+        {
+          path: '/',
+          element: <ArrAppShell appName="Inkarr" libraryNoun="manga" AppIcon={BookOpen} />,
+          children: [{ path: 'library', element: <div>Library Content</div> }],
+        },
+      ],
+    });
+
+    expect(await screen.findByText('Library Content')).toBeInTheDocument();
+    await waitFor(() => expect(getQueue).toHaveBeenCalled());
+    getQueue.mockClear();
+
+    authBehavior = 'error';
+    act(() => {
+      window.dispatchEvent(new Event(ARR_UNAUTHORIZED_EVENT));
+    });
+
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(screen.queryByText('Library Content')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Bad Gateway');
+    expect(queryClient.getQueryData(arrQueryKeys.authStatus)).toBeUndefined();
+    expect(getQueue).not.toHaveBeenCalled();
+
+    authBehavior = 'unauthenticated';
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+  });
+});
+
+describe('ProwlarrReleaseSearchPanel', () => {
+  it('does not retry failed searches or emit duplicate error toasts when QueryClient uses retry: 1', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: 1, retryDelay: 0 },
+        mutations: { retry: false },
+      },
+    });
+    const searchReleases = vi.fn().mockRejectedValue(new ApiError(502, 'Prowlarr unavailable'));
+    const onError = vi.fn();
+    const api = createMockArrApi({ searchReleases });
+
+    renderWithProviders(
+      <ProwlarrReleaseSearchPanel
+        searchPlaceholder="Search"
+        grabLabel="Grab"
+        onError={onError}
+      />,
+      { api, queryClient },
+    );
+
+    fireEvent.change(screen.getByLabelText('Search releases'), { target: { value: 'album' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search Releases' }));
+
+    await waitFor(() =>
+      expect(queryClient.getQueryState(['releases', 'search', 'album', 1])?.status).toBe('error'),
+    );
+
+    expect(searchReleases).toHaveBeenCalledTimes(1);
+    const alerts = screen.getAllByRole('alert');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent('Prowlarr unavailable');
+  });
+
+  it('suppresses AbortError toast and onError callback when a search is superseded', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: 1, retryDelay: 0 },
+        mutations: { retry: false },
+      },
+    });
+    let firstSignal: AbortSignal | undefined;
+    let firstPromiseSettled: Promise<void> | undefined;
+    const searchReleases = vi.fn().mockImplementation((term: string, signal?: AbortSignal) => {
+      if (term === 'first') {
+        firstSignal = signal;
+        const pending = new Promise<never>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+        firstPromiseSettled = pending.catch(() => {});
+        return pending;
+      }
+      return Promise.resolve([
+        {
+          id: 'rel-2',
+          indexerId: 1,
+          title: 'Second Result',
+          indexer: 'Indexer A',
+          protocol: 'torrent',
+          sizeBytes: 2048,
+          seeders: 5,
+        },
+      ]);
+    });
+    const onError = vi.fn();
+    const api = createMockArrApi({ searchReleases });
+
+    renderWithProviders(
+      <ProwlarrReleaseSearchPanel
+        searchPlaceholder="Search"
+        grabLabel="Grab"
+        onError={onError}
+      />,
+      { api, queryClient },
+    );
+
+    const input = screen.getByLabelText('Search releases');
+    fireEvent.change(input, { target: { value: 'first' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(searchReleases).toHaveBeenCalledWith('first', expect.any(AbortSignal)));
+
+    fireEvent.change(input, { target: { value: 'second' } });
+    fireEvent.submit(input.closest('form')!);
+
+    expect(await screen.findByText('Second Result')).toBeInTheDocument();
+    expect(firstSignal?.aborted).toBe(true);
+    await act(async () => {
+      await firstPromiseSettled;
+    });
+
+    expect(onError).not.toHaveBeenCalledWith(expect.stringMatching(/abort/i));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
 
 describe('ArrQueueView', () => {
   it('tracks concurrent cancel actions independently, hides Cancel on terminal rows, and syncs tabs via URL', async () => {
-    window.history.replaceState(null, '', '/queue?tab=history');
     let resolveFirst!: (req: { id: string; title: string; status: string }) => void;
     let resolveSecond!: (req: { id: string; title: string; status: string }) => void;
     const cancelRequest = vi.fn().mockImplementation((id: string) => {
@@ -1239,24 +1590,24 @@ describe('ArrQueueView', () => {
       });
     });
 
-    render(
-      <ToastProvider>
-        <ArrQueueView
-          username="admin"
-          searchPlaceholder="Query"
-          grabLabel="Grab"
-          getQueue={vi.fn().mockResolvedValue([])}
-          getRequests={vi.fn().mockResolvedValue([
-            { id: 'req-1', title: 'Request One', status: 'queued' },
-            { id: 'req-2', title: 'Request Two', status: 'downloading' },
-            { id: 'req-3', title: 'Done Request', status: 'completed' },
-            { id: 'req-4', title: 'Failed Request', status: 'failed' },
-          ])}
-          cancelRequest={cancelRequest}
-          searchReleases={vi.fn()}
-          createRequest={vi.fn()}
-        />
-      </ToastProvider>,
+    const api = createMockArrApi({
+      getQueue: vi.fn().mockResolvedValue([]),
+      getRequests: vi.fn().mockResolvedValue([
+        { id: 'req-1', title: 'Request One', status: 'queued' },
+        { id: 'req-2', title: 'Request Two', status: 'downloading' },
+        { id: 'req-3', title: 'Done Request', status: 'completed' },
+        { id: 'req-4', title: 'Failed Request', status: 'failed' },
+      ]),
+      cancelRequest,
+    });
+
+    const { router } = renderWithProviders(
+      <ArrQueueView searchPlaceholder="Query" grabLabel="Grab" />,
+      {
+        api,
+        initialEntries: ['/queue?tab=history'],
+        authStatus: { initialized: true, authenticated: true, username: 'admin' },
+      },
     );
 
     const cancelOne = await screen.findByRole('button', { name: 'Cancel request Request One' });
@@ -1273,6 +1624,8 @@ describe('ArrQueueView', () => {
     expect(cancelOne).toBeDisabled();
     expect(cancelTwo).toBeDisabled();
 
+    await waitFor(() => expect(cancelRequest).toHaveBeenCalledTimes(2));
+
     resolveFirst({ id: 'req-1', title: 'Request One', status: 'cancelled' });
     await waitFor(() => {
       expect(cancelTwo).toBeDisabled();
@@ -1282,12 +1635,11 @@ describe('ArrQueueView', () => {
     resolveSecond({ id: 'req-2', title: 'Request Two', status: 'queued' });
     await waitFor(() => expect(cancelTwo).toBeEnabled());
 
-    // Switching tabs updates URL query param.
     fireEvent.click(screen.getByRole('tab', { name: /Active Queue/ }));
-    expect(window.location.search).toBe('?tab=active');
+    expect(router.state.location.search).toBe('?tab=active');
   });
 
-  it('polls every 3s only when active jobs exist and respects document visibility', async () => {
+  it('polls every 3s only when active jobs exist and respects TanStack focusManager', async () => {
     vi.useFakeTimers();
     let active = true;
     const getQueue = vi.fn().mockImplementation(async () => [
@@ -1298,30 +1650,20 @@ describe('ArrQueueView', () => {
         status: active ? 'running' : 'completed',
       },
     ]);
-    const getRequests = vi.fn().mockResolvedValue([]);
-
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      get: () => 'visible',
+    const api = createMockArrApi({
+      getQueue,
+      getRequests: vi.fn().mockResolvedValue([]),
     });
 
-    render(
-      <ToastProvider>
-        <ArrQueueView
-          username="admin"
-          searchPlaceholder="Query"
-          grabLabel="Grab"
-          getQueue={getQueue}
-          getRequests={getRequests}
-          cancelRequest={vi.fn()}
-          searchReleases={vi.fn()}
-          createRequest={vi.fn()}
-        />
-      </ToastProvider>,
-    );
+    focusManager.setFocused(true);
+
+    renderWithProviders(<ArrQueueView searchPlaceholder="Query" grabLabel="Grab" />, {
+      api,
+      initialEntries: ['/queue'],
+    });
 
     await act(async () => {
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10);
     });
     expect(getQueue).toHaveBeenCalledTimes(1);
 
@@ -1330,25 +1672,18 @@ describe('ArrQueueView', () => {
     });
     expect(getQueue).toHaveBeenCalledTimes(2);
 
-    // Hidden tab skips polling.
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      get: () => 'hidden',
+    act(() => {
+      focusManager.setFocused(false);
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
     expect(getQueue).toHaveBeenCalledTimes(2);
 
-    // Returning visible refreshes once and transitions to terminal, stopping interval.
     active = false;
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      get: () => 'visible',
-    });
     await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      await Promise.resolve();
+      focusManager.setFocused(true);
+      await vi.advanceTimersByTimeAsync(10);
     });
     expect(getQueue).toHaveBeenCalledTimes(3);
 
@@ -1359,45 +1694,38 @@ describe('ArrQueueView', () => {
   });
 
   it('supports progressbar ARIA and sortable/filterable Prowlarr search with composite keys', async () => {
-    window.history.replaceState(null, '', '/queue?tab=active');
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const searchReleases = vi.fn().mockResolvedValue([
-      {
-        id: 'dup-guid',
-        indexerId: 1,
-        title: 'Small Release',
-        indexer: 'Indexer B',
-        protocol: 'torrent',
-        sizeBytes: 1024,
-        seeders: 10,
-      },
-      {
-        id: 'dup-guid',
-        indexerId: 2,
-        title: 'Large Release',
-        indexer: 'Indexer A',
-        protocol: 'usenet',
-        sizeBytes: 8192,
-        seeders: 2,
-      },
-    ]);
+    const api = createMockArrApi({
+      getQueue: vi.fn().mockResolvedValue([
+        { id: 'job-1', title: 'Active Job', kind: 'download', status: 'running', progress: 42 },
+        { id: 'job-2', title: 'Overflow Job', kind: 'download', status: 'running', progress: 150 },
+      ]),
+      getRequests: vi.fn().mockResolvedValue([]),
+      searchReleases: vi.fn().mockResolvedValue([
+        {
+          id: 'dup-guid',
+          indexerId: 1,
+          title: 'Small Release',
+          indexer: 'Indexer B',
+          protocol: 'torrent',
+          sizeBytes: 1024,
+          seeders: 10,
+        },
+        {
+          id: 'dup-guid',
+          indexerId: 2,
+          title: 'Large Release',
+          indexer: 'Indexer A',
+          protocol: 'usenet',
+          sizeBytes: 8192,
+          seeders: 2,
+        },
+      ]),
+    });
 
-    render(
-      <ToastProvider>
-        <ArrQueueView
-          username="admin"
-          searchPlaceholder="Query"
-          grabLabel="Grab"
-          getQueue={vi.fn().mockResolvedValue([
-            { id: 'job-1', title: 'Active Job', kind: 'download', status: 'running', progress: 42 },
-            { id: 'job-2', title: 'Overflow Job', kind: 'download', status: 'running', progress: 150 },
-          ])}
-          getRequests={vi.fn().mockResolvedValue([])}
-          cancelRequest={vi.fn()}
-          searchReleases={searchReleases}
-          createRequest={vi.fn()}
-        />
-      </ToastProvider>,
+    const { router } = renderWithProviders(
+      <ArrQueueView searchPlaceholder="Query" grabLabel="Grab" />,
+      { api, initialEntries: ['/queue?tab=active'] },
     );
 
     const activeBar = await screen.findByRole('progressbar', { name: 'Active Job progress' });
@@ -1408,7 +1736,7 @@ describe('ArrQueueView', () => {
     );
 
     fireEvent.click(screen.getByRole('tab', { name: 'Prowlarr Search' }));
-    expect(window.location.search).toBe('?tab=search');
+    expect(router.state.location.search).toBe('?tab=search');
 
     fireEvent.change(screen.getByLabelText('Search releases'), { target: { value: 'test' } });
     fireEvent.click(screen.getByRole('button', { name: 'Search Releases' }));
@@ -1416,16 +1744,13 @@ describe('ArrQueueView', () => {
     expect(await screen.findByText('Large Release')).toBeInTheDocument();
     expect(screen.getByText('Small Release')).toBeInTheDocument();
 
-    // Default sort by sizeBytes descending puts Large Release first.
     const rowsDesc = screen.getAllByRole('row').slice(1);
     expect(rowsDesc[0]).toHaveTextContent('Large Release');
 
-    // Clicking Size toggles ascending.
     fireEvent.click(screen.getByRole('button', { name: 'Size' }));
     const rowsAsc = screen.getAllByRole('row').slice(1);
     expect(rowsAsc[0]).toHaveTextContent('Small Release');
 
-    // Protocol filter narrows results.
     fireEvent.change(screen.getByLabelText('Filter protocol'), { target: { value: 'usenet' } });
     expect(screen.getByText('Large Release')).toBeInTheDocument();
     expect(screen.queryByText('Small Release')).not.toBeInTheDocument();
@@ -1437,7 +1762,6 @@ describe('ArrQueueView', () => {
   });
 
   it('displays raw request title when present and falls back to libraryExternalId or remoteRequestId', async () => {
-    window.history.replaceState(null, '', '/queue?tab=history');
     vi.spyOn(globalThis, 'fetch').mockImplementation(
       async () =>
         new Response(
@@ -1465,24 +1789,14 @@ describe('ArrQueueView', () => {
         ),
     );
 
-    const api = createArrBaseApi();
-    const mapped = await api.getRequests();
+    const baseApi = createArrBaseApi();
+    const mapped = await baseApi.getRequests();
     expect(mapped.map((item) => item.title)).toEqual(['My Request Title', 'lib-2', 'req-3']);
 
-    render(
-      <ToastProvider>
-        <ArrQueueView
-          username="admin"
-          searchPlaceholder="Query"
-          grabLabel="Grab"
-          getQueue={vi.fn().mockResolvedValue([])}
-          getRequests={api.getRequests}
-          cancelRequest={vi.fn()}
-          searchReleases={vi.fn()}
-          createRequest={vi.fn()}
-        />
-      </ToastProvider>,
-    );
+    renderWithProviders(<ArrQueueView searchPlaceholder="Query" grabLabel="Grab" />, {
+      api: createMockArrApi({ getRequests: baseApi.getRequests }),
+      initialEntries: ['/queue?tab=history'],
+    });
 
     expect(await screen.findByText('My Request Title', { selector: 'p' })).toBeInTheDocument();
     expect(screen.getByText('lib-2', { selector: 'p' })).toBeInTheDocument();
@@ -1491,13 +1805,12 @@ describe('ArrQueueView', () => {
 });
 
 describe('ArrSettingsShell', () => {
-  it('renders compact status table, omits subtitle and redundant API Docs link, and shows isDirty indicator', () => {
+  it('renders compact status table, omits redundant API Docs link, shows isDirty indicator, and disables Save when clean', () => {
     const onRefresh = vi.fn();
     const onSubmit = vi.fn((event: { preventDefault: () => void }) => event.preventDefault());
 
-    render(
+    const { rerender } = render(
       <ArrSettingsShell
-        description="Should not be rendered."
         docsUrl="https://example.org/docs"
         integrations={[
           {
@@ -1528,9 +1841,8 @@ describe('ArrSettingsShell', () => {
         loading={false}
         saving={false}
         hasData
-        isDirty
+        isDirty={false}
         error={null}
-        notice="Settings saved."
         onRefresh={onRefresh}
         onSubmit={onSubmit}
         preferencesTitle="Preferences"
@@ -1542,15 +1854,36 @@ describe('ArrSettingsShell', () => {
       </ArrSettingsShell>,
     );
 
-    expect(screen.queryByText('Should not be rendered.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save Settings' })).toBeDisabled();
     expect(screen.queryByRole('link', { name: /API Docs/i })).not.toBeInTheDocument();
     expect(screen.getByRole('table')).toBeInTheDocument();
-    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent('Settings saved.');
     expect(screen.getByText('PROWLARR_URL')).toBeInTheDocument();
     expect(screen.getByText('SABNZBD_API_KEY missing')).toBeInTheDocument();
     expect(screen.getByText('MANGA_DIR')).toBeInTheDocument();
     expect(screen.getByLabelText('Auto-sync metadata')).toBeChecked();
+
+    rerender(
+      <ArrSettingsShell
+        docsUrl="https://example.org/docs"
+        integrations={[]}
+        paths={[]}
+        loading={false}
+        saving={false}
+        hasData
+        isDirty
+        error={null}
+        notice="Settings saved."
+        onRefresh={onRefresh}
+        onSubmit={onSubmit}
+        preferencesTitle="Preferences"
+      >
+        <div />
+      </ArrSettingsShell>,
+    );
+
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Settings saved.');
+    expect(screen.getByRole('button', { name: 'Save Settings' })).toBeEnabled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(onRefresh).toHaveBeenCalledTimes(1);

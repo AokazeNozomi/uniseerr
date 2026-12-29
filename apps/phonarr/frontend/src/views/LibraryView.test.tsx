@@ -1,12 +1,12 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { ToastProvider } from '@uniseerr/arr-ui';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../test/http_fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
 import { LibraryView } from './LibraryView';
 
-function renderWithToast(ui: React.ReactElement) {
-  return render(<ToastProvider>{ui}</ToastProvider>);
+function renderLibraryView() {
+  return renderWithProviders(<LibraryView />, { initialEntries: ['/library'] });
 }
 
 describe('LibraryView', () => {
@@ -18,7 +18,7 @@ describe('LibraryView', () => {
     const user = userEvent.setup();
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -138,27 +138,22 @@ describe('LibraryView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    renderWithToast(<LibraryView />);
+    renderLibraryView();
 
-    // Table view is default
     const table = await screen.findByRole('table');
     expect(screen.getByRole('button', { name: 'Table view' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: 'Grid view' })).toHaveAttribute('aria-pressed', 'false');
 
-    // No noisy offline badge — muted dash instead
     expect(within(table).queryByText(/KeigoSub: Offline/i)).not.toBeInTheDocument();
     expect(within(table).getByLabelText('Subtitle service offline or unconfigured')).toHaveTextContent('—');
 
-    // Real cover renders and gracefully falls back on error
     const coverImg = within(table).getByAltText('Rainy Evening Café');
     expect(coverImg).toHaveAttribute('src', '/api/v1/library/work-1/cover?providerId=sample-audio');
     fireEvent.error(coverImg);
     expect(within(table).getByLabelText('Rainy Evening Café audio placeholder')).toBeInTheDocument();
 
-    // Missing cover renders fallback immediately
     expect(within(table).getByLabelText('Alpine Wind audio placeholder')).toBeInTheDocument();
 
-    // Sort by Tracks descending
     const tracksHeaderButton = within(table).getByRole('button', { name: /Tracks/i });
     await user.click(tracksHeaderButton);
     const rowsAfterSort = within(table).getAllByRole('row');
@@ -166,12 +161,10 @@ describe('LibraryView', () => {
     expect(rowsAfterSort[2]).toHaveTextContent('Rainy Evening Café');
     expect(tracksHeaderButton.closest('th')).toHaveAttribute('aria-sort', 'descending');
 
-    // Grid toggle
     await user.click(screen.getByRole('button', { name: 'Grid view' }));
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
     expect(screen.getByText('Rainy Evening Café').closest('article')).not.toBeNull();
 
-    // Open SlideOverDrawer Work Detail
     await user.click(screen.getByText('Rainy Evening Café'));
     const drawer = await screen.findByRole('dialog', { name: 'Rainy Evening Café' });
     expect(within(drawer).getByText('rain')).toBeInTheDocument();
@@ -181,11 +174,11 @@ describe('LibraryView', () => {
     expect(within(drawer).getByText('Available')).toBeInTheDocument();
 
     await user.click(within(drawer).getByRole('button', { name: 'Generate Subtitles' }));
-    expect(await screen.findAllByText('Subtitle job queued.')).not.toHaveLength(0);
+    expect(await screen.findAllByText('Subtitle job queued.')).toHaveLength(1);
     expect(within(drawer).getByText('Queued')).toBeInTheDocument();
 
     await user.click(within(drawer).getByRole('button', { name: 'Switch to Bilingual LRC' }));
-    expect(await screen.findAllByText('Switched to Bilingual.')).not.toHaveLength(0);
+    expect(await screen.findAllByText('Switched to Bilingual.')).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/v1/library/work-1/actions/set_lrc_mode?providerId=sample-audio',
       expect.objectContaining({
@@ -194,7 +187,6 @@ describe('LibraryView', () => {
       }),
     );
 
-    // Open WorkExtrasModal from drawer and test file-type filters + ImageLightbox
     await user.click(within(drawer).getByRole('button', { name: /Extras \(3\)/i }));
     const extrasModal = await screen.findByRole('dialog', { name: 'Rainy Evening Café — Extras' });
     expect(await within(extrasModal).findByAltText('page1.png')).toBeInTheDocument();
@@ -231,13 +223,13 @@ describe('LibraryView', () => {
     expect(await within(extrasModal).findByText('Saved CBZ to Doujinshi.')).toBeInTheDocument();
   });
 
-  it('wires Rescan button, filters by rating/subtitle/status, and runs bulk actions with toast summary', async () => {
+  it('wires Rescan button, filters by rating/subtitle/status, and runs bulk actions keeping failed checkboxes checked', async () => {
     const user = userEvent.setup();
     let scanCalls = 0;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -275,8 +267,11 @@ describe('LibraryView', () => {
         scanCalls += 1;
         return jsonResponse({ ok: true, scannedWorks: 2 });
       }
-      if (url.includes('/actions/generate_subtitles') && init?.method === 'POST') {
+      if (url.includes('/w-1/actions/generate_subtitles') && init?.method === 'POST') {
         return jsonResponse({ ok: true, message: 'Queued', data: { status: 'queued' } });
+      }
+      if (url.includes('/w-2/actions/generate_subtitles') && init?.method === 'POST') {
+        return jsonResponse({ error: 'KeigoSub busy' }, 503);
       }
       if (url.includes('/actions/set_lrc_mode') && init?.method === 'POST') {
         return jsonResponse({ ok: true, message: 'Switched', data: { lrcMode: 'bilingual' } });
@@ -284,32 +279,27 @@ describe('LibraryView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    renderWithToast(<LibraryView />);
+    renderLibraryView();
     expect(await screen.findByText('Alpha Soundscape')).toBeInTheDocument();
 
-    // Rescan triggers POST /api/v1/library/scan + toast feedback
     await user.click(screen.getByRole('button', { name: 'Rescan' }));
     await waitFor(() => expect(scanCalls).toBe(1));
-    expect((await screen.findAllByText('Rescanned library (2 works).')).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findAllByText('Rescanned library (2 works).')).toHaveLength(1);
 
-    // Filter by 18+
     await user.selectOptions(screen.getByLabelText('Filter by content rating'), 'adult');
     expect(screen.queryByText('Alpha Soundscape')).not.toBeInTheDocument();
     expect(screen.getByText('Beta Adult Track')).toBeInTheDocument();
 
-    // Reset rating, filter by subtitle state
     await user.selectOptions(screen.getByLabelText('Filter by content rating'), 'all');
     await user.selectOptions(screen.getByLabelText('Filter by subtitle state'), 'ready');
     expect(screen.queryByText('Alpha Soundscape')).not.toBeInTheDocument();
     expect(screen.getByText('Beta Adult Track')).toBeInTheDocument();
 
-    // Reset subtitle filter, filter by work status (lossless)
     await user.selectOptions(screen.getByLabelText('Filter by subtitle state'), 'all');
     await user.selectOptions(screen.getByLabelText('Filter by work status'), 'lossless');
     expect(screen.getByText('Alpha Soundscape')).toBeInTheDocument();
     expect(screen.queryByText('Beta Adult Track')).not.toBeInTheDocument();
 
-    // Clear filter and bulk select all
     await user.selectOptions(screen.getByLabelText('Filter by work status'), 'all');
     await user.click(screen.getByRole('checkbox', { name: 'Select all visible works' }));
 
@@ -317,21 +307,77 @@ describe('LibraryView', () => {
     expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
 
     await user.click(within(bulkBar).getByRole('button', { name: 'Generate Subtitles' }));
-    expect((await screen.findAllByText('Queued subtitles for 2 works.')).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findAllByText('Queued subtitles for 1 work (1 failed).')).toHaveLength(1);
 
-    // Re-select and switch LRC mode
-    await user.click(screen.getByRole('checkbox', { name: 'Select all visible works' }));
+    // Failed work stays checked for retry while succeeded work is cleared.
+    expect(screen.getByRole('checkbox', { name: 'Select Beta Adult Track' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Select Alpha Soundscape' })).not.toBeChecked();
+
     await user.click(screen.getByRole('button', { name: 'Switch LRC Mode' }));
-    expect((await screen.findAllByText('Switched LRC mode for 2 works.')).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findAllByText('Switched LRC mode for 1 work.')).toHaveLength(1);
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument();
   });
 
-  it('guards CBZ export feedback when switching works while export is in flight', async () => {
+  it('prunes stale selections and closes detail drawer when rescan removes a work', async () => {
     const user = userEvent.setup();
-    let resolveWork1Export!: (value: Response) => void;
+    let includeRemoved = true;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=200') {
+        return jsonResponse({
+          items: includeRemoved
+            ? [
+                {
+                  externalId: 'keep-1',
+                  providerId: 'prov-a',
+                  title: 'Kept Work',
+                  capabilitiesState: { trackCount: 1, extrasCount: 0 },
+                },
+                {
+                  externalId: 'gone-2',
+                  providerId: 'prov-a',
+                  title: 'Removed Work',
+                  capabilitiesState: { trackCount: 1, extrasCount: 0 },
+                },
+              ]
+            : [
+                {
+                  externalId: 'keep-1',
+                  providerId: 'prov-a',
+                  title: 'Kept Work',
+                  capabilitiesState: { trackCount: 1, extrasCount: 0 },
+                },
+              ],
+        });
+      }
+      if (url === '/api/v1/library/scan' && init?.method === 'POST') {
+        includeRemoved = false;
+        return jsonResponse({ ok: true, scannedWorks: 1 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderLibraryView();
+    await screen.findByText('Removed Work');
+    await user.click(screen.getByRole('checkbox', { name: 'Select Removed Work' }));
+    expect(within(screen.getByRole('region', { name: 'Bulk actions' })).getByText('1 selected')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Rescan' }));
+    await waitFor(() => {
+      expect(screen.queryByText('Removed Work')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument();
+  });
+
+  it('decouples CBZ export mutation from extras query and guards feedback across modal switches', async () => {
+    const user = userEvent.setup();
+    let resolveWork1Export!: (value: Response) => void;
+    let extrasFetchesForWork1 = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -349,10 +395,21 @@ describe('LibraryView', () => {
           ],
         });
       }
-      if (
-        url === '/api/v1/library/work-1/extras?providerId=sample-audio' ||
-        url === '/api/v1/library/work-2/extras?providerId=sample-audio'
-      ) {
+      if (url === '/api/v1/library/work-1/extras?providerId=sample-audio') {
+        extrasFetchesForWork1 += 1;
+        return jsonResponse({
+          items: [
+            {
+              relativePath: 'art.jpg',
+              name: 'art.jpg',
+              sizeBytes: 1024,
+              isRasterImage: true,
+              contentType: 'image/jpeg',
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/library/work-2/extras?providerId=sample-audio') {
         return jsonResponse({
           items: [
             {
@@ -376,7 +433,7 @@ describe('LibraryView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    renderWithToast(<LibraryView />);
+    renderLibraryView();
     const firstExtrasButton = await screen.findByRole('button', { name: 'Extras for First Work' });
     const secondExtrasButton = screen.getByRole('button', { name: 'Extras for Second Work' });
 
@@ -402,13 +459,14 @@ describe('LibraryView', () => {
     await waitFor(() => {
       expect(screen.queryByText('Stale work-1 export complete.')).not.toBeInTheDocument();
     });
+    expect(extrasFetchesForWork1).toBe(1);
   });
 
   it('disambiguates colliding externalIds via ?providerId= and updates only the targeted row', async () => {
     const user = userEvent.setup();
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -467,7 +525,7 @@ describe('LibraryView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    renderWithToast(<LibraryView />);
+    renderLibraryView();
 
     const alphaRow = (await screen.findByText('Alpha Shared Work')).closest('tr')!;
     const betaRow = screen.getByText('Beta Shared Work').closest('tr')!;
@@ -480,7 +538,7 @@ describe('LibraryView', () => {
     await user.click(
       within(alphaRow).getByRole('button', { name: 'Generate subtitles for Alpha Shared Work' }),
     );
-    expect((await screen.findAllByText('Alpha subtitle job queued.')).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findAllByText('Alpha subtitle job queued.')).toHaveLength(1);
     expect(within(alphaRow).getByText('Queued')).toBeInTheDocument();
     expect(within(betaRow).getByText('Ready')).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(

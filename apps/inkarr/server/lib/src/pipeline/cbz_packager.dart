@@ -11,7 +11,6 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import '../domain/inkarr_models.dart';
 import 'cbz_archive.dart';
 import 'comicinfo_builder.dart';
-import 'library_scanner.dart';
 
 /// Input describing a single CBZ packaging job from a directory of pages.
 @immutable

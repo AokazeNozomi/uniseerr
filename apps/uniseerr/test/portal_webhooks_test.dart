@@ -50,7 +50,7 @@ Future<void> main() async {
     addTearDown(app.close);
 
     database
-      ..createInstance(
+      ..instances.createInstance(
         id: 'inkarr-a',
         kind: ServiceInstanceKind.inkarr,
         name: 'Inkarr A',
@@ -58,7 +58,7 @@ Future<void> main() async {
         apiKey: 'key-a',
         webhookSecret: 'secret-a',
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'inkarr-b',
         kind: ServiceInstanceKind.inkarr,
         name: 'Inkarr B',
@@ -67,7 +67,7 @@ Future<void> main() async {
         webhookSecret: 'secret-b',
       );
 
-    final requestRow = database.createMediaRequest(
+    final requestRow = database.requests.createMediaRequest(
       mediaId: CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: testStore.key,
@@ -192,10 +192,10 @@ Future<void> main() async {
       ),
     );
     expect(okResponse.statusCode, 200);
-    final updated = database.getMediaRequestById(requestRow.id)!;
+    final updated = database.requests.getMediaRequestById(requestRow.id)!;
     expect(updated.status, RequestStatus.downloading);
     expect(updated.progressPercent, 50.0);
-    database.updateMediaRequest(
+    database.requests.updateMediaRequest(
       requestRow.id,
       status: RequestStatus.available,
       progressPercent: 100,
@@ -215,7 +215,7 @@ Future<void> main() async {
     expect(replay.statusCode, 200);
     expect((jsonDecode(await replay.readAsString()) as Map)['ignored'], isTrue);
     expect(
-      database.getMediaRequestById(requestRow.id)!.status,
+      database.requests.getMediaRequestById(requestRow.id)!.status,
       RequestStatus.available,
     );
   });
@@ -224,8 +224,8 @@ Future<void> main() async {
     final now = DateTime.utc(2026, 12, 23, 21, 0);
     final notifications = <Map<String, Object?>>[];
     final database = UniseerrDatabase.inMemory()
-      ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-      ..createInstance(
+      ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+      ..instances.createInstance(
         id: 'inkarr-a',
         kind: ServiceInstanceKind.inkarr,
         name: 'Inkarr A',
@@ -244,7 +244,7 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    final requestRow = database.createMediaRequest(
+    final requestRow = database.requests.createMediaRequest(
       mediaId: CanonicalMediaId(
         mediaType: MediaType.manga,
         providerId: testStore.key,
@@ -287,7 +287,7 @@ Future<void> main() async {
       ),
     );
     expect(resp.statusCode, 200);
-    final updated = database.getMediaRequestById(requestRow.id)!;
+    final updated = database.requests.getMediaRequestById(requestRow.id)!;
     expect(updated.status, RequestStatus.failed);
     expect(updated.remoteRequestId, 'remote-blank-test');
     expect(updated.stage, 'downloading');

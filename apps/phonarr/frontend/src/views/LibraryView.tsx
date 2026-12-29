@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -12,29 +13,27 @@ import {
   RefreshCw,
   ScanSearch,
   Search,
-  Sparkles,
   Subtitles,
   X,
 } from 'lucide-react';
 import {
-  api,
-  ApiError,
-  isSafeHttpOrRelativeUrl,
-  normalizeKeigoSubStatus,
-} from '../api/client';
-import type { KeigoSubStatus, LibraryWork, WorkExtrasResponse } from '../api/types';
-import {
+  arrQueryKeys,
   Badge,
   ErrorBanner,
-  isAbortError,
-  NoticeBanner,
-  SlideOverDrawer,
+  formatActionError,
   useBusyIds,
   useDebouncedValue,
-  useLatestRequest,
   useToast,
-  type BadgeTone,
 } from '@uniseerr/arr-ui';
+import { api, normalizeKeigoSubStatus } from '../api/client';
+import type { KeigoSubStatus, LibraryWork } from '../api/types';
+import {
+  formatLrcLabel,
+  LibraryWorkDrawer,
+  SubtitleStatusIndicator,
+  WorkCover,
+  workKey,
+} from './LibraryWorkDrawer';
 import { WorkExtrasModal } from './WorkExtrasModal';
 
 const SEARCH_DEBOUNCE_MS = 150;
@@ -52,17 +51,6 @@ type SortDirection = 'asc' | 'desc';
 type WorkStatusFilter = 'all' | 'scripts' | 'extras' | 'lossless';
 type SubtitleFilter = 'all' | KeigoSubStatus;
 type RatingFilter = 'all' | 'safe' | 'adult';
-
-function workKey(work: Pick<LibraryWork, 'providerId' | 'id'>): string {
-  return `${work.providerId}:${work.id}`;
-}
-
-function formatLrcLabel(mode: LibraryWork['lrcMode']): string {
-  if (mode === 'bilingual') return 'Bilingual';
-  if (mode === 'en-only') return 'EN';
-  if (mode === 'ja') return 'JA';
-  return '—';
-}
 
 function isLosslessFormat(format: string | null | undefined): boolean {
   if (!format) return false;
@@ -88,82 +76,9 @@ function subtitleRank(status: KeigoSubStatus): number {
   }
 }
 
-function SubtitleStatusIndicator({
-  status,
-  error,
-}: {
-  status: KeigoSubStatus;
-  error?: string | null;
-}) {
-  if (status === 'unavailable' || status === 'none') {
-    const tooltip =
-      status === 'unavailable'
-        ? 'Subtitle service offline or unconfigured'
-        : 'Subtitles not generated';
-    return (
-      <span className="text-xs text-slate-500" title={tooltip} aria-label={tooltip}>
-        —
-      </span>
-    );
-  }
-  const map: Record<Exclude<KeigoSubStatus, 'unavailable' | 'none'>, { label: string; tone: BadgeTone }> = {
-    ready: { label: 'Ready', tone: 'emerald' },
-    queued: { label: 'Queued', tone: 'amber' },
-    processing: { label: 'Processing', tone: 'sky' },
-    error: { label: 'Error', tone: 'rose' },
-  };
-  const info = map[status];
-  return (
-    <Badge tone={info.tone} title={error ?? undefined}>
-      {status === 'ready' ? <Sparkles className="h-3 w-3" /> : null}
-      {info.label}
-    </Badge>
-  );
-}
-
-function WorkCover({
-  work,
-  failed,
-  onError,
-  className,
-  iconClassName = 'h-5 w-5',
-}: {
-  work: LibraryWork;
-  failed: boolean;
-  onError: (key: string) => void;
-  className: string;
-  iconClassName?: string;
-}) {
-  const safeUrl =
-    !failed && isSafeHttpOrRelativeUrl(work.coverUrl) ? work.coverUrl : null;
-  if (safeUrl) {
-    return (
-      <img
-        src={safeUrl}
-        alt={work.title}
-        loading="lazy"
-        onError={() => onError(workKey(work))}
-        className={`shrink-0 object-cover ${className}`}
-      />
-    );
-  }
-  return (
-    <div
-      aria-label={`${work.title} audio placeholder`}
-      className={`flex shrink-0 items-center justify-center bg-[#0B0D14] text-amber-400/65 ring-1 ring-[#232B40] ${className}`}
-    >
-      <Music className={iconClassName} />
-    </div>
-  );
-}
-
-export interface LibraryViewProps {
-  onWorksLoaded?: (works: readonly LibraryWork[]) => void;
-}
-
-export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
+export function LibraryView() {
+  const queryClient = useQueryClient();
   const toast = useToast();
-  const [works, setWorks] = useState<LibraryWork[]>([]);
   const [viewMode, setViewMode] = useState<LibraryViewMode>('table');
   const [query, setQuery] = useState('');
   const debouncedQuery = useDebouncedValue(query, SEARCH_DEBOUNCE_MS);
@@ -173,106 +88,118 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
   const [sortColumn, setSortColumn] = useState<SortColumn>('title');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
 
-  const [loading, setLoading] = useState(true);
-  const [scanning, setScanning] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
+  const [actionError, setActionError] = useState<string | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [failedCovers, setFailedCovers] = useState<ReadonlySet<string>>(() => new Set());
   const [detailWorkKey, setDetailWorkKey] = useState<string | null>(null);
 
+  const [extrasModal, setExtrasModal] = useState<{ work: LibraryWork; sessionId: number } | null>(
+    null,
+  );
+  const [extrasFeedback, setExtrasFeedback] = useState<{
+    sessionId: number;
+    error: string | null;
+    notice: string | null;
+  } | null>(null);
+  const extrasCounterRef = useRef(0);
+  const activeExtrasSessionRef = useRef<number | null>(null);
+
   const workActionsBusy = useBusyIds();
   const cbzExportBusy = useBusyIds();
-  const loadRequest = useLatestRequest();
-  const extrasModalRequest = useLatestRequest();
 
-  const [extrasWork, setExtrasWork] = useState<LibraryWork | null>(null);
-  const [extras, setExtras] = useState<WorkExtrasResponse | null>(null);
-  const [extrasLoading, setExtrasLoading] = useState(false);
-  const [extrasError, setExtrasError] = useState<string | null>(null);
-  const [extrasNotice, setExtrasNotice] = useState<string | null>(null);
+  const libraryQuery = useQuery({
+    queryKey: arrQueryKeys.library,
+    queryFn: ({ signal }) => api.getLibrary(signal),
+  });
 
-  const loadLibrary = useCallback(async () => {
-    const handle = loadRequest.begin();
-    setLoading(true);
-    setError(null);
-    try {
-      const items = await api.getLibrary();
-      if (!handle.isCurrent()) return;
-      setWorks(items);
-      setFailedCovers(new Set());
-      onWorksLoaded?.(items);
-    } catch (caught) {
-      if (!handle.isCurrent() || isAbortError(caught)) return;
-      setError(caught instanceof ApiError ? caught.message : 'Failed to load library.');
-    } finally {
-      if (handle.isCurrent()) {
-        setLoading(false);
-      }
+  const works = useMemo(() => libraryQuery.data ?? [], [libraryQuery.data]);
+  const loading = libraryQuery.isFetching;
+  const error =
+    actionError ??
+    (libraryQuery.error ? formatActionError(libraryQuery.error, 'Failed to load library.') : null);
+
+  const validKeys = useMemo(() => new Set(works.map(workKey)), [works]);
+  const effectiveSelectedKeys = useMemo(() => {
+    if (selectedKeys.size === 0) return selectedKeys;
+    const next = new Set<string>();
+    for (const key of selectedKeys) {
+      if (validKeys.has(key)) next.add(key);
     }
-  }, [loadRequest, onWorksLoaded]);
+    return next.size === selectedKeys.size ? selectedKeys : next;
+  }, [selectedKeys, validKeys]);
 
-  useEffect(() => {
-    void loadLibrary();
-  }, [loadLibrary]);
+  const extrasWork = extrasModal?.work ?? null;
+  const extrasQuery = useQuery({
+    queryKey: arrQueryKeys.workExtras(extrasWork?.id ?? '', extrasWork?.providerId),
+    enabled: Boolean(extrasWork),
+    queryFn: ({ signal }) =>
+      api.getWorkExtras(extrasWork!.id, extrasWork!.providerId, signal),
+  });
 
-  function markCoverFailed(key: string) {
+  const markCoverFailed = useCallback((key: string) => {
     setFailedCovers((current) => {
       if (current.has(key)) return current;
       const next = new Set(current);
       next.add(key);
       return next;
     });
-  }
+  }, []);
 
-  async function handleRescan() {
-    if (scanning) return;
-    setScanning(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const result = await api.scanLibrary();
-      const message = `Rescanned library (${result.scannedWorks} work${result.scannedWorks === 1 ? '' : 's'}).`;
-      setNotice(message);
-      toast.success(message);
-      await loadLibrary();
-    } catch (caught) {
-      const message = caught instanceof ApiError ? caught.message : 'Library scan failed.';
-      setError(message);
+  const refreshLibrary = useCallback(async () => {
+    setFailedCovers(new Set());
+    await queryClient.invalidateQueries({ queryKey: arrQueryKeys.library });
+  }, [queryClient]);
+
+  const scanMutation = useMutation({
+    mutationFn: () => api.scanLibrary(),
+    onMutate: () => setActionError(null),
+    onSuccess: async (result) => {
+      toast.success(
+        `Rescanned library (${result.scannedWorks} work${result.scannedWorks === 1 ? '' : 's'}).`,
+      );
+      await refreshLibrary();
+    },
+    onError: (caught) => {
+      const message = formatActionError(caught, 'Library scan failed.');
+      setActionError(message);
       toast.error(message);
-    } finally {
-      setScanning(false);
-    }
-  }
+    },
+  });
+
+  const generateSubtitlesMutation = useMutation({
+    mutationFn: (work: LibraryWork) => api.generateSubtitles(work.id, work.providerId),
+  });
+
+  const toggleLrcModeMutation = useMutation({
+    mutationFn: ({ work, nextMode }: { work: LibraryWork; nextMode: 'en-only' | 'bilingual' }) =>
+      api.setLrcMode(work.id, nextMode, work.providerId),
+  });
+
+  const exportCbzMutation = useMutation({
+    mutationFn: ({ work }: { work: LibraryWork }) =>
+      api.exportExtrasCbz(work.id, work.providerId),
+  });
 
   async function handleGenerateSubtitles(work: LibraryWork) {
     const key = workKey(work);
     workActionsBusy.addBusyId(key);
-    setError(null);
-    setNotice(null);
     try {
-      const result = await api.generateSubtitles(work.id, work.providerId);
+      const result = await generateSubtitlesMutation.mutateAsync(work);
       const nextStatus: KeigoSubStatus =
         result.status && result.status.trim().length > 0
           ? normalizeKeigoSubStatus(result.status, 'queued')
           : 'queued';
-      setWorks((current) =>
-        current.map((item) =>
+      queryClient.setQueryData<LibraryWork[]>(arrQueryKeys.library, (current) =>
+        (current ?? []).map((item) =>
           workKey(item) === key
             ? { ...item, keigoSubStatus: nextStatus, keigoSubError: null }
             : item,
         ),
       );
-      const message = result.message ?? `Queued subtitle generation for "${work.title}".`;
-      setNotice(message);
-      toast.success(message);
+      toast.success(result.message ?? `Queued subtitle generation for "${work.title}".`);
     } catch (caught) {
-      const message =
-        caught instanceof ApiError ? caught.message : 'Failed to queue subtitle generation.';
-      setError(message);
-      toast.error(message);
+      toast.error(formatActionError(caught, 'Failed to queue subtitle generation.'));
     } finally {
       workActionsBusy.removeBusyId(key);
     }
@@ -282,179 +209,175 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
     const key = workKey(work);
     const nextMode: 'en-only' | 'bilingual' = work.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
     workActionsBusy.addBusyId(key);
-    setError(null);
-    setNotice(null);
     try {
-      const result = await api.setLrcMode(work.id, nextMode, work.providerId);
-      setWorks((current) =>
-        current.map((item) =>
+      const result = await toggleLrcModeMutation.mutateAsync({ work, nextMode });
+      queryClient.setQueryData<LibraryWork[]>(arrQueryKeys.library, (current) =>
+        (current ?? []).map((item) =>
           workKey(item) === key ? { ...item, lrcMode: result.lrcMode ?? nextMode } : item,
         ),
       );
-      const message =
+      toast.success(
         result.message ??
-        `Switched "${work.title}" LRC mode to ${nextMode === 'bilingual' ? 'Bilingual' : 'English'}.`;
-      setNotice(message);
-      toast.success(message);
+          `Switched "${work.title}" LRC mode to ${nextMode === 'bilingual' ? 'Bilingual' : 'English'}.`,
+      );
     } catch (caught) {
-      const message = caught instanceof ApiError ? caught.message : 'Failed to switch LRC mode.';
-      setError(message);
-      toast.error(message);
+      toast.error(formatActionError(caught, 'Failed to switch LRC mode.'));
     } finally {
       workActionsBusy.removeBusyId(key);
     }
   }
 
   async function handleBulkGenerateSubtitles() {
-    const targets = works.filter((work) => selectedKeys.has(workKey(work)));
+    const targets = works.filter((work) => effectiveSelectedKeys.has(workKey(work)));
     if (targets.length === 0 || bulkBusy) return;
     setBulkBusy(true);
-    setError(null);
-    setNotice(null);
-    let succeeded = 0;
-    let failed = 0;
-    const statusUpdates = new Map<string, KeigoSubStatus>();
+    setActionError(null);
+    const targetKeys = targets.map(workKey);
+    for (const key of targetKeys) workActionsBusy.addBusyId(key);
 
-    for (const work of targets) {
-      const key = workKey(work);
-      try {
-        const result = await api.generateSubtitles(work.id, work.providerId);
-        const nextStatus: KeigoSubStatus =
-          result.status && result.status.trim().length > 0
-            ? normalizeKeigoSubStatus(result.status, 'queued')
-            : 'queued';
-        statusUpdates.set(key, nextStatus);
-        succeeded += 1;
-      } catch {
-        failed += 1;
-      }
-    }
-
-    if (statusUpdates.size > 0) {
-      setWorks((current) =>
-        current.map((item) => {
-          const next = statusUpdates.get(workKey(item));
-          return next ? { ...item, keigoSubStatus: next, keigoSubError: null } : item;
-        }),
+    try {
+      const settled = await Promise.allSettled(
+        targets.map((work) => api.generateSubtitles(work.id, work.providerId)),
       );
+      const statusUpdates = new Map<string, KeigoSubStatus>();
+      const failedKeys = new Set<string>();
+      settled.forEach((outcome, index) => {
+        const key = targetKeys[index];
+        if (outcome.status === 'fulfilled') {
+          const nextStatus: KeigoSubStatus =
+            outcome.value.status && outcome.value.status.trim().length > 0
+              ? normalizeKeigoSubStatus(outcome.value.status, 'queued')
+              : 'queued';
+          statusUpdates.set(key, nextStatus);
+        } else {
+          failedKeys.add(key);
+        }
+      });
+
+      if (statusUpdates.size > 0) {
+        queryClient.setQueryData<LibraryWork[]>(arrQueryKeys.library, (current) =>
+          (current ?? []).map((item) => {
+            const next = statusUpdates.get(workKey(item));
+            return next ? { ...item, keigoSubStatus: next, keigoSubError: null } : item;
+          }),
+        );
+      }
+      const succeeded = statusUpdates.size;
+      const failed = failedKeys.size;
+      const summary =
+        failed === 0
+          ? `Queued subtitles for ${succeeded} work${succeeded === 1 ? '' : 's'}.`
+          : `Queued subtitles for ${succeeded} work${succeeded === 1 ? '' : 's'} (${failed} failed).`;
+      if (failed === 0) {
+        toast.success(summary);
+      } else if (succeeded === 0) {
+        toast.error(summary);
+      } else {
+        toast.warning(summary);
+      }
+      setSelectedKeys(failedKeys);
+    } finally {
+      for (const key of targetKeys) workActionsBusy.removeBusyId(key);
+      setBulkBusy(false);
     }
-    const summary =
-      failed === 0
-        ? `Queued subtitles for ${succeeded} work${succeeded === 1 ? '' : 's'}.`
-        : `Queued subtitles for ${succeeded} work${succeeded === 1 ? '' : 's'} (${failed} failed).`;
-    setNotice(summary);
-    if (failed === 0) {
-      toast.success(summary);
-    } else if (succeeded === 0) {
-      toast.error(summary);
-    } else {
-      toast.warning(summary);
-    }
-    setSelectedKeys(new Set());
-    setBulkBusy(false);
   }
 
   async function handleBulkSwitchLrcMode() {
-    const targets = works.filter((work) => selectedKeys.has(workKey(work)));
+    const targets = works.filter((work) => effectiveSelectedKeys.has(workKey(work)));
     if (targets.length === 0 || bulkBusy) return;
     setBulkBusy(true);
-    setError(null);
-    setNotice(null);
-    let succeeded = 0;
-    let failed = 0;
-    const modeUpdates = new Map<string, LibraryWork['lrcMode']>();
+    setActionError(null);
+    const targetKeys = targets.map(workKey);
+    for (const key of targetKeys) workActionsBusy.addBusyId(key);
 
-    for (const work of targets) {
-      const key = workKey(work);
-      const nextMode: 'en-only' | 'bilingual' =
-        work.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
-      try {
-        const result = await api.setLrcMode(work.id, nextMode, work.providerId);
-        modeUpdates.set(key, result.lrcMode ?? nextMode);
-        succeeded += 1;
-      } catch {
-        failed += 1;
-      }
-    }
-
-    if (modeUpdates.size > 0) {
-      setWorks((current) =>
-        current.map((item) => {
-          const next = modeUpdates.get(workKey(item));
-          return next ? { ...item, lrcMode: next } : item;
+    try {
+      const settled = await Promise.allSettled(
+        targets.map((work) => {
+          const nextMode: 'en-only' | 'bilingual' =
+            work.lrcMode === 'bilingual' ? 'en-only' : 'bilingual';
+          return api
+            .setLrcMode(work.id, nextMode, work.providerId)
+            .then((result) => result.lrcMode ?? nextMode);
         }),
       );
+      const modeUpdates = new Map<string, LibraryWork['lrcMode']>();
+      const failedKeys = new Set<string>();
+      settled.forEach((outcome, index) => {
+        const key = targetKeys[index];
+        if (outcome.status === 'fulfilled') {
+          modeUpdates.set(key, outcome.value);
+        } else {
+          failedKeys.add(key);
+        }
+      });
+
+      if (modeUpdates.size > 0) {
+        queryClient.setQueryData<LibraryWork[]>(arrQueryKeys.library, (current) =>
+          (current ?? []).map((item) => {
+            const next = modeUpdates.get(workKey(item));
+            return next ? { ...item, lrcMode: next } : item;
+          }),
+        );
+      }
+      const succeeded = modeUpdates.size;
+      const failed = failedKeys.size;
+      const summary =
+        failed === 0
+          ? `Switched LRC mode for ${succeeded} work${succeeded === 1 ? '' : 's'}.`
+          : `Switched LRC mode for ${succeeded} work${succeeded === 1 ? '' : 's'} (${failed} failed).`;
+      if (failed === 0) {
+        toast.success(summary);
+      } else if (succeeded === 0) {
+        toast.error(summary);
+      } else {
+        toast.warning(summary);
+      }
+      setSelectedKeys(failedKeys);
+    } finally {
+      for (const key of targetKeys) workActionsBusy.removeBusyId(key);
+      setBulkBusy(false);
     }
-    const summary =
-      failed === 0
-        ? `Switched LRC mode for ${succeeded} work${succeeded === 1 ? '' : 's'}.`
-        : `Switched LRC mode for ${succeeded} work${succeeded === 1 ? '' : 's'} (${failed} failed).`;
-    setNotice(summary);
-    if (failed === 0) {
-      toast.success(summary);
-    } else if (succeeded === 0) {
-      toast.error(summary);
-    } else {
-      toast.warning(summary);
-    }
-    setSelectedKeys(new Set());
-    setBulkBusy(false);
   }
 
-  async function openExtrasModal(work: LibraryWork) {
-    const handle = extrasModalRequest.begin();
+  function openExtrasModal(work: LibraryWork) {
+    extrasCounterRef.current += 1;
+    const sessionId = extrasCounterRef.current;
+    activeExtrasSessionRef.current = sessionId;
     setDetailWorkKey(null);
-    setExtrasWork(work);
-    setExtras(null);
-    setExtrasError(null);
-    setExtrasNotice(null);
-    setExtrasLoading(true);
-    try {
-      const data = await api.getWorkExtras(work.id, work.providerId);
-      if (handle.isCurrent()) {
-        setExtras(data);
-      }
-    } catch (caught) {
-      if (handle.isCurrent() && !isAbortError(caught)) {
-        setExtrasError(caught instanceof ApiError ? caught.message : 'Failed to load extras.');
-      }
-    } finally {
-      if (handle.isCurrent()) {
-        setExtrasLoading(false);
-      }
-    }
+    setExtrasFeedback(null);
+    setExtrasModal({ work, sessionId });
   }
 
   function closeExtrasModal() {
-    extrasModalRequest.cancel();
-    setExtrasWork(null);
-    setExtras(null);
-    setExtrasError(null);
-    setExtrasNotice(null);
-    setExtrasLoading(false);
+    activeExtrasSessionRef.current = null;
+    setExtrasModal(null);
+    setExtrasFeedback(null);
   }
 
   async function handleSaveCbzToDoujinshi(work: LibraryWork) {
     const key = workKey(work);
-    if (cbzExportBusy.isBusy(key)) {
+    if (!extrasModal || cbzExportBusy.isBusy(key)) {
       return;
     }
-    const modalGeneration = extrasModalRequest.begin().id;
+    const sessionId = extrasModal.sessionId;
     cbzExportBusy.addBusyId(key);
-    setExtrasError(null);
-    setExtrasNotice(null);
+    setExtrasFeedback({ sessionId, error: null, notice: null });
     try {
-      const result = await api.exportExtrasCbz(work.id, work.providerId);
-      if (extrasModalRequest.isCurrent(modalGeneration)) {
-        setExtrasNotice(
-          result.message ?? `Saved CBZ for "${work.title}" to Doujinshi library.`,
-        );
+      const result = await exportCbzMutation.mutateAsync({ work });
+      if (activeExtrasSessionRef.current === sessionId) {
+        setExtrasFeedback({
+          sessionId,
+          error: null,
+          notice: result.message ?? `Saved CBZ for "${work.title}" to Doujinshi library.`,
+        });
       }
     } catch (caught) {
-      if (extrasModalRequest.isCurrent(modalGeneration)) {
-        setExtrasError(
-          caught instanceof ApiError ? caught.message : 'Failed to save CBZ to Doujinshi.',
-        );
+      if (activeExtrasSessionRef.current === sessionId) {
+        setExtrasFeedback({
+          sessionId,
+          error: formatActionError(caught, 'Failed to save CBZ to Doujinshi.'),
+          notice: null,
+        });
       }
     } finally {
       cbzExportBusy.removeBusyId(key);
@@ -522,7 +445,9 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
         case 'lrcMode':
           return left.lrcMode.localeCompare(right.lrcMode) * multiplier;
         case 'keigoSubStatus':
-          return (subtitleRank(left.keigoSubStatus) - subtitleRank(right.keigoSubStatus)) * multiplier;
+          return (
+            (subtitleRank(left.keigoSubStatus) - subtitleRank(right.keigoSubStatus)) * multiplier
+          );
         case 'updatedAt':
           return (left.updatedAt ?? '').localeCompare(right.updatedAt ?? '') * multiplier;
         case 'title':
@@ -533,7 +458,8 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
   }, [normalizedQuery, ratingFilter, sortColumn, sortDirection, statusFilter, subtitleFilter, works]);
 
   const allVisibleSelected =
-    visibleWorks.length > 0 && visibleWorks.every((work) => selectedKeys.has(workKey(work)));
+    visibleWorks.length > 0 &&
+    visibleWorks.every((work) => effectiveSelectedKeys.has(workKey(work)));
 
   function toggleSelectAllVisible() {
     setSelectedKeys((current) => {
@@ -556,7 +482,17 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
     [detailWorkKey, works],
   );
 
-  const selectedCount = selectedKeys.size;
+  const selectedCount = effectiveSelectedKeys.size;
+  const activeExtrasError =
+    extrasModal && extrasFeedback?.sessionId === extrasModal.sessionId && extrasFeedback.error
+      ? extrasFeedback.error
+      : extrasQuery.error
+        ? formatActionError(extrasQuery.error, 'Failed to load extras.')
+        : null;
+  const activeExtrasNotice =
+    extrasModal && extrasFeedback?.sessionId === extrasModal.sessionId
+      ? extrasFeedback.notice
+      : null;
 
   return (
     <div className="space-y-5">
@@ -565,16 +501,20 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void handleRescan()}
-            disabled={scanning}
+            onClick={() => scanMutation.mutate()}
+            disabled={scanMutation.isPending}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--arr-accent-btn-bg)] px-3 py-2 text-xs font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)] disabled:opacity-50"
           >
-            <ScanSearch className={`h-3.5 w-3.5 ${scanning ? 'animate-pulse' : ''}`} />
-            {scanning ? 'Scanning…' : 'Rescan'}
+            <ScanSearch className={`h-3.5 w-3.5 ${scanMutation.isPending ? 'animate-pulse' : ''}`} />
+            {scanMutation.isPending ? 'Scanning…' : 'Rescan'}
           </button>
           <button
             type="button"
-            onClick={() => void loadLibrary()}
+            onClick={() => {
+              setActionError(null);
+              setFailedCovers(new Set());
+              void libraryQuery.refetch();
+            }}
             disabled={loading}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#232B40] bg-[#111520] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-[#192033] disabled:opacity-50"
           >
@@ -585,7 +525,6 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
       </div>
 
       {error ? <ErrorBanner message={error} /> : null}
-      {notice ? <NoticeBanner message={notice} /> : null}
 
       <div className="flex flex-col gap-2.5 rounded-xl border border-[#1F2638] bg-[#111520] p-3 lg:flex-row lg:items-center">
         <div className="relative flex-1">
@@ -704,8 +643,9 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
             </button>
             <button
               type="button"
+              disabled={bulkBusy}
               onClick={() => setSelectedKeys(new Set())}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-black/25 hover:text-white"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-black/25 hover:text-white disabled:opacity-50"
             >
               <X className="h-3.5 w-3.5" />
               Clear
@@ -714,7 +654,7 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
         </div>
       ) : null}
 
-      {loading && works.length === 0 ? (
+      {libraryQuery.isPending ? (
         <div className="rounded-xl border border-[#1F2638] bg-[#111520] p-10 text-center text-sm text-slate-400">
           Loading library…
         </div>
@@ -723,7 +663,10 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
           <Music className="mx-auto mb-3 h-8 w-8 text-slate-600" />
           <p className="text-sm font-medium text-slate-300">No library works found</p>
           <p className="mt-1 text-xs text-slate-500">
-            {normalizedQuery || statusFilter !== 'all' || subtitleFilter !== 'all' || ratingFilter !== 'all'
+            {normalizedQuery ||
+            statusFilter !== 'all' ||
+            subtitleFilter !== 'all' ||
+            ratingFilter !== 'all'
               ? 'Try clearing your active filters.'
               : 'Rescan or import audio works via Prowlarr or a trusted extension.'}
           </p>
@@ -739,7 +682,7 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
                     aria-label="Select all visible works"
                     checked={allVisibleSelected}
                     onChange={toggleSelectAllVisible}
-                    className="h-4 w-4 rounded accent-amber-500"
+                    className="h-4 w-4 rounded accent-[var(--arr-accent-500)]"
                   />
                 </th>
                 <th
@@ -862,7 +805,7 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
             <tbody className="divide-y divide-[#1A2030]">
               {visibleWorks.map((work) => {
                 const key = workKey(work);
-                const selected = selectedKeys.has(key);
+                const selected = effectiveSelectedKeys.has(key);
                 const busy = workActionsBusy.isBusy(key);
 
                 return (
@@ -871,16 +814,13 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
                     onClick={() => setDetailWorkKey(key)}
                     className="cursor-pointer transition hover:bg-[#151B2A]"
                   >
-                    <td
-                      className="px-3 py-2"
-                      onClick={(event) => event.stopPropagation()}
-                    >
+                    <td className="px-3 py-2" onClick={(event) => event.stopPropagation()}>
                       <input
                         type="checkbox"
                         aria-label={`Select ${work.title}`}
                         checked={selected}
                         onChange={() => toggleWorkSelected(key)}
-                        className="h-4 w-4 rounded accent-amber-500"
+                        className="h-4 w-4 rounded accent-[var(--arr-accent-500)]"
                       />
                     </td>
                     <td className="px-3 py-2">
@@ -894,9 +834,7 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
                         />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="truncate font-medium text-white">
-                              {work.title}
-                            </span>
+                            <span className="truncate font-medium text-white">{work.title}</span>
                             {work.isAdult ? <Badge tone="rose">18+</Badge> : null}
                           </div>
                           {work.circle ? (
@@ -954,7 +892,7 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void openExtrasModal(work)}
+                          onClick={() => openExtrasModal(work)}
                           aria-label={`Extras for ${work.title}`}
                           title="Extras"
                           className="rounded-md border border-[#263049] bg-[#141926] p-1.5 text-slate-200 transition hover:bg-[#1C2336]"
@@ -973,7 +911,7 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {visibleWorks.map((work) => {
             const key = workKey(work);
-            const selected = selectedKeys.has(key);
+            const selected = effectiveSelectedKeys.has(key);
 
             return (
               <article
@@ -998,7 +936,7 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
                       aria-label={`Select ${work.title}`}
                       checked={selected}
                       onChange={() => toggleWorkSelected(key)}
-                      className="h-4 w-4 rounded accent-amber-500"
+                      className="h-4 w-4 rounded accent-[var(--arr-accent-500)]"
                     />
                   </div>
                 </div>
@@ -1028,153 +966,27 @@ export function LibraryView({ onWorksLoaded }: LibraryViewProps = {}) {
       )}
 
       {detailWork ? (
-        <SlideOverDrawer
-          title={detailWork.title}
-          subtitle={detailWork.circle ?? undefined}
+        <LibraryWorkDrawer
+          work={detailWork}
+          busy={workActionsBusy.isBusy(workKey(detailWork))}
+          coverFailed={failedCovers.has(workKey(detailWork))}
+          onCoverError={markCoverFailed}
+          onGenerateSubtitles={(work) => void handleGenerateSubtitles(work)}
+          onToggleLrcMode={(work) => void handleToggleLrcMode(work)}
+          onOpenExtras={openExtrasModal}
           onClose={() => setDetailWorkKey(null)}
-        >
-          <div className="space-y-5">
-            <div className="aspect-[4/3] w-full overflow-hidden rounded-xl border border-[#1F2638] bg-[#0B0D14]">
-              <WorkCover
-                work={detailWork}
-                failed={failedCovers.has(workKey(detailWork))}
-                onError={markCoverFailed}
-                className="h-full w-full"
-                iconClassName="h-10 w-10"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {detailWork.workCode ? <Badge tone="amber">{detailWork.workCode}</Badge> : null}
-              {detailWork.format ? <Badge>{detailWork.format.toUpperCase()}</Badge> : null}
-              {detailWork.isAdult ? <Badge tone="rose">18+</Badge> : null}
-              <SubtitleStatusIndicator
-                status={detailWork.keigoSubStatus}
-                error={detailWork.keigoSubError}
-              />
-            </div>
-
-            {detailWork.keigoSubError ? (
-              <ErrorBanner message={detailWork.keigoSubError} />
-            ) : null}
-
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={workActionsBusy.isBusy(workKey(detailWork))}
-                onClick={() => void handleGenerateSubtitles(detailWork)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--arr-accent-btn-bg)] px-3 py-2 text-xs font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)] disabled:opacity-50"
-              >
-                <Subtitles className="h-3.5 w-3.5" />
-                Generate Subtitles
-              </button>
-              <button
-                type="button"
-                disabled={workActionsBusy.isBusy(workKey(detailWork))}
-                onClick={() => void handleToggleLrcMode(detailWork)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3550] bg-[#161C2B] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-[#1E263A] disabled:opacity-50"
-              >
-                <Languages className="h-3.5 w-3.5" />
-                {detailWork.lrcMode === 'bilingual' ? 'Switch to EN LRC' : 'Switch to Bilingual LRC'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void openExtrasModal(detailWork)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2A3550] bg-[#161C2B] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-[#1E263A]"
-              >
-                <BookOpen className="h-3.5 w-3.5" />
-                Extras ({detailWork.extrasCount})
-              </button>
-            </div>
-
-            <dl className="grid grid-cols-2 gap-3 rounded-lg border border-[#1F2638] bg-[#0B0D14] p-3.5 text-xs">
-              <div>
-                <dt className="text-slate-500">Tracks</dt>
-                <dd className="mt-0.5 font-medium text-slate-100 tabular-nums">
-                  {detailWork.trackCount}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-slate-500">Scripts</dt>
-                <dd className="mt-0.5 font-medium text-slate-100">
-                  {detailWork.hasScripts ? 'Available' : 'None'}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-slate-500">Extras</dt>
-                <dd className="mt-0.5 font-medium text-slate-100 tabular-nums">
-                  {detailWork.extrasCount}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-slate-500">LRC Mode</dt>
-                <dd className="mt-0.5 font-medium text-slate-100">
-                  {formatLrcLabel(detailWork.lrcMode)}
-                </dd>
-              </div>
-            </dl>
-
-            {detailWork.voiceActors && detailWork.voiceActors.length > 0 ? (
-              <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  Voice Actors
-                </h3>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {detailWork.voiceActors.map((actor) => (
-                    <Badge key={actor} tone="sky">
-                      {actor}
-                    </Badge>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
-            {detailWork.tags.length > 0 ? (
-              <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  Tags
-                </h3>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {detailWork.tags.map((tag) => (
-                    <Badge key={tag}>{tag}</Badge>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
-            <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Canonical IDs
-              </h3>
-              <dl className="mt-2 space-y-1.5 rounded-lg border border-[#1F2638] bg-[#0B0D14] p-3 font-mono text-xs">
-                <div className="flex justify-between gap-3">
-                  <dt className="text-slate-500">provider</dt>
-                  <dd className="truncate text-slate-200">{detailWork.providerId}</dd>
-                </div>
-                <div className="flex justify-between gap-3">
-                  <dt className="text-slate-500">externalId</dt>
-                  <dd className="truncate text-slate-200">{detailWork.id}</dd>
-                </div>
-                {Object.entries(detailWork.canonicalIds ?? {}).map(([idKey, idValue]) => (
-                  <div key={idKey} className="flex justify-between gap-3">
-                    <dt className="text-slate-500">{idKey}</dt>
-                    <dd className="truncate text-slate-200">{idValue}</dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          </div>
-        </SlideOverDrawer>
+        />
       ) : null}
 
-      {extrasWork ? (
+      {extrasModal ? (
         <WorkExtrasModal
-          work={extrasWork}
-          extras={extras}
-          loading={extrasLoading}
-          error={extrasError}
-          notice={extrasNotice}
-          savingCbz={cbzExportBusy.isBusy(workKey(extrasWork))}
+          key={extrasModal.sessionId}
+          work={extrasModal.work}
+          extras={extrasQuery.data ?? null}
+          loading={extrasQuery.isPending}
+          error={activeExtrasError}
+          notice={activeExtrasNotice}
+          savingCbz={cbzExportBusy.isBusy(workKey(extrasModal.work))}
           onClose={closeExtrasModal}
           onSaveCbz={(work) => void handleSaveCbzToDoujinshi(work)}
         />

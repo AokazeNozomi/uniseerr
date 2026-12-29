@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { UserProfile } from '../../core/api/types';
-import { renderWithProviders } from '../../test/renderWithAuth';
+import { makeAuthStatus, renderWithAuth } from '../../test/renderWithAuth';
 import { UsersSection } from './UsersSection';
 
 describe('UsersSection', () => {
@@ -22,7 +22,10 @@ describe('UsersSection', () => {
       enabled: true,
     };
     const patches: Array<Record<string, unknown>> = [];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
       if (init?.method === 'PATCH') {
         patches.push(JSON.parse(String(init.body)) as Record<string, unknown>);
         Object.assign(bob, patches[patches.length - 1]);
@@ -31,7 +34,7 @@ describe('UsersSection', () => {
       return Response.json({ items: [bob] });
     });
 
-    const { queryClient } = renderWithProviders(<UsersSection />);
+    const { queryClient } = renderWithAuth(<UsersSection />);
     const quotaInput = await screen.findByLabelText('Quota for bob');
     expect(quotaInput).toHaveValue(5);
 
@@ -67,7 +70,10 @@ describe('UsersSection', () => {
       quotaLimit: 5,
       enabled: true,
     };
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
       if (init?.method === 'PATCH') {
         return new Promise<Response>((resolve) => {
           resolvePatch = resolve;
@@ -76,7 +82,7 @@ describe('UsersSection', () => {
       return Response.json({ items: [bob] });
     });
 
-    renderWithProviders(<UsersSection />);
+    renderWithAuth(<UsersSection />);
     const adultToggle = await screen.findByLabelText('Allow adult for bob');
     await user.click(adultToggle);
 
@@ -101,7 +107,10 @@ describe('UsersSection', () => {
       enabled: true,
     };
     const patches: Array<Record<string, unknown>> = [];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
       if (init?.method === 'PATCH') {
         patches.push(JSON.parse(String(init.body)) as Record<string, unknown>);
         Object.assign(bob, patches[patches.length - 1]);
@@ -110,7 +119,7 @@ describe('UsersSection', () => {
       return Response.json({ items: [bob] });
     });
 
-    renderWithProviders(<UsersSection />);
+    renderWithAuth(<UsersSection />);
     const quotaInput = await screen.findByLabelText('Quota for bob');
 
     await user.clear(quotaInput);
@@ -137,7 +146,10 @@ describe('UsersSection', () => {
     const patches: Array<Record<string, unknown>> = [];
     let shouldFail = true;
     let resolvePendingPatch: ((value: Response) => void) | null = null;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
       if (init?.method === 'PATCH') {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         patches.push(body);
@@ -154,7 +166,7 @@ describe('UsersSection', () => {
       return Response.json({ items: [bob] });
     });
 
-    renderWithProviders(<UsersSection />);
+    renderWithAuth(<UsersSection />);
     const quotaInput = await screen.findByLabelText('Quota for bob');
 
     // Unsafe integer must show inline error and never send PATCH (avoiding Infinity -> null).
@@ -182,5 +194,36 @@ describe('UsersSection', () => {
     await waitFor(() => expect(patches).toHaveLength(2));
     expect(patches[1]).toEqual({ quotaLimit: 15 });
     resolvePendingPatch!(Response.json({ ...bob, quotaLimit: 15 }));
+  });
+
+  it('invalidates auth-status when an admin updates their own user profile', async () => {
+    const user = userEvent.setup();
+    const self: UserProfile = {
+      id: 'u1',
+      username: 'viewer',
+      role: 'admin',
+      allowAdult: false,
+      autoApprove: true,
+      quotaLimit: 5,
+      enabled: true,
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'u1', username: 'viewer', role: 'admin' }));
+      }
+      if (init?.method === 'PATCH') {
+        return Response.json({ ...self, autoApprove: false });
+      }
+      return Response.json({ items: [self] });
+    });
+
+    const { queryClient } = renderWithAuth(<UsersSection />);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const autoApproveToggle = await screen.findByLabelText('Auto-approve for viewer');
+    await user.click(autoApproveToggle);
+
+    await waitFor(() =>
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['auth-status'] }),
+    );
   });
 });

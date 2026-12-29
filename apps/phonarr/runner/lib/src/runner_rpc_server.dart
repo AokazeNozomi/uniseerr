@@ -65,11 +65,10 @@ final class RunnerRpcServer {
   }
 
   Future<void> _deleteArtifactAndCookies(String stagedId) async {
-    final safeId = validateSafeIdentifier(stagedId, fieldName: 'stagedId');
     try {
-      await stageStore.delete(safeId);
+      await stageStore.delete(stagedId);
     } finally {
-      extensionRuntime.clearCookies(safeId);
+      extensionRuntime.clearCookies(stagedId);
     }
   }
 

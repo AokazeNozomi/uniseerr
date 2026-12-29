@@ -10,7 +10,6 @@ import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'cover_store.dart';
-import 'integration_service.dart';
 import 'portal_serializers.dart';
 
 /// Read-only ownership sync across connected Media Server instances (`jellyfin`,
@@ -20,7 +19,6 @@ class LibrarySyncService {
 
   LibrarySyncService({
     required this.database,
-    required this.integrationService,
     required this.coverStore,
     this.httpClient,
     SecretRedactor? redactor,
@@ -31,7 +29,6 @@ class LibrarySyncService {
        _clock = clock ?? DateTime.now;
 
   final UniseerrDatabase database;
-  final IntegrationService integrationService;
   final CoverStore coverStore;
   final http.Client? httpClient;
   final SecretRedactor redactor;
@@ -72,13 +69,13 @@ class LibrarySyncService {
       userAllowAdult: userAllowAdult,
     );
     while (true) {
-      final total = database.countLibraryItems(
+      final total = database.library.countLibraryItems(
         allowAdult: allowAdult,
         mediaType: mediaType,
         instanceId: instanceId,
         query: query,
       );
-      final items = database.listLibraryItems(
+      final items = database.library.listLibraryItems(
         allowAdult: allowAdult,
         mediaType: mediaType,
         instanceId: instanceId,
@@ -87,13 +84,26 @@ class LibrarySyncService {
         limit: limit,
         offset: offset,
       );
+      final mediaIds = items.map((item) => item.id).toList(growable: false);
+      final adultRequestIds = allowAdult
+          ? database.requests.findAdultRequestMediaIds(mediaIds)
+          : const <CanonicalMediaId>{};
+      final instancesById = database.instances.getInstancesByIds(<String>{
+        ...items
+            .map((item) => item.instanceId)
+            .whereType<String>()
+            .where((id) => id.isNotEmpty),
+        ...coverStore.instanceIdsForMediaIds(mediaIds),
+      });
       final visible = <Map<String, Object?>>[];
       var ratchetedAny = false;
       for (final item in items) {
         final effectiveIsAdult =
-            item.isAdult || coverStore.isCanonicalMediaAdult(item.id);
+            item.isAdult ||
+            adultRequestIds.contains(item.id) ||
+            coverStore.isMediaAdult(item.id, instancesById: instancesById);
         if (effectiveIsAdult && !item.isAdult) {
-          database.ratchetLibraryItemAdult(item.id, now: _clock());
+          database.library.ratchetLibraryItemAdult(item.id, now: _clock());
           coverStore.ratchetCanonicalMediaAdult(item.id);
           ratchetedAny = true;
         }
@@ -105,7 +115,7 @@ class LibrarySyncService {
           continue;
         }
         final instance = item.instanceId != null
-            ? database.getInstanceById(item.instanceId!)
+            ? instancesById[item.instanceId!]
             : null;
         final serialized = PortalSerializers.libraryItem(
           item,
@@ -146,7 +156,7 @@ class LibrarySyncService {
   }
 
   Future<Map<String, Object?>> _runSyncAll() async {
-    final enabledInstances = database
+    final enabledInstances = database.instances
         .listInstances(enabled: true)
         .where(_isMediaServerKind)
         .toList(growable: false);
@@ -277,7 +287,7 @@ class LibrarySyncService {
           final seasonSet = seasonsByParentId[item.id];
           if (seasonSet != null && seasonSet.isNotEmpty) {
             final sortedSeasons = seasonSet.toList()..sort();
-            final existing = database.getLibraryItem(mediaId);
+            final existing = database.library.getLibraryItem(mediaId);
             capabilitiesState = <String, Object?>{
               if (existing != null) ...existing.capabilitiesState,
               'availableSeasons': sortedSeasons,
@@ -427,7 +437,7 @@ class LibrarySyncService {
     Map<String, Object?> capabilitiesState = const <String, Object?>{},
   }) {
     final effectiveIsAdult = isAdult || coverStore.isCanonicalMediaAdult(id);
-    database.upsertLibraryItem(
+    database.library.upsertLibraryItem(
       id: id,
       canonicalIds: canonicalIds,
       title: title,

@@ -128,6 +128,7 @@ components:
         mediaType: { type: string, enum: [movie, tv, anime, manga, audio] }
         providerId: { type: string }
         externalId: { type: string }
+        coverUrl: { type: string }
         sourceUrl: { type: string }
         translate: { type: boolean }
         title: { type: string }
@@ -135,6 +136,36 @@ components:
         progress: { type: number }
         stage: { type: string }
         isAdult: { type: boolean }
+        is4k: { type: boolean }
+        requestedBy: { type: string }
+        requestedByUsername: { type: string }
+        fulfillmentInstanceId: { type: string }
+        targetInstanceName: { type: string }
+        note: { type: string }
+        message: { type: string }
+        error: { type: string }
+        seasons:
+          type: array
+          items: { type: integer, minimum: 0 }
+        monitorType:
+          type: string
+          enum: [all, future, missing_and_future, specific_seasons]
+        externalIds:
+          type: object
+          additionalProperties:
+            oneOf:
+              - { type: integer }
+              - { type: string }
+        targetInstanceId: { type: string }
+        rootFolderPath: { type: string }
+        qualityProfileId:
+          oneOf:
+            - { type: integer }
+            - { type: string }
+        libraryId: { type: string }
+        tags:
+          type: array
+          items: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
     ServiceInstance:
@@ -501,6 +532,7 @@ paths:
           schema:
             type: string
             enum:
+              - active
               - pending
               - approved
               - queued
@@ -512,8 +544,26 @@ paths:
               - cancelled
               - denied
               - declined
+        - { name: q, in: query, schema: { type: string }, description: Optional case-insensitive search substring across title, providerId, and externalId (SQL LIKE wildcards escaped) }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
       responses:
-        '200': { description: Request list }
+        '200':
+          description: Paginated media requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/MediaRequest' }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+                  hasMore: { type: boolean }
+        '400': { description: Invalid query parameter }
     post:
       tags: [Requests]
       summary: Create a media request with adult gating and quota checks
@@ -1196,8 +1246,25 @@ paths:
       summary: List blocklisted titles visible under AdultPolicy
       parameters:
         - { name: q, in: query, schema: { type: string }, description: Optional case-insensitive search query }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
       responses:
-        '200': { description: Blocklist items }
+        '200':
+          description: Paginated blocklist items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items: { type: object }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+                  hasMore: { type: boolean }
+        '400': { description: Invalid query parameter }
     post:
       tags: [Blocklist]
       summary: Add or update a title on the blocklist (admin only)
@@ -1240,9 +1307,26 @@ paths:
       parameters:
         - { name: status, in: query, schema: { type: string, enum: [open, resolved] } }
         - { name: issueType, in: query, schema: { type: string, enum: [video, audio, subtitles, other] } }
+        - { name: q, in: query, schema: { type: string }, description: Optional case-insensitive search substring across title, providerId, externalId, and comment messages (SQL LIKE wildcards escaped) }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
       responses:
-        '200': { description: Issue list with comment counts }
-        '400': { description: Invalid filter value }
+        '200':
+          description: Paginated issue list with comment counts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items: { type: object }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+                  hasMore: { type: boolean }
+        '400': { description: Invalid filter or pagination parameter }
     post:
       tags: [Issues]
       summary: Report a new media issue with an initial comment

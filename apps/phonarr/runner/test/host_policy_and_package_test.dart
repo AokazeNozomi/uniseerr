@@ -8,7 +8,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 import 'test_zip_builder.dart';
 
 void main() {
-  group('hostAllowed and normalizeAllowedHosts', () {
+  group('isHostAllowedByPatterns and normalizeAllowedHosts', () {
     test('normalizes exact hosts and subdomain wildcards', () {
       final normalized = normalizeAllowedHosts(<String>[
         ' Audio.Example.COM. ',
@@ -19,13 +19,28 @@ void main() {
         normalized,
         equals(<String>['audio.example.com', '*.cdn.example.com']),
       );
-      expect(hostAllowed('audio.example.com', normalized), isTrue);
-      expect(hostAllowed('edge1.cdn.example.com', normalized), isTrue);
-      expect(hostAllowed('a.b.cdn.example.com', normalized), isTrue);
-      expect(hostAllowed('cdn.example.com', normalized), isFalse);
-      expect(hostAllowed('notcdn.example.com', normalized), isFalse);
-      expect(hostAllowed('evil-audio.example.com', normalized), isFalse);
-      expect(hostAllowed('audio.example.com.evil.test', normalized), isFalse);
+      expect(isHostAllowedByPatterns('audio.example.com', normalized), isTrue);
+      expect(
+        isHostAllowedByPatterns('edge1.cdn.example.com', normalized),
+        isTrue,
+      );
+      expect(
+        isHostAllowedByPatterns('a.b.cdn.example.com', normalized),
+        isTrue,
+      );
+      expect(isHostAllowedByPatterns('cdn.example.com', normalized), isFalse);
+      expect(
+        isHostAllowedByPatterns('notcdn.example.com', normalized),
+        isFalse,
+      );
+      expect(
+        isHostAllowedByPatterns('evil-audio.example.com', normalized),
+        isFalse,
+      );
+      expect(
+        isHostAllowedByPatterns('audio.example.com.evil.test', normalized),
+        isFalse,
+      );
     });
 
     test('rejects empty list, bare wildcard, and malformed patterns', () {
@@ -100,10 +115,18 @@ void main() {
     });
 
     test('never matches IP literals against wildcards', () {
-      expect(hostAllowed('93.184.216.34', const <String>['*']), isFalse);
-      expect(hostAllowed('93.184.216.34', const <String>['*.216.34']), isFalse);
       expect(
-        hostAllowed('93.184.216.34', const <String>['93.184.216.34']),
+        isHostAllowedByPatterns('93.184.216.34', const <String>['*']),
+        isFalse,
+      );
+      expect(
+        isHostAllowedByPatterns('93.184.216.34', const <String>['*.216.34']),
+        isFalse,
+      );
+      expect(
+        isHostAllowedByPatterns('93.184.216.34', const <String>[
+          '93.184.216.34',
+        ]),
         isTrue,
       );
     });

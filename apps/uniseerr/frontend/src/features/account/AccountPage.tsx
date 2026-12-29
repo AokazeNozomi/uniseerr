@@ -2,27 +2,18 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, KeyRound, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../../app/AuthGate';
-import { apiFetch, ApiError } from '../../core/api/client';
-import type { CreatedApiKey, PersonalApiKey } from '../../core/api/types';
+import {
+  createPersonalApiKey,
+  listPersonalApiKeys,
+  revokePersonalApiKey,
+} from '../../core/api/auth';
+import { ApiError } from '../../core/api/client';
+import { queryKeys } from '../../core/api/queryKeys';
+import type { PersonalApiKey } from '../../core/api/types';
+import { ConfirmDialog, formatTimestamp, useToast } from '@uniseerr/arr-ui/primitives';
 import { Badge } from '../../core/ui/Badge';
-import { ConfirmDialog } from '../../core/ui/ConfirmDialog';
 import { LoadingState } from '../../core/ui/LoadingState';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
-import { useToast } from '../../core/ui/ToastProvider';
-
-function formatTimestamp(raw?: string): string | null {
-  if (!raw) {
-    return null;
-  }
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) {
-    return null;
-  }
-  return date.toLocaleString(undefined, {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  });
-}
 
 export function AccountPage() {
   const auth = useAuth();
@@ -34,21 +25,17 @@ export function AccountPage() {
   const [revokeTarget, setRevokeTarget] = useState<PersonalApiKey | null>(null);
 
   const apiKeysQuery = useQuery({
-    queryKey: ['personal-api-keys'],
-    queryFn: () => apiFetch<{ items: PersonalApiKey[] }>('/api/v1/users/me/api-keys'),
+    queryKey: queryKeys.personalApiKeys,
+    queryFn: ({ signal }) => listPersonalApiKeys(signal),
   });
 
   const createKeyMutation = useMutation({
-    mutationFn: () =>
-      apiFetch<CreatedApiKey>('/api/v1/users/me/api-keys', {
-        method: 'POST',
-        body: JSON.stringify({ name: newKeyName.trim() }),
-      }),
+    mutationFn: () => createPersonalApiKey(newKeyName.trim()),
     onSuccess: async (created) => {
       setNewKeyName('');
       setRevealedKey({ id: created.id, key: created.key });
       pushToast('API key created — copy it now, it will not be shown again', 'success');
-      await queryClient.invalidateQueries({ queryKey: ['personal-api-keys'] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.personalApiKeys });
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Failed to create API key', 'error');
@@ -56,13 +43,12 @@ export function AccountPage() {
   });
 
   const deleteKeyMutation = useMutation({
-    mutationFn: (id: string) =>
-      apiFetch(`/api/v1/users/me/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    mutationFn: (id: string) => revokePersonalApiKey(id),
     onSuccess: async (_data, deletedId) => {
       setRevokeTarget(null);
       setRevealedKey((previous) => (previous?.id === deletedId ? null : previous));
       pushToast('API key revoked', 'success');
-      await queryClient.invalidateQueries({ queryKey: ['personal-api-keys'] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.personalApiKeys });
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Failed to revoke API key', 'error');

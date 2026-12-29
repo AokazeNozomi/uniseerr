@@ -224,3 +224,68 @@ it('toggles 4K Instance and loads Fetch Options for Radarr and Scryer', async ()
     defaultScryerQualityProfileId: 'qp-anime',
   });
 });
+
+it('surfaces plain Error.message when saveMutation fails with a non-ApiError', async () => {
+  const user = userEvent.setup();
+  const instance = {
+    id: 'rad-1',
+    name: 'Radarr Main',
+    kind: 'radarr',
+    baseUrl: 'http://radarr:7878',
+    enabled: true,
+    isDefault: true,
+    apiKeySet: true,
+    webhookSecretSet: false,
+  };
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    if (init?.method === 'PATCH') {
+      throw new Error('Custom network failure message');
+    }
+    return Response.json({ items: [instance] });
+  });
+
+  renderWithProviders(<InstancesSection />);
+  await user.click(await screen.findByRole('button', { name: 'Edit Radarr Main' }));
+  await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+  expect(await screen.findByText('Custom network failure message')).toBeVisible();
+});
+
+it('invalidates request-options on instance save and delete', async () => {
+  const user = userEvent.setup();
+  const instance = {
+    id: 'rad-1',
+    name: 'Radarr Main',
+    kind: 'radarr',
+    baseUrl: 'http://radarr:7878',
+    enabled: true,
+    isDefault: true,
+    apiKeySet: true,
+    webhookSecretSet: false,
+  };
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    if (init?.method === 'PATCH') {
+      return Response.json(instance);
+    }
+    if (init?.method === 'DELETE') {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ items: [instance] });
+  });
+
+  const { queryClient } = renderWithProviders(<InstancesSection />);
+  const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+  await user.click(await screen.findByRole('button', { name: 'Edit Radarr Main' }));
+  await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+  await waitFor(() =>
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['request-options'] }),
+  );
+
+  invalidateSpy.mockClear();
+  await user.click(screen.getByRole('button', { name: 'Delete Radarr Main' }));
+  await user.click(await screen.findByRole('button', { name: 'Remove' }));
+  await waitFor(() =>
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['request-options'] }),
+  );
+});

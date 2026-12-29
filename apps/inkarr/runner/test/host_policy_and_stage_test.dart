@@ -30,10 +30,16 @@ void main() {
         normalized,
         equals(const <String>['manga.example.com', '*.cdn.example.com']),
       );
-      expect(hostAllowed('manga.example.com', normalized), isTrue);
-      expect(hostAllowed('img1.cdn.example.com', normalized), isTrue);
-      expect(hostAllowed('cdn.example.com', normalized), isFalse);
-      expect(hostAllowed('evilcdn.example.com', normalized), isFalse);
+      expect(isHostAllowedByPatterns('manga.example.com', normalized), isTrue);
+      expect(
+        isHostAllowedByPatterns('img1.cdn.example.com', normalized),
+        isTrue,
+      );
+      expect(isHostAllowedByPatterns('cdn.example.com', normalized), isFalse);
+      expect(
+        isHostAllowedByPatterns('evilcdn.example.com', normalized),
+        isFalse,
+      );
     });
 
     test(
@@ -447,6 +453,88 @@ void main() {
       expect(await metadataFile.exists(), isTrue);
       final reloaded = await store.loadArtifact(staged.stagedId);
       expect(reloaded.sha256, digest);
+    });
+
+    test('loadArtifact serializes with delete, rejects symlinks, and delete removes dangling symlinks', () async {
+      final store = ArtifactStageStore(stageDirectory: tempDirectory);
+      final bytes = buildSampleAixZip(id: 'demo.lock-symlink');
+      final digest = sha256.convert(bytes).toString();
+      final staged = await store.stage(
+        StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.lock-symlink',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(bytes),
+        ),
+      );
+
+      final raceResults = await Future.wait<Object>(<Future<Object>>[
+        store
+            .loadArtifact(staged.stagedId)
+            .then<Object>((art) => art, onError: (Object error) => error),
+        store
+            .delete(staged.stagedId)
+            .then<Object>((_) => 'deleted', onError: (Object error) => error),
+      ]);
+      expect(raceResults[1], 'deleted');
+      expect(
+        raceResults[0],
+        anyOf(isA<StagedArtifact>(), isA<NotFoundError>()),
+      );
+
+      // Reject symlinked artifact path via IOOverrides so test runs reliably on Windows too.
+      final symlinked = await store.stage(
+        StageArtifactRequest(
+          ecosystem: 'aidoku',
+          artifactId: 'demo.symlink-load',
+          expectedSha256: digest,
+          base64Bytes: base64Encode(bytes),
+        ),
+      );
+      final binPath =
+          '${tempDirectory.path}${Platform.pathSeparator}${symlinked.stagedId}.bin';
+      await IOOverrides.runZoned(
+        () async {
+          await expectLater(
+            store.loadArtifact(symlinked.stagedId),
+            throwsA(isA<ForbiddenError>()),
+          );
+        },
+        fseGetType: (String entityPath, bool followLinks) async {
+          if (entityPath == binPath && !followLinks) {
+            return FileSystemEntityType.link;
+          }
+          return FileSystemEntity.typeSync(
+            entityPath,
+            followLinks: followLinks,
+          );
+        },
+      );
+
+      // Delete dangling symlink without following it.
+      const danglingId = 'aidoku_dangling_0123456789ab';
+      final danglingPath =
+          '${tempDirectory.path}${Platform.pathSeparator}$danglingId.bin';
+      var createdLink = false;
+      try {
+        await Link(danglingPath).create(
+          '${tempDirectory.path}${Platform.pathSeparator}nonexistent.bin',
+        );
+        createdLink = true;
+      } on FileSystemException {
+        // Windows without Developer Mode/elevation may disallow symlinks.
+      }
+      if (createdLink) {
+        expect(
+          await FileSystemEntity.type(danglingPath, followLinks: false),
+          FileSystemEntityType.link,
+        );
+        await store.delete(danglingId);
+        expect(
+          await FileSystemEntity.type(danglingPath, followLinks: false),
+          FileSystemEntityType.notFound,
+        );
+      }
     });
   });
 

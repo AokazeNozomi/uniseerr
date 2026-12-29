@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -88,7 +89,6 @@ void main() {
     final customCoverStore = CoverStore(
       configDir: tempDir.path,
       database: UniseerrDatabase.inMemory(),
-      integrationService: app.integrationService,
       maxImageBytes: 2 * 1024 * 1024,
     );
     addTearDown(customCoverStore.close);
@@ -97,13 +97,11 @@ void main() {
 
   test('CoverStore.fetchByToken recovers from PathNotFoundException during concurrent eviction', () async {
     final database = UniseerrDatabase.inMemory();
-    final integration = IntegrationService(database: database);
     var fetchCount = 0;
     var evictedMidRead = false;
     final store = CoverStore(
       configDir: tempDir.path,
       database: database,
-      integrationService: integration,
       publicHttpClient: MockClient((request) async {
         fetchCount += 1;
         return http.Response.bytes(_validPng, 200);
@@ -183,7 +181,7 @@ void main() {
     );
     addTearDown(app.close);
 
-    database.createInstance(
+    database.instances.createInstance(
       id: 'ink-1',
       kind: ServiceInstanceKind.inkarr,
       name: 'Inkarr',
@@ -238,7 +236,7 @@ void main() {
     );
     expect(inkarrCalls, 0);
 
-    database.setSetting('enabledDomains', 'manga');
+    database.settings.set('enabledDomains', 'manga');
     await expectLater(
       () => app.discoverService.getItemDetail(
         mediaId: CanonicalMediaId(
@@ -260,7 +258,7 @@ void main() {
     () async {
       final warnings = <String>[];
       final database = UniseerrDatabase.inMemory()
-        ..createInstance(
+        ..instances.createInstance(
           id: 'jellyfin-1',
           kind: ServiceInstanceKind.jellyfin,
           name: 'Jellyfin',
@@ -295,13 +293,11 @@ void main() {
       final coverStore = CoverStore(
         configDir: tempDir.path,
         database: database,
-        integrationService: integration,
       );
       final logger = Logger('test.library_sync')
         ..onRecord.listen((record) => warnings.add(record.message));
       final syncService = LibrarySyncService(
         database: database,
-        integrationService: integration,
         coverStore: coverStore,
         httpClient: integration.httpClient,
         logger: logger,
@@ -312,7 +308,7 @@ void main() {
       final summary = await syncService.syncAll();
       expect(summary['synced'], 1);
       expect(
-        database.getLibraryItem(
+        database.library.getLibraryItem(
           CanonicalMediaId(
             mediaType: MediaType.movie,
             providerId: 'tmdb',
@@ -328,9 +324,9 @@ void main() {
   test('RequestService sends request_failed on dispatch failure and does not ratchet on 409/400 for adult admin', () async {
     final notifiedEvents = <String>[];
     final database = UniseerrDatabase.inMemory()
-      ..setSetting('allowAdultContent', 'true')
-      ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-      ..createInstance(
+      ..settings.set('allowAdultContent', 'true')
+      ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+      ..instances.createInstance(
         id: 'radarr-1',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr',
@@ -338,7 +334,7 @@ void main() {
         apiKey: 'r-key',
         mediaTypes: const <MediaType>[MediaType.movie],
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'adult-audio',
         kind: ServiceInstanceKind.phonarr,
         name: 'Adult Audio',
@@ -362,7 +358,7 @@ void main() {
     );
     addTearDown(app.close);
 
-    final adminAdult = database.createInitialAdmin(
+    final adminAdult = database.users.createInitialAdmin(
       username: 'admin-adult',
       displayName: 'Adult Admin',
       allowAdult: true,
@@ -382,7 +378,7 @@ void main() {
     expect(failed['status'], 'failed');
     expect(notifiedEvents, const <String>['request_failed']);
 
-    final pendingMovie = database.createMediaRequest(
+    final pendingMovie = database.requests.createMediaRequest(
       mediaId: CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
@@ -402,9 +398,12 @@ void main() {
       ),
       throwsA(isA<ValidationError>()),
     );
-    expect(database.getMediaRequestById(pendingMovie.id)!.isAdult, isFalse);
+    expect(
+      database.requests.getMediaRequestById(pendingMovie.id)!.isAdult,
+      isFalse,
+    );
 
-    final doneMovie = database.createMediaRequest(
+    final doneMovie = database.requests.createMediaRequest(
       mediaId: CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
@@ -424,7 +423,10 @@ void main() {
       ),
       throwsA(isA<ConflictError>()),
     );
-    expect(database.getMediaRequestById(doneMovie.id)!.isAdult, isFalse);
+    expect(
+      database.requests.getMediaRequestById(doneMovie.id)!.isAdult,
+      isFalse,
+    );
   });
 
   test('Admin routes reject wrong-typed JSON fields with 400', () async {
@@ -435,7 +437,7 @@ void main() {
     );
     addTearDown(app.close);
 
-    final admin = database.createInitialAdmin(
+    final admin = database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
     );
@@ -498,12 +500,12 @@ void main() {
       providerId: 'tmdb',
       externalId: '505',
     );
-    database.upsertLibraryItem(
+    database.library.upsertLibraryItem(
       id: adultMovie,
       title: 'Hidden Adult Movie',
       isAdult: true,
     );
-    database.setSetting('enabledDomains', 'manga');
+    database.settings.set('enabledDomains', 'manga');
 
     await expectLater(
       () => app.discoverService.getItemDetail(
@@ -524,7 +526,7 @@ void main() {
       providerId: 'tmdb',
       externalId: '42',
     );
-    database.upsertLibraryItem(
+    database.library.upsertLibraryItem(
       id: movieId,
       title: 'Previously SFW Movie',
       isAdult: false,
@@ -541,7 +543,7 @@ void main() {
       metadataHttpClient: MockClient((request) async {
         upstreamCalled = true;
         // Simulate concurrent adult ratchet while upstream fetch is in flight.
-        database.ratchetLibraryItemAdult(movieId);
+        database.library.ratchetLibraryItemAdult(movieId);
         return http.Response(
           jsonEncode(<String, Object?>{
             'id': 42,
@@ -656,13 +658,13 @@ void main() {
       beforeCreateExternalUser: (username, attempt) {
         if (username == 'concurrent-first' && attempt == 0) {
           firstConflictTriggered = true;
-          winningFirstUser = database.createInitialAdmin(
+          winningFirstUser = database.users.createInitialAdmin(
             username: username,
             displayName: 'Winning First',
           );
         } else if (username == 'concurrent-second' && attempt == 0) {
           secondConflictTriggered = true;
-          winningSecondUser = database.createUser(
+          winningSecondUser = database.users.createUser(
             username: username,
             displayName: 'Winning Second',
           );
@@ -759,14 +761,14 @@ void main() {
 
   test('detects percent-encoded adult cover tokens and rejects percent signs in request coverUrl', () async {
     final database = UniseerrDatabase.inMemory()
-      ..setSetting('allowAdultContent', 'true');
+      ..settings.set('allowAdultContent', 'true');
     final app = UniseerrApp.create(
       config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
       database: database,
     );
     addTearDown(app.close);
 
-    final memberSfw = database.createUser(
+    final memberSfw = database.users.createUser(
       username: 'sfw',
       displayName: 'SFW',
       allowAdult: false,
@@ -842,7 +844,7 @@ void main() {
       providerId: 'custom',
       externalId: 'ns:item:42',
     );
-    database.upsertLibraryItem(
+    database.library.upsertLibraryItem(
       id: canonicalAdultId,
       title: 'Namespaced Adult Work',
       isAdult: true,
@@ -871,7 +873,7 @@ void main() {
     );
     expect(sfwCanonicalResp.statusCode, 403);
 
-    final memberAdult = database.createUser(
+    final memberAdult = database.users.createUser(
       username: 'adult',
       displayName: 'Adult',
       allowAdult: true,
@@ -986,7 +988,7 @@ void main() {
     final passwordHash = await localApp.authService.passwordHasher.hash(
       'correct-password-123',
     );
-    localDb.createInitialAdmin(
+    localDb.users.createInitialAdmin(
       username: 'alice',
       displayName: 'Alice',
       passwordHash: passwordHash,
@@ -1035,15 +1037,15 @@ void main() {
   test('rejects read-only targets without consuming quota, honors approve targetInstanceId, and adjusts approved notification title', () async {
     final notifications = <Map<String, Object?>>[];
     final database = UniseerrDatabase.inMemory()
-      ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-      ..createInstance(
+      ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+      ..instances.createInstance(
         id: 'jellyfin-1',
         kind: ServiceInstanceKind.jellyfin,
         name: 'Jellyfin',
         baseUrl: 'http://jellyfin:8096',
         mediaTypes: const <MediaType>[MediaType.movie],
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'radarr-1',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr',
@@ -1080,11 +1082,11 @@ void main() {
     );
     addTearDown(app.close);
 
-    final admin = database.createInitialAdmin(
+    final admin = database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
     );
-    final member = database.createUser(
+    final member = database.users.createUser(
       username: 'member',
       displayName: 'Member',
       quotaLimit: 1,
@@ -1222,7 +1224,7 @@ void main() {
 
   test('fails closed with 400 on invalid query params, instance field types, and blank webhook settings', () async {
     final database = UniseerrDatabase.inMemory()
-      ..createInstance(
+      ..instances.createInstance(
         id: 'radarr-1',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr',
@@ -1234,7 +1236,7 @@ void main() {
     );
     addTearDown(app.close);
 
-    final admin = database.createInitialAdmin(
+    final admin = database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
     );
@@ -1293,20 +1295,23 @@ void main() {
       ),
     );
     expect(decodedPatch.statusCode, 200);
-    expect(database.getInstanceById('radarr-1')!.name, 'Decoded Radarr');
+    expect(
+      database.instances.getInstanceById('radarr-1')!.name,
+      'Decoded Radarr',
+    );
   });
 
   test('escapes discover cache keys against colon collisions and ignores blank provider IDs during sync', () async {
     final queriedProviders = <String?>[];
     final database = UniseerrDatabase.inMemory()
-      ..createInstance(
+      ..instances.createInstance(
         id: 'scryer-1',
         kind: ServiceInstanceKind.scryer,
         name: 'Scryer',
         baseUrl: 'http://scryer:8080',
         apiKey: 'sc-key',
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'jellyfin-1',
         kind: ServiceInstanceKind.jellyfin,
         name: 'Jellyfin',
@@ -1408,7 +1413,7 @@ void main() {
 
     await app.librarySyncService.syncAll();
     expect(
-      database.getLibraryItem(
+      database.library.getLibraryItem(
         CanonicalMediaId(
           mediaType: MediaType.tv,
           providerId: 'scryer',
@@ -1418,7 +1423,7 @@ void main() {
       isNull,
     );
     expect(
-      database.getLibraryItem(
+      database.library.getLibraryItem(
         CanonicalMediaId(
           mediaType: MediaType.anime,
           providerId: 'anilist',
@@ -1428,7 +1433,7 @@ void main() {
       isNull,
     );
     expect(
-      database.getLibraryItem(
+      database.library.getLibraryItem(
         CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'jellyfin',
@@ -1461,7 +1466,7 @@ void main() {
 
   test('Scryer blank titleId does not fail _markSubmitted during auto-approved dispatch', () async {
     final database = UniseerrDatabase.inMemory()
-      ..createInstance(
+      ..instances.createInstance(
         id: 'scryer-1',
         kind: ServiceInstanceKind.scryer,
         name: 'Scryer',
@@ -1491,7 +1496,7 @@ void main() {
     );
     addTearDown(app.close);
 
-    final admin = database.createInitialAdmin(
+    final admin = database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
     );
@@ -1508,7 +1513,7 @@ void main() {
     );
     expect(created['status'], 'queued');
     expect(
-      database
+      database.requests
           .getMediaRequestById(int.parse(created['id'] as String))!
           .remoteRequestId,
       isNull,
@@ -1517,7 +1522,7 @@ void main() {
 
   test('IntegrationService.updateInstance rejects conflicting values when clear flags are true', () async {
     final database = UniseerrDatabase.inMemory()
-      ..createInstance(
+      ..instances.createInstance(
         id: 'radarr-1',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr',
@@ -1533,7 +1538,7 @@ void main() {
     );
     addTearDown(app.close);
 
-    final admin = database.createInitialAdmin(
+    final admin = database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
     );
@@ -1559,6 +1564,14 @@ void main() {
         'defaultRootFolder': '/other',
       },
       <String, Object?>{'clearDefaultRootFolder': true, 'defaultRootFolder': 7},
+      <String, Object?>{
+        'clearDefaultQualityProfileId': true,
+        'defaultQualityProfileId': 3,
+      },
+      <String, Object?>{
+        'clearDefaultQualityProfileId': true,
+        'defaultQualityProfileId': '3',
+      },
     ]) {
       final resp = await app.handler(
         shelf.Request(
@@ -1590,19 +1603,19 @@ void main() {
 
     final passwordHash = await hasher.hash('correct-password-123');
     database
-      ..createInitialAdmin(
+      ..users.createInitialAdmin(
         username: 'alice',
         displayName: 'Alice',
         passwordHash: passwordHash,
         now: now,
       )
-      ..createUser(
+      ..users.createUser(
         username: 'bob',
         displayName: 'Bob',
         passwordHash: passwordHash,
         now: now,
       )
-      ..createUser(
+      ..users.createUser(
         username: 'carol',
         displayName: 'Carol',
         passwordHash: passwordHash,
@@ -1671,6 +1684,286 @@ void main() {
         401,
       );
     }
+  });
+
+  test('AdminService.updateSettings is atomic, injects clock into updateUser, and IntegrationService.updateInstance ratchets all adult records & CoverStore', () async {
+    final fixedNow = DateTime.utc(2026, 12, 29, 11, 30);
+    final database = UniseerrDatabase.inMemory()
+      ..instances.createInstance(
+        id: 'inkarr-flip',
+        kind: ServiceInstanceKind.inkarr,
+        name: 'Inkarr Flip',
+        baseUrl: 'http://inkarr-flip:8081',
+        mediaTypes: const <MediaType>[MediaType.manga],
+        isAdult: false,
+      );
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path),
+      database: database,
+      clock: () => fixedNow,
+    );
+    addTearDown(app.close);
+
+    final admin = database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      allowAdult: true,
+      now: fixedNow.subtract(const Duration(hours: 2)),
+    );
+
+    // 1. Atomic updateSettings: valid allowAdultContent + invalid sfwWebhookUrl writes nothing.
+    expect(database.settings.get('allowAdultContent'), isNull);
+    expect(
+      () => app.adminService.updateSettings(<String, Object?>{
+        'allowAdultContent': true,
+        'enabledDomains': const <String>['movie'],
+        'defaultQuota': 5,
+        'sfwWebhookUrl': 'http://127.0.0.1/hook',
+      }),
+      throwsA(isA<ValidationError>()),
+    );
+    expect(database.settings.get('allowAdultContent'), isNull);
+    expect(database.settings.get('enabledDomains'), isNull);
+    expect(database.settings.get('defaultQuota'), isNull);
+
+    // 2. Clock injected into AdminService.updateUser.
+    final updatedUser = app.adminService.updateUser(
+      admin: admin,
+      userId: admin.id,
+      body: const <String, Object?>{'displayName': 'Admin Updated'},
+    );
+    expect(updatedUser['displayName'], 'Admin Updated');
+    expect(database.users.getUserById(admin.id)!.updatedAt, fixedNow);
+
+    // 3. IntegrationService.updateInstance ratchets CoverStore tokens as well as DB rows.
+    final mediaId = CanonicalMediaId(
+      mediaType: MediaType.manga,
+      providerId: 'retail',
+      externalId: 'RJ999111',
+    );
+    database.requests.createMediaRequest(
+      mediaId: mediaId,
+      title: 'Pending For Flip',
+      isAdult: false,
+      status: RequestStatus.pending,
+      options: const <String, Object?>{'targetInstanceId': 'inkarr-flip'},
+      now: fixedNow,
+    );
+    final coverUrl = app.coverStore.registerCover(
+      mediaId: mediaId,
+      isAdult: false,
+      remoteUrl: 'https://$testCoverHost/rj999111.jpg',
+    );
+    final token = CoverStore.extractTokenFromUrl(coverUrl)!;
+    expect(app.coverStore.isTokenAdult(token), isFalse);
+
+    app.integrationService.updateInstance(
+      'inkarr-flip',
+      const <String, Object?>{'isAdult': true},
+    );
+    expect(app.coverStore.isTokenAdult(token), isTrue);
+  });
+
+  test('cover route preserves private no-store header and docs routes cache openapi and block symlinks', () async {
+    final staticDir = Directory(path.join(tempDir.path, 'static'));
+    final swaggerDir = Directory(path.join(staticDir.path, 'swagger-ui'))
+      ..createSync(recursive: true);
+    final outsideFile = File(path.join(tempDir.path, 'secret.css'))
+      ..writeAsStringSync('body { color: red; }');
+    final openApiFile = File(path.join(tempDir.path, 'openapi.yaml'))
+      ..writeAsStringSync(
+        'openapi: 3.1.0\ninfo:\n  title: v1\n  version: 1.0.0\npaths: {}\n',
+      );
+    try {
+      Link(path.join(swaggerDir.path, 'swagger-ui.css'))
+          .createSync(outsideFile.path);
+    } on FileSystemException {
+      // On Windows without symlink privilege, skip only the symlink creation check below.
+    }
+
+    final database = UniseerrDatabase.inMemory();
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(
+        configDir: tempDir.path,
+        staticDir: staticDir.path,
+      ),
+      database: database,
+      openApiPath: openApiFile.path,
+    );
+    addTearDown(app.close);
+
+    final admin = database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+    );
+    final apiKey =
+        app.authService.createPersonalApiKey(user: admin, name: 'k')['key']
+            as String;
+
+    // 1. Cover route preserves explicit `private, no-store` header.
+    final mediaId = CanonicalMediaId(
+      mediaType: MediaType.movie,
+      providerId: 'tmdb',
+      externalId: '555001',
+    );
+    final token = await app.coverStore.storeCoverBytes(
+      mediaId: mediaId,
+      isAdult: false,
+      bytes: _validPng,
+    );
+    final coverResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8080/api/v1/covers/token/$token'),
+        headers: <String, String>{'x-api-key': apiKey},
+      ),
+    );
+    expect(coverResp.statusCode, 200);
+    expect(coverResp.headers['cache-control'], 'private, no-store');
+
+    // 2. OpenAPI spec is cached in memory after first read.
+    final firstSpec = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8080/api-docs/openapi.yaml'),
+        headers: <String, String>{'x-api-key': apiKey},
+      ),
+    );
+    expect(firstSpec.statusCode, 200);
+    final firstBody = await firstSpec.readAsString();
+    expect(firstBody, contains('title: v1'));
+    openApiFile.writeAsStringSync(
+      'openapi: 3.1.0\ninfo:\n  title: v2\n  version: 2.0.0\npaths: {}\n',
+    );
+    final secondSpec = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8080/api-docs/openapi.yaml'),
+        headers: <String, String>{'x-api-key': apiKey},
+      ),
+    );
+    expect(secondSpec.statusCode, 200);
+    expect(await secondSpec.readAsString(), contains('title: v1'));
+
+    // 3. Symlinked swagger-ui asset is rejected if symlink exists.
+    final linkPath = path.join(swaggerDir.path, 'swagger-ui.css');
+    if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      final linkResp = await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8080/swagger-ui/swagger-ui.css'),
+          headers: <String, String>{'x-api-key': apiKey},
+        ),
+      );
+      expect(linkResp.statusCode, isIn(<int>[400, 403, 404]));
+    }
+  });
+
+  test('CoverStore skips unchanged index saves, serializes close with active save, and UniseerrApp.close stops portalScheduler', () async {
+    final database = UniseerrDatabase.inMemory();
+    var renameCalls = 0;
+    final saveStarted = Completer<void>();
+    final allowRename = Completer<void>();
+    final store = CoverStore(
+      configDir: tempDir.path,
+      database: database,
+      indexSaveDebounce: Duration.zero,
+      beforeRenameIndexFile: (_) async {
+        renameCalls += 1;
+        if (!saveStarted.isCompleted) {
+          saveStarted.complete();
+        }
+        await allowRename.future;
+      },
+    );
+
+    final media1 = CanonicalMediaId(
+      mediaType: MediaType.movie,
+      providerId: 'tmdb',
+      externalId: '111',
+    );
+    final media2 = CanonicalMediaId(
+      mediaType: MediaType.movie,
+      providerId: 'tmdb',
+      externalId: '222',
+    );
+    store.registerCover(
+      mediaId: media1,
+      isAdult: false,
+      remoteUrl: 'https://$testCoverHost/111.jpg',
+    );
+    // Identical metadata registration must not enqueue an extra save.
+    store.registerCover(
+      mediaId: media1,
+      isAdult: false,
+      remoteUrl: 'https://$testCoverHost/111.jpg',
+    );
+    await saveStarted.future;
+    final pending = store.pendingIndexSave!;
+    expect(renameCalls, 1);
+
+    // Mutate while async save is paused, then close: close must NOT race with the active save.
+    final token2 = CoverStore.extractTokenFromUrl(
+      store.registerCover(
+        mediaId: media2,
+        isAdult: false,
+        remoteUrl: 'https://$testCoverHost/222.jpg',
+      ),
+    )!;
+    store.close();
+    final indexFile = File(path.join(store.cacheDirectory.path, 'index.json'));
+    expect(indexFile.existsSync(), isFalse);
+
+    allowRename.complete();
+    await pending;
+    expect(indexFile.existsSync(), isTrue);
+    final decoded =
+        jsonDecode(indexFile.readAsStringSync()) as Map<String, Object?>;
+    expect(decoded.containsKey(token2), isTrue);
+
+    // Verify re-registering identical metadata after load does not mark index dirty or rewrite disk.
+    final reopened = CoverStore(
+      configDir: tempDir.path,
+      database: database,
+      indexSaveDebounce: Duration.zero,
+    );
+    indexFile.deleteSync();
+    reopened.registerCover(
+      mediaId: media2,
+      isAdult: false,
+      remoteUrl: 'https://$testCoverHost/222.jpg',
+    );
+    reopened.close();
+    expect(indexFile.existsSync(), isFalse);
+
+    // UniseerrApp.close() stops portalScheduler so subsequent ticks are no-ops.
+    var syncHits = 0;
+    final schedulerDb = UniseerrDatabase.inMemory()
+      ..instances.createInstance(
+        id: 'jf-close-check',
+        kind: ServiceInstanceKind.jellyfin,
+        name: 'Jellyfin',
+        baseUrl: 'http://jf-close:8096',
+        apiKey: 'jf-key',
+      );
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(
+        configDir: tempDir.path,
+        librarySyncIntervalMinutes: 60,
+        requestPollIntervalSeconds: 60,
+      ),
+      database: schedulerDb,
+      internalHttpClient: MockClient((request) async {
+        syncHits += 1;
+        return http.Response('{}', 200);
+      }),
+    );
+    app.portalScheduler.start();
+    app.close();
+    await app.portalScheduler.runLibrarySyncTick();
+    await app.portalScheduler.runRequestPollTick();
+    expect(syncHits, 0);
   });
 }
 

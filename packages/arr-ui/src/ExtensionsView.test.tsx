@@ -1,14 +1,15 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildCommonIntegrations, createArrBaseApi } from './api';
 import {
-  ArrExtensionsView,
+  buildCommonIntegrations,
+  createArrBaseApi,
   type ArrExtensionBundle,
   type ArrExtensionRepo,
-  type ArrExtensionsApi,
-} from './ExtensionsView';
+} from './api';
+import { ArrExtensionsView } from './ExtensionsView';
 import { ApiError } from './http';
-import { ToastProvider } from './Toast';
+import type { ArrQueryApi } from './queries';
+import { createMockArrApi, renderWithProviders } from './test/renderWithProviders';
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -19,8 +20,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function createMockExtensionsApi(overrides: Partial<ArrExtensionsApi> = {}): ArrExtensionsApi {
-  return {
+function createMockExtensionsApi(overrides: Partial<ArrQueryApi> = {}): ArrQueryApi {
+  return createMockArrApi({
     getExtensionRepos: vi.fn().mockResolvedValue([]),
     addExtensionRepo: vi.fn(),
     deleteExtensionRepo: vi.fn().mockResolvedValue(undefined),
@@ -31,22 +32,20 @@ function createMockExtensionsApi(overrides: Partial<ArrExtensionsApi> = {}): Arr
     disableExtension: vi.fn(),
     updateExtensionSettings: vi.fn(),
     ...overrides,
-  };
+  });
 }
 
 function renderExtensions(
-  api: ArrExtensionsApi,
+  api: ArrQueryApi,
   props: Partial<Parameters<typeof ArrExtensionsView>[0]> = {},
 ) {
-  return render(
-    <ToastProvider>
-      <ArrExtensionsView
-        api={api}
-        runnerName="phonarr-runner"
-        trustGateName="TrustGate"
-        {...props}
-      />
-    </ToastProvider>,
+  return renderWithProviders(
+    <ArrExtensionsView
+      runnerName="phonarr-runner"
+      trustGateName="TrustGate"
+      {...props}
+    />,
+    { api, initialEntries: ['/extensions'] },
   );
 }
 
@@ -95,7 +94,6 @@ describe('ArrExtensionsView', () => {
     );
     expect(await screen.findByText('Available Source')).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /Available/ })).toHaveAttribute('aria-selected', 'true');
-    // Never show redundant "Available" badge beside Install.
     const row = screen.getByText('Available Source').closest('tr')!;
     expect(within(row).queryByText('Available')).not.toBeInTheDocument();
     expect(within(row).getByRole('button', { name: 'Install' })).toBeInTheDocument();
@@ -186,18 +184,15 @@ describe('ArrExtensionsView', () => {
     expect(screen.getByText('Showing 51–100 of 125')).toBeInTheDocument();
     expect(screen.getByText('Source 051')).toBeInTheDocument();
 
-    // Filter by Language persisted to localStorage.
     fireEvent.click(screen.getByRole('button', { name: 'Language filter' }));
     fireEvent.click(screen.getByRole('option', { name: 'ja' }));
     expect(window.localStorage.getItem('arr-ui.extensions.languageFilter')).toBe('ja');
     expect(screen.getByText('Showing 1–50 of 62')).toBeInTheDocument();
 
-    // Remount picks up persisted Language filter automatically.
     unmount();
     renderExtensions(api, { runnerName: 'inkarr-runner' });
     expect(await screen.findByText('Showing 1–50 of 62')).toBeInTheDocument();
 
-    // Debounced search waits 150ms before filtering.
     vi.useFakeTimers();
     fireEvent.change(screen.getByLabelText('Filter extensions'), {
       target: { value: 'Source 002' },
@@ -238,12 +233,10 @@ describe('ArrExtensionsView', () => {
       ecosystems: ['aidoku', 'paperback'],
     });
 
-    // Collapsed by default.
     const toggle = await screen.findByRole('button', { name: /Repositories/ });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByText('Main Repo')).not.toBeInTheDocument();
 
-    // Add via modal.
     fireEvent.click(screen.getByRole('button', { name: 'Add Repo' }));
     const addDialog = screen.getByRole('dialog', { name: 'Add Repository' });
     fireEvent.change(within(addDialog).getByLabelText('Repository name'), {
@@ -266,7 +259,6 @@ describe('ArrExtensionsView', () => {
     );
     expect(await screen.findByText('Second Repo')).toBeInTheDocument();
 
-    // Deleting a repo requires ConfirmDialog confirmation.
     fireEvent.click(screen.getByRole('button', { name: 'Remove repository Main Repo' }));
     const confirmDialog = screen.getByRole('dialog', { name: 'Remove repository?' });
     expect(deleteExtensionRepo).not.toHaveBeenCalled();
@@ -347,7 +339,6 @@ describe('ArrExtensionsView', () => {
     expect(await screen.findByText('Auto Synced Bundle')).toBeInTheDocument();
     expect(await screen.findByText('Added "Detected Repo" (1 extension).')).toBeInTheDocument();
 
-    // Sync error still keeps the repo visible and emits an error toast.
     fireEvent.click(screen.getByRole('button', { name: 'Add Repo' }));
     const secondDialog = screen.getByRole('dialog', { name: 'Add Repository' });
     fireEvent.change(within(secondDialog).getByLabelText('Repository index URL'), {
@@ -360,7 +351,7 @@ describe('ArrExtensionsView', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Upstream returned 502');
   });
 
-  it('keeps ExtensionSettingsModal save errors inside the modal without duplicating a page banner', async () => {
+  it('surfaces non-ApiError save errors inside ExtensionSettingsModal without duplicating a page banner', async () => {
     const bundle: ArrExtensionBundle = {
       id: 'ext-1',
       repoId: 'repo-1',
@@ -387,9 +378,7 @@ describe('ArrExtensionsView', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save Settings' }));
 
     await waitFor(() =>
-      expect(within(dialog).getByRole('alert')).toHaveTextContent(
-        'Failed to save extension settings.',
-      ),
+      expect(within(dialog).getByRole('alert')).toHaveTextContent('Validation rejected'),
     );
     expect(screen.getAllByRole('alert')).toHaveLength(1);
 
@@ -493,6 +482,7 @@ describe('ArrExtensionsView', () => {
     expect(await within(dialogA).findByText('2222222222222222')).toBeInTheDocument();
 
     fireEvent.click(within(dialogA).getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(api.approveExtension).toHaveBeenCalledTimes(1));
     fireEvent.click(within(dialogA).getByRole('button', { name: 'Close modal' }));
 
     fireEvent.click(reviewButtons[1]);
@@ -618,6 +608,198 @@ describe('ArrExtensionsView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
     expect(within(screen.getByRole('dialog')).queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('keeps open Trust Gate modal when concurrent sync finishes for an unrelated repo', async () => {
+    const repoA: ArrExtensionRepo = {
+      id: 'repo-a',
+      name: 'Repo A',
+      indexUrl: 'https://example.org/a/index.json',
+      enabled: true,
+    };
+    const repoB: ArrExtensionRepo = {
+      id: 'repo-b',
+      name: 'Repo B',
+      indexUrl: 'https://example.org/b/index.json',
+      enabled: true,
+    };
+    const bundleA: ArrExtensionBundle = {
+      id: 'ext-a',
+      repoId: 'repo-a',
+      name: 'Bundle A',
+      version: '1.0.0',
+      sha256: '1111111111111111',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/a.px',
+      installed: true,
+      enabled: false,
+      capabilities: [],
+    };
+    const bundleB: ArrExtensionBundle = {
+      id: 'ext-b',
+      repoId: 'repo-b',
+      name: 'Bundle B',
+      version: '1.0.0',
+      sha256: '2222222222222222',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/b.px',
+      installed: false,
+      enabled: false,
+      capabilities: [],
+    };
+    let resolveSyncB!: (items: ArrExtensionBundle[]) => void;
+
+    const api = createMockExtensionsApi({
+      getExtensionRepos: vi.fn().mockResolvedValue([repoA, repoB]),
+      getExtensions: vi.fn().mockResolvedValue([bundleA, bundleB]),
+      syncExtensionRepo: vi.fn().mockImplementation(
+        () =>
+          new Promise<ArrExtensionBundle[]>((resolve) => {
+            resolveSyncB = resolve;
+          }),
+      ),
+    });
+
+    renderExtensions(api);
+    fireEvent.click(await screen.findByRole('button', { name: /Repositories/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sync repository Repo B' }));
+    await waitFor(() => expect(api.syncExtensionRepo).toHaveBeenCalledWith('repo-b'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review Trust Gate' }));
+    expect(screen.getByRole('heading', { name: 'TrustGate — Bundle A' })).toBeInTheDocument();
+
+    act(() => {
+      resolveSyncB([]);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'TrustGate — Bundle A' })).toBeInTheDocument();
+    });
+  });
+
+  it('invalidates and refetches extensions on repo sync when extensions cache is undefined', async () => {
+    const repoA: ArrExtensionRepo = {
+      id: 'repo-a',
+      name: 'Repo A',
+      indexUrl: 'https://example.org/a/index.json',
+      enabled: true,
+    };
+    const repoB: ArrExtensionRepo = {
+      id: 'repo-b',
+      name: 'Repo B',
+      indexUrl: 'https://example.org/b/index.json',
+      enabled: true,
+    };
+    const bundleA: ArrExtensionBundle = {
+      id: 'ext-a',
+      repoId: 'repo-a',
+      name: 'Bundle A',
+      version: '1.0.0',
+      sha256: '1111111111111111',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/a.px',
+      installed: false,
+      enabled: false,
+      capabilities: [],
+    };
+    const bundleB: ArrExtensionBundle = {
+      id: 'ext-b',
+      repoId: 'repo-b',
+      name: 'Bundle B',
+      version: '1.0.0',
+      sha256: '2222222222222222',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/b.px',
+      installed: false,
+      enabled: false,
+      capabilities: [],
+    };
+    const getExtensions = vi
+      .fn<(signal?: AbortSignal) => Promise<ArrExtensionBundle[]>>()
+      .mockImplementationOnce(
+        (signal) =>
+          new Promise<ArrExtensionBundle[]>((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('The operation was aborted.', 'AbortError')),
+              { once: true },
+            );
+          }),
+      )
+      .mockResolvedValue([bundleA, bundleB]);
+
+    const api = createMockExtensionsApi({
+      getExtensionRepos: vi.fn().mockResolvedValue([repoA, repoB]),
+      getExtensions,
+      syncExtensionRepo: vi.fn().mockResolvedValue([bundleA]),
+    });
+
+    renderExtensions(api);
+    fireEvent.click(await screen.findByRole('button', { name: /Repositories/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sync repository Repo A' }));
+
+    expect(await screen.findByText('Bundle A')).toBeInTheDocument();
+    expect(await screen.findByText('Bundle B')).toBeInTheDocument();
+    expect(getExtensions).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidates and refetches extensions on repo delete when extensions cache is undefined', async () => {
+    const repoA: ArrExtensionRepo = {
+      id: 'repo-a',
+      name: 'Repo A',
+      indexUrl: 'https://example.org/a/index.json',
+      enabled: true,
+    };
+    const repoB: ArrExtensionRepo = {
+      id: 'repo-b',
+      name: 'Repo B',
+      indexUrl: 'https://example.org/b/index.json',
+      enabled: true,
+    };
+    const bundleB: ArrExtensionBundle = {
+      id: 'ext-b',
+      repoId: 'repo-b',
+      name: 'Bundle B',
+      version: '1.0.0',
+      sha256: '2222222222222222',
+      trustStatus: 'pending_approval',
+      bundleUrl: 'https://example.org/b.px',
+      installed: false,
+      enabled: false,
+      capabilities: [],
+    };
+    const getExtensions = vi
+      .fn<(signal?: AbortSignal) => Promise<ArrExtensionBundle[]>>()
+      .mockImplementationOnce(
+        (signal) =>
+          new Promise<ArrExtensionBundle[]>((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('The operation was aborted.', 'AbortError')),
+              { once: true },
+            );
+          }),
+      )
+      .mockResolvedValue([bundleB]);
+
+    const api = createMockExtensionsApi({
+      getExtensionRepos: vi.fn().mockResolvedValue([repoA, repoB]),
+      getExtensions,
+      deleteExtensionRepo: vi.fn().mockResolvedValue(undefined),
+    });
+
+    renderExtensions(api);
+    fireEvent.click(await screen.findByRole('button', { name: /Repositories/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove repository Repo A' }));
+    fireEvent.click(
+      within(screen.getByRole('dialog', { name: 'Remove repository?' })).getByRole('button', {
+        name: 'Remove',
+      }),
+    );
+
+    expect(await screen.findByText('Removed repository "Repo A".')).toBeInTheDocument();
+    expect(await screen.findByText('Bundle B')).toBeInTheDocument();
+    expect(getExtensions).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('createArrBaseApi', () => {
@@ -662,6 +844,47 @@ describe('createArrBaseApi', () => {
 
     const [job] = await baseApi.getQueue();
     expect('progress' in job).toBe(false);
+  });
+
+  it('forwards AbortSignal across all base API methods', async () => {
+    const controller = new AbortController();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ items: [], settings: {}, setupRequired: false, authenticated: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const baseApi = createArrBaseApi();
+    const signal = controller.signal;
+    await Promise.all([
+      baseApi.getAuthStatus(signal),
+      baseApi.setup({ username: 'a', password: 'b' }, signal),
+      baseApi.login({ username: 'a', password: 'b' }, signal),
+      baseApi.logout(signal),
+      baseApi.getQueue(signal),
+      baseApi.getRequests(signal),
+      baseApi.cancelRequest('r1', signal),
+      baseApi.createRequest({ externalId: 'e1', title: 'T', requestedBy: 'u' }, signal),
+      baseApi.searchReleases('q', signal),
+      baseApi.getExtensionRepos(signal),
+      baseApi.addExtensionRepo({ indexUrl: 'https://example.org/i.json' }, signal),
+      baseApi.deleteExtensionRepo('repo-1', signal),
+      baseApi.syncExtensionRepo('repo-1', signal),
+      baseApi.getExtensions(signal),
+      baseApi.installExtension('ext-1', signal),
+      baseApi.approveExtension('ext-1', 'sha', signal),
+      baseApi.disableExtension('ext-1', signal),
+      baseApi.updateExtensionSettings('ext-1', { k: 'v' }, signal),
+      baseApi.getSystemSummary(signal),
+      baseApi.getRawSettings(signal),
+      baseApi.updateRawSettings({ k: 'v' }, signal),
+    ]);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(21);
+    for (const [, init] of fetchSpy.mock.calls) {
+      expect(init?.signal).toBe(signal);
+    }
   });
 
   it('builds common integrations from summary', () => {

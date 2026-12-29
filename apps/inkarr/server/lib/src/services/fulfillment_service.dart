@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:math';
 
 import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -35,7 +34,6 @@ final class FulfillmentService {
 
   /// Standard Newznab Books/Comics categories for manga and doujinshi.
   static const List<int> mangaIndexerCategories = <int>[7000, 7030];
-  static final Random _random = Random.secure();
 
   final InkarrDatabase database;
   final ExtensionService extensionService;
@@ -50,7 +48,14 @@ final class FulfillmentService {
   final bool anilistEnabled;
   final DateTime Function()? clock;
 
-  DateTime _now() => (clock ?? DateTime.now)();
+  ArrFulfillmentCoordinator get _coordinator => ArrFulfillmentCoordinator(
+    manager: database.manager,
+    requests: database.requests,
+    jobs: database.jobs,
+    coverCacheService: coverCacheService,
+    webhookDispatcher: webhookDispatcher,
+    clock: clock,
+  );
 
   /// Returns Inkarr's Fulfillment Protocol v1 system status, capabilities, and
   /// active providers.
@@ -149,6 +154,8 @@ final class FulfillmentService {
           .map((item) => _rewriteItemCover(extension, item))
           .toList(growable: false),
       hasMore: result.hasMore,
+      nextCursor: result.nextCursor,
+      warnings: result.warnings,
     );
   }
 
@@ -205,6 +212,8 @@ final class FulfillmentService {
           .map((item) => _rewriteItemCover(extension, item))
           .toList(growable: false),
       hasMore: result.hasMore,
+      nextCursor: result.nextCursor,
+      warnings: result.warnings,
     );
   }
 
@@ -255,125 +264,22 @@ final class FulfillmentService {
 
   /// Lists recent background queue jobs.
   List<JobRecord> listQueueJobs({int limit = 100}) =>
-      database.jobs.listRecent(limit: limit.clamp(1, 500));
+      _coordinator.listQueue(limit: limit);
 
   /// Persists a fulfillment request and enqueues a background job, returning
   /// the initial queued status snapshot for HTTP `202 Accepted`.
   Future<FulfillmentJobStatus> createRequest(
     FulfillmentRequestPayload payload,
-  ) async {
-    if (payload.externalId.trim().isEmpty || payload.title.trim().isEmpty) {
-      throw const ValidationError(
-        'Request requires non-empty externalId and title.',
-      );
-    }
-    final providerId = (payload.providerId?.trim().isNotEmpty ?? false)
-        ? payload.providerId!.trim()
-        : 'local';
-    final now = formatSqliteUtcTimestamp(_now());
-    final remoteRequestId = _generateRequestId();
-    final isAdult = payload.isAdult || payload.options['isAdult'] == true;
-
-    final record = FulfillmentRequestRecord(
-      remoteRequestId: remoteRequestId,
-      uniseerrRequestId: payload.uniseerrRequestId,
-      providerId: providerId,
-      externalId: payload.externalId.trim(),
-      title: payload.title.trim(),
-      requestedBy: payload.requestedBy.trim(),
-      requestedByUserId: payload.requestedByUserId,
-      status: 'queued',
-      progressPercent: 0,
-      stage: 'queued',
-      message: 'Request queued for fulfillment.',
-      isAdult: isAdult,
-      createdAt: now,
-      updatedAt: now,
-    );
-    database.manager.runInImmediateTransaction((sqliteDb) {
-      database.requests.insert(record);
-      database.jobs.enqueueInTransaction(
-        sqliteDb,
-        jobType: 'fulfill_request',
-        payload: <String, Object?>{
-          'remoteRequestId': remoteRequestId,
-          'request': payload.toJson(),
-        },
-        maxAttempts: 3,
-        nextRunAt: _now(),
-        now: _now(),
-      );
-    });
-
-    final status = record.toJobStatus();
-    await webhookDispatcher.dispatch(
-      FulfillmentWebhookEvent(
-        instanceId: webhookDispatcher.instanceId,
-        remoteRequestId: remoteRequestId,
-        uniseerrRequestId: record.uniseerrRequestId,
-        status: status.status,
-        progressPercent: status.progressPercent,
-        stage: status.stage,
-        isAdult: record.isAdult,
-      ),
-    );
-    return status;
-  }
+  ) => _coordinator.createRequest(payload);
 
   /// Returns fulfillment statuses for [ids] (or recent requests when empty).
-  List<FulfillmentJobStatus> getRequestsStatus(List<String> ids) {
-    final records = ids.isEmpty
-        ? database.requests.listRecent()
-        : database.requests.listByIds(ids);
-    return records
-        .map((record) => record.toJobStatus())
-        .toList(growable: false);
-  }
+  List<FulfillmentJobStatus> getRequestsStatus(List<String> ids) =>
+      _coordinator.getRequestsStatus(ids);
 
   /// Cancels an active fulfillment request idempotently. Returns `409 Conflict`
   /// when the request is already in a terminal `completed` or `failed` state.
-  Future<FulfillmentJobStatus> cancelRequest(String remoteRequestId) async {
-    // Cancel matching jobs and update request status in one immediate
-    // transaction without nesting JobQueueRepository.cancelForRequest.
-    final result = database.manager.runInImmediateTransaction((sqliteDb) {
-      final existing = database.requests.findById(remoteRequestId);
-      if (existing == null) {
-        throw NotFoundError('Request "$remoteRequestId" was not found.');
-      }
-      if (existing.status == 'cancelled') {
-        return (record: existing, transitioned: false);
-      }
-      if (existing.status == 'completed' || existing.status == 'failed') {
-        throw ConflictError(
-          'Cannot cancel request "${existing.remoteRequestId}" '
-          'because it is already ${existing.status}.',
-        );
-      }
-      database.jobs.cancelForRequestInTransaction(sqliteDb, remoteRequestId);
-      final updated = database.requests.updateProgress(
-        remoteRequestId: remoteRequestId,
-        status: 'cancelled',
-        progressPercent: existing.progressPercent,
-        stage: 'cancelled',
-        message: 'Request cancelled by caller.',
-      )!;
-      return (record: updated, transitioned: true);
-    });
-    if (result.transitioned) {
-      await webhookDispatcher.dispatch(
-        FulfillmentWebhookEvent(
-          instanceId: webhookDispatcher.instanceId,
-          remoteRequestId: result.record.remoteRequestId,
-          uniseerrRequestId: result.record.uniseerrRequestId,
-          status: result.record.status,
-          progressPercent: result.record.progressPercent,
-          stage: result.record.stage,
-          isAdult: result.record.isAdult,
-        ),
-      );
-    }
-    return result.record.toJobStatus();
-  }
+  Future<FulfillmentJobStatus> cancelRequest(String remoteRequestId) =>
+      _coordinator.cancelRequest(remoteRequestId);
 
   /// Lists promoted library items.
   List<FulfillmentLibraryItem> listLibrary({int page = 1, int limit = 50}) {
@@ -399,37 +305,6 @@ final class FulfillmentService {
       throw NotFoundError('Library work "$externalId" was not found.');
     }
     return work.toFulfillmentLibraryItem();
-  }
-
-  /// Updates the ongoing chapter monitoring flag for a promoted library work.
-  FulfillmentLibraryItem setWorkMonitoring({
-    required String externalId,
-    String? providerId,
-    required bool monitored,
-  }) {
-    final normalizedProvider = _normalizeOptionalProvider(providerId);
-    final work = normalizedProvider != null
-        ? database.works.findByKey(normalizedProvider, externalId)
-        : database.works.findByExternalId(externalId);
-    if (work == null) {
-      throw NotFoundError('Library work "$externalId" was not found.');
-    }
-    final intervalDays = parseChapterMonitorIntervalDays(
-      database.settings.get('chapterMonitorIntervalDays'),
-    );
-    final nextCheckAt = monitored && intervalDays > 0
-        ? formatSqliteUtcTimestamp(
-            _now().toUtc().add(Duration(days: intervalDays)),
-          )
-        : null;
-    final updated = database.works.updateMonitoringState(
-      providerId: work.providerId,
-      externalId: work.externalId,
-      monitored: monitored,
-      nextChapterCheckAt: nextCheckAt,
-      resetBackoff: monitored,
-    )!;
-    return updated.toFulfillmentLibraryItem();
   }
 
   /// Resolves a disk-cached hydrated cover, direct-child folder cover, or
@@ -734,78 +609,34 @@ final class FulfillmentService {
   FulfillmentCatalogItem _rewriteItemCover(
     InstalledExtension extension,
     FulfillmentCatalogItem item,
-  ) {
-    final safeCanonicalUrl = _sanitizeCanonicalUrl(item.canonicalUrl);
-    final coverToken = _registerSafeExtensionImage(extension, item.coverRef);
-    return FulfillmentCatalogItem(
-      providerId: extension.id,
-      externalId: item.externalId,
-      canonicalUrl: safeCanonicalUrl,
-      title: item.title,
-      subtitle: item.subtitle,
-      creators: item.creators,
-      tags: item.tags,
-      language: item.language,
-      contentRating: item.contentRating,
-      coverRef: coverToken,
-      metrics: item.metrics,
-    );
-  }
+  ) => ArrFulfillmentCoordinator.rewriteCatalogItemCover(
+    providerId: extension.id,
+    item: item,
+    registerImage: (rawUrl) => _registerSafeExtensionImage(extension, rawUrl),
+  );
 
   FulfillmentCatalogDetail _rewriteDetailCover(
     InstalledExtension extension,
     FulfillmentCatalogDetail detail,
-  ) {
-    final safeCanonicalUrl = _sanitizeCanonicalUrl(detail.canonicalUrl);
-    final coverToken = _registerSafeExtensionImage(extension, detail.coverRef);
-    final safePreviewRefs = <String>[];
-    for (final rawPreview in detail.previewRefs) {
-      final token = _registerSafeExtensionImage(extension, rawPreview);
-      if (token != null) {
-        safePreviewRefs.add(token);
-      }
-    }
-    return FulfillmentCatalogDetail(
-      providerId: extension.id,
-      externalId: detail.externalId,
-      canonicalUrl: safeCanonicalUrl,
-      title: detail.title,
-      subtitle: detail.subtitle,
-      creators: detail.creators,
-      tags: detail.tags,
-      language: detail.language,
-      contentRating: detail.contentRating,
-      coverRef: coverToken,
-      metrics: detail.metrics,
-      description: detail.description,
-      previewRefs: safePreviewRefs,
-      unitCount: detail.unitCount,
-      releaseDate: detail.releaseDate,
-    );
-  }
-
-  String? _sanitizeCanonicalUrl(String? rawUrl) {
-    if (rawUrl == null || rawUrl.trim().isEmpty) {
-      return null;
-    }
-    return validateStrictPublicHttpUrl(rawUrl)?.toString();
-  }
+  ) => ArrFulfillmentCoordinator.rewriteCatalogDetailCover(
+    providerId: extension.id,
+    detail: detail,
+    registerImage: (rawUrl) => _registerSafeExtensionImage(extension, rawUrl),
+  );
 
   String? _registerSafeExtensionImage(
     InstalledExtension extension,
     String? rawUrl,
   ) {
-    if (rawUrl == null || rawUrl.trim().isEmpty) {
+    final safeUrl = sanitizePublicCanonicalUrl(rawUrl);
+    if (safeUrl == null) {
       return null;
     }
-    final validated = validateStrictPublicHttpUrl(rawUrl);
-    if (validated == null) {
-      return null;
-    }
+    final host = Uri.parse(safeUrl).host;
     return coverCacheService.registerCover(
       providerId: extension.id,
-      url: validated.toString(),
-      allowedHosts: <String>[validated.host],
+      url: safeUrl,
+      allowedHosts: <String>[host],
       jpProxyPolicy: JpProxyPolicy.fallback403451,
       useRunner: true,
     );
@@ -817,10 +648,5 @@ final class FulfillmentService {
     }
     final trimmed = rawProviderId.trim();
     return trimmed.isEmpty ? null : trimmed;
-  }
-
-  static String _generateRequestId() {
-    final bytes = List<int>.generate(12, (_) => _random.nextInt(256));
-    return 'req_${bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join()}';
   }
 }

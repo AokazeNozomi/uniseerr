@@ -113,12 +113,18 @@ final class ArchiveExtractionSession {
       final baseSubdirectoryName =
           '${index.toString().padLeft(3, '0')}_$sanitizedStem';
       var candidateName = baseSubdirectoryName;
-      var candidatePath = resolvePathWithinRoot(extractionRoot, candidateName);
+      var candidatePath = await resolvePathWithinRootAsync(
+        extractionRoot,
+        candidateName,
+      );
       var suffix = 1;
-      while (FileSystemEntity.typeSync(candidatePath, followLinks: false) !=
+      while (await FileSystemEntity.type(candidatePath, followLinks: false) !=
           FileSystemEntityType.notFound) {
         candidateName = '${baseSubdirectoryName}_$suffix';
-        candidatePath = resolvePathWithinRoot(extractionRoot, candidateName);
+        candidatePath = await resolvePathWithinRootAsync(
+          extractionRoot,
+          candidateName,
+        );
         suffix += 1;
       }
       final targetSubdirectory = Directory(candidatePath);

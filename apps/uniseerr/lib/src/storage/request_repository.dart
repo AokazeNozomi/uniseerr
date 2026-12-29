@@ -4,6 +4,8 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../domain/media_identity.dart';
+import 'blocklist_repository.dart';
+import 'issue_repository.dart';
 import 'uniseerr_models.dart';
 
 /// SQLite repository for media requests and rolling quota usage events.
@@ -35,7 +37,6 @@ final class RequestRepository {
     String stage = 'queued',
     String? message,
     String? error,
-    Map<String, Object?>? releaseOverride,
     Map<String, Object?> options = const <String, Object?>{},
     DateTime? now,
   }) {
@@ -116,8 +117,8 @@ final class RequestRepository {
           media_type, provider_id, external_id, title, is_adult,
           requested_by_user_id, status, fulfillment_instance_id,
           remote_request_id, progress_percent, stage, message, error,
-          release_override_json, options_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+          options_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         ''',
         <Object?>[
           mediaId.mediaType.wireValue,
@@ -133,7 +134,6 @@ final class RequestRepository {
           stage,
           normalizeOptionalText(message),
           normalizeOptionalText(error),
-          releaseOverride != null ? jsonEncode(releaseOverride) : null,
           jsonEncode(options),
           timestamp,
           timestamp,
@@ -202,7 +202,6 @@ final class RequestRepository {
     String stage = 'queued',
     String? message,
     String? error,
-    Map<String, Object?>? releaseOverride,
     Map<String, Object?> options = const <String, Object?>{},
     DateTime? now,
   }) {
@@ -213,8 +212,8 @@ final class RequestRepository {
         media_type, provider_id, external_id, title, is_adult,
         requested_by_user_id, status, fulfillment_instance_id,
         remote_request_id, progress_percent, stage, message, error,
-        release_override_json, options_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        options_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
       ''',
       <Object?>[
         mediaId.mediaType.wireValue,
@@ -230,7 +229,6 @@ final class RequestRepository {
         stage,
         normalizeOptionalText(message),
         normalizeOptionalText(error),
-        releaseOverride != null ? jsonEncode(releaseOverride) : null,
         jsonEncode(options),
         timestamp,
         timestamp,
@@ -266,8 +264,9 @@ final class RequestRepository {
     return rows.isEmpty ? null : MediaRequestRecord.fromRow(rows.first);
   }
 
-  /// Returns the latest non-cancelled, non-denied request for [mediaId],
-  /// enforcing `is_adult = 0` when [allowAdult] is `false`.
+  /// Returns the latest active request (`pending`, `approved`, `submitted`,
+  /// `downloading`, or `processing`) for [mediaId], enforcing `is_adult = 0`
+  /// when [allowAdult] is `false`.
   MediaRequestRecord? findActiveRequestForMedia(
     CanonicalMediaId mediaId, {
     required bool allowAdult,
@@ -278,15 +277,18 @@ final class RequestRepository {
       '''
       SELECT * FROM media_requests
       WHERE media_type = ? AND provider_id = ? AND external_id = ?
-        AND status NOT IN (?, ?)$adultClause
+        AND status IN (?, ?, ?, ?, ?)$adultClause
       ORDER BY id DESC${is4k == null ? '\n      LIMIT 1' : ''};
       ''',
       <Object?>[
         mediaId.mediaType.wireValue,
         mediaId.providerId,
         mediaId.externalId,
-        RequestStatus.cancelled.wireValue,
-        RequestStatus.denied.wireValue,
+        RequestStatus.pending.wireValue,
+        RequestStatus.approved.wireValue,
+        RequestStatus.submitted.wireValue,
+        RequestStatus.downloading.wireValue,
+        RequestStatus.processing.wireValue,
       ],
     );
     if (rows.isEmpty) {
@@ -322,6 +324,93 @@ final class RequestRepository {
     return rows.isNotEmpty;
   }
 
+  /// Returns the subset of [mediaIds] that have at least one adult request.
+  Set<CanonicalMediaId> findAdultRequestMediaIds(
+    Iterable<CanonicalMediaId> mediaIds,
+  ) {
+    final unique = mediaIds.toSet().toList(growable: false);
+    if (unique.isEmpty) {
+      return const <CanonicalMediaId>{};
+    }
+    final found = <CanonicalMediaId>{};
+    const chunkSize = 200;
+    for (var start = 0; start < unique.length; start += chunkSize) {
+      final end = start + chunkSize < unique.length
+          ? start + chunkSize
+          : unique.length;
+      final chunk = unique.sublist(start, end);
+      final tuples = List<String>.filled(chunk.length, '(?, ?, ?)').join(', ');
+      final arguments = <Object?>[
+        for (final id in chunk) ...<Object?>[
+          id.mediaType.wireValue,
+          id.providerId,
+          id.externalId,
+        ],
+      ];
+      final rows = _database.select('''
+        SELECT DISTINCT media_type, provider_id, external_id FROM media_requests
+        WHERE is_adult = 1
+          AND (media_type, provider_id, external_id) IN ($tuples);
+        ''', arguments);
+      for (final row in rows) {
+        found.add(
+          CanonicalMediaId(
+            mediaType: MediaType.parse(row['media_type'] as String),
+            providerId: row['provider_id'] as String,
+            externalId: row['external_id'] as String,
+          ),
+        );
+      }
+    }
+    return found;
+  }
+
+  /// Batch-loads the latest active request (`pending`, `approved`, `submitted`,
+  /// `downloading`, or `processing`) per media ID in [mediaIds], enforcing
+  /// `is_adult = 0` when [allowAdult] is `false`.
+  Map<CanonicalMediaId, MediaRequestRecord> findActiveRequestsByMediaIds(
+    Iterable<CanonicalMediaId> mediaIds, {
+    required bool allowAdult,
+  }) {
+    final unique = mediaIds.toSet().toList(growable: false);
+    if (unique.isEmpty) {
+      return const <CanonicalMediaId, MediaRequestRecord>{};
+    }
+    final result = <CanonicalMediaId, MediaRequestRecord>{};
+    final adultClause = allowAdult ? '' : ' AND is_adult = 0';
+    const chunkSize = 200;
+    for (var start = 0; start < unique.length; start += chunkSize) {
+      final end = start + chunkSize < unique.length
+          ? start + chunkSize
+          : unique.length;
+      final chunk = unique.sublist(start, end);
+      final tuples = List<String>.filled(chunk.length, '(?, ?, ?)').join(', ');
+      final arguments = <Object?>[
+        RequestStatus.pending.wireValue,
+        RequestStatus.approved.wireValue,
+        RequestStatus.submitted.wireValue,
+        RequestStatus.downloading.wireValue,
+        RequestStatus.processing.wireValue,
+        for (final id in chunk) ...<Object?>[
+          id.mediaType.wireValue,
+          id.providerId,
+          id.externalId,
+        ],
+      ];
+      final rows = _database.select('''
+        SELECT * FROM media_requests
+        WHERE status IN (?, ?, ?, ?, ?)$adultClause
+          AND (media_type, provider_id, external_id) IN ($tuples)
+        ORDER BY id DESC;
+        ''', arguments);
+      for (final row in rows) {
+        final record = MediaRequestRecord.fromRow(row);
+        result.putIfAbsent(record.mediaId, () => record);
+      }
+    }
+    return result;
+  }
+
   /// Permanently marks a media request as adult (`is_adult = 1`).
   void ratchetRequestAdult(int requestId, {DateTime? now}) {
     _database.execute(
@@ -334,11 +423,19 @@ final class RequestRepository {
     );
   }
 
-  /// Permanently marks all library items and media requests associated with
+  /// Permanently marks all library items, media requests (including unassigned
+  /// requests whose `options_json.targetInstanceId` matches [instanceId]),
+  /// matching issues, and matching blocklist entries associated with
   /// [instanceId] as adult (`is_adult = 1`).
-  void ratchetInstanceAdultData(String instanceId, {DateTime? now}) {
+  ///
+  /// Returns the distinct canonical media IDs associated with [instanceId] so
+  /// callers can ratchet corresponding cover cache entries.
+  List<CanonicalMediaId> ratchetInstanceAdultData(
+    String instanceId, {
+    DateTime? now,
+  }) {
     final timestamp = sqliteUtcNow(now);
-    _manager.runInImmediateTransaction((database) {
+    return _manager.runInImmediateTransaction((database) {
       database.execute(
         '''
         UPDATE library_items
@@ -351,10 +448,51 @@ final class RequestRepository {
         '''
         UPDATE media_requests
         SET is_adult = 1, updated_at = ?
-        WHERE fulfillment_instance_id = ? AND is_adult = 0;
+        WHERE (
+          fulfillment_instance_id = ?
+          OR (
+            fulfillment_instance_id IS NULL
+            AND json_valid(options_json)
+            AND json_extract(options_json, '\$.targetInstanceId') = ?
+          )
+        )
+          AND is_adult = 0;
         ''',
-        <Object?>[timestamp, instanceId],
+        <Object?>[timestamp, instanceId, instanceId],
       );
+      final affectedRows = database.select(
+        '''
+        SELECT DISTINCT media_type, provider_id, external_id FROM library_items
+        WHERE instance_id = ?
+        UNION
+        SELECT DISTINCT media_type, provider_id, external_id FROM media_requests
+        WHERE fulfillment_instance_id = ?
+          OR (
+            fulfillment_instance_id IS NULL
+            AND json_valid(options_json)
+            AND json_extract(options_json, '\$.targetInstanceId') = ?
+          );
+        ''',
+        <Object?>[instanceId, instanceId, instanceId],
+      );
+      final affectedMediaIds = <CanonicalMediaId>[
+        for (final row in affectedRows)
+          CanonicalMediaId(
+            mediaType: MediaType.parse(row['media_type'] as String),
+            providerId: row['provider_id'] as String,
+            externalId: row['external_id'] as String,
+          ),
+      ];
+      IssueRepository.ratchetMediaIdsInTransaction(
+        database,
+        affectedMediaIds,
+        timestamp,
+      );
+      BlocklistRepository.ratchetMediaIdsInTransaction(
+        database,
+        affectedMediaIds,
+      );
+      return affectedMediaIds;
     });
   }
 
@@ -405,12 +543,12 @@ final class RequestRepository {
     return rows.map(MediaRequestRecord.fromRow).toList(growable: false);
   }
 
-  List<MediaRequestRecord> listMediaRequests({
+  static (String, List<Object?>) _buildMediaRequestsWhereClause({
     required bool allowAdult,
     int? requestedByUserId,
     RequestStatus? status,
-    int limit = 100,
-    int offset = 0,
+    Iterable<RequestStatus>? statuses,
+    String? query,
   }) {
     final clauses = <String>[];
     final arguments = <Object?>[];
@@ -424,8 +562,68 @@ final class RequestRepository {
     if (status != null) {
       clauses.add('status = ?');
       arguments.add(status.wireValue);
+    } else if (statuses != null) {
+      final list = statuses.toList(growable: false);
+      if (list.isEmpty) {
+        clauses.add('1 = 0');
+      } else {
+        final placeholders = List<String>.filled(list.length, '?').join(', ');
+        clauses.add('status IN ($placeholders)');
+        arguments.addAll(list.map((entry) => entry.wireValue));
+      }
+    }
+    final trimmedQuery = query?.trim() ?? '';
+    if (trimmedQuery.isNotEmpty) {
+      final escaped = escapeSqlLikePattern(trimmedQuery.toLowerCase());
+      final pattern = '%$escaped%';
+      clauses.add(
+        "(LOWER(title) LIKE ? ESCAPE '\\' "
+        "OR LOWER(provider_id) LIKE ? ESCAPE '\\' "
+        "OR LOWER(external_id) LIKE ? ESCAPE '\\')",
+      );
+      arguments.addAll(<Object?>[pattern, pattern, pattern]);
     }
     final where = clauses.isEmpty ? '' : 'WHERE ${clauses.join(' AND ')}';
+    return (where, arguments);
+  }
+
+  int countMediaRequests({
+    required bool allowAdult,
+    int? requestedByUserId,
+    RequestStatus? status,
+    Iterable<RequestStatus>? statuses,
+    String? query,
+  }) {
+    final (where, arguments) = _buildMediaRequestsWhereClause(
+      allowAdult: allowAdult,
+      requestedByUserId: requestedByUserId,
+      status: status,
+      statuses: statuses,
+      query: query,
+    );
+    final rows = _database.select(
+      'SELECT COUNT(*) AS count FROM media_requests $where;',
+      arguments,
+    );
+    return rows.first['count'] as int;
+  }
+
+  List<MediaRequestRecord> listMediaRequests({
+    required bool allowAdult,
+    int? requestedByUserId,
+    RequestStatus? status,
+    Iterable<RequestStatus>? statuses,
+    String? query,
+    int limit = 100,
+    int offset = 0,
+  }) {
+    final (where, arguments) = _buildMediaRequestsWhereClause(
+      allowAdult: allowAdult,
+      requestedByUserId: requestedByUserId,
+      status: status,
+      statuses: statuses,
+      query: query,
+    );
     arguments
       ..add(limit)
       ..add(offset);

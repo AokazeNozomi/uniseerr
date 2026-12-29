@@ -1,20 +1,7 @@
-export function PosterSkeleton({
-  aspect = 'poster',
-  className = '',
-}: {
-  aspect?: 'poster' | 'square';
-  className?: string;
-}) {
+export function PosterSkeleton({ className = '' }: { className?: string }) {
   return (
-    <div
-      aria-hidden="true"
-      className={`animate-pulse space-y-2 ${className}`}
-    >
-      <div
-        className={`w-full rounded-xl bg-slate-800/80 ${
-          aspect === 'square' ? 'aspect-square' : 'aspect-[2/3]'
-        }`}
-      />
+    <div aria-hidden="true" className={`animate-pulse space-y-2 ${className}`}>
+      <div className="aspect-[2/3] w-full rounded-xl bg-slate-800/80" />
       <div className="h-3.5 w-4/5 rounded bg-slate-800/70" />
       <div className="h-3 w-1/3 rounded bg-slate-800/50" />
     </div>

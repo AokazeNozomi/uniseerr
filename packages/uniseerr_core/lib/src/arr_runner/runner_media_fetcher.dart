@@ -7,7 +7,7 @@ import 'package:meta/meta.dart';
 import '../errors/domain_errors.dart';
 import '../files/image_magic.dart';
 import '../fulfillment/runner_rpc_models.dart';
-import '../security/public_http_client.dart';
+import '../security/http_io_helpers.dart';
 import 'host_policy.dart';
 import 'outbound_http_executor.dart';
 

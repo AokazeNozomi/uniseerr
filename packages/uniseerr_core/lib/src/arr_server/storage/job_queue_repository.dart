@@ -1,8 +1,10 @@
 import 'dart:convert';
 
 import 'package:logging/logging.dart';
+import 'package:meta/meta.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import '../../fulfillment/json_readers.dart';
 import '../../storage/sqlite_helpers.dart';
 import 'arr_records.dart';
 import 'fulfillment_request_repository.dart';
@@ -11,9 +13,12 @@ final Logger _logger = Logger('arr.job_queue');
 
 /// Persistent SQLite repository for `job_queue`.
 final class JobQueueRepository {
-  const JobQueueRepository(this._manager);
+  const JobQueueRepository(this._manager, {this.clock});
 
   final SqliteDatabaseManager _manager;
+  final DateTime Function()? clock;
+
+  DateTime _now() => (clock ?? DateTime.now)();
 
   JobRecord enqueue({
     required String jobType,
@@ -43,7 +48,7 @@ final class JobQueueRepository {
     DateTime? nextRunAt,
     DateTime? now,
   }) {
-    final nowUtc = (now ?? DateTime.now()).toUtc();
+    final nowUtc = (now ?? _now()).toUtc();
     final createdAt = formatSqliteUtcTimestamp(nowUtc);
     final scheduled = formatSqliteUtcTimestamp(nextRunAt ?? nowUtc);
     database.execute(
@@ -71,7 +76,7 @@ final class JobQueueRepository {
 
   /// Atomically claims the next due pending job and increments its attempt count.
   JobRecord? claimNextDue({DateTime? now}) {
-    final reference = formatSqliteUtcTimestamp(now ?? DateTime.now());
+    final reference = formatSqliteUtcTimestamp(now ?? _now());
     const normalizedNextRunAt =
         'CASE '
         "WHEN length(next_run_at) = 24 AND substr(next_run_at, 24, 1) = 'Z' "
@@ -110,7 +115,7 @@ final class JobQueueRepository {
     _manager.database.execute(
       "UPDATE job_queue SET status = 'completed', last_error = NULL, updated_at = ? "
       "WHERE id = ? AND status != 'cancelled';",
-      <Object?>[formatSqliteUtcTimestamp(DateTime.now()), id],
+      <Object?>[formatSqliteUtcTimestamp(_now()), id],
     );
   }
 
@@ -125,7 +130,7 @@ final class JobQueueRepository {
       <Object?>[
         formatSqliteUtcTimestamp(nextRunAt),
         error,
-        formatSqliteUtcTimestamp(DateTime.now()),
+        formatSqliteUtcTimestamp(_now()),
         id,
       ],
     );
@@ -145,7 +150,7 @@ final class JobQueueRepository {
       <Object?>[
         jsonEncode(payload),
         formatSqliteUtcTimestamp(nextRunAt),
-        formatSqliteUtcTimestamp(DateTime.now()),
+        formatSqliteUtcTimestamp(_now()),
         id,
       ],
     );
@@ -155,18 +160,19 @@ final class JobQueueRepository {
     _manager.database.execute(
       "UPDATE job_queue SET status = 'failed', last_error = ?, updated_at = ? "
       "WHERE id = ? AND status != 'cancelled';",
-      <Object?>[error, formatSqliteUtcTimestamp(DateTime.now()), id],
+      <Object?>[error, formatSqliteUtcTimestamp(_now()), id],
     );
   }
 
   void markCancelled(int id) {
     _manager.database.execute(
       "UPDATE job_queue SET status = 'cancelled', updated_at = ? WHERE id = ?;",
-      <Object?>[formatSqliteUtcTimestamp(DateTime.now()), id],
+      <Object?>[formatSqliteUtcTimestamp(_now()), id],
     );
   }
 
   /// Recovers jobs left in `'running'` state after an unclean server restart.
+  @visibleForTesting
   int recoverInterruptedJobs({DateTime? now}) {
     return recoverInterruptedJobsWithFailedRequests(now: now).recoveredCount;
   }
@@ -175,7 +181,7 @@ final class JobQueueRepository {
   /// transitioned to `'failed'` so the worker can emit signed webhooks.
   ({int recoveredCount, List<FulfillmentRequestRecord> failedRequests})
   recoverInterruptedJobsWithFailedRequests({DateTime? now}) {
-    final reference = formatSqliteUtcTimestamp(now ?? DateTime.now());
+    final reference = formatSqliteUtcTimestamp(now ?? _now());
     return _manager.runInImmediateTransaction((database) {
       database.execute(
         "UPDATE job_queue SET status = 'pending', next_run_at = ?, updated_at = ? "
@@ -230,6 +236,7 @@ final class JobQueueRepository {
     });
   }
 
+  @visibleForTesting
   void cancelForRequest(String remoteRequestId) {
     _manager.runInImmediateTransaction(
       (database) => cancelForRequestInTransaction(database, remoteRequestId),
@@ -242,7 +249,7 @@ final class JobQueueRepository {
     Database database,
     String remoteRequestId,
   ) {
-    final now = formatSqliteUtcTimestamp(DateTime.now());
+    final now = formatSqliteUtcTimestamp(_now());
     final rows = database.select(
       "SELECT id, payload_json FROM job_queue WHERE status IN ('pending', 'running');",
     );
@@ -290,9 +297,6 @@ final class JobQueueRepository {
       _logger.warning('Ignoring non-object job payload_json.');
       return const <String, Object?>{};
     }
-    return <String, Object?>{
-      for (final entry in decoded.entries)
-        if (entry.key is String) entry.key as String: entry.value,
-    };
+    return stringKeyMap(decoded);
   }
 }

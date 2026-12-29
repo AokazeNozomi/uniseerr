@@ -1,4 +1,20 @@
-@import "tailwindcss";
+@import "@uniseerr/arr-ui/styles.css";
+@source "../../../../../packages/arr-ui/src/primitives";
+
+:root,
+[data-accent="sky"] {
+  color-scheme: dark;
+  --arr-accent-500: #0ea5e9;
+  --arr-accent-600: #0284c7;
+  --arr-accent-alt: #38bdf8;
+  --arr-accent-text: #7dd3fc;
+  --arr-accent-soft: rgb(14 165 233 / 0.16);
+  --arr-accent-ring: rgb(56 189 248 / 0.35);
+  --arr-accent-border: rgb(56 189 248 / 0.45);
+  --arr-accent-btn-bg: #0284c7;
+  --arr-accent-btn-hover: #0ea5e9;
+  --arr-accent-btn-fg: #ffffff;
+}
 
 @layer base {
   :root {

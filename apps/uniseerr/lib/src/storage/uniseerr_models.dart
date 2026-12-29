@@ -343,9 +343,8 @@ final class ServiceInstanceRecord {
     'name': name,
     'baseUrl': baseUrl,
     if (publicUrl != null) 'publicUrl': publicUrl,
-    'apiKeyConfigured': apiKey != null && apiKey!.isNotEmpty,
-    'webhookSecretConfigured':
-        webhookSecret != null && webhookSecret!.isNotEmpty,
+    'apiKeySet': apiKey != null && apiKey!.isNotEmpty,
+    'webhookSecretSet': webhookSecret != null && webhookSecret!.isNotEmpty,
     'mediaTypes': mediaTypes.map((type) => type.wireValue).toList(),
     'isAdult': isAdult,
     'enabled': enabled,
@@ -458,17 +457,12 @@ final class MediaRequestRecord {
     required this.stage,
     this.message,
     this.error,
-    Map<String, Object?>? releaseOverride,
     Map<String, Object?> options = const <String, Object?>{},
     required this.createdAt,
     required this.updatedAt,
-  }) : releaseOverride = releaseOverride == null
-           ? null
-           : Map<String, Object?>.unmodifiable(releaseOverride),
-       options = Map<String, Object?>.unmodifiable(options);
+  }) : options = Map<String, Object?>.unmodifiable(options);
 
   factory MediaRequestRecord.fromRow(Row row) {
-    final rawOverride = row['release_override_json'] as String?;
     return MediaRequestRecord(
       id: row['id'] as int,
       mediaType: MediaType.parse(row['media_type'] as String),
@@ -484,7 +478,6 @@ final class MediaRequestRecord {
       stage: row['stage'] as String,
       message: row['message'] as String?,
       error: row['error'] as String?,
-      releaseOverride: rawOverride != null ? decodeJsonMap(rawOverride) : null,
       options: decodeJsonMap(row['options_json'] as String),
       createdAt: DateTime.parse(row['created_at'] as String).toUtc(),
       updatedAt: DateTime.parse(row['updated_at'] as String).toUtc(),
@@ -505,7 +498,6 @@ final class MediaRequestRecord {
   final String stage;
   final String? message;
   final String? error;
-  final Map<String, Object?>? releaseOverride;
   final Map<String, Object?> options;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -530,7 +522,6 @@ final class MediaRequestRecord {
     'stage': stage,
     if (message != null) 'message': message,
     if (error != null) 'error': error,
-    if (releaseOverride != null) 'releaseOverride': releaseOverride,
     'options': options,
     'createdAt': createdAt.toUtc().toIso8601String(),
     'updatedAt': updatedAt.toUtc().toIso8601String(),

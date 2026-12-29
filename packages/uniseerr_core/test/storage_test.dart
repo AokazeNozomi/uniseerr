@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/arr_server.dart';
+import 'package:uniseerr_core/src/errors/domain_errors.dart';
 import 'package:uniseerr_core/src/storage/sqlite_helpers.dart';
 import 'package:uniseerr_core/src/storage/ttl_cache.dart';
 
@@ -354,5 +355,51 @@ void main() {
         expect(jobs.claimNextDue(now: plusFifteenMicros), isNull);
       },
     );
+  });
+
+  group('escapeSqlLikePattern and SettingsRepository.applyChanges', () {
+    test('escapeSqlLikePattern escapes backslash, percent, and underscore', () {
+      expect(escapeSqlLikePattern(r'100%_raw\name'), r'100\%\_raw\\name');
+      expect(escapeSqlLikePattern('plain'), 'plain');
+    });
+
+    test('applyChanges commits atomically with injected clock and rolls back on error', () {
+      final manager = SqliteDatabaseManager.inMemory();
+      addTearDown(manager.close);
+      createArrCoreTables(manager.database);
+      var now = DateTime.utc(2026, 7, 1, 8, 30, 0);
+      final repository = SettingsRepository(manager, clock: () => now);
+
+      repository.applyChanges(const <String, String?>{
+        'theme': 'dark',
+        'locale': 'en',
+      });
+      expect(repository.getAll(), <String, String>{
+        'locale': 'en',
+        'theme': 'dark',
+      });
+      final row = manager.database.select(
+        "SELECT updated_at FROM app_settings WHERE key = 'theme';",
+      );
+      expect(row.first['updated_at'], formatSqliteUtcTimestamp(now));
+
+      now = now.add(const Duration(minutes: 5));
+      expect(
+        () => repository.applyChanges(const <String, String?>{
+          'theme': 'light',
+          '   ': 'invalid',
+        }),
+        throwsA(isA<ValidationError>()),
+      );
+      // Rollback must preserve prior value and keep unrelated key untouched.
+      expect(repository.get('theme'), 'dark');
+      expect(repository.get('locale'), 'en');
+
+      repository.applyChanges(const <String, String?>{
+        'theme': 'light',
+        'locale': null,
+      });
+      expect(repository.getAll(), <String, String>{'theme': 'light'});
+    });
   });
 }

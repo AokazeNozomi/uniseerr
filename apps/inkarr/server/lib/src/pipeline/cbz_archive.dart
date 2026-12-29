@@ -11,7 +11,6 @@ import 'package:uniseerr_core/arr_server.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'comicinfo_builder.dart';
-import 'library_scanner.dart';
 
 final Random _random = Random.secure();
 

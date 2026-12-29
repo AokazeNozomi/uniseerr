@@ -7,8 +7,11 @@ import 'package:logging/logging.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
 import 'package:uniseerr_core/src/errors/domain_errors.dart';
+import 'package:uniseerr_core/src/http/error_response.dart';
 import 'package:uniseerr_core/src/security/argon2_ffi.dart';
+import 'package:uniseerr_core/src/security/async_serial_queue.dart';
 import 'package:uniseerr_core/src/security/constant_time.dart';
+import 'package:uniseerr_core/src/security/http_io_helpers.dart';
 import 'package:uniseerr_core/src/security/proxy_trust.dart';
 import 'package:uniseerr_core/src/security/public_http_client.dart';
 import 'package:uniseerr_core/src/security/rate_limiter.dart';
@@ -516,6 +519,10 @@ void main() {
         'printer.local',
         'api.internal',
         'router.home.arpa',
+        'box.lan',
+        'lan',
+        'host.localdomain',
+        'localdomain',
         'intranet',
       ]) {
         expect(
@@ -545,6 +552,26 @@ void main() {
       );
       expect(validateStrictPublicHttpUrl('https://127.0.0.1/path'), isNull);
     });
+
+    test(
+      'readBoundedResponseBytes sets code response_size_exceeded on overflow',
+      () async {
+        await expectLater(
+          readBoundedResponseBytes(
+            Stream<List<int>>.value(<int>[1, 2, 3, 4, 5]),
+            maxBytes: 4,
+            deadline: DateTime.now().add(const Duration(seconds: 5)),
+          ),
+          throwsA(
+            isA<UpstreamError>().having(
+              (error) => error.code,
+              'code',
+              'response_size_exceeded',
+            ),
+          ),
+        );
+      },
+    );
   });
 
   group('TrustedProxyPolicy and IP normalization', () {
@@ -679,6 +706,76 @@ void main() {
 
       now = now.add(const Duration(seconds: 61));
       limiter.check('2001:db8::5');
+    });
+
+    test(
+      'supports ensureAllowed, record, and reset without polluting buckets',
+      () {
+        final now = DateTime.utc(2026, 6, 1, 12, 0, 0);
+        final limiter = BoundedRateLimiter(
+          maxRequests: 2,
+          window: const Duration(seconds: 60),
+          clock: () => now,
+        );
+
+        limiter.ensureAllowed('alice');
+        expect(limiter.bucketCount, 0);
+
+        limiter.record('alice');
+        limiter.ensureAllowed('alice');
+        limiter.record('alice');
+        expect(
+          () => limiter.ensureAllowed('alice'),
+          throwsA(isA<RateLimitError>()),
+        );
+
+        limiter.reset('alice');
+        expect(limiter.bucketCount, 0);
+        limiter.ensureAllowed('alice');
+      },
+    );
+  });
+
+  group('KeyedAsyncSerialQueue', () {
+    test('serializes same key, runs distinct keys concurrently, and prunes idle keys', () async {
+      final queue = KeyedAsyncSerialQueue();
+      final events = <String>[];
+      final a1Started = Completer<void>();
+      final a1Release = Completer<void>();
+      final b1Started = Completer<void>();
+      final b1Release = Completer<void>();
+
+      final a1 = queue.run<void>('key-a', () async {
+        events.add('a1-start');
+        a1Started.complete();
+        await a1Release.future;
+        events.add('a1-end');
+      });
+      final a2 = queue.run<void>('key-a', () async {
+        events.add('a2-start');
+        events.add('a2-end');
+      });
+      final b1 = queue.run<void>('key-b', () async {
+        events.add('b1-start');
+        b1Started.complete();
+        await b1Release.future;
+        events.add('b1-end');
+      });
+
+      await Future.wait<void>(<Future<void>>[
+        a1Started.future,
+        b1Started.future,
+      ]);
+      expect(events, containsAll(<String>['a1-start', 'b1-start']));
+      expect(events, isNot(contains('a2-start')));
+      expect(queue.activeKeyCount, 2);
+
+      a1Release.complete();
+      b1Release.complete();
+      await Future.wait<void>(<Future<void>>[a1, a2, b1]);
+
+      expect(events.indexOf('a1-end'), lessThan(events.indexOf('a2-start')));
+      expect(queue.activeKeyCount, 0);
     });
   });
 
@@ -1733,6 +1830,38 @@ void main() {
         expect(() => limiter.check('live-key'), throwsA(isA<RateLimitError>()));
       },
     );
+
+    test('sameOriginCsrfMiddleware honors isWebhookExempt predicate', () async {
+      final handler = const shelf.Pipeline()
+          .addMiddleware(
+            sameOriginCsrfMiddleware(
+              proxyPolicy: TrustedProxyPolicy.parse(''),
+              publicBaseUrl: 'https://app.example.com',
+              isWebhookExempt: (request) =>
+                  request.method == 'POST' &&
+                  request.url.path.startsWith('api/v1/webhooks/'),
+            ),
+          )
+          .addHandler((_) => shelf.Response.ok('ok'));
+
+      final exemptResponse = await handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('https://app.example.com/api/v1/webhooks/inkarr-1'),
+          body: 'not-json',
+        ),
+      );
+      expect(exemptResponse.statusCode, 200);
+
+      final blockedResponse = await handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('https://app.example.com/api/v1/other'),
+          body: 'not-json',
+        ),
+      );
+      expect(blockedResponse.statusCode, 403);
+    });
 
     test('ServiceHttpClient maps HTTP 415 to UnsupportedMediaTypeError', () {
       final client = ServiceHttpClient(

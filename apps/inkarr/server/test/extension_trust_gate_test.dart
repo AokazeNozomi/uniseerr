@@ -1873,4 +1873,198 @@ void main() {
     expect((failedJson['syncError'] as String).trim(), isNotEmpty);
     expect(db.extensions.getRepository(failedJson['id'] as String), isNotNull);
   });
+
+  test('Slice 2 parity: fallback unstage, tampered artifact deletion, updateSettings rotation/depth, allowed_hosts CAS, and cross-provider findByExternalId conflict', () async {
+    final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+    addTearDown(db.close);
+    final extDir = Directory('${tempDir.path}/slice2_ext_parity');
+    await extDir.create(recursive: true);
+    final bundle = Uint8List.fromList(utf8.encode('slice2-parity-bundle'));
+    final sha = sha256.convert(bundle).toString();
+    final deletedPaths = <String>[];
+    final redactor = SecretRedactor();
+
+    final runnerClient = RunnerRpcClient(
+      baseUrl: 'http://runner.internal:8093',
+      token: 'runner-secret',
+      redactor: redactor,
+      httpClient: MockClient((http.Request request) async {
+        if (request.url.path == '/rpc/v1/catalogs/fetch') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'extensions': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'parity-ext',
+                  'ecosystem': 'aidoku',
+                  'name': 'Parity Ext',
+                  'version': '1.0.0',
+                  'downloadUrl': 'https://repo.example.com/parity.aix',
+                  'sha256': sha,
+                  'allowedHosts': const <String>['example.com'],
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/rpc/v1/artifacts/stage') {
+          final stagedId = deriveStagedArtifactId('aidoku', 'parity-ext', sha);
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'stagedId': stagedId,
+              'sha256': sha,
+              'sizeBytes': bundle.length,
+            }),
+            200,
+          );
+        }
+        if (request.method == 'DELETE' &&
+            request.url.path.startsWith('/rpc/v1/artifacts/')) {
+          deletedPaths.add(request.url.path);
+          return http.Response('', 204);
+        }
+        return http.Response('unexpected', 404);
+      }),
+    );
+    addTearDown(runnerClient.close);
+
+    final service = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: runnerClient,
+      secretRedactor: redactor,
+      publicHttpClient: MockClient(
+        (_) async => http.Response.bytes(bundle, 200),
+      ),
+      clock: () => fixedTestUtcNow,
+    );
+    addTearDown(service.close);
+
+    final repo = service.addRepository(
+      name: 'Parity Repo',
+      ecosystem: ExtensionEcosystem.aidoku,
+      indexUrl: 'https://repo.example.com/parity/index.json',
+    );
+    await service.syncRepository(repo.id);
+    final installed = await service.installExtension('parity-ext');
+
+    // 1. approveExtension deletes tampered on-disk artifact.
+    await File(installed.artifactPath!).writeAsString('tampered-approve');
+    await expectLater(
+      service.approveExtension('parity-ext', expectedSha256: sha),
+      throwsA(isA<ConflictError>()),
+    );
+    expect(await File(installed.artifactPath!).exists(), isFalse);
+
+    // 2. ensureApprovedAndStage deletes tampered on-disk artifact and unstages.
+    final reinstalled = await service.installExtension('parity-ext');
+    await service.approveExtension('parity-ext', expectedSha256: sha);
+    await File(reinstalled.artifactPath!).writeAsString('tampered-stage');
+    await expectLater(
+      service.ensureApprovedAndStage('parity-ext'),
+      throwsA(isA<ForbiddenError>()),
+    );
+    expect(await File(reinstalled.artifactPath!).exists(), isFalse);
+    final expectedStagedId = deriveStagedArtifactId(
+      'aidoku',
+      'parity-ext',
+      sha,
+    );
+    expect(deletedPaths, contains('/rpc/v1/artifacts/$expectedStagedId'));
+
+    // 3. updateSettings enforces nesting depth, unregisters superseded secrets,
+    // and unstages on secret change.
+    await service.installExtension('parity-ext');
+    await service.approveExtension('parity-ext', expectedSha256: sha);
+    deletedPaths.clear();
+    Map<String, Object?> deep = <String, Object?>{'leaf': 'v'};
+    for (var i = 0; i < 18; i++) {
+      deep = <String, Object?>{'nested': deep};
+    }
+    await expectLater(
+      Future<void>.sync(() => service.updateSettings('parity-ext', deep)),
+      throwsA(isA<ValidationError>()),
+    );
+
+    await service.updateSettings('parity-ext', const <String, Object?>{
+      'apiToken': 'old-secret-token-1234',
+    });
+    expect(redactor.redactString('old-secret-token-1234'), '[REDACTED]');
+    deletedPaths.clear();
+    await service.updateSettings('parity-ext', const <String, Object?>{
+      'apiToken': 'new-secret-token-5678',
+    });
+    expect(
+      redactor.redactString('old-secret-token-1234'),
+      'old-secret-token-1234',
+    );
+    expect(redactor.redactString('new-secret-token-5678'), '[REDACTED]');
+    expect(deletedPaths, contains('/rpc/v1/artifacts/$expectedStagedId'));
+
+    // 4. Fresh ExtensionService (simulating restart) still unstages via deriveStagedArtifactId.
+    deletedPaths.clear();
+    final restartedService = ExtensionService(
+      database: db,
+      extensionsDirectory: extDir,
+      runnerClient: runnerClient,
+      secretRedactor: redactor,
+      clock: () => fixedTestUtcNow,
+    );
+    addTearDown(restartedService.close);
+    await restartedService.disableExtension('parity-ext');
+    expect(deletedPaths, contains('/rpc/v1/artifacts/$expectedStagedId'));
+
+    // 5. setInstalledArtifact CAS check includes allowed_hosts_json.
+    final snapshot = db.extensions.getExtension('parity-ext')!;
+    db.extensions.syncRepositoryBatch(
+      repoId: repo.id,
+      entries: <DiscoveredExtensionInput>[
+        DiscoveredExtensionInput(
+          id: 'parity-ext',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'Parity Ext',
+          version: '1.0.0',
+          downloadUrl: 'https://repo.example.com/parity.aix',
+          sha256: sha,
+          languages: const <String>['en'],
+          contentRating: 'safe',
+          allowedHosts: const <String>['other.example.com'],
+        ),
+      ],
+    );
+    expect(
+      () => db.extensions.setInstalledArtifact(
+        id: 'parity-ext',
+        artifactPath: '${extDir.path}/new.aix',
+        sha256: sha,
+        expectedPolicy: snapshot,
+      ),
+      throwsA(isA<ConflictError>()),
+    );
+
+    // 6. MangaWorkRepository.findByExternalId throws ConflictError on cross-provider collision.
+    final nowStr = formatSqliteUtcTimestamp(fixedTestUtcNow);
+    for (final provider in const <String>['prov-a', 'prov-b']) {
+      db.works.upsert(
+        MangaWorkRecord(
+          externalId: 'shared-manga-id',
+          providerId: provider,
+          canonicalIds: <String, String>{provider: 'shared-manga-id'},
+          title: 'Work $provider',
+          authors: const <String>[],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/$provider',
+          pageCount: 1,
+          chapterCount: 1,
+          updatedAt: nowStr,
+        ),
+      );
+    }
+    expect(
+      () => db.works.findByExternalId('shared-manga-id'),
+      throwsA(isA<ConflictError>()),
+    );
+  });
 }

@@ -1,8 +1,13 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:uniseerr_providers/uniseerr_providers.dart';
+
+import 'test_support.dart';
 
 void main() {
   const source = '''
@@ -195,4 +200,99 @@ function* provider(operation,input){
       expect(await pool.debugEngineIdsFor('one'), {'one', 'three'});
     },
   );
+
+  test('unified sharedProviderPool closes via closeSharedProviderPool and allocates fresh pool on next use', () async {
+    addTearDown(closeSharedProviderPool);
+
+    final firstPool = sharedProviderPool();
+    expect(identical(sharedProviderPool(), firstPool), isTrue);
+    expect(firstPool.isClosed, isFalse);
+
+    const trivial = 'function* provider(){return {ok:true}}';
+    final result = await firstPool.invoke('shared_one', trivial, 'test', {});
+    expect(result, {'ok': true});
+
+    ProviderExtension.closePool();
+    expect(firstPool.isClosed, isTrue);
+    await expectLater(
+      firstPool.invoke('shared_one', trivial, 'test', {}),
+      throwsA(isA<StateError>()),
+    );
+
+    final secondPool = sharedProviderPool();
+    expect(identical(secondPool, firstPool), isFalse);
+    expect(secondPool.isClosed, isFalse);
+
+    MetadataExtensionHost.closeSharedPool();
+    expect(secondPool.isClosed, isTrue);
+  });
+
+  test('injected ProviderPool isolates ProviderExtension, CatalogExtension, and MetadataExtensionHost from shared pool', () async {
+    final dir = createPackageTestTempDir('injected_pool_');
+    File('${dir.path}/pool_probe.js').writeAsStringSync('''
+function* provider(operation) {
+  if (operation === 'manifest') {
+    return { id: 'pool_probe' };
+  }
+  const res = yield { path: '/v1/ok', query: {} };
+  return { items: [{ ok: res.body === 'ok' }] };
+}
+''');
+    ProviderExtension.setDirectoryOverride(dir);
+    addTearDown(() => ProviderExtension.setDirectoryOverride(null));
+    addTearDown(closeSharedProviderPool);
+
+    final injectedPool = ProviderPool(workers: 1);
+    addTearDown(injectedPool.close);
+
+    final extension = await ProviderExtension.load(
+      'pool_probe',
+      pool: injectedPool,
+    );
+    expect(await extension.describe(), {'id': 'pool_probe'});
+    expect(await injectedPool.debugEngineIdsFor('pool_probe'), {'pool_probe'});
+    expect(await sharedProviderPool().debugEngineIdsFor('pool_probe'), isEmpty);
+
+    final catalog = CatalogExtension(
+      'pool_probe',
+      'api.example.com',
+      pool: injectedPool,
+      client: MockClient(
+        (_) async => http.Response(
+          'ok',
+          200,
+          headers: const <String, String>{'content-type': 'text/plain'},
+        ),
+      ),
+    );
+    final items = await catalog.items('run', const <String, Object?>{});
+    catalog.close();
+    expect(items.single['ok'], isTrue);
+    expect(injectedPool.isClosed, isFalse);
+    expect(await sharedProviderPool().debugEngineIdsFor('pool_probe'), isEmpty);
+
+    final manifest = MetadataExtensionManifest.fromJson(<String, Object?>{
+      'id': 'host_probe',
+      'name': 'Host Probe',
+      'version': '1.0.0',
+      'hosts': <String>['api.example.com'],
+      'covers': <String>[],
+      'contentRating': 'safe',
+    });
+    final host = MetadataExtensionHost(
+      id: 'host_probe',
+      script: 'function* provider(){ return { ok: true }; }',
+      manifest: manifest,
+      pool: injectedPool,
+      client: MockClient((_) async => http.Response('ok', 200)),
+    );
+    expect(await host.invoke('ping'), {'ok': true});
+    host.close();
+    expect(injectedPool.isClosed, isFalse);
+    expect(await injectedPool.debugEngineIdsFor('host_probe'), {
+      'pool_probe',
+      'host_probe',
+    });
+    expect(await sharedProviderPool().debugEngineIdsFor('host_probe'), isEmpty);
+  });
 }

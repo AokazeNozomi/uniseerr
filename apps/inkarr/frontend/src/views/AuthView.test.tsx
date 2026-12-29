@@ -1,8 +1,9 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from '../App';
+import { InkarrRoutes } from '../App';
 import { jsonResponse } from '../test/http_fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
 
 describe('Auth gate', () => {
   beforeEach(() => {
@@ -22,7 +23,7 @@ describe('Auth gate', () => {
           201,
         );
       }
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({ items: [] });
       }
       if (url === '/api/v1/queue' || url === '/api/v1/requests' || url === '/api/v1/extensions') {
@@ -31,7 +32,7 @@ describe('Auth gate', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    renderWithProviders(<InkarrRoutes />, { initialEntries: ['/library'] });
 
     expect(await screen.findByText('Initial administrator setup')).toBeInTheDocument();
     expect(screen.getByPlaceholderText('At least 10 characters')).toBeInTheDocument();
@@ -73,7 +74,7 @@ describe('Auth gate', () => {
           expiresAt: '2026-12-30T00:00:00Z',
         });
       }
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({ items: [] });
       }
       if (url === '/api/v1/queue' || url === '/api/v1/requests' || url === '/api/v1/extensions') {
@@ -82,7 +83,7 @@ describe('Auth gate', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    renderWithProviders(<InkarrRoutes />, { initialEntries: ['/library'] });
 
     expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
     await user.type(screen.getByLabelText('Username'), 'curator');

@@ -236,8 +236,10 @@ final class ExtensionFulfillmentRunner {
               );
             }
             final perPageLimit = min(maxPageBytes, remainingBytes);
-            final List<int> bytes;
+            final int byteLength;
+            final File pageFile;
             if (page.base64Data != null && page.base64Data!.isNotEmpty) {
+              final List<int> bytes;
               try {
                 bytes = base64Decode(page.base64Data!);
               } on FormatException {
@@ -250,6 +252,26 @@ final class ExtensionFulfillmentRunner {
                   'Inline page exceeded size limit ($perPageLimit bytes).',
                 );
               }
+              if (bytes.length > remainingBytes) {
+                throw TerminalJobError(
+                  'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
+                );
+              }
+              final detected = detectRasterImage(bytes);
+              if (detected == null) {
+                throw TerminalJobError(
+                  'Page ${page.index} failed raster image magic-byte verification.',
+                );
+              }
+              byteLength = bytes.length;
+              savedPages += 1;
+              pageFile = File(
+                resolvePathWithinRoot(
+                  chapterDir,
+                  '${savedPages.toString().padLeft(width, '0')}${detected.extension}',
+                ),
+              );
+              await atomicWriteFile(pageFile, bytes);
             } else if (page.imageUrl != null && page.imageUrl!.isNotEmpty) {
               final validatedUri = validateStrictPublicHttpUrl(page.imageUrl!);
               if (validatedUri == null) {
@@ -257,42 +279,73 @@ final class ExtensionFulfillmentRunner {
                   'Blocked non-public page URL returned by extension.',
                 );
               }
-              final fetched = await runnerClient.fetchMedia(
-                RunnerFetchMediaRequest(
-                  url: validatedUri.toString(),
-                  headers: page.headers,
-                  allowedHosts: <String>[validatedUri.host],
-                  maxBytes: perPageLimit,
-                  jpProxyPolicy: JpProxyPolicy.fallback403451,
-                  requireRasterImage: true,
+              final tempPageFile = File(
+                resolvePathWithinRoot(
+                  chapterDir,
+                  '.page_${(savedPages + 1).toString().padLeft(width, '0')}.tmp',
                 ),
               );
-              bytes = base64Decode(fetched.base64Bytes);
+              final StreamedMediaFileResult streamed;
+              try {
+                streamed = await runnerClient.streamMediaToFile(
+                  RunnerFetchMediaRequest(
+                    url: validatedUri.toString(),
+                    headers: page.headers,
+                    allowedHosts: <String>[validatedUri.host],
+                    maxBytes: perPageLimit,
+                    jpProxyPolicy: JpProxyPolicy.fallback403451,
+                    requireRasterImage: true,
+                  ),
+                  tempPageFile,
+                  maxBytes: perPageLimit,
+                );
+              } on UpstreamError catch (error) {
+                if (error.code == 'response_size_exceeded') {
+                  throw TerminalJobError(
+                    remainingBytes < maxPageBytes
+                        ? 'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).'
+                        : 'Page ${page.index} exceeded size limit ($maxPageBytes bytes).',
+                  );
+                }
+                rethrow;
+              }
+              try {
+                if (streamed.sizeBytes > remainingBytes) {
+                  throw TerminalJobError(
+                    'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
+                  );
+                }
+                final header = await readMagicHeader(streamed.file, length: 16);
+                final detected = detectRasterImage(header);
+                if (detected == null) {
+                  throw TerminalJobError(
+                    'Page ${page.index} failed raster image magic-byte verification.',
+                  );
+                }
+                byteLength = streamed.sizeBytes;
+                savedPages += 1;
+                pageFile = File(
+                  resolvePathWithinRoot(
+                    chapterDir,
+                    '${savedPages.toString().padLeft(width, '0')}${detected.extension}',
+                  ),
+                );
+                await streamed.file.rename(pageFile.path);
+              } catch (_) {
+                if (await tempPageFile.exists()) {
+                  try {
+                    await tempPageFile.delete();
+                  } on FileSystemException {
+                    // Best-effort cleanup of invalid temp page.
+                  }
+                }
+                rethrow;
+              }
             } else {
               warnings.add('Skipped non-image page ${page.index}.');
               continue;
             }
-
-            if (bytes.length > remainingBytes) {
-              throw TerminalJobError(
-                'Download exceeded total byte budget ($maxTotalDownloadBytes bytes).',
-              );
-            }
-            final detected = detectRasterImage(bytes);
-            if (detected == null) {
-              throw TerminalJobError(
-                'Page ${page.index} failed raster image magic-byte verification.',
-              );
-            }
-            totalBytesDownloaded += bytes.length;
-            savedPages += 1;
-            final pageFile = File(
-              resolvePathWithinRoot(
-                chapterDir,
-                '${savedPages.toString().padLeft(width, '0')}${detected.extension}',
-              ),
-            );
-            await atomicWriteFile(pageFile, bytes);
+            totalBytesDownloaded += byteLength;
           }
           return savedPages;
         });
@@ -528,16 +581,5 @@ final class ExtensionFulfillmentRunner {
       usedBytes += byteLength;
     }
     return buffer.toString();
-  }
-}
-
-/// Removes [directory] recursively while ignoring transient cleanup failures.
-Future<void> deleteDirectoryBestEffort(Directory directory) async {
-  if (await directory.exists()) {
-    try {
-      await directory.delete(recursive: true);
-    } on FileSystemException {
-      // Best-effort cleanup of temporary download/extract directory.
-    }
   }
 }

@@ -2276,6 +2276,56 @@ function* provider() {
       expect(seenUris, hasLength(1));
       expect(result.message, 'no-location');
     });
+
+    test('parses comma-containing Expires and mixed-case Set-Cookie headers on plain StreamedResponse', () async {
+      final futureExpiryA = HttpDate.format(
+        DateTime.now().toUtc().add(const Duration(days: 30)),
+      );
+      final futureExpiryB = HttpDate.format(
+        DateTime.now().toUtc().add(const Duration(days: 31)),
+      );
+      final host = MetadataExtensionHost(
+        id: 'auth_ext',
+        script: '''
+function* provider() {
+  const res = yield {
+    host: 'login.example.com',
+    method: 'POST',
+    path: '/signin',
+    form: { user: { \$authField: 'username' }, pass: { \$authField: 'password' } },
+  };
+  return {
+    ok: res.status === 200,
+    cookieNames: res.cookieNames,
+  };
+}
+''',
+        manifest: authManifest(),
+        pool: pool,
+        client: _CallbackStreamingClient((request) async {
+          return http.StreamedResponse(
+            Stream<List<int>>.value(utf8.encode('ok')),
+            200,
+            headers: <String, String>{
+              'content-type': 'text/plain',
+              'Set-Cookie':
+                  'sid="abc,fake=1"; Expires=$futureExpiryA; Path=/; Secure, '
+                  'pref=dark; Expires=$futureExpiryB; Path=/; Secure',
+            },
+          );
+        }),
+      );
+      addTearDown(host.close);
+
+      final result = await host.invokeLogin(
+        credentials: const <String, String>{
+          'username': 'alice',
+          'password': 'secret-password-xyz',
+        },
+      );
+      expect(result.ok, isTrue);
+      expect(result.cookieHeader, 'pref=dark; sid="abc,fake=1"');
+    });
   });
 }
 

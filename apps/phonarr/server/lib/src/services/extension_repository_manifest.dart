@@ -8,9 +8,10 @@ import '../domain/phonarr_models.dart';
 import '../storage/phonarr_database.dart';
 
 const int _maxManifestBytes = 1024 * 1024;
-const int maxRepositoryNameLength = 120;
+const int maxRepositoryNameLength =
+    ArrExtensionLifecycle.maxRepositoryNameLength;
 const String _manifestEntryPath = 'Payload/source.json';
-final RegExp sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
+final RegExp sha256HexPattern = ArrExtensionLifecycle.sha256HexPattern;
 final RegExp _safeIdPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$');
 
 /// Extracts an optional repository display name from a raw `index.json` body.
@@ -270,52 +271,16 @@ Uri resolveAndValidateExtensionDownloadUrl({
   required String rawDownloadUrl,
   required String extensionId,
   required bool httpsOnly,
-}) {
-  if (rawDownloadUrl.isEmpty ||
-      containsControlCharacters(rawDownloadUrl) ||
-      rawDownloadUrl.contains(r'\')) {
-    throw ValidationError(
-      'Extension "$extensionId" declares a disallowed downloadUrl.',
-    );
-  }
-  final trimmed = rawDownloadUrl.trim();
-  if (trimmed.isEmpty) {
-    throw ValidationError(
-      'Extension "$extensionId" declares a disallowed downloadUrl.',
-    );
-  }
-  final Uri resolved;
-  try {
-    resolved = baseUri.resolve(trimmed);
-  } on FormatException {
-    throw ValidationError(
-      'Extension "$extensionId" declares a malformed downloadUrl.',
-    );
-  }
-  final validated = validateStrictPublicHttpUrl(
-    resolved.toString(),
-    httpsOnly: httpsOnly,
-  );
-  if (validated == null) {
-    throw ValidationError(
-      'Extension "$extensionId" declares a disallowed downloadUrl.',
-    );
-  }
-  return validated;
-}
+}) => ArrExtensionLifecycle.resolveAndValidateDownloadUrl(
+  baseUri: baseUri,
+  rawDownloadUrl: rawDownloadUrl,
+  extensionId: extensionId,
+  httpsOnly: httpsOnly,
+);
 
 /// Returns `true` when [left] and [right] contain identical strings in order.
-bool sameStringList(List<String> left, List<String> right) {
-  if (left.length != right.length) {
-    return false;
-  }
-  for (var index = 0; index < left.length; index++) {
-    if (left[index] != right[index]) {
-      return false;
-    }
-  }
-  return true;
-}
+bool sameStringList(List<String> left, List<String> right) =>
+    ArrExtensionRepositoryStore.sameStringList(left, right);
 
 String _requireNonBlankManifestField(
   Map<String, Object?> manifestJson,

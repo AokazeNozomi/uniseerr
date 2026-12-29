@@ -10,6 +10,7 @@ import '../../files/path_safety.dart';
 import '../../fulfillment/runner_rpc_models.dart';
 import '../../security/constant_time.dart';
 import '../../security/public_http_client.dart';
+import '../../security/secret_redactor.dart';
 import '../../security/url_policy.dart';
 import '../../storage/ttl_cache.dart';
 
@@ -53,6 +54,7 @@ final class CoverCacheService {
     required this.fetchRunnerMedia,
     this.directCoverHostsResolver,
     http.Client? publicHttpClient,
+    SecretRedactor? redactor,
     this.maxCoverBytes = 10 * 1024 * 1024,
   }) : _publicHttpClient =
            publicHttpClient ??
@@ -61,6 +63,7 @@ final class CoverCacheService {
              maxRedirects: 0,
              maxResponseBytes: maxCoverBytes,
            ),
+       _redactor = redactor ?? SecretRedactor(),
        _ownsHttpClient = publicHttpClient == null;
 
   static final RegExp _tokenPattern = RegExp(r'^[0-9a-f]{64}$');
@@ -76,6 +79,7 @@ final class CoverCacheService {
   final RunnerMediaFetchCallback fetchRunnerMedia;
   final Future<Set<String>> Function()? directCoverHostsResolver;
   final http.Client _publicHttpClient;
+  final SecretRedactor _redactor;
   final bool _ownsHttpClient;
   final int maxCoverBytes;
 
@@ -131,7 +135,7 @@ final class CoverCacheService {
     }
     await coversDirectory.create(recursive: true);
     final destination = File(
-      resolvePathWithinRoot(
+      await resolvePathWithinRootAsync(
         coversDirectory,
         '$normalizedToken${detected.extension}',
       ),
@@ -177,7 +181,8 @@ final class CoverCacheService {
     return storeCachedCover(normalizedToken, rawBytes);
   }
 
-  /// Resolves an opaque 64-hex cover [token] from disk cache or upstream.
+  /// Resolves an opaque 64-hex cover [token] from disk cache or upstream,
+  /// deduplicating concurrent upstream fetches for the same token.
   Future<CachedCoverImage> fetchCover(String token) async {
     final normalizedToken = _validateToken(token);
 
@@ -186,11 +191,34 @@ final class CoverCacheService {
       return cached;
     }
 
+    final existingFuture = _inFlightComputes[normalizedToken];
+    if (existingFuture != null) {
+      final sharedResult = await existingFuture;
+      if (sharedResult != null) {
+        return sharedResult;
+      }
+    }
+
     final descriptor = _descriptors.get(normalizedToken);
     if (descriptor == null) {
       throw const NotFoundError('Cover reference was not found or expired.');
     }
 
+    final future = _fetchAndCache(normalizedToken, descriptor);
+    _inFlightComputes[normalizedToken] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightComputes[normalizedToken], future)) {
+        final _ = _inFlightComputes.remove(normalizedToken);
+      }
+    }
+  }
+
+  Future<CachedCoverImage> _fetchAndCache(
+    String normalizedToken,
+    _CoverSourceDescriptor descriptor,
+  ) async {
     final Uint8List rawBytes;
     if (descriptor.useRunner) {
       rawBytes = await fetchRunnerMedia(
@@ -223,7 +251,9 @@ final class CoverCacheService {
       } on DomainError {
         rethrow;
       } catch (error) {
-        throw UpstreamError('Failed to fetch cover image: $error');
+        throw UpstreamError(
+          'Failed to fetch cover image: ${_redactor.redactString(error.toString())}',
+        );
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw UpstreamError(
@@ -252,7 +282,7 @@ final class CoverCacheService {
     }
     for (final extension in _cachedExtensions) {
       final file = File(
-        resolvePathWithinRoot(coversDirectory, '$token$extension'),
+        await resolvePathWithinRootAsync(coversDirectory, '$token$extension'),
       );
       if (await file.exists()) {
         final bytes = await file.readAsBytes();

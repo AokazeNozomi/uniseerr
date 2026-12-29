@@ -1,111 +1,19 @@
-import { ApiError, apiFetch } from './client';
+import { apiFetch, apiRequest, throwApiError } from './client';
 import type {
-  CatalogBrowseResponse,
-  DiscoverFilter,
-  DiscoverProvidersResponse,
-  DiscoverResponse,
   ExtensionAuthLoginResponse,
   ExtensionAuthLogoutResponse,
-  ExtensionRepo,
   ExtensionRepoAddResponse,
   ExtensionRepoSyncResponse,
   ExtensionRestoreResponse,
   ExtensionSettingsResponse,
   ExtensionsListResponse,
   InstalledExtension,
-  SearchResponse,
 } from './types';
 
 export const REDACTED_SETTING_PLACEHOLDER = '[REDACTED]';
 
-export function getDiscoverProviders(signal?: AbortSignal): Promise<DiscoverProvidersResponse> {
-  return apiFetch<DiscoverProvidersResponse>('/api/v1/discover/providers', { signal });
-}
-
-export function getDiscover({
-  mediaType = 'all',
-  page = 1,
-  railOffset = 0,
-  railLimit = 6,
-}: {
-  mediaType?: DiscoverFilter;
-  page?: number;
-  railOffset?: number;
-  railLimit?: number;
-}): Promise<DiscoverResponse> {
-  const params = new URLSearchParams({
-    mediaType,
-    page: String(page),
-    railOffset: String(railOffset),
-    railLimit: String(railLimit),
-  });
-  return apiFetch<DiscoverResponse>(`/api/v1/discover?${params.toString()}`);
-}
-
-export function browseCatalog({
-  mediaType,
-  providerId,
-  rail,
-  query,
-  page = 1,
-  limit = 24,
-}: {
-  mediaType?: DiscoverFilter;
-  providerId?: string;
-  rail?: string;
-  query?: string;
-  page?: number;
-  limit?: number;
-}): Promise<CatalogBrowseResponse> {
-  const params = new URLSearchParams({
-    page: String(page),
-    limit: String(limit),
-  });
-  if (mediaType && mediaType !== 'all') {
-    params.set('mediaType', mediaType);
-  }
-  if (providerId) {
-    params.set('providerId', providerId);
-  }
-  if (rail) {
-    params.set('rail', rail);
-  }
-  if (query) {
-    params.set('query', query);
-  }
-  return apiFetch<CatalogBrowseResponse>(`/api/v1/catalog/browse?${params.toString()}`);
-}
-
-export function searchCatalog({
-  query,
-  mediaType,
-  providerId,
-  page = 1,
-}: {
-  query: string;
-  mediaType?: DiscoverFilter;
-  providerId?: string;
-  page?: number;
-}): Promise<SearchResponse> {
-  const params = new URLSearchParams({
-    query: query.trim(),
-    page: String(page),
-  });
-  if (mediaType && mediaType !== 'all') {
-    params.set('mediaType', mediaType);
-  }
-  if (providerId) {
-    params.set('providerId', providerId);
-  }
-  return apiFetch<SearchResponse>(`/api/v1/search?${params.toString()}`);
-}
-
-export function getExtensions(): Promise<ExtensionsListResponse> {
-  return apiFetch<ExtensionsListResponse>('/api/v1/extensions');
-}
-
-export function getExtensionRepos(): Promise<{ items: ExtensionRepo[] }> {
-  return apiFetch<{ items: ExtensionRepo[] }>('/api/v1/extensions/repos');
+export function getExtensions(signal?: AbortSignal): Promise<ExtensionsListResponse> {
+  return apiFetch<ExtensionsListResponse>('/api/v1/extensions', { signal });
 }
 
 export function addExtensionRepo(input: {
@@ -185,35 +93,19 @@ export function updateExtension(
   );
 }
 
-export const updateExtensionFlags = updateExtension;
-
 export async function loginExtension(
   extensionId: string,
   credentials: Record<string, string>,
 ): Promise<ExtensionAuthLoginResponse> {
-  const response = await fetch(
+  const result = await apiRequest(
     `/api/v1/extensions/${encodeURIComponent(extensionId)}/auth/login`,
     {
-      credentials: 'same-origin',
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(credentials),
     },
   );
-  const text = await response.text();
-  let payload: unknown = {};
-  if (text.length > 0) {
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      payload = {};
-    }
-  }
-  if (response.status === 401) {
-    window.dispatchEvent(new CustomEvent('uniseerr:unauthorized'));
-  }
-  if (response.status === 422 && typeof payload === 'object' && payload !== null) {
-    const body = payload as { ok?: unknown; challenge?: unknown; message?: unknown };
+  if (result.status === 422 && typeof result.payload === 'object' && result.payload !== null) {
+    const body = result.payload as { challenge?: unknown; message?: unknown };
     return {
       ok: false,
       challenge: body.challenge === true,
@@ -223,22 +115,10 @@ export async function loginExtension(
           : 'Sign-in failed.',
     };
   }
-  if (!response.ok) {
-    const errorObject =
-      typeof payload === 'object' && payload !== null && 'error' in payload
-        ? (payload as { error?: { code?: unknown; message?: unknown } }).error
-        : undefined;
-    const message =
-      typeof errorObject?.message === 'string' && errorObject.message.length > 0
-        ? errorObject.message
-        : `Request failed (HTTP ${response.status})`;
-    const code =
-      typeof errorObject?.code === 'string' && errorObject.code.length > 0
-        ? errorObject.code
-        : 'http_error';
-    throw new ApiError(message, response.status, code);
+  if (!result.ok) {
+    throwApiError(result.payload, result.status);
   }
-  return payload as ExtensionAuthLoginResponse;
+  return result.payload as ExtensionAuthLoginResponse;
 }
 
 export function logoutExtension(extensionId: string): Promise<ExtensionAuthLogoutResponse> {
@@ -250,9 +130,13 @@ export function logoutExtension(extensionId: string): Promise<ExtensionAuthLogou
   );
 }
 
-export function getExtensionSettings(extensionId: string): Promise<ExtensionSettingsResponse> {
+export function getExtensionSettings(
+  extensionId: string,
+  signal?: AbortSignal,
+): Promise<ExtensionSettingsResponse> {
   return apiFetch<ExtensionSettingsResponse>(
     `/api/v1/extensions/${encodeURIComponent(extensionId)}/settings`,
+    { signal },
   );
 }
 

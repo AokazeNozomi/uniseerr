@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -29,6 +30,7 @@ import 'services/integration_service.dart';
 import 'services/issue_service.dart';
 import 'services/library_sync_service.dart';
 import 'services/metadata_extension_service.dart';
+import 'services/notification_service.dart';
 import 'services/override_rule_service.dart';
 import 'services/portal_scheduler.dart';
 import 'services/request_service.dart';
@@ -73,6 +75,7 @@ class UniseerrApp {
     required this.metadataExtensionService,
     required this.coverStore,
     required this.discoverService,
+    required this.notificationService,
     required this.requestService,
     required this.issueService,
     required this.overrideRuleService,
@@ -83,6 +86,7 @@ class UniseerrApp {
     required this.adminService,
     required this.routeRegistry,
     required this.handler,
+    this.providerPool,
     this.oidcClient,
     required this.ownsDatabase,
     this.ownsMetadataExtensionService = true,
@@ -97,6 +101,7 @@ class UniseerrApp {
   final MetadataExtensionService metadataExtensionService;
   final CoverStore coverStore;
   final DiscoverService discoverService;
+  final NotificationService notificationService;
   final RequestService requestService;
   final IssueService issueService;
   final OverrideRuleService overrideRuleService;
@@ -107,14 +112,14 @@ class UniseerrApp {
   final AdminService adminService;
   final RouteRegistry routeRegistry;
   final shelf.Handler handler;
+  final ProviderPool? providerPool;
   final OidcClient? oidcClient;
   final bool ownsDatabase;
   final bool ownsMetadataExtensionService;
 
   /// Builds a fully wired [UniseerrApp] with strict security middleware,
-  /// authenticated zero-CDN `/api-docs`, allowlisted `/swagger-ui/<file>`, and
-  /// SPA fallback blocking case-insensitive `/api`, `/api-docs`, and
-  /// `/swagger-ui` prefixes.
+  /// declarative auth routing, authenticated zero-CDN `/api-docs`, allowlisted
+  /// `/swagger-ui/<file>`, and SPA fallback blocking reserved backend prefixes.
   factory UniseerrApp.create({
     required UniseerrConfig config,
     UniseerrDatabase? database,
@@ -141,8 +146,12 @@ class UniseerrApp {
   }) {
     final ownsDatabase = database == null;
     final resolvedDatabase =
-        database ?? UniseerrDatabase.open(config.databasePath);
+        database ?? UniseerrDatabase.open(config.databasePath, clock: clock);
     final ownedHttpClients = <http.Client>[];
+    final ownedProviderPool =
+        metadataExtensionService == null && providerPool == null
+        ? ProviderPool()
+        : null;
     MetadataExtensionService? resolvedMetadataExtensionService;
     CoverStore? coverStore;
     OidcClient? resolvedOidcClient;
@@ -151,9 +160,13 @@ class UniseerrApp {
       final resolvedRedactor = redactor ?? SecretRedactor();
       config.registerSecrets(resolvedRedactor);
 
-      final storedSfwWebhook = resolvedDatabase.getSetting('sfwWebhookUrl');
-      final storedAdultWebhook = resolvedDatabase.getSetting('adultWebhookUrl');
-      final storedWebhookSecret = resolvedDatabase.getSetting('webhookSecret');
+      final storedSfwWebhook = resolvedDatabase.settings.get('sfwWebhookUrl');
+      final storedAdultWebhook = resolvedDatabase.settings.get(
+        'adultWebhookUrl',
+      );
+      final storedWebhookSecret = resolvedDatabase.settings.get(
+        'webhookSecret',
+      );
       resolvedRedactor
         ..register(storedSfwWebhook)
         ..register(storedAdultWebhook)
@@ -221,7 +234,7 @@ class UniseerrApp {
             database: resolvedDatabase,
             config: config,
             builtinProvidersDir: builtinProvidersDir,
-            pool: providerPool,
+            pool: providerPool ?? ownedProviderPool,
             publicHttpClient: extensionRepoHttpClient,
             metadataHttpClient: metadataHttpClient,
             redactor: resolvedRedactor,
@@ -248,10 +261,9 @@ class UniseerrApp {
         clock: clock,
       );
 
-      coverStore = CoverStore(
+      final resolvedCoverStore = coverStore = CoverStore(
         configDir: config.configDir,
         database: resolvedDatabase,
-        integrationService: integrationService,
         publicHttpClient: coverPublicClient,
         internalHttpClient: resolvedInternalHttpClient,
         allowedCoverHostsProvider:
@@ -259,6 +271,13 @@ class UniseerrApp {
         redactor: resolvedRedactor,
         logger: logger,
       );
+      integrationService.onInstanceRatchetedAdult =
+          (instanceId, affectedMediaIds) {
+            resolvedCoverStore.ratchetInstanceAdult(instanceId);
+            for (final mediaId in affectedMediaIds) {
+              resolvedCoverStore.ratchetCanonicalMediaAdult(mediaId);
+            }
+          };
 
       final overrideRuleService = OverrideRuleService(
         database: resolvedDatabase,
@@ -273,8 +292,6 @@ class UniseerrApp {
 
       final discoverService = DiscoverService(
         database: resolvedDatabase,
-        config: config,
-        integrationService: integrationService,
         coverStore: coverStore,
         metadataExtensionService: resolvedMetadataExtensionService,
         blocklistService: blocklistService,
@@ -288,6 +305,14 @@ class UniseerrApp {
             discoverService.invalidateCache;
       }
 
+      final notificationService = NotificationService(
+        database: resolvedDatabase,
+        httpClient: resolvedNotificationClient,
+        redactor: resolvedRedactor,
+        logger: logger,
+        clock: clock,
+      );
+
       final requestService = RequestService(
         database: resolvedDatabase,
         config: config,
@@ -295,6 +320,7 @@ class UniseerrApp {
         coverStore: coverStore,
         overrideRuleService: overrideRuleService,
         blocklistService: blocklistService,
+        notificationService: notificationService,
         httpClient: resolvedInternalHttpClient,
         notificationHttpClient: resolvedNotificationClient,
         redactor: resolvedRedactor,
@@ -305,13 +331,12 @@ class UniseerrApp {
       final issueService = IssueService(
         database: resolvedDatabase,
         coverStore: coverStore,
-        requestService: requestService,
+        notificationService: notificationService,
         clock: clock,
       );
 
       final librarySyncService = LibrarySyncService(
         database: resolvedDatabase,
-        integrationService: integrationService,
         coverStore: coverStore,
         httpClient: resolvedInternalHttpClient,
         redactor: resolvedRedactor,
@@ -346,55 +371,38 @@ class UniseerrApp {
         coverStore: coverStore,
         discoverService: discoverService,
         redactor: resolvedRedactor,
+        clock: clock,
       );
 
-      final routeRegistry = RouteRegistry();
+      final routeRegistry = RouteRegistry(authService: authService);
       registerDocsRoutes(
         routeRegistry,
-        authService: authService,
         openApiPath: openApiPath,
         staticDir: config.staticDir,
       );
       registerAuthRoutes(routeRegistry, authService: authService);
       registerDiscoverRoutes(
         routeRegistry,
-        authService: authService,
         discoverService: discoverService,
         coverStore: coverStore,
       );
-      registerRequestRoutes(
-        routeRegistry,
-        authService: authService,
-        requestService: requestService,
-      );
-      registerIssueRoutes(
-        routeRegistry,
-        authService: authService,
-        issueService: issueService,
-      );
+      registerRequestRoutes(routeRegistry, requestService: requestService);
+      registerIssueRoutes(routeRegistry, issueService: issueService);
       registerOverrideRuleRoutes(
         routeRegistry,
-        authService: authService,
         overrideRuleService: overrideRuleService,
       );
       registerBlocklistRoutes(
         routeRegistry,
-        authService: authService,
         blocklistService: blocklistService,
       );
       registerLibraryRoutes(
         routeRegistry,
-        authService: authService,
         librarySyncService: librarySyncService,
       );
-      registerAdminRoutes(
-        routeRegistry,
-        authService: authService,
-        adminService: adminService,
-      );
+      registerAdminRoutes(routeRegistry, adminService: adminService);
       registerExtensionRoutes(
         routeRegistry,
-        authService: authService,
         metadataExtensionService: resolvedMetadataExtensionService,
       );
       registerWebhookRoutes(routeRegistry, webhookService: webhookService);
@@ -407,23 +415,6 @@ class UniseerrApp {
           .add(routeRegistry.router.call)
           .add(fallbackHandler)
           .handler;
-
-      final csrfMiddleware = sameOriginCsrfMiddleware(
-        proxyPolicy: config.trustedProxies,
-        publicBaseUrl: config.publicBaseUrl,
-        directHostResolver: directHostResolver,
-        redactor: resolvedRedactor,
-      );
-
-      shelf.Handler csrfWrapper(shelf.Handler inner) {
-        final guarded = csrfMiddleware(inner);
-        return (shelf.Request request) {
-          if (_isFulfillmentWebhookPost(request)) {
-            return inner(request);
-          }
-          return guarded(request);
-        };
-      }
 
       shelf.Handler directHostContextMiddleware(shelf.Handler inner) {
         if (directHostResolver == null) {
@@ -444,6 +435,7 @@ class UniseerrApp {
           .addMiddleware(
             securityHeadersMiddleware(
               preserveStricterCsp: true,
+              preserveExplicitCacheControl: true,
               isNoStorePath: (uri) =>
                   matchesReservedPathPrefix(uri, _reservedPrefixes),
             ),
@@ -451,7 +443,15 @@ class UniseerrApp {
           .addMiddleware(
             domainErrorMiddleware(redactor: resolvedRedactor, logger: logger),
           )
-          .addMiddleware(csrfWrapper)
+          .addMiddleware(
+            sameOriginCsrfMiddleware(
+              proxyPolicy: config.trustedProxies,
+              publicBaseUrl: config.publicBaseUrl,
+              isWebhookExempt: _isFulfillmentWebhookPost,
+              directHostResolver: directHostResolver,
+              redactor: resolvedRedactor,
+            ),
+          )
           .addHandler(apiHandler);
 
       return UniseerrApp(
@@ -464,6 +464,7 @@ class UniseerrApp {
         metadataExtensionService: resolvedMetadataExtensionService,
         coverStore: coverStore,
         discoverService: discoverService,
+        notificationService: notificationService,
         requestService: requestService,
         issueService: issueService,
         overrideRuleService: overrideRuleService,
@@ -474,6 +475,7 @@ class UniseerrApp {
         adminService: adminService,
         routeRegistry: routeRegistry,
         handler: handler,
+        providerPool: ownedProviderPool,
         oidcClient: oidcClient == null ? resolvedOidcClient : null,
         ownsDatabase: ownsDatabase,
         ownsMetadataExtensionService: metadataExtensionService == null,
@@ -483,6 +485,7 @@ class UniseerrApp {
       if (metadataExtensionService == null) {
         resolvedMetadataExtensionService?.close();
       }
+      ownedProviderPool?.close();
       if (oidcClient == null) {
         resolvedOidcClient?.close();
       }
@@ -498,10 +501,12 @@ class UniseerrApp {
 
   /// Releases owned resources cleanly.
   void close() {
+    unawaited(portalScheduler.stop());
     coverStore.close();
     if (ownsMetadataExtensionService) {
       metadataExtensionService.close();
     }
+    providerPool?.close();
     oidcClient?.close();
     transports.close();
     if (ownsDatabase) {

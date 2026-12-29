@@ -14,13 +14,18 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { apiFetch, ApiError } from '../core/api/client';
-import { getDiscoverProviders } from '../core/api/extensions';
-import { TERMINAL_REQUEST_STATUSES, type MediaRequest } from '../core/api/types';
-import { useDebouncedValue } from '../core/hooks/useDebouncedValue';
+import { logoutLocal } from '../core/api/auth';
+import { getDiscoverProviders } from '../core/api/catalog';
+import { ApiError } from '../core/api/client';
+import { queryKeys } from '../core/api/queryKeys';
+import { fetchActiveRequestCount } from '../core/api/requests';
+import {
+  SearchableSelect,
+  useDebouncedValue,
+  useToast,
+  type SearchableSelectOption,
+} from '@uniseerr/arr-ui/primitives';
 import { Badge } from '../core/ui/Badge';
-import { SearchableSelect, type SearchableSelectOption } from '../core/ui/SearchableSelect';
-import { useToast } from '../core/ui/ToastProvider';
 import { useAuth, useSessionReset } from './AuthGate';
 
 interface NavEntry {
@@ -53,25 +58,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const visibleItems = PRIMARY_NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
   const mobileTabItems = visibleItems;
 
-  const requestsQuery = useQuery({
-    queryKey: ['requests'],
-    queryFn: ({ signal }) => apiFetch<{ items?: MediaRequest[] }>('/api/v1/requests', { signal }),
+  const activeRequestCountQuery = useQuery({
+    queryKey: queryKeys.requestsActiveCount,
+    queryFn: ({ signal }) => fetchActiveRequestCount(signal),
     retry: false,
   });
 
   const providersQuery = useQuery({
-    queryKey: ['discover-providers'],
+    queryKey: queryKeys.discoverProviders,
     queryFn: ({ signal }) => getDiscoverProviders(signal),
     retry: false,
   });
 
-  const activeRequestCount = useMemo(() => {
-    const items = requestsQuery.data?.items;
-    if (!Array.isArray(items)) {
-      return 0;
-    }
-    return items.filter((entry) => !TERMINAL_REQUEST_STATUSES.has(entry.status)).length;
-  }, [requestsQuery.data]);
+  const activeRequestCount = activeRequestCountQuery.data ?? 0;
 
   const providerOptions = useMemo<SearchableSelectOption[]>(() => {
     const items = providersQuery.data?.items;
@@ -98,29 +97,32 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const debouncedSearch = useDebouncedValue(searchInput, 150);
 
   useEffect(() => {
-    if (editedPathnameRef.current !== null && editedPathnameRef.current !== location.pathname) {
+    if (location.pathname !== '/') {
       editedPathnameRef.current = null;
+      setSearchInput('');
+      return;
     }
-    if (location.pathname === '/' && editedPathnameRef.current !== location.pathname) {
+    if (editedPathnameRef.current !== '/') {
+      editedPathnameRef.current = null;
       setSearchInput(urlQuery);
     }
   }, [location.pathname, urlQuery]);
 
   useEffect(() => {
-    if (editedPathnameRef.current === null || debouncedSearch !== searchInput) {
-      return;
-    }
-    if (editedPathnameRef.current !== location.pathname) {
-      editedPathnameRef.current = null;
+    if (
+      location.pathname !== '/' ||
+      editedPathnameRef.current !== '/' ||
+      debouncedSearch !== searchInput
+    ) {
       return;
     }
     const nextTrimmed = debouncedSearch.trim();
     const currentTrimmed = urlQuery.trim();
-    if (location.pathname === '/' && nextTrimmed === currentTrimmed) {
+    if (nextTrimmed === currentTrimmed) {
       editedPathnameRef.current = null;
       return;
     }
-    const nextParams = location.pathname === '/' ? new URLSearchParams(searchParams) : new URLSearchParams();
+    const nextParams = new URLSearchParams(searchParams);
     nextParams.delete('page');
     if (nextTrimmed) {
       nextParams.set('q', nextTrimmed);
@@ -131,7 +133,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
     editedPathnameRef.current = null;
     const suffix = nextParams.toString();
-    navigate(suffix ? `/?${suffix}` : '/', { replace: location.pathname === '/' });
+    navigate(suffix ? `/?${suffix}` : '/', { replace: true });
   }, [debouncedSearch, location.pathname, navigate, searchInput, searchParams, urlQuery]);
 
   function handleProviderChange(nextProvider: string) {
@@ -174,7 +176,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   async function handleSignOut() {
     try {
-      await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+      await logoutLocal();
     } catch (error) {
       if (!(error instanceof ApiError && error.status === 401)) {
         pushToast(error instanceof Error ? error.message : 'Sign out failed', 'error');
@@ -324,7 +326,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <button
                   type="button"
                   onClick={() => {
-                    editedPathnameRef.current = location.pathname;
+                    editedPathnameRef.current = location.pathname === '/' ? '/' : null;
                     setSearchInput('');
                   }}
                   aria-label="Clear global search"

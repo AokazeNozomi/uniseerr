@@ -481,6 +481,64 @@ void main() {
     expect(violations, isEmpty);
   });
 
+  test('apps/uniseerr/frontend imports only @uniseerr/arr-ui primitives and styles', () {
+    final frontendSrc = Directory(
+      path.join(repoRoot.path, 'apps/uniseerr/frontend/src'),
+    );
+    final packageRefPattern = RegExp(
+      r'''(?:from|import|@import)\s+['"](@uniseerr/arr-ui[^'"]*)['"]|import\s*\(\s*['"](@uniseerr/arr-ui[^'"]*)['"]\s*\)''',
+    );
+    const allowedSpecifiers = <String>{
+      '@uniseerr/arr-ui/primitives',
+      '@uniseerr/arr-ui/styles.css',
+    };
+    final violations = <String>[];
+    for (final file in _listFiles(
+      frontendSrc,
+      include: (filePath) =>
+          filePath.endsWith('.ts') ||
+          filePath.endsWith('.tsx') ||
+          filePath.endsWith('.css'),
+    )) {
+      final content = file.readAsStringSync();
+      for (final match in packageRefPattern.allMatches(content)) {
+        final specifier = match.group(1) ?? match.group(2)!;
+        if (!allowedSpecifiers.contains(specifier)) {
+          violations.add('${_relativeTo(repoRoot, file)} -> $specifier');
+        }
+      }
+      if (content.contains('@uniseerr/arr-ui') &&
+          !packageRefPattern.hasMatch(content)) {
+        violations.add(
+          '${_relativeTo(repoRoot, file)} -> unrecognized @uniseerr/arr-ui reference',
+        );
+      }
+    }
+    expect(violations, isEmpty);
+
+    final primitivesDir = Directory(
+      path.join(repoRoot.path, 'packages/arr-ui/src/primitives'),
+    );
+    final jsImportPattern = RegExp(r'''(?:from|import)\s+['"](\.[^'"]*)['"]''');
+    final primitiveViolations = <String>[];
+    for (final file in _listFiles(
+      primitivesDir,
+      include: (filePath) =>
+          filePath.endsWith('.ts') || filePath.endsWith('.tsx'),
+    )) {
+      final content = file.readAsStringSync();
+      for (final match in jsImportPattern.allMatches(content)) {
+        final specifier = match.group(1)!;
+        if (specifier.startsWith('../')) {
+          primitiveViolations.add(
+            '${_relativeTo(repoRoot, file)} -> $specifier',
+          );
+        }
+      }
+    }
+    expect(primitiveViolations, isEmpty);
+  });
+
   test(
     'FulfillmentClient stays restricted to status and request operations',
     () {
@@ -564,15 +622,7 @@ void main() {
     const expectedAllowlisted = <String, Set<(String, String)>>{
       'packages/uniseerr_core/lib/src/arr_server/extensions/system_docs_routes.dart':
           <(String, String)>{('GET', '/api/v1/system/status')},
-      'apps/inkarr/server/lib/src/routes/fulfillment_routes.dart':
-          <(String, String)>{
-            ('POST', '/api/v1/requests'),
-            ('GET', '/api/v1/requests'),
-            ('GET', '/api/v1/requests/status'),
-            ('DELETE', '/api/v1/requests/<id>'),
-            ('POST', '/api/v1/requests/<id>/cancel'),
-          },
-      'apps/phonarr/server/lib/src/routes/fulfillment_routes.dart':
+      'packages/uniseerr_core/lib/src/arr_server/extensions/fulfillment_routes.dart':
           <(String, String)>{
             ('POST', '/api/v1/requests'),
             ('GET', '/api/v1/requests'),

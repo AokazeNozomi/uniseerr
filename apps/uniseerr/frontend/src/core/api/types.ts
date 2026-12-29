@@ -148,12 +148,14 @@ export interface DiscoverResponse {
 
 export interface CatalogBrowseResponse {
   items: MediaItem[];
+  hasMore?: boolean;
   failedProviders?: FailedProvider[];
 }
 
 export interface SearchResponse {
   items: MediaItem[];
   total?: number;
+  hasMore?: boolean;
   failedProviders?: FailedProvider[];
   providerCounts?: Record<string, number>;
 }
@@ -318,6 +320,16 @@ export interface ExtensionRestoreResponse {
   items: InstalledExtension[];
 }
 
+export const DEFAULT_LIST_PAGE_LIMIT = 100;
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
 export interface MediaRequest {
   id: string;
   mediaType: MediaDomain;
@@ -340,6 +352,12 @@ export interface MediaRequest {
   error?: string;
   seasons?: number[];
   monitorType?: string;
+  externalIds?: Record<string, string | number>;
+  targetInstanceId?: string;
+  rootFolderPath?: string;
+  qualityProfileId?: string | number;
+  libraryId?: string;
+  tags?: string[];
   createdAt: string;
   updatedAt?: string;
 }
@@ -525,6 +543,12 @@ export function mediaDomainLabel(domain: MediaDomain): string {
 
 export function mediaItemKey(item: Pick<MediaItem, 'mediaType' | 'providerId' | 'externalId'>): string {
   return `${item.mediaType}:${item.providerId}:${item.externalId}`;
+}
+
+export function buildMediaDetailPath(
+  item: Pick<MediaItem, 'mediaType' | 'providerId' | 'externalId'>,
+): string {
+  return `/media/${encodeURIComponent(item.mediaType)}/${encodeURIComponent(item.providerId)}/${encodeURIComponent(item.externalId)}`;
 }
 
 export function safeExternalUrl(url: string | undefined): string | null {

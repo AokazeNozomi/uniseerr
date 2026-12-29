@@ -6,6 +6,8 @@ import 'package:uniseerr/src/domain/adult_policy.dart';
 import 'package:uniseerr/src/domain/media_identity.dart';
 import 'package:uniseerr/src/services/portal_serializers.dart';
 import 'package:uniseerr/src/services/request_service.dart';
+import 'package:uniseerr/src/storage/blocklist_repository.dart';
+import 'package:uniseerr/src/storage/issue_repository.dart';
 import 'package:uniseerr/src/storage/uniseerr_database.dart';
 import 'package:uniseerr/src/storage/uniseerr_models.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -378,7 +380,7 @@ void main() {
     });
 
     test('enforces atomic initial admin guard and user uniqueness', () {
-      final admin = database.createInitialAdmin(
+      final admin = database.users.createInitialAdmin(
         username: 'Admin',
         displayName: 'Administrator',
         passwordHash: 'argon2id-hash',
@@ -387,7 +389,7 @@ void main() {
       expect(admin.toJson().containsKey('passwordHash'), isFalse);
 
       expect(
-        () => database.createInitialAdmin(
+        () => database.users.createInitialAdmin(
           username: 'second',
           displayName: 'Second Admin',
         ),
@@ -395,7 +397,7 @@ void main() {
       );
 
       expect(
-        () => database.createUser(
+        () => database.users.createUser(
           username: 'admin',
           displayName: 'Duplicate Case',
         ),
@@ -403,15 +405,15 @@ void main() {
       );
 
       // Multiple local users with NULL OIDC issuer/subject are permitted.
-      database.createUser(username: 'alice', displayName: 'Alice');
-      database.createUser(
+      database.users.createUser(username: 'alice', displayName: 'Alice');
+      database.users.createUser(
         username: 'bob',
         displayName: 'Bob',
         oidcIssuer: 'https://auth.example.com',
         oidcSubject: 'sub-1',
       );
       expect(
-        () => database.createUser(
+        () => database.users.createUser(
           username: 'charlie',
           displayName: 'Charlie',
           oidcIssuer: 'https://auth.example.com',
@@ -422,7 +424,7 @@ void main() {
     });
 
     test('enforces origin-change secret guard and redacts secrets in ServiceInstanceRecord.toJson()', () {
-      final instance = database.createInstance(
+      final instance = database.instances.createInstance(
         id: 'inkarr-1',
         kind: ServiceInstanceKind.inkarr,
         name: 'Inkarr',
@@ -433,15 +435,17 @@ void main() {
       );
 
       final json = instance.toJson();
-      expect(json['apiKeyConfigured'], isTrue);
-      expect(json['webhookSecretConfigured'], isTrue);
+      expect(json['apiKeySet'], isTrue);
+      expect(json['webhookSecretSet'], isTrue);
+      expect(json.containsKey('apiKeyConfigured'), isFalse);
+      expect(json.containsKey('webhookSecretConfigured'), isFalse);
       expect(json.containsKey('apiKey'), isFalse);
       expect(json.containsKey('webhookSecret'), isFalse);
       expect(json.toString(), isNot(contains('secret-api-key')));
       expect(json.toString(), isNot(contains('secret-webhook-key')));
 
       // Same origin (trailing slash normalized) allows renaming without re-supplying secrets.
-      final renamed = database.updateInstance(
+      final renamed = database.instances.updateInstance(
         'inkarr-1',
         name: 'Inkarr Main',
         baseUrl: 'http://inkarr.internal:8081/',
@@ -451,7 +455,7 @@ void main() {
 
       // Different origin without secrets rejected.
       expect(
-        () => database.updateInstance(
+        () => database.instances.updateInstance(
           'inkarr-1',
           baseUrl: 'http://other.internal:8081',
         ),
@@ -459,7 +463,7 @@ void main() {
       );
       // Supplying only apiKey while webhookSecret exists rejected.
       expect(
-        () => database.updateInstance(
+        () => database.instances.updateInstance(
           'inkarr-1',
           baseUrl: 'http://other.internal:8081',
           apiKey: 'new-key',
@@ -468,7 +472,7 @@ void main() {
       );
       // Supplying only webhookSecret while apiKey exists rejected.
       expect(
-        () => database.updateInstance(
+        () => database.instances.updateInstance(
           'inkarr-1',
           baseUrl: 'http://other.internal:8081',
           webhookSecret: 'new-webhook',
@@ -476,7 +480,7 @@ void main() {
         throwsA(isA<ValidationError>()),
       );
       // Explicit replacement succeeds.
-      final moved = database.updateInstance(
+      final moved = database.instances.updateInstance(
         'inkarr-1',
         baseUrl: 'http://other.internal:8081',
         apiKey: 'new-key',
@@ -486,7 +490,7 @@ void main() {
       expect(moved.webhookSecret, 'new-webhook');
 
       // Explicit clearing also satisfies the guard.
-      final cleared = database.updateInstance(
+      final cleared = database.instances.updateInstance(
         'inkarr-1',
         baseUrl: 'http://third.internal:8081',
         clearApiKey: true,
@@ -494,15 +498,17 @@ void main() {
       );
       expect(cleared.apiKey, isNull);
       expect(cleared.webhookSecret, isNull);
-      expect(cleared.toJson()['apiKeyConfigured'], isFalse);
-      expect(cleared.toJson()['webhookSecretConfigured'], isFalse);
+      expect(cleared.toJson()['apiKeySet'], isFalse);
+      expect(cleared.toJson()['webhookSecretSet'], isFalse);
+      expect(cleared.toJson().containsKey('apiKeyConfigured'), isFalse);
+      expect(cleared.toJson().containsKey('webhookSecretConfigured'), isFalse);
     });
 
     test('caps oidc_auth_states at 1000 rows and consumes atomically', () {
       final baseTime = DateTime.utc(2026, 1, 1, 12);
 
       // Insert 1 expired row first; it must be pruned immediately on next insert.
-      database.insertOidcAuthState(
+      database.auth.insertOidcAuthState(
         stateHash: 'expired-state',
         nonce: 'n-exp',
         codeVerifier: 'v-exp',
@@ -514,7 +520,7 @@ void main() {
 
       for (var index = 0; index < 1005; index++) {
         final timestamp = baseTime.add(Duration(milliseconds: index));
-        database.insertOidcAuthState(
+        database.auth.insertOidcAuthState(
           stateHash: 'state-$index',
           nonce: 'nonce-$index',
           codeVerifier: 'verifier-$index',
@@ -525,15 +531,21 @@ void main() {
         );
       }
 
-      expect(database.countOidcAuthStates(), 1000);
+      expect(database.auth.countOidcAuthStates(), 1000);
       expect(
-        database.consumeOidcAuthState('expired-state', now: baseTime),
+        database.auth.consumeOidcAuthState('expired-state', now: baseTime),
         isNull,
       );
-      expect(database.consumeOidcAuthState('state-0', now: baseTime), isNull);
-      expect(database.consumeOidcAuthState('state-4', now: baseTime), isNull);
+      expect(
+        database.auth.consumeOidcAuthState('state-0', now: baseTime),
+        isNull,
+      );
+      expect(
+        database.auth.consumeOidcAuthState('state-4', now: baseTime),
+        isNull,
+      );
 
-      final consumed = database.consumeOidcAuthState(
+      final consumed = database.auth.consumeOidcAuthState(
         'state-1004',
         now: baseTime.add(const Duration(minutes: 1)),
       );
@@ -542,7 +554,7 @@ void main() {
 
       // Replay must return null.
       expect(
-        database.consumeOidcAuthState(
+        database.auth.consumeOidcAuthState(
           'state-1004',
           now: baseTime.add(const Duration(minutes: 1)),
         ),
@@ -564,12 +576,26 @@ void main() {
           externalId: '50',
         );
         database
-          ..upsertLibraryItem(id: movieId, title: 'SFW Movie', isAdult: false)
-          ..upsertLibraryItem(id: animeId, title: 'Adult Anime', isAdult: true);
-        expect(database.listLibraryItems(allowAdult: false), hasLength(1));
-        expect(database.listLibraryItems(allowAdult: true), hasLength(2));
+          ..library.upsertLibraryItem(
+            id: movieId,
+            title: 'SFW Movie',
+            isAdult: false,
+          )
+          ..library.upsertLibraryItem(
+            id: animeId,
+            title: 'Adult Anime',
+            isAdult: true,
+          );
+        expect(
+          database.library.listLibraryItems(allowAdult: false),
+          hasLength(1),
+        );
+        expect(
+          database.library.listLibraryItems(allowAdult: true),
+          hasLength(2),
+        );
 
-        final userA = database.createUser(
+        final userA = database.users.createUser(
           username: 'usera',
           displayName: 'User A',
           allowAdult: true,
@@ -577,28 +603,28 @@ void main() {
 
         // Quota tracking window works accurately.
         final now = DateTime.utc(2026, 2, 1);
-        final req = database.createMediaRequest(
+        final req = database.requests.createMediaRequest(
           mediaId: movieId,
           title: 'SFW Movie',
           isAdult: false,
           requestedByUserId: userA.id,
           now: now,
         );
-        database.recordQuotaEvent(
+        database.requests.recordQuotaEvent(
           userId: userA.id,
           mediaType: MediaType.movie,
           requestId: req.id,
           now: now,
         );
         expect(
-          database.countQuotaEventsSince(
+          database.requests.countQuotaEventsSince(
             userA.id,
             now.subtract(const Duration(days: 7)),
           ),
           1,
         );
         expect(
-          database.countQuotaEventsSince(
+          database.requests.countQuotaEventsSince(
             userA.id,
             now.add(const Duration(seconds: 1)),
           ),
@@ -616,21 +642,21 @@ void main() {
           externalId: '777',
         );
         final createdAt = DateTime.utc(2026, 3, 1, 10);
-        final sfwRequest = database.createMediaRequest(
+        final sfwRequest = database.requests.createMediaRequest(
           mediaId: movieId,
           title: 'Initial Request',
           isAdult: false,
           status: RequestStatus.pending,
           now: createdAt,
         );
-        database.createMediaRequest(
+        database.requests.createMediaRequest(
           mediaId: movieId,
           title: 'Cancelled Request',
           isAdult: false,
           status: RequestStatus.cancelled,
           now: createdAt.add(const Duration(minutes: 1)),
         );
-        database.createMediaRequest(
+        database.requests.createMediaRequest(
           mediaId: movieId,
           title: 'Denied Request',
           isAdult: false,
@@ -639,26 +665,33 @@ void main() {
         );
 
         expect(
-          database.findActiveRequestForMedia(movieId, allowAdult: false)?.id,
+          database.requests
+              .findActiveRequestForMedia(movieId, allowAdult: false)
+              ?.id,
           sfwRequest.id,
         );
-        expect(database.hasAdultRequestForMedia(movieId), isFalse);
+        expect(database.requests.hasAdultRequestForMedia(movieId), isFalse);
 
         final ratchetTime = createdAt.add(const Duration(minutes: 5));
-        database.ratchetRequestAdult(sfwRequest.id, now: ratchetTime);
-        final ratcheted = database.getMediaRequestById(sfwRequest.id)!;
+        database.requests.ratchetRequestAdult(sfwRequest.id, now: ratchetTime);
+        final ratcheted = database.requests.getMediaRequestById(sfwRequest.id)!;
         expect(ratcheted.isAdult, isTrue);
         expect(ratcheted.updatedAt, ratchetTime);
 
         expect(
-          database.findActiveRequestForMedia(movieId, allowAdult: false),
+          database.requests.findActiveRequestForMedia(
+            movieId,
+            allowAdult: false,
+          ),
           isNull,
         );
         expect(
-          database.findActiveRequestForMedia(movieId, allowAdult: true)?.id,
+          database.requests
+              .findActiveRequestForMedia(movieId, allowAdult: true)
+              ?.id,
           sfwRequest.id,
         );
-        expect(database.hasAdultRequestForMedia(movieId), isTrue);
+        expect(database.requests.hasAdultRequestForMedia(movieId), isTrue);
 
         // A cancelled adult request still causes hasAdultRequestForMedia to return true.
         final cancelledAdultId = CanonicalMediaId(
@@ -666,16 +699,19 @@ void main() {
           providerId: 'retail',
           externalId: 'RJ999',
         );
-        database.createMediaRequest(
+        database.requests.createMediaRequest(
           mediaId: cancelledAdultId,
           title: 'Cancelled Adult',
           isAdult: true,
           status: RequestStatus.cancelled,
           now: createdAt,
         );
-        expect(database.hasAdultRequestForMedia(cancelledAdultId), isTrue);
         expect(
-          database.findActiveRequestForMedia(
+          database.requests.hasAdultRequestForMedia(cancelledAdultId),
+          isTrue,
+        );
+        expect(
+          database.requests.findActiveRequestForMedia(
             cancelledAdultId,
             allowAdult: true,
           ),
@@ -684,11 +720,64 @@ void main() {
       },
     );
 
+    test(
+      'findActiveRequestForMedia excludes failed and available requests',
+      () {
+        final mediaId = CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: '888001',
+        );
+        final now = DateTime.utc(2026, 12, 29, 10, 0);
+        database.requests.createMediaRequest(
+          mediaId: mediaId,
+          title: 'Failed Movie',
+          isAdult: false,
+          status: RequestStatus.failed,
+          now: now,
+        );
+        expect(
+          database.requests.findActiveRequestForMedia(
+            mediaId,
+            allowAdult: true,
+          ),
+          isNull,
+        );
+        database.requests.createMediaRequest(
+          mediaId: mediaId,
+          title: 'Available Movie',
+          isAdult: false,
+          status: RequestStatus.available,
+          now: now.add(const Duration(minutes: 1)),
+        );
+        expect(
+          database.requests.findActiveRequestForMedia(
+            mediaId,
+            allowAdult: true,
+          ),
+          isNull,
+        );
+        final active = database.requests.createMediaRequest(
+          mediaId: mediaId,
+          title: 'Processing Movie',
+          isAdult: false,
+          status: RequestStatus.processing,
+          now: now.add(const Duration(minutes: 2)),
+        );
+        expect(
+          database.requests
+              .findActiveRequestForMedia(mediaId, allowAdult: true)
+              ?.id,
+          active.id,
+        );
+      },
+    );
+
     test('ratchetInstanceAdultData marks associated library items and requests adult', () {
       final createdAt = DateTime.utc(2026, 12, 23, 12, 0);
       final ratchetAt = createdAt.add(const Duration(minutes: 30));
       database
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-target',
           kind: ServiceInstanceKind.inkarr,
           name: 'Target Inkarr',
@@ -696,7 +785,7 @@ void main() {
           isAdult: false,
           now: createdAt,
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-other',
           kind: ServiceInstanceKind.inkarr,
           name: 'Other Inkarr',
@@ -716,14 +805,14 @@ void main() {
         externalId: 'RJ100002',
       );
       database
-        ..upsertLibraryItem(
+        ..library.upsertLibraryItem(
           id: targetLibraryId,
           title: 'Target Item',
           isAdult: false,
           instanceId: 'inkarr-target',
           updatedAt: createdAt,
         )
-        ..upsertLibraryItem(
+        ..library.upsertLibraryItem(
           id: otherLibraryId,
           title: 'Other Item',
           isAdult: false,
@@ -731,14 +820,14 @@ void main() {
           updatedAt: createdAt,
         );
 
-      final targetRequest = database.createMediaRequest(
+      final targetRequest = database.requests.createMediaRequest(
         mediaId: targetLibraryId,
         title: 'Target Request',
         isAdult: false,
         fulfillmentInstanceId: 'inkarr-target',
         now: createdAt,
       );
-      final otherRequest = database.createMediaRequest(
+      final otherRequest = database.requests.createMediaRequest(
         mediaId: otherLibraryId,
         title: 'Other Request',
         isAdult: false,
@@ -746,17 +835,126 @@ void main() {
         now: createdAt,
       );
 
-      database.ratchetInstanceAdultData('inkarr-target', now: ratchetAt);
+      final unassignedPending = database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'retail',
+          externalId: 'RJ100099',
+        ),
+        title: 'Unassigned Pending Target Request',
+        isAdult: false,
+        status: RequestStatus.pending,
+        options: const <String, Object?>{'targetInstanceId': 'inkarr-target'},
+        now: createdAt,
+      );
+      final otherAssignedWithStaleOption = database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'retail',
+          externalId: 'RJ100098',
+        ),
+        title: 'Assigned Elsewhere',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-other',
+        options: const <String, Object?>{'targetInstanceId': 'inkarr-target'},
+        now: createdAt,
+      );
 
-      final ratchetedItem = database.getLibraryItem(targetLibraryId)!;
+      final issueRepo = IssueRepository(database.manager);
+      final blocklistRepo = BlocklistRepository(database.manager);
+      final createdBy = database.users.createUser(
+        username: 'reporter',
+        displayName: 'Reporter',
+        now: createdAt,
+      );
+      final targetIssue = issueRepo
+          .createIssueWithComment(
+            mediaId: targetLibraryId,
+            title: 'Target Issue',
+            isAdult: false,
+            issueType: IssueType.other,
+            createdByUserId: createdBy.id,
+            message: 'Issue body',
+            now: createdAt,
+          )
+          .issue;
+      final pendingTargetIssue = issueRepo
+          .createIssueWithComment(
+            mediaId: unassignedPending.mediaId,
+            title: 'Pending Target Issue',
+            isAdult: false,
+            issueType: IssueType.other,
+            createdByUserId: createdBy.id,
+            message: 'Issue body 2',
+            now: createdAt,
+          )
+          .issue;
+      final otherIssue = issueRepo
+          .createIssueWithComment(
+            mediaId: otherLibraryId,
+            title: 'Other Issue',
+            isAdult: false,
+            issueType: IssueType.other,
+            createdByUserId: createdBy.id,
+            message: 'Other body',
+            now: createdAt,
+          )
+          .issue;
+      blocklistRepo.upsertItem(
+        mediaId: targetLibraryId,
+        title: 'Target Blocked',
+        isAdult: false,
+        now: createdAt,
+      );
+      blocklistRepo.upsertItem(
+        mediaId: unassignedPending.mediaId,
+        title: 'Pending Target Blocked',
+        isAdult: false,
+        now: createdAt,
+      );
+      blocklistRepo.upsertItem(
+        mediaId: otherLibraryId,
+        title: 'Other Blocked',
+        isAdult: false,
+        now: createdAt,
+      );
+
+      database.requests.ratchetInstanceAdultData(
+        'inkarr-target',
+        now: ratchetAt,
+      );
+
+      final ratchetedItem = database.library.getLibraryItem(targetLibraryId)!;
       expect(ratchetedItem.isAdult, isTrue);
       expect(ratchetedItem.updatedAt, ratchetAt);
-      expect(database.getLibraryItem(otherLibraryId)!.isAdult, isFalse);
+      expect(database.library.getLibraryItem(otherLibraryId)!.isAdult, isFalse);
 
-      final ratchetedReq = database.getMediaRequestById(targetRequest.id)!;
+      final ratchetedReq = database.requests.getMediaRequestById(
+        targetRequest.id,
+      )!;
       expect(ratchetedReq.isAdult, isTrue);
       expect(ratchetedReq.updatedAt, ratchetAt);
-      expect(database.getMediaRequestById(otherRequest.id)!.isAdult, isFalse);
+      expect(
+        database.requests.getMediaRequestById(otherRequest.id)!.isAdult,
+        isFalse,
+      );
+      expect(
+        database.requests.getMediaRequestById(unassignedPending.id)!.isAdult,
+        isTrue,
+      );
+      expect(
+        database.requests
+            .getMediaRequestById(otherAssignedWithStaleOption.id)!
+            .isAdult,
+        isFalse,
+      );
+      expect(issueRepo.getIssueById(targetIssue.id)!.isAdult, isTrue);
+      expect(issueRepo.getIssueById(pendingTargetIssue.id)!.isAdult, isTrue);
+      expect(issueRepo.getIssueById(otherIssue.id)!.isAdult, isFalse);
+      expect(blocklistRepo.getItem(targetLibraryId)!.isAdult, isTrue);
+      expect(blocklistRepo.getItem(unassignedPending.mediaId)!.isAdult, isTrue);
+      expect(blocklistRepo.getItem(otherLibraryId)!.isAdult, isFalse);
     });
 
     test('upsertLibraryItem ratchets isAdult monotonically on conflict', () {
@@ -765,26 +963,26 @@ void main() {
         providerId: 'tmdb',
         externalId: '888',
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: mediaId,
         title: 'Adult Movie',
         isAdult: true,
       );
-      expect(database.getLibraryItem(mediaId)!.isAdult, isTrue);
+      expect(database.library.getLibraryItem(mediaId)!.isAdult, isTrue);
 
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: mediaId,
         title: 'Updated Title From SFW Sync',
         isAdult: false,
       );
-      final afterUpsert = database.getLibraryItem(mediaId)!;
+      final afterUpsert = database.library.getLibraryItem(mediaId)!;
       expect(afterUpsert.title, 'Updated Title From SFW Sync');
       expect(afterUpsert.isAdult, isTrue);
     });
 
     test('createMediaRequestWithQuota and approvePendingMediaRequest enforce atomic state transitions', () {
       final now = DateTime.utc(2026, 12, 1);
-      final user = database.createUser(
+      final user = database.users.createUser(
         username: 'quota-user',
         displayName: 'Quota User',
         role: UserRole.user,
@@ -802,7 +1000,7 @@ void main() {
         externalId: '9002',
       );
 
-      final created = database.createMediaRequestWithQuota(
+      final created = database.requests.createMediaRequestWithQuota(
         mediaId: firstId,
         title: 'First Movie',
         isAdult: false,
@@ -815,7 +1013,7 @@ void main() {
       );
       expect(created.status, RequestStatus.pending);
       expect(
-        () => database.createMediaRequestWithQuota(
+        () => database.requests.createMediaRequestWithQuota(
           mediaId: secondId,
           title: 'Second Movie',
           isAdult: false,
@@ -829,13 +1027,14 @@ void main() {
         throwsA(isA<RateLimitError>()),
       );
 
-      final approved = database.approvePendingMediaRequest(
+      final approved = database.requests.approvePendingMediaRequest(
         created.id,
         now: now,
       );
       expect(approved.status, RequestStatus.approved);
       expect(
-        () => database.approvePendingMediaRequest(created.id, now: now),
+        () =>
+            database.requests.approvePendingMediaRequest(created.id, now: now),
         throwsA(isA<ConflictError>()),
       );
 
@@ -847,7 +1046,7 @@ void main() {
         ),
         isFalse,
       );
-      final submitted = database.updateMediaRequest(
+      final submitted = database.requests.updateMediaRequest(
         created.id,
         status: RequestStatus.submitted,
         progressPercent: 20,
@@ -863,26 +1062,26 @@ void main() {
       );
 
       expect(PortalSerializers.readEnabledDomains(database), MediaType.values);
-      database.setSetting('enabledDomains', '');
+      database.settings.set('enabledDomains', '');
       expect(PortalSerializers.readEnabledDomains(database), isEmpty);
     });
 
     test('uses fixed-width UTC timestamps and idx_sessions_expires_at for session expiry cleanup', () {
       final zeroMicro = DateTime.utc(2026, 5, 1, 12, 0, 0);
       final withMicro = DateTime.utc(2026, 5, 1, 12, 0, 0, 0, 500);
-      final user = database.createInitialAdmin(
+      final user = database.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         now: zeroMicro,
       );
 
-      database.createSession(
+      database.auth.createSession(
         tokenHash: 'expired',
         userId: user.id,
         expiresAt: zeroMicro,
         now: zeroMicro,
       );
-      database.createSession(
+      database.auth.createSession(
         tokenHash: 'active',
         userId: user.id,
         expiresAt: withMicro,
@@ -896,12 +1095,12 @@ void main() {
       final details = plan.map((row) => '${row['detail']}').join(' ');
       expect(details, contains('idx_sessions_expires_at'));
 
-      final deleted = database.deleteExpiredSessions(now: zeroMicro);
+      final deleted = database.auth.deleteExpiredSessions(now: zeroMicro);
       expect(deleted, 1);
-      expect(database.getSession('expired', now: zeroMicro), isNull);
-      expect(database.getSession('active', now: zeroMicro), isNotNull);
+      expect(database.auth.getSession('expired', now: zeroMicro), isNull);
+      expect(database.auth.getSession('active', now: zeroMicro), isNotNull);
 
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -911,7 +1110,7 @@ void main() {
         isAdult: false,
         updatedAt: zeroMicro,
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -921,7 +1120,7 @@ void main() {
         isAdult: false,
         updatedAt: withMicro,
       );
-      final ordered = database.listLibraryItems(allowAdult: false);
+      final ordered = database.library.listLibraryItems(allowAdult: false);
       expect(ordered.map((item) => item.externalId).toList(), <String>[
         '2',
         '1',
@@ -929,11 +1128,11 @@ void main() {
     });
 
     test('transitionIfAccepted atomically blocks available -> failed', () {
-      final user = database.createInitialAdmin(
+      final user = database.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
       );
-      final created = database.createMediaRequest(
+      final created = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -945,7 +1144,7 @@ void main() {
         status: RequestStatus.available,
         progressPercent: 100,
       );
-      final rejected = database.transitionIfAccepted(
+      final rejected = database.requests.transitionIfAccepted(
         created.id,
         predicate: (current) => RequestService.acceptsFulfillmentUpdate(
           current,
@@ -957,7 +1156,7 @@ void main() {
         error: 'should not overwrite terminal available',
       );
       expect(rejected, isNull);
-      final persisted = database.getMediaRequestById(created.id)!;
+      final persisted = database.requests.getMediaRequestById(created.id)!;
       expect(persisted.status, RequestStatus.available);
       expect(persisted.error, isNull);
     });
@@ -1172,9 +1371,12 @@ void main() {
         // deleteExpiredSessions must cleanly purge the migrated expired row
         // while preserving the active row with a later microsecond timestamp.
         final cutoff = DateTime.utc(2026, 5, 1, 12, 0, 0, 123);
-        expect(migrated.deleteExpiredSessions(now: cutoff), 1);
-        expect(migrated.getSession('legacy-expired', now: cutoff), isNull);
-        expect(migrated.getSession('legacy-active', now: cutoff), isNotNull);
+        expect(migrated.auth.deleteExpiredSessions(now: cutoff), 1);
+        expect(migrated.auth.getSession('legacy-expired', now: cutoff), isNull);
+        expect(
+          migrated.auth.getSession('legacy-active', now: cutoff),
+          isNotNull,
+        );
       } finally {
         migrated.close();
       }
@@ -1182,38 +1384,38 @@ void main() {
 
     test('throttles api_key last_used_at updates and preserves library deep links on conflict', () {
       final baseTime = DateTime.utc(2026, 6, 1, 12);
-      final user = database.createInitialAdmin(
+      final user = database.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         now: baseTime,
       );
-      final key = database.createApiKey(
+      final key = database.auth.createApiKey(
         userId: user.id,
         name: 'key-1',
         keyPrefix: 'us_1234567',
         keyHash: sha256Hex('us_1234567_raw'),
         now: baseTime,
       );
-      database.touchApiKeyLastUsed(key.id, now: baseTime);
-      expect(database.getApiKeyByHash(key.keyHash)!.lastUsedAt, baseTime);
-      database.touchApiKeyLastUsed(
+      database.auth.touchApiKeyLastUsed(key.id, now: baseTime);
+      expect(database.auth.getApiKeyByHash(key.keyHash)!.lastUsedAt, baseTime);
+      database.auth.touchApiKeyLastUsed(
         key.id,
         now: baseTime.add(const Duration(seconds: 30)),
       );
-      expect(database.getApiKeyByHash(key.keyHash)!.lastUsedAt, baseTime);
+      expect(database.auth.getApiKeyByHash(key.keyHash)!.lastUsedAt, baseTime);
       final later = baseTime.add(const Duration(seconds: 60));
-      database.touchApiKeyLastUsed(key.id, now: later);
-      expect(database.getApiKeyByHash(key.keyHash)!.lastUsedAt, later);
+      database.auth.touchApiKeyLastUsed(key.id, now: later);
+      expect(database.auth.getApiKeyByHash(key.keyHash)!.lastUsedAt, later);
 
       database
-        ..createInstance(
+        ..instances.createInstance(
           id: 'jellyfin-1',
           kind: ServiceInstanceKind.jellyfin,
           name: 'Jellyfin',
           baseUrl: 'http://jellyfin:8096',
           now: baseTime,
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'radarr-1',
           kind: ServiceInstanceKind.radarr,
           name: 'Radarr',
@@ -1225,7 +1427,7 @@ void main() {
         providerId: 'tmdb',
         externalId: '321',
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: mediaId,
         title: 'Example Film',
         isAdult: false,
@@ -1235,7 +1437,7 @@ void main() {
         capabilitiesState: const <String, Object?>{'lrcMode': 'en'},
         updatedAt: baseTime,
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: mediaId,
         title: 'Example Film Updated',
         isAdult: false,
@@ -1245,7 +1447,7 @@ void main() {
         capabilitiesState: const <String, Object?>{},
         updatedAt: later,
       );
-      final merged = database.getLibraryItem(mediaId)!;
+      final merged = database.library.getLibraryItem(mediaId)!;
       expect(merged.title, 'Example Film Updated');
       expect(merged.instanceId, 'jellyfin-1');
       expect(merged.playbackUrl, 'https://watch.example.com/item/321');
@@ -1253,7 +1455,7 @@ void main() {
       expect(merged.capabilitiesState['lrcMode'], 'en');
 
       // Same-instance update clears playbackUrl, coverRef, and capabilitiesState.
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: mediaId,
         title: 'Example Film Cleared',
         isAdult: false,
@@ -1263,14 +1465,14 @@ void main() {
         capabilitiesState: const <String, Object?>{},
         updatedAt: later.add(const Duration(seconds: 1)),
       );
-      final cleared = database.getLibraryItem(mediaId)!;
+      final cleared = database.library.getLibraryItem(mediaId)!;
       expect(cleared.instanceId, 'jellyfin-1');
       expect(cleared.playbackUrl, isNull);
       expect(cleared.coverRef, isNull);
       expect(cleared.capabilitiesState, isEmpty);
 
       // Migrating between instances without playback/capabilities updates instanceId.
-      database.createInstance(
+      database.instances.createInstance(
         id: 'radarr-2',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr 2',
@@ -1282,34 +1484,37 @@ void main() {
         providerId: 'tmdb',
         externalId: '654',
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: migratedId,
         title: 'Migrating Film',
         isAdult: false,
         instanceId: 'radarr-1',
         updatedAt: baseTime,
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: migratedId,
         title: 'Migrating Film',
         isAdult: false,
         instanceId: 'radarr-2',
         updatedAt: later,
       );
-      expect(database.getLibraryItem(migratedId)!.instanceId, 'radarr-2');
+      expect(
+        database.library.getLibraryItem(migratedId)!.instanceId,
+        'radarr-2',
+      );
 
       expect(
-        () => database.updateUser(user.id, email: '   '),
+        () => database.users.updateUser(user.id, email: '   '),
         throwsA(isA<ValidationError>()),
       );
-      final req = database.createMediaRequest(
+      final req = database.requests.createMediaRequest(
         mediaId: mediaId,
         title: 'Example Film',
         isAdult: false,
         now: baseTime,
       );
       expect(
-        () => database.updateMediaRequest(req.id, message: '   '),
+        () => database.requests.updateMediaRequest(req.id, message: '   '),
         throwsA(isA<ValidationError>()),
       );
     });
@@ -1318,7 +1523,7 @@ void main() {
       final tempDir = createPackageTestTempDir('uniseerr_v3_mig_');
       final dbPath = path.join(tempDir.path, 'UniSeerr.db');
       final opener = UniseerrDatabase.open(dbPath);
-      final u = opener.createInitialAdmin(
+      final u = opener.users.createInitialAdmin(
         username: 'mig-admin',
         displayName: 'Mig Admin',
       );

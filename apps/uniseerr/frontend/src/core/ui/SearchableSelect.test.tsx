@@ -2,7 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { describe, expect, it } from 'vitest';
-import { SearchableSelect } from './SearchableSelect';
+import { SearchableSelect } from '@uniseerr/arr-ui/primitives';
 
 function ControlledSelect() {
   const [value, setValue] = useState('');

@@ -1,11 +1,12 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from './App';
+import { InkarrRoutes } from './App';
 import { jsonResponse } from './test/http_fixtures';
+import { renderWithProviders } from './test/renderWithProviders';
 
 function mockEmptyShellEndpoints(url: string): Response | null {
-  if (url === '/api/v1/library?page=1&limit=50') {
+  if (url === '/api/v1/library?page=1&limit=200') {
     return jsonResponse({ items: [] });
   }
   if (url === '/api/v1/queue') {
@@ -23,7 +24,6 @@ function mockEmptyShellEndpoints(url: string): Response | null {
 describe('App shell, theme, and external authentication mode', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    window.history.replaceState({}, '', '/');
   });
 
   it('renders external authentication notice with Retry and no password inputs when unauthenticated', async () => {
@@ -43,7 +43,9 @@ describe('App shell, theme, and external authentication mode', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    const { container } = render(<App />);
+    const { container } = renderWithProviders(<InkarrRoutes />, {
+      initialEntries: ['/library'],
+    });
 
     expect(
       await screen.findByRole('heading', { name: 'External Authentication Required' }),
@@ -53,9 +55,7 @@ describe('App shell, theme, and external authentication mode', () => {
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
     expect(document.documentElement.dataset.accent).toBe('emerald');
 
-    const retryButton = screen.getByRole('button', { name: 'Retry' });
-    await user.click(retryButton);
-
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => {
       expect(statusCalls).toBe(2);
     });
@@ -77,16 +77,28 @@ describe('App shell, theme, and external authentication mode', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    renderWithProviders(<InkarrRoutes />, { initialEntries: ['/library'] });
 
     expect(await screen.findByText('proxy-user')).toBeInTheDocument();
     expect(screen.queryAllByRole('button', { name: /sign out/i })).toHaveLength(0);
     expect(document.documentElement.dataset.accent).toBe('emerald');
   });
 
-  it('wires queueCount, reviewCount, portrait aspect, libraryKeys, and queuedKeys into ArrAppShell and ArrBrowseView', async () => {
+  it('wires live queueCount, reviewCount, portrait aspect, libraryKeys, and queuedKeys through shared React Query cache', async () => {
     const user = userEvent.setup();
     const sha = 'a'.repeat(64);
+    const jobs: Array<Record<string, unknown>> = [
+      { id: 1, jobType: 'import', status: 'running', payload: {} },
+    ];
+    const requests: Array<Record<string, unknown>> = [
+      {
+        remoteRequestId: 'req-1',
+        title: 'Queued Request',
+        status: 'queued',
+        progressPercent: 10,
+        stage: 'queued',
+      },
+    ];
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -98,7 +110,7 @@ describe('App shell, theme, and external authentication mode', () => {
           username: 'curator',
         });
       }
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -112,29 +124,24 @@ describe('App shell, theme, and external authentication mode', () => {
         });
       }
       if (url === '/api/v1/queue') {
-        return jsonResponse({
-          items: [
-            { id: 1, jobType: 'import', status: 'running', payload: {} },
-          ],
-        });
+        return jsonResponse({ items: jobs });
       }
       if (url === '/api/v1/requests' && (!init?.method || init.method === 'GET')) {
-        return jsonResponse({
-          items: [
-            {
-              remoteRequestId: 'req-1',
-              title: 'Queued Request',
-              status: 'queued',
-              progressPercent: 10,
-              stage: 'queued',
-            },
-          ],
-        });
+        return jsonResponse({ items: requests });
       }
       if (url === '/api/v1/requests' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { providerId: string; externalId: string; title: string };
+        requests.push({
+          remoteRequestId: 'req-2',
+          title: body.title,
+          status: 'queued',
+          libraryExternalId: `${body.providerId}:${body.externalId}`,
+          progressPercent: 0,
+          stage: 'queued',
+        });
         return jsonResponse({
           remoteRequestId: 'req-2',
-          title: 'New Discover Manga',
+          title: body.title,
           status: 'queued',
           progressPercent: 0,
           stage: 'queued',
@@ -188,15 +195,15 @@ describe('App shell, theme, and external authentication mode', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    renderWithProviders(<InkarrRoutes />, { initialEntries: ['/library'] });
 
     const primaryNav = await screen.findByRole('navigation', { name: 'Primary navigation' });
     await waitFor(() => {
-      expect(within(primaryNav).getByRole('button', { name: /Queue\s+2/i })).toBeInTheDocument();
-      expect(within(primaryNav).getByRole('button', { name: /Extensions\s+1/i })).toBeInTheDocument();
+      expect(within(primaryNav).getByRole('link', { name: /Queue\s+2/i })).toHaveAttribute('href', '/queue');
+      expect(within(primaryNav).getByRole('link', { name: /Extensions\s+1/i })).toHaveAttribute('href', '/extensions');
     });
 
-    await user.click(within(primaryNav).getByRole('button', { name: /Browse/i }));
+    await user.click(within(primaryNav).getByRole('link', { name: /Browse/i }));
 
     expect(await screen.findByText('Existing Library Manga')).toBeInTheDocument();
     const existingCard = screen.getByText('Existing Library Manga').closest('article')!;
@@ -215,11 +222,11 @@ describe('App shell, theme, and external authentication mode', () => {
       expect(
         within(newCard).getByRole('button', { name: 'Queue New Discover Manga' }),
       ).toBeDisabled();
-      expect(within(primaryNav).getByRole('button', { name: /Queue\s+3/i })).toBeInTheDocument();
+      expect(within(primaryNav).getByRole('link', { name: /Queue\s+3/i })).toBeInTheDocument();
     });
   });
 
-  it('keeps active unpromoted job mediaKey across Queue -> Browse and cancels stale badge fetches on logout', async () => {
+  it('preserves deep link across 401 session reset and cancels stale badge fetches on logout', async () => {
     const user = userEvent.setup();
     let authenticated = true;
     let queueCalls = 0;
@@ -250,37 +257,15 @@ describe('App shell, theme, and external authentication mode', () => {
           username: 'bob',
         });
       }
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({ items: [] });
       }
       if (url === '/api/v1/requests') {
-        return jsonResponse({
-          items: authenticated && queueCalls <= 2
-            ? [{ remoteRequestId: 'req-unpromoted', status: 'queued' }]
-            : [],
-        });
+        return jsonResponse({ items: [] });
       }
       if (url === '/api/v1/queue') {
         queueCalls += 1;
-        if (queueCalls <= 2) {
-          return jsonResponse({
-            items: [
-              {
-                id: 7,
-                jobType: 'fulfill_request',
-                status: 'running',
-                payload: {
-                  request: {
-                    providerId: 'anilist',
-                    externalId: 'UNPROMOTED-7',
-                    title: 'Unpromoted Manga',
-                  },
-                },
-              },
-            ],
-          });
-        }
-        if (queueCalls === 3) {
+        if (queueCalls === 1) {
           return new Promise<Response>((resolve) => {
             resolveStaleQueue = resolve;
           });
@@ -290,56 +275,23 @@ describe('App shell, theme, and external authentication mode', () => {
       if (url === '/api/v1/extensions') {
         extCalls += 1;
         if (extCalls === 1) {
-          return jsonResponse({ items: [] });
-        }
-        if (extCalls === 2) {
           return new Promise<Response>((resolve) => {
             resolveStaleExtensions = resolve;
           });
         }
         return jsonResponse({ items: [] });
       }
-      if (url === '/api/v1/system/status') {
-        return jsonResponse({
-          providers: [{ id: 'anilist', name: 'AniList', enabled: true, ecosystem: 'aidoku' }],
-        });
-      }
-      if (url.startsWith('/api/v1/catalog/browse?')) {
-        return jsonResponse({
-          items: [
-            {
-              providerId: 'anilist',
-              externalId: 'UNPROMOTED-7',
-              title: 'Unpromoted Manga',
-              contentRating: 'safe',
-            },
-          ],
-          hasMore: false,
-        });
-      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
-
-    const primaryNav = await screen.findByRole('navigation', { name: 'Primary navigation' });
-    await waitFor(() => {
-      expect(within(primaryNav).getByRole('button', { name: /Queue/i })).toHaveTextContent('2');
+    const { router } = renderWithProviders(<InkarrRoutes />, {
+      initialEntries: ['/queue?tab=history'],
     });
 
-    // Visit Queue while unpromoted job has no libraryExternalId, then return to Browse.
-    await user.click(within(primaryNav).getByRole('button', { name: /Queue/i }));
-    await screen.findByRole('button', { name: 'Cancel request req-unpromoted' });
-    await user.click(within(primaryNav).getByRole('button', { name: 'Browse' }));
-    const unpromotedCard = (await screen.findByText('Unpromoted Manga')).closest('article')!;
-    expect(within(unpromotedCard).getAllByText('Queued').length).toBeGreaterThanOrEqual(1);
-
-    // Mount Extensions (fires extCalls === 2) and Queue (fires queueCalls === 3), then sign out before they resolve.
-    await user.click(within(primaryNav).getByRole('button', { name: 'Extensions' }));
-    await user.click(within(primaryNav).getByRole('button', { name: /Queue/i }));
+    expect(await screen.findByText('alice')).toBeInTheDocument();
     await waitFor(() => {
-      expect(extCalls).toBe(2);
-      expect(queueCalls).toBe(3);
+      expect(queueCalls).toBe(1);
+      expect(extCalls).toBe(1);
     });
 
     await user.click(screen.getAllByRole('button', { name: /sign out/i })[0]);
@@ -349,6 +301,8 @@ describe('App shell, theme, and external authentication mode', () => {
     await user.type(screen.getByLabelText('Password'), 'password-1234');
     await user.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(await screen.findByText('bob')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/queue');
+    expect(router.state.location.search).toBe('?tab=history');
 
     resolveStaleQueue(
       jsonResponse({
@@ -377,14 +331,14 @@ describe('App shell, theme, and external authentication mode', () => {
 
     const navAfterRelogin = screen.getByRole('navigation', { name: 'Primary navigation' });
     await waitFor(() => {
-      expect(queueCalls).toBeGreaterThanOrEqual(4);
-      expect(extCalls).toBeGreaterThanOrEqual(3);
+      expect(queueCalls).toBeGreaterThanOrEqual(2);
+      expect(extCalls).toBeGreaterThanOrEqual(2);
     });
-    expect(within(navAfterRelogin).getByRole('button', { name: 'Queue' })).not.toHaveTextContent(
+    expect(within(navAfterRelogin).getByRole('link', { name: 'Queue' })).not.toHaveTextContent(
       '1',
     );
     expect(
-      within(navAfterRelogin).getByRole('button', { name: 'Extensions' }),
+      within(navAfterRelogin).getByRole('link', { name: 'Extensions' }),
     ).not.toHaveTextContent('1');
   });
 });

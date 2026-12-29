@@ -6,14 +6,13 @@ import 'package:logging/logging.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 import 'package:uniseerr_providers/uniseerr_providers.dart';
 
-import '../config/uniseerr_config.dart';
 import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
 import 'blocklist_service.dart';
+import 'catalog_enricher.dart';
 import 'cover_store.dart';
-import 'integration_service.dart';
 import 'metadata_extension_service.dart';
 import 'portal_serializers.dart';
 
@@ -37,8 +36,8 @@ final class _DiscoverRailTask {
 }
 
 /// Unified multi-domain discovery, omnisearch, provider browse, and item detail
-/// backed exclusively by enabled, approved metadata extensions and
-/// SFW/adult-partitioned [TtlCache].
+/// backed exclusively by enabled, approved metadata extensions, batched
+/// [CatalogEnricher] enrichment, and SFW/adult-partitioned [TtlCache].
 class DiscoverService {
   static const int defaultRailLimit = 6;
   static const int maxRailLimit = 24;
@@ -47,8 +46,6 @@ class DiscoverService {
 
   DiscoverService({
     required this.database,
-    required this.config,
-    required this.integrationService,
     required this.coverStore,
     this.metadataExtensionService,
     this.blocklistService,
@@ -63,29 +60,31 @@ class DiscoverService {
              maxEntries: 500,
              defaultTtl: const Duration(minutes: 5),
            ),
+       _enricher = CatalogEnricher(
+         database: database,
+         coverStore: coverStore,
+         blocklistService: blocklistService,
+       ),
        _extensionGate = ConcurrencyGate(extensionConcurrency),
        _redactor = redactor ?? SecretRedactor(),
        _logger = logger ?? Logger('uniseerr.discover');
 
   final UniseerrDatabase database;
-  final UniseerrConfig config;
-  final IntegrationService integrationService;
   final CoverStore coverStore;
   final MetadataExtensionService? metadataExtensionService;
   final BlocklistService? blocklistService;
   final Duration extensionTimeout;
   final int extensionConcurrency;
+  final CatalogEnricher _enricher;
   final ConcurrencyGate _extensionGate;
   final TtlCache<String, Object?> cache;
   final SecretRedactor _redactor;
   final Logger _logger;
 
-  /// Clears all cached discovery responses (called when adult policy or
-  /// installed extensions change).
+  /// Clears all cached discovery responses.
   void invalidateCache() => cache.clear();
 
-  /// Returns safe public metadata for enabled, approved discovery providers
-  /// respecting [AdultPolicy].
+  /// Returns safe public metadata for enabled, approved discovery providers.
   Future<List<Map<String, Object?>>> listProviders({
     required bool serverAllowAdult,
     required bool userAllowAdult,
@@ -137,17 +136,8 @@ class DiscoverService {
     final requestedType = normalizedFilter == 'all'
         ? null
         : MediaType.tryParse(normalizedFilter);
-    if (normalizedFilter != 'all' && requestedType == null) {
-      return const <String, Object?>{
-        'rails': <Map<String, Object?>>[],
-        'items': <Map<String, Object?>>[],
-        'failedProviders': <Map<String, Object?>>[],
-        'providerCounts': <String, int>{},
-        'totalRails': 0,
-        'hasMoreRails': false,
-      };
-    }
-    if (requestedType != null && !enabledDomains.contains(requestedType)) {
+    if ((normalizedFilter != 'all' && requestedType == null) ||
+        (requestedType != null && !enabledDomains.contains(requestedType))) {
       return const <String, Object?>{
         'rails': <Map<String, Object?>>[],
         'items': <Map<String, Object?>>[],
@@ -176,10 +166,6 @@ class DiscoverService {
       rails = cached.rails;
       totalRails = cached.totalRails;
       hasMoreRails = cached.hasMoreRails;
-    } else if (cached is List<Map<String, Object?>>) {
-      rails = cached;
-      totalRails = cached.length;
-      hasMoreRails = false;
     } else {
       final fetched = await _fetchExtensionDiscoverRails(
         normalizedFilter: normalizedFilter,
@@ -205,7 +191,18 @@ class DiscoverService {
       }
     }
 
-    final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
+    final candidateIds = <CanonicalMediaId>{
+      for (final rail in rails)
+        for (final item in rail['items'] as List<CatalogItem>)
+          if (enabledDomains.contains(item.id.mediaType) &&
+              (requestedType == null || item.id.mediaType == requestedType))
+            item.id,
+    };
+    final snapshot = _enricher.loadSnapshot(
+      candidateIds,
+      effectiveAdult: effectiveAdult,
+    );
+
     final overlaidRails = <Map<String, Object?>>[];
     final flatItems = <Map<String, Object?>>[];
     final seenFlatKeys = <String>{};
@@ -220,7 +217,7 @@ class DiscoverService {
         if (requestedType != null && item.id.mediaType != requestedType) {
           continue;
         }
-        final itemIsAdult = _isItemAdult(item, libraryCache: libraryCache);
+        final itemIsAdult = _enricher.isItemAdult(item, snapshot: snapshot);
         if (!AdultPolicy.canView(
           isAdult: itemIsAdult,
           serverAllowAdult: serverAllowAdult,
@@ -228,11 +225,11 @@ class DiscoverService {
         )) {
           continue;
         }
-        final serialized = _serializeCatalogItem(
+        final serialized = _enricher.serializeItem(
           item,
+          snapshot: snapshot,
           effectiveAdult: effectiveAdult,
-          isAdultOverride: itemIsAdult,
-          libraryCache: libraryCache,
+          isAdult: itemIsAdult,
         );
         visible.add(serialized);
         if (seenFlatKeys.add(item.id.key)) {
@@ -262,8 +259,7 @@ class DiscoverService {
     };
   }
 
-  /// Performs unified omnisearch across enabled, approved metadata extensions
-  /// using adult-partitioned caching.
+  /// Performs unified omnisearch across enabled, approved metadata extensions.
   Future<Map<String, Object?>> search({
     required String query,
     String? mediaTypeFilter,
@@ -284,8 +280,7 @@ class DiscoverService {
   }
 
   /// Performs unified omnisearch and also reports whether any upstream search
-  /// failed so callers avoid treating transient outages as genuine empty
-  /// result sets.
+  /// failed.
   Future<({Map<String, Object?> response, bool hasUpstreamError})>
   searchWithStatus({
     required String query,
@@ -368,40 +363,16 @@ class DiscoverService {
       }
     }
 
-    final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
-    final visible = <Map<String, Object?>>[];
     final providerCounts = <String, int>{};
-    for (final item in items) {
-      if (!enabledDomains.contains(item.id.mediaType)) {
-        continue;
-      }
-      if (parsedType != null && item.id.mediaType != parsedType) {
-        continue;
-      }
-      if (normalizedProvider != null &&
-          normalizedProvider.isNotEmpty &&
-          item.id.providerId.toLowerCase() != normalizedProvider) {
-        continue;
-      }
-      final itemIsAdult = _isItemAdult(item, libraryCache: libraryCache);
-      if (!AdultPolicy.canView(
-        isAdult: itemIsAdult,
-        serverAllowAdult: serverAllowAdult,
-        userAllowAdult: userAllowAdult,
-      )) {
-        continue;
-      }
-      visible.add(
-        _serializeCatalogItem(
-          item,
-          effectiveAdult: effectiveAdult,
-          isAdultOverride: itemIsAdult,
-          libraryCache: libraryCache,
-        ),
-      );
-      final providerKey = item.id.providerId.toLowerCase();
-      providerCounts[providerKey] = (providerCounts[providerKey] ?? 0) + 1;
-    }
+    final visible = _enricher.enrichList(
+      items,
+      enabledDomains: enabledDomains,
+      requiredMediaType: parsedType,
+      requiredProviderId: normalizedProvider,
+      serverAllowAdult: serverAllowAdult,
+      userAllowAdult: userAllowAdult,
+      providerCounts: providerCounts,
+    );
     return (
       response: <String, Object?>{
         'items': visible,
@@ -500,37 +471,14 @@ class DiscoverService {
         cache.set(cacheKey, items);
       }
     }
-    final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
-    final visible = <Map<String, Object?>>[];
-    for (final item in items) {
-      if (!enabledDomains.contains(item.id.mediaType)) {
-        continue;
-      }
-      if (parsedType != null && item.id.mediaType != parsedType) {
-        continue;
-      }
-      if (normalizedProvider != null &&
-          normalizedProvider.isNotEmpty &&
-          item.id.providerId.toLowerCase() != normalizedProvider) {
-        continue;
-      }
-      final itemIsAdult = _isItemAdult(item, libraryCache: libraryCache);
-      if (!AdultPolicy.canView(
-        isAdult: itemIsAdult,
-        serverAllowAdult: serverAllowAdult,
-        userAllowAdult: userAllowAdult,
-      )) {
-        continue;
-      }
-      visible.add(
-        _serializeCatalogItem(
-          item,
-          effectiveAdult: effectiveAdult,
-          isAdultOverride: itemIsAdult,
-          libraryCache: libraryCache,
-        ),
-      );
-    }
+    final visible = _enricher.enrichList(
+      items,
+      enabledDomains: enabledDomains,
+      requiredMediaType: parsedType,
+      requiredProviderId: normalizedProvider,
+      serverAllowAdult: serverAllowAdult,
+      userAllowAdult: userAllowAdult,
+    );
     return <String, Object?>{
       'items': visible,
       'failedProviders': failedProviders,
@@ -556,9 +504,8 @@ class DiscoverService {
         code: 'domain_disabled',
       );
     }
-    final libraryCache = <CanonicalMediaId, LibraryItemRecord?>{};
     if (!AdultPolicy.canView(
-      isAdult: _isLocallyAdult(mediaId, libraryCache: libraryCache),
+      isAdult: _enricher.isLocallyAdult(mediaId),
       serverAllowAdult: serverAllowAdult,
       userAllowAdult: userAllowAdult,
     )) {
@@ -575,9 +522,12 @@ class DiscoverService {
     if (detail == null) {
       throw NotFoundError('Catalog item "${mediaId.key}" was not found.');
     }
-    libraryCache.clear();
+    final snapshot = _enricher.loadSnapshot(<CanonicalMediaId>[
+      mediaId,
+    ], effectiveAdult: effectiveAdult);
     final effectiveItemIsAdult =
-        detail.isAdult || _isLocallyAdult(mediaId, libraryCache: libraryCache);
+        detail.isAdult ||
+        _enricher.isLocallyAdultFromSnapshot(mediaId, snapshot: snapshot);
     if (!AdultPolicy.canView(
       isAdult: effectiveItemIsAdult,
       serverAllowAdult: serverAllowAdult,
@@ -589,13 +539,13 @@ class DiscoverService {
       );
     }
 
-    final baseItem = _serializeCatalogItem(
+    final baseItem = _enricher.serializeItem(
       detail.toSummary(),
+      snapshot: snapshot,
       effectiveAdult: effectiveAdult,
-      isAdultOverride: effectiveItemIsAdult,
-      libraryCache: libraryCache,
+      isAdult: effectiveItemIsAdult,
     );
-    final libraryItem = _lookupLibraryItem(mediaId, libraryCache);
+    final libraryItem = snapshot.libraryById[mediaId];
     final visibleLibraryItem =
         libraryItem != null && (!libraryItem.isAdult || effectiveAdult)
         ? libraryItem
@@ -603,7 +553,7 @@ class DiscoverService {
     final availableSeasons = _extractAvailableSeasons(visibleLibraryItem);
     final normalizedExternalIds = _normalizeExternalIds(detail.externalIds);
     final activeRequests = detail.seasons.isNotEmpty
-        ? database.listActiveRequestsForMedia(
+        ? database.requests.listActiveRequestsForMedia(
             mediaId,
             allowAdult: effectiveAdult,
           )
@@ -965,27 +915,29 @@ class DiscoverService {
           }
         }
       }
-      final result = await _invokeExtensionSafely(
-        match,
-        'browse',
-        <String, Object?>{
-          ...?matchedRail?.params,
-          'rail': ?(matchedRail?.id ?? rail),
-          if (query != null && query.isNotEmpty) 'query': query,
-          'page': page,
-          'limit': limit,
-          'perPage': limit,
-          if (effectiveType != null) ...<String, Object?>{
-            'mediaType': effectiveType.wireValue,
-            'type': effectiveType.wireValue.toUpperCase(),
+      final result = await _extensionGate.run(
+        () => _invokeExtensionSafely(
+          match,
+          'browse',
+          <String, Object?>{
+            ...?matchedRail?.params,
+            'rail': ?(matchedRail?.id ?? rail),
+            if (query != null && query.isNotEmpty) 'query': query,
+            'page': page,
+            'limit': limit,
+            'perPage': limit,
+            if (effectiveType != null) ...<String, Object?>{
+              'mediaType': effectiveType.wireValue,
+              'type': effectiveType.wireValue.toUpperCase(),
+            },
+            'allowAdult': allowAdult,
+            if (!allowAdult) 'isAdult': false,
           },
-          'allowAdult': allowAdult,
-          if (!allowAdult) 'isAdult': false,
-        },
-        fallbackMediaType: effectiveType,
-        allowAdult: allowAdult,
-        enabledDomains: enabledDomains,
-        failedById: failedById,
+          fallbackMediaType: effectiveType,
+          allowAdult: allowAdult,
+          enabledDomains: enabledDomains,
+          failedById: failedById,
+        ),
       );
       return (
         items: result.items,
@@ -1152,56 +1104,88 @@ class DiscoverService {
         !extension.manifest.media.contains(mediaId.mediaType.wireValue)) {
       return null;
     }
-    final host = await service.getHost(extension.record.id);
-    try {
-      final raw = await host
-          .invoke('detail', <String, Object?>{
-            'id': mediaId.externalId,
-            'mediaType': mediaId.mediaType.wireValue,
-            'type': mediaId.mediaType.wireValue.toUpperCase(),
-            'allowAdult': allowAdult,
-            if (!allowAdult) 'isAdult': false,
-          })
-          .timeout(extensionTimeout);
-      final rawItems = raw['items'];
-      if (rawItems is! List || rawItems.isEmpty) {
-        return null;
-      }
-      final first = rawItems.first;
-      if (first is! Map) {
-        return null;
-      }
-      final normalized = _normalizeExtensionItemMap(
-        Map<String, Object?>.from(first),
-        extension: extension,
-        fallbackMediaType: mediaId.mediaType,
-      );
-      normalized['externalId'] = mediaId.externalId;
-      normalized['mediaType'] = mediaId.mediaType.wireValue;
-      normalized['providerId'] = extension.record.id;
-      final detail = CatalogDetail.fromJson(normalized);
-      if (extension.record.lastError != null) {
+    return _extensionGate.run(() async {
+      final host = await service.getHost(extension.record.id);
+      try {
+        final raw = await host
+            .invoke('detail', <String, Object?>{
+              'id': mediaId.externalId,
+              'mediaType': mediaId.mediaType.wireValue,
+              'type': mediaId.mediaType.wireValue.toUpperCase(),
+              'allowAdult': allowAdult,
+              if (!allowAdult) 'isAdult': false,
+            })
+            .timeout(extensionTimeout);
+        final rawItems = raw['items'];
+        if (rawItems is! List || rawItems.isEmpty) {
+          return null;
+        }
+        final first = rawItems.first;
+        if (first is! Map) {
+          return null;
+        }
+        final normalized = _normalizeExtensionItemMap(
+          Map<String, Object?>.from(first),
+          extension: extension,
+          fallbackMediaType: mediaId.mediaType,
+        );
+        normalized['externalId'] = mediaId.externalId;
+        normalized['mediaType'] = mediaId.mediaType.wireValue;
+        normalized['providerId'] = extension.record.id;
+        final detail = CatalogDetail.fromJson(normalized);
+        if (extension.record.lastError != null) {
+          service.recordExtensionError(
+            extension.record.id,
+            null,
+            expectedSha256: extension.record.expectedSha256,
+            matchApprovedSha256: true,
+            approvedSha256: extension.record.approvedSha256,
+          );
+        }
+        return detail;
+      } on TimeoutException {
         service.recordExtensionError(
           extension.record.id,
-          null,
+          'Timed out.',
           expectedSha256: extension.record.expectedSha256,
           matchApprovedSha256: true,
           approvedSha256: extension.record.approvedSha256,
         );
+        throw UpstreamError('Provider "${extension.record.id}" timed out.');
+      } on FormatException catch (error) {
+        final safeMessage = _safeShortError(error);
+        service.recordExtensionError(
+          extension.record.id,
+          safeMessage,
+          expectedSha256: extension.record.expectedSha256,
+          matchApprovedSha256: true,
+          approvedSha256: extension.record.approvedSha256,
+        );
+        _logger.warning(
+          'Metadata extension "${extension.record.id}" returned malformed detail data: '
+          '$safeMessage',
+        );
+        throw UpstreamError(
+          'Provider "${extension.record.id}" returned malformed detail data.',
+        );
+      } on Object catch (error) {
+        final safeMessage = _safeShortError(error);
+        service.recordExtensionError(
+          extension.record.id,
+          safeMessage,
+          expectedSha256: extension.record.expectedSha256,
+          matchApprovedSha256: true,
+          approvedSha256: extension.record.approvedSha256,
+        );
+        _logger.warning(
+          'Metadata extension "${extension.record.id}" failed during detail: '
+          '$safeMessage',
+        );
+        rethrow;
+      } finally {
+        host.close();
       }
-      return detail;
-    } on TimeoutException {
-      service.recordExtensionError(
-        extension.record.id,
-        'Timed out.',
-        expectedSha256: extension.record.expectedSha256,
-        matchApprovedSha256: true,
-        approvedSha256: extension.record.approvedSha256,
-      );
-      throw UpstreamError('Provider "${extension.record.id}" timed out.');
-    } finally {
-      host.close();
-    }
+    });
   }
 
   List<CatalogItem> _parseExtensionCatalogItems(
@@ -1287,116 +1271,6 @@ class DiscoverService {
       return trimmed;
     }
     return '${trimmed.substring(0, 157)}...';
-  }
-
-  LibraryItemRecord? _lookupLibraryItem(
-    CanonicalMediaId mediaId,
-    Map<CanonicalMediaId, LibraryItemRecord?> libraryCache,
-  ) {
-    if (libraryCache.containsKey(mediaId)) {
-      return libraryCache[mediaId];
-    }
-    final record = database.getLibraryItem(mediaId);
-    libraryCache[mediaId] = record;
-    return record;
-  }
-
-  bool _isItemAdult(
-    CatalogItem item, {
-    required Map<CanonicalMediaId, LibraryItemRecord?> libraryCache,
-  }) => item.isAdult || _isLocallyAdult(item.id, libraryCache: libraryCache);
-
-  bool _isLocallyAdult(
-    CanonicalMediaId mediaId, {
-    Map<CanonicalMediaId, LibraryItemRecord?>? libraryCache,
-  }) {
-    final libraryItem = libraryCache != null
-        ? _lookupLibraryItem(mediaId, libraryCache)
-        : database.getLibraryItem(mediaId);
-    return (libraryItem?.isAdult ?? false) ||
-        database.hasAdultRequestForMedia(mediaId) ||
-        coverStore.isMediaAdult(mediaId);
-  }
-
-  Map<String, Object?> _serializeCatalogItem(
-    CatalogItem item, {
-    required bool effectiveAdult,
-    bool? isAdultOverride,
-    required Map<CanonicalMediaId, LibraryItemRecord?> libraryCache,
-  }) {
-    final effectiveItemIsAdult =
-        isAdultOverride ?? _isItemAdult(item, libraryCache: libraryCache);
-    String? coverUrl;
-    if (item.coverRef != null && item.coverRef!.isNotEmpty) {
-      if (item.coverRef!.startsWith('/api/v1/covers/')) {
-        coverUrl = item.coverRef;
-      } else {
-        coverUrl = coverStore.registerCover(
-          mediaId: item.id,
-          isAdult: effectiveItemIsAdult,
-          remoteUrl: item.coverRef,
-        );
-      }
-    }
-    final libraryItem = _lookupLibraryItem(item.id, libraryCache);
-    final isBlocklisted = blocklistService?.isBlocklisted(item.id) == true;
-    final availability = _resolveAvailability(
-      item.id,
-      libraryItem: libraryItem,
-      effectiveAdult: effectiveAdult,
-      isBlocklisted: isBlocklisted,
-    );
-    final links = <Map<String, Object?>>[];
-    if (libraryItem != null &&
-        (!libraryItem.isAdult || effectiveAdult) &&
-        libraryItem.playbackUrl != null &&
-        libraryItem.playbackUrl!.isNotEmpty) {
-      final instance = libraryItem.instanceId != null
-          ? database.getInstanceById(libraryItem.instanceId!)
-          : null;
-      links.add(<String, Object?>{
-        'label': instance != null ? 'Open in ${instance.name}' : 'Open',
-        'service': instance?.name ?? (libraryItem.instanceId ?? 'media-server'),
-        'url': libraryItem.playbackUrl,
-      });
-    }
-    final serialized = PortalSerializers.mediaItem(
-      item,
-      coverUrl: coverUrl,
-      availabilityStatus: availability,
-      mediaServerLinks: links,
-    );
-    if (effectiveItemIsAdult) {
-      serialized['isAdult'] = true;
-    }
-    if (isBlocklisted) {
-      serialized['isBlocklisted'] = true;
-    }
-    return serialized;
-  }
-
-  String _resolveAvailability(
-    CanonicalMediaId mediaId, {
-    required LibraryItemRecord? libraryItem,
-    required bool effectiveAdult,
-    bool isBlocklisted = false,
-  }) {
-    if (libraryItem != null && (!libraryItem.isAdult || effectiveAdult)) {
-      return 'available';
-    }
-    final activeRequest = database.findActiveRequestForMedia(
-      mediaId,
-      allowAdult: effectiveAdult,
-    );
-    if (activeRequest != null) {
-      return activeRequest.status == RequestStatus.pending
-          ? 'pending'
-          : 'requested';
-    }
-    if (isBlocklisted) {
-      return 'blocklisted';
-    }
-    return 'none';
   }
 
   static bool _railMatchesDiscoverFilter(

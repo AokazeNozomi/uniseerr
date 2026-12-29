@@ -197,12 +197,12 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    final admin = database.createInitialAdmin(
+    final admin = database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
       allowAdult: false,
     );
-    final user = database.createUser(
+    final user = database.users.createUser(
       username: 'member',
       displayName: 'Member',
       role: UserRole.user,
@@ -217,28 +217,28 @@ Future<void> main() async {
             as String;
 
     database
-      ..createInstance(
+      ..instances.createInstance(
         id: 'radarr-1',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr',
         baseUrl: 'http://radarr:7878',
         apiKey: 'r-key',
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'sonarr-1',
         kind: ServiceInstanceKind.sonarr,
         name: 'Sonarr',
         baseUrl: 'http://sonarr:8989',
         apiKey: 's-key',
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'scryer-1',
         kind: ServiceInstanceKind.scryer,
         name: 'Scryer',
         baseUrl: 'http://scryer:8080',
         apiKey: 'sc-key',
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'inkarr-1',
         kind: ServiceInstanceKind.inkarr,
         name: 'Inkarr',
@@ -246,7 +246,7 @@ Future<void> main() async {
         apiKey: 'i-key',
         webhookSecret: 'test-hook',
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'phonarr-1',
         kind: ServiceInstanceKind.phonarr,
         name: 'Phonarr',
@@ -378,7 +378,8 @@ Future<void> main() async {
         final result =
             jsonDecode(await response.readAsString()) as Map<String, dynamic>;
         expect(result['status'], 'downloading');
-        expect(result['progressPercent'], 15.0);
+        expect(result['progress'], 15.0);
+        expect(result.containsKey('progressPercent'), isFalse);
       }
     }
     expect(capturedCalls, contains('POST sonarr/api/v3/series'));
@@ -492,9 +493,9 @@ Future<void> main() async {
     });
 
     final database = UniseerrDatabase.inMemory()
-      ..setSetting('allowAdultContent', 'true')
-      ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-      ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult');
+      ..settings.set('allowAdultContent', 'true')
+      ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+      ..settings.set('adultWebhookUrl', 'https://hooks.example.com/adult');
     final app = UniseerrApp.create(
       config: UniseerrConfig(
         configDir: tempDir.path,
@@ -509,18 +510,18 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    final adminAdult = database.createInitialAdmin(
+    final adminAdult = database.users.createInitialAdmin(
       username: 'admin-adult',
       displayName: 'Adult Admin',
       allowAdult: true,
     );
-    final adminSfw = database.createUser(
+    final adminSfw = database.users.createUser(
       username: 'admin-sfw',
       displayName: 'SFW Admin',
       role: UserRole.admin,
       allowAdult: false,
     );
-    final memberSfw = database.createUser(
+    final memberSfw = database.users.createUser(
       username: 'member-sfw',
       displayName: 'SFW Member',
       role: UserRole.user,
@@ -540,7 +541,7 @@ Future<void> main() async {
             as String;
 
     database
-      ..createInstance(
+      ..instances.createInstance(
         id: 'radarr-sfw',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr SFW',
@@ -549,7 +550,7 @@ Future<void> main() async {
         mediaTypes: const <MediaType>[MediaType.movie],
         isAdult: false,
       )
-      ..createInstance(
+      ..instances.createInstance(
         id: 'radarr-adult',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr Adult',
@@ -580,7 +581,7 @@ Future<void> main() async {
     };
     final pendingBySource = <String, MediaRequestRecord>{
       for (final entry in sources.entries)
-        entry.key: database.createMediaRequest(
+        entry.key: database.requests.createMediaRequest(
           mediaId: entry.value,
           title: 'Pending ${entry.key}',
           isAdult: false,
@@ -589,7 +590,7 @@ Future<void> main() async {
         ),
     };
 
-    database.upsertLibraryItem(
+    database.library.upsertLibraryItem(
       id: sources['library']!,
       title: 'Adult Library Entry',
       isAdult: true,
@@ -599,7 +600,7 @@ Future<void> main() async {
       isAdult: true,
       remoteUrl: 'https://image.tmdb.org/t/p/w500/602.jpg',
     );
-    database.createMediaRequest(
+    database.requests.createMediaRequest(
       mediaId: sources['request']!,
       title: 'Sibling Adult Request',
       isAdult: true,
@@ -616,7 +617,9 @@ Future<void> main() async {
         throwsA(isA<ForbiddenError>()),
         reason: 'SFW admin must not approve ${entry.key}-ratcheted request',
       );
-      final afterDenied = database.getMediaRequestById(entry.value.id)!;
+      final afterDenied = database.requests.getMediaRequestById(
+        entry.value.id,
+      )!;
       expect(afterDenied.isAdult, isTrue);
       expect(afterDenied.status, RequestStatus.pending);
 
@@ -650,12 +653,12 @@ Future<void> main() async {
       externalId: '703',
     );
     database
-      ..upsertLibraryItem(
+      ..library.upsertLibraryItem(
         id: discoverLibAdultId,
         title: 'Lib Adult',
         isAdult: true,
       )
-      ..createMediaRequest(
+      ..requests.createMediaRequest(
         mediaId: discoverReqAdultId,
         title: 'Req Adult',
         isAdult: true,
@@ -737,7 +740,7 @@ Future<void> main() async {
   test('cancelRequest ownership order, deleteRule adult policy, and canonical coverUrl adult detection', () async {
     final now = DateTime.utc(2026, 12, 23, 22, 0);
     final database = UniseerrDatabase.inMemory()
-      ..setSetting('allowAdultContent', 'true');
+      ..settings.set('allowAdultContent', 'true');
     final app = UniseerrApp.create(
       config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
       database: database,
@@ -745,14 +748,14 @@ Future<void> main() async {
     );
     addTearDown(app.close);
 
-    final memberAdult = database.createUser(
+    final memberAdult = database.users.createUser(
       username: 'member-adult',
       displayName: 'Member Adult',
       role: UserRole.user,
       allowAdult: true,
       quotaLimit: 20,
     );
-    final memberSfw = database.createUser(
+    final memberSfw = database.users.createUser(
       username: 'member-sfw',
       displayName: 'Member SFW',
       role: UserRole.user,
@@ -777,7 +780,7 @@ Future<void> main() async {
       providerId: testStore.key,
       externalId: 'RJ910001',
     );
-    final otherAdultReq = database.createMediaRequest(
+    final otherAdultReq = database.requests.createMediaRequest(
       mediaId: r5l1AdultMedia,
       title: 'Other User Locally Adult Request',
       isAdult: false,
@@ -789,7 +792,7 @@ Future<void> main() async {
       isAdult: true,
       remoteUrl: 'https://$testCoverHost/rj910001.jpg',
     );
-    final otherSfwReq = database.createMediaRequest(
+    final otherSfwReq = database.requests.createMediaRequest(
       mediaId: CanonicalMediaId(
         mediaType: MediaType.movie,
         providerId: 'tmdb',
@@ -842,7 +845,10 @@ Future<void> main() async {
     expect(cancelOtherAdultCode, 'forbidden');
     expect(cancelOtherSfwCode, 'forbidden');
     expect(cancelOtherAdultCode, cancelOtherSfwCode);
-    expect(database.getMediaRequestById(otherAdultReq.id)!.isAdult, isFalse);
+    expect(
+      database.requests.getMediaRequestById(otherAdultReq.id)!.isAdult,
+      isFalse,
+    );
 
     // R5-L3: Canonical coverUrl `/api/v1/covers/manga/${testStore.key}/<adultId>` is detected as adult
     // in CoverStore.isCoverUrlAdult and POST /api/v1/requests.
@@ -851,7 +857,7 @@ Future<void> main() async {
       providerId: testStore.key,
       externalId: 'RJ950001',
     );
-    database.upsertLibraryItem(
+    database.library.upsertLibraryItem(
       id: r5l3AdultMedia,
       title: 'Adult Canonical Cover Target',
       isAdult: true,
@@ -928,7 +934,7 @@ Future<void> main() async {
   group('Duplicate active request protection', () {
     test('rejects active duplicates with 409 without consuming quota and permits re-request after terminal statuses', () async {
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('allowAdultContent', 'true');
+        ..settings.set('allowAdultContent', 'true');
       final app = UniseerrApp.create(
         config: UniseerrConfig(
           configDir: tempDir.path,
@@ -938,12 +944,12 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      final admin = database.createInitialAdmin(
+      final admin = database.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         allowAdult: true,
       );
-      final member = database.createUser(
+      final member = database.users.createUser(
         username: 'member',
         displayName: 'Member',
         role: UserRole.user,
@@ -965,7 +971,7 @@ Future<void> main() async {
         RequestStatus.processing,
       ]) {
         final extId = 'dup-active-${activeStatus.wireValue}';
-        database.createMediaRequest(
+        database.requests.createMediaRequest(
           mediaId: CanonicalMediaId(
             mediaType: MediaType.movie,
             providerId: 'tmdb',
@@ -1014,7 +1020,7 @@ Future<void> main() async {
         RequestStatus.denied,
       ]) {
         final extId = 'dup-terminal-${terminalStatus.wireValue}';
-        database.createMediaRequest(
+        database.requests.createMediaRequest(
           mediaId: CanonicalMediaId(
             mediaType: MediaType.movie,
             providerId: 'tmdb',
@@ -1056,7 +1062,7 @@ Future<void> main() async {
         providerId: 'custom',
         externalId: 'ADULT-DUP-1',
       );
-      database.createMediaRequest(
+      database.requests.createMediaRequest(
         mediaId: adultMediaId,
         title: 'Secret Adult Request',
         isAdult: true,
@@ -1090,7 +1096,7 @@ Future<void> main() async {
 
       // Direct repository call also fails closed with adult_policy_denied (race protection).
       expect(
-        () => database.createMediaRequestWithQuota(
+        () => database.requests.createMediaRequestWithQuota(
           mediaId: adultMediaId,
           title: 'Race Probe',
           isAdult: false,
@@ -1141,9 +1147,9 @@ Future<void> main() async {
       final notifications = <({String url, String eventType})>[];
       final statusBatchSizes = <int>[];
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
-        ..createInstance(
+        ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..settings.set('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..instances.createInstance(
           id: 'inkarr-ok',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr OK',
@@ -1151,7 +1157,7 @@ Future<void> main() async {
           apiKey: 'ink-key',
           mediaTypes: const <MediaType>[MediaType.manga],
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-down',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr Down',
@@ -1159,7 +1165,7 @@ Future<void> main() async {
           apiKey: 'ink-down-key',
           mediaTypes: const <MediaType>[MediaType.manga],
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'scryer-1',
           kind: ServiceInstanceKind.scryer,
           name: 'Scryer',
@@ -1312,7 +1318,7 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      final doneReq = database.createMediaRequest(
+      final doneReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1325,7 +1331,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-complete',
         now: now,
       );
-      final adultReq = database.createMediaRequest(
+      final adultReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1338,7 +1344,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-adult',
         now: now,
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1350,7 +1356,7 @@ Future<void> main() async {
         instanceId: 'inkarr-ok',
         updatedAt: now,
       );
-      final preserveReq = database.createMediaRequest(
+      final preserveReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1363,7 +1369,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-fetch-fail',
         now: now,
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1382,7 +1388,7 @@ Future<void> main() async {
         },
         updatedAt: now,
       );
-      final failClosedReq = database.createMediaRequest(
+      final failClosedReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1395,7 +1401,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-fail-closed',
         now: now,
       );
-      final existingLibReq = database.createMediaRequest(
+      final existingLibReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1408,7 +1414,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-existing-lib',
         now: now,
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1420,7 +1426,7 @@ Future<void> main() async {
         instanceId: 'inkarr-ok',
         updatedAt: now,
       );
-      final staleReq = database.createMediaRequest(
+      final staleReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1436,7 +1442,7 @@ Future<void> main() async {
       );
       // Add extra active requests so batch polling crosses the 100-ID chunk boundary.
       for (var i = 0; i < 98; i++) {
-        database.createMediaRequest(
+        database.requests.createMediaRequest(
           mediaId: CanonicalMediaId(
             mediaType: MediaType.manga,
             providerId: 'prov',
@@ -1450,7 +1456,7 @@ Future<void> main() async {
           now: now,
         );
       }
-      database.createMediaRequest(
+      database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1463,7 +1469,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-down',
         now: now,
       );
-      final scryerReq = database.createMediaRequest(
+      final scryerReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.anime,
           providerId: 'anilist',
@@ -1476,7 +1482,7 @@ Future<void> main() async {
         fulfillmentInstanceId: 'scryer-1',
         now: now,
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.anime,
           providerId: 'anilist',
@@ -1498,10 +1504,10 @@ Future<void> main() async {
       expect(summary['errors'], 1);
       expect(statusBatchSizes, equals(<int>[100, 4]));
       expect(
-        database.getMediaRequestById(doneReq.id)!.status,
+        database.requests.getMediaRequestById(doneReq.id)!.status,
         RequestStatus.available,
       );
-      final doneItem = database.getLibraryItem(
+      final doneItem = database.library.getLibraryItem(
         CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1511,9 +1517,12 @@ Future<void> main() async {
       expect(doneItem.canonicalIds['prov'], 'M-DONE');
 
       // Locally adult library item ratchets request & notifies ONLY adult webhook.
-      expect(database.getMediaRequestById(adultReq.id)!.isAdult, isTrue);
       expect(
-        database
+        database.requests.getMediaRequestById(adultReq.id)!.isAdult,
+        isTrue,
+      );
+      expect(
+        database.library
             .getLibraryItem(
               CanonicalMediaId(
                 mediaType: MediaType.manga,
@@ -1540,11 +1549,11 @@ Future<void> main() async {
       // Without isAdult from a mixed (!instance.isAdult) instance, polling fails closed:
       // request becomes available, but no unverified is_adult=0 library row is promoted.
       expect(
-        database.getMediaRequestById(failClosedReq.id)!.status,
+        database.requests.getMediaRequestById(failClosedReq.id)!.status,
         RequestStatus.available,
       );
       expect(
-        database.getLibraryItem(
+        database.library.getLibraryItem(
           CanonicalMediaId(
             mediaType: MediaType.manga,
             providerId: 'prov',
@@ -1556,10 +1565,10 @@ Future<void> main() async {
 
       // Completion preserves same-instance metadata & derived capabilities.
       expect(
-        database.getMediaRequestById(preserveReq.id)!.status,
+        database.requests.getMediaRequestById(preserveReq.id)!.status,
         RequestStatus.available,
       );
-      final preservedItem = database.getLibraryItem(
+      final preservedItem = database.library.getLibraryItem(
         CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -1577,15 +1586,15 @@ Future<void> main() async {
 
       // Authoritative in-progress Inkarr job is NOT prematurely completed by existing library row.
       expect(
-        database.getMediaRequestById(existingLibReq.id)!.status,
+        database.requests.getMediaRequestById(existingLibReq.id)!.status,
         RequestStatus.downloading,
       );
       expect(
-        database.getMediaRequestById(staleReq.id)!.status,
+        database.requests.getMediaRequestById(staleReq.id)!.status,
         RequestStatus.processing,
       );
       expect(
-        database.getMediaRequestById(scryerReq.id)!.status,
+        database.requests.getMediaRequestById(scryerReq.id)!.status,
         RequestStatus.available,
       );
       expect(
@@ -1593,29 +1602,42 @@ Future<void> main() async {
         hasLength(4),
       );
 
-      // Non-numeric extrasCount must not throw during serialization.
+      // Legacy top-level capability fallback keys are ignored; only nested capabilities are emitted.
       final serialized = PortalSerializers.libraryItem(
         LibraryItemRecord(
           mediaType: MediaType.audio,
           providerId: 'prov',
-          externalId: 'BAD-EXTRAS',
+          externalId: 'LEGACY-CAPS',
           canonicalIds: const <String, String>{},
-          title: 'Bad Extras Count',
+          title: 'Legacy Caps Item',
           isAdult: false,
-          capabilitiesState: const <String, Object?>{'extrasCount': 'invalid'},
+          capabilitiesState: const <String, Object?>{
+            'hydrate': true,
+            'generateSubtitles': true,
+            'lrcToggle': true,
+            'extrasGallery': true,
+            'hasExtras': true,
+            'extrasCount': 3,
+            'capabilities': <String, Object?>{'customCapability': true},
+          },
           updatedAt: now,
         ),
       );
-      expect((serialized['capabilities'] as Map)['extrasGallery'], isNot(true));
+      final caps = serialized['capabilities'] as Map;
+      expect(caps, equals(<String, Object?>{'customCapability': true}));
+      expect(caps.containsKey('hydrate'), isFalse);
+      expect(caps.containsKey('generateSubtitles'), isFalse);
+      expect(caps.containsKey('lrcToggle'), isFalse);
+      expect(caps.containsKey('extrasGallery'), isFalse);
     });
 
     test('pollActiveRequests ownership reconciliation checks coverStore adult status and ratchets matched library items', () async {
       final now = DateTime.utc(2026, 12, 27, 21, 30);
       final notifications = <({String url, String eventType})>[];
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
-        ..createInstance(
+        ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..settings.set('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..instances.createInstance(
           id: 'scryer-1',
           kind: ServiceInstanceKind.scryer,
           name: 'Scryer',
@@ -1653,7 +1675,7 @@ Future<void> main() async {
         providerId: 'anilist',
         externalId: '158559',
       );
-      final req = database.createMediaRequest(
+      final req = database.requests.createMediaRequest(
         mediaId: reqMediaId,
         title: 'Ratcheted Anime',
         isAdult: false,
@@ -1668,7 +1690,7 @@ Future<void> main() async {
         isAdult: true,
         remoteUrl: 'https://s4.anilist.co/file/anilistcdn/cover/185515.jpg',
       );
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: matchedMediaId,
         canonicalIds: const <String, String>{'anilist': '158559'},
         title: 'Ratcheted Anime',
@@ -1684,11 +1706,11 @@ Future<void> main() async {
 
       await app.requestService.pollActiveRequests();
       expect(
-        database.getMediaRequestById(req.id)!.status,
+        database.requests.getMediaRequestById(req.id)!.status,
         RequestStatus.available,
       );
-      expect(database.getMediaRequestById(req.id)!.isAdult, isTrue);
-      expect(database.getLibraryItem(matchedMediaId)!.isAdult, isTrue);
+      expect(database.requests.getMediaRequestById(req.id)!.isAdult, isTrue);
+      expect(database.library.getLibraryItem(matchedMediaId)!.isAdult, isTrue);
       expect(
         notifications.where((n) => n.url == 'https://hooks.example.com/sfw'),
         isEmpty,
@@ -1704,9 +1726,9 @@ Future<void> main() async {
       final later = DateTime.utc(2026, 12, 27, 22, 0);
       final notifications = <({String url, String eventType})>[];
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
-        ..createInstance(
+        ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..settings.set('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..instances.createInstance(
           id: 'scryer-1',
           kind: ServiceInstanceKind.scryer,
           name: 'Scryer',
@@ -1734,7 +1756,7 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      final req = database.createMediaRequest(
+      final req = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.anime,
           providerId: 'anilist',
@@ -1748,7 +1770,7 @@ Future<void> main() async {
         now: earlier,
       );
       // Older adult alias row.
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.tv,
           providerId: 'tvdb',
@@ -1761,7 +1783,7 @@ Future<void> main() async {
         updatedAt: earlier,
       );
       // Newer SFW alias row.
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.anime,
           providerId: 'anilist',
@@ -1780,7 +1802,7 @@ Future<void> main() async {
       );
 
       await app.requestService.pollActiveRequests();
-      expect(database.getMediaRequestById(req.id)!.isAdult, isTrue);
+      expect(database.requests.getMediaRequestById(req.id)!.isAdult, isTrue);
       expect(
         notifications.where((n) => n.url == 'https://hooks.example.com/sfw'),
         isEmpty,
@@ -1795,9 +1817,9 @@ Future<void> main() async {
       final now = DateTime.utc(2026, 12, 28, 10, 0);
       final notifications = <({String url, String eventType})>[];
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
-        ..createInstance(
+        ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..settings.set('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..instances.createInstance(
           id: 'inkarr-mixed',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr Mixed',
@@ -1806,7 +1828,7 @@ Future<void> main() async {
           mediaTypes: const <MediaType>[MediaType.manga],
           isAdult: false,
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-adult-inst',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr Adult',
@@ -1897,7 +1919,7 @@ Future<void> main() async {
         externalId: 'M-ADULT-INST',
       );
 
-      final explicitAdultReq = database.createMediaRequest(
+      final explicitAdultReq = database.requests.createMediaRequest(
         mediaId: explicitAdultId,
         title: 'Explicit Adult Via Poll',
         isAdult: false,
@@ -1906,7 +1928,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-explicit-adult',
         now: now,
       );
-      final unknownMixedReq = database.createMediaRequest(
+      final unknownMixedReq = database.requests.createMediaRequest(
         mediaId: unknownMixedId,
         title: 'Unknown Adult On Mixed Instance',
         isAdult: false,
@@ -1915,7 +1937,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-unknown-mixed',
         now: now,
       );
-      final adultInstReq = database.createMediaRequest(
+      final adultInstReq = database.requests.createMediaRequest(
         mediaId: adultInstId,
         title: 'Null Flag On Adult Instance',
         isAdult: false,
@@ -1928,25 +1950,29 @@ Future<void> main() async {
       await app.requestService.pollActiveRequests();
 
       // (a) explicit job.isAdult == true ratchets request + library_items and routes ONLY to adultWebhookUrl
-      final reloadedExplicit = database.getMediaRequestById(
+      final reloadedExplicit = database.requests.getMediaRequestById(
         explicitAdultReq.id,
       )!;
       expect(reloadedExplicit.status, RequestStatus.available);
       expect(reloadedExplicit.isAdult, isTrue);
-      final explicitItem = database.getLibraryItem(explicitAdultId)!;
+      final explicitItem = database.library.getLibraryItem(explicitAdultId)!;
       expect(explicitItem.isAdult, isTrue);
 
       // (b) job.isAdult == null on mixed (!instance.isAdult) instance fails closed:
       // no is_adult=0 library_items row and no sfwWebhookUrl notification.
-      final reloadedUnknown = database.getMediaRequestById(unknownMixedReq.id)!;
+      final reloadedUnknown = database.requests.getMediaRequestById(
+        unknownMixedReq.id,
+      )!;
       expect(reloadedUnknown.status, RequestStatus.available);
-      expect(database.getLibraryItem(unknownMixedId), isNull);
+      expect(database.library.getLibraryItem(unknownMixedId), isNull);
 
       // (c) job.isAdult == null on dedicated adult (instance.isAdult == true) promotes as adult
-      final reloadedAdultInst = database.getMediaRequestById(adultInstReq.id)!;
+      final reloadedAdultInst = database.requests.getMediaRequestById(
+        adultInstReq.id,
+      )!;
       expect(reloadedAdultInst.status, RequestStatus.available);
       expect(reloadedAdultInst.isAdult, isTrue);
-      expect(database.getLibraryItem(adultInstId)!.isAdult, isTrue);
+      expect(database.library.getLibraryItem(adultInstId)!.isAdult, isTrue);
 
       expect(
         notifications.where((n) => n.url == 'https://hooks.example.com/sfw'),
@@ -1966,9 +1992,9 @@ Future<void> main() async {
       final now = DateTime.utc(2026, 12, 29, 0, 30);
       final notifications = <({String url, String eventType})>[];
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult')
-        ..createInstance(
+        ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..settings.set('adultWebhookUrl', 'https://hooks.example.com/adult')
+        ..instances.createInstance(
           id: 'inkarr-mixed',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr Mixed',
@@ -2032,7 +2058,7 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      final omittedReq = database.createMediaRequest(
+      final omittedReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -2045,7 +2071,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-failed-omitted',
         now: now,
       );
-      final sfwReq = database.createMediaRequest(
+      final sfwReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -2058,7 +2084,7 @@ Future<void> main() async {
         remoteRequestId: 'rem-failed-sfw',
         now: now,
       );
-      final adultReq = database.createMediaRequest(
+      final adultReq = database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov',
@@ -2075,18 +2101,21 @@ Future<void> main() async {
       await app.requestService.pollActiveRequests();
 
       expect(
-        database.getMediaRequestById(omittedReq.id)!.status,
+        database.requests.getMediaRequestById(omittedReq.id)!.status,
         RequestStatus.failed,
       );
       expect(
-        database.getMediaRequestById(sfwReq.id)!.status,
+        database.requests.getMediaRequestById(sfwReq.id)!.status,
         RequestStatus.failed,
       );
       expect(
-        database.getMediaRequestById(adultReq.id)!.status,
+        database.requests.getMediaRequestById(adultReq.id)!.status,
         RequestStatus.failed,
       );
-      expect(database.getMediaRequestById(adultReq.id)!.isAdult, isTrue);
+      expect(
+        database.requests.getMediaRequestById(adultReq.id)!.isAdult,
+        isTrue,
+      );
 
       // Omitted job.isAdult on mixed instance must emit zero sfwWebhookUrl notifications.
       // Only explicit isAdult: false notifies sfwWebhookUrl; explicit isAdult: true notifies adultWebhookUrl.
@@ -2107,5 +2136,658 @@ Future<void> main() async {
         hasLength(1),
       );
     });
+
+    test('PortalSerializers drops legacy aliases, emits sanitized externalIds, Scryer honors rootFolderPath, clearError/clearMessage unified, admin fields preserved, and updateRequest rejects dispatching', () async {
+      final now = DateTime.utc(2026, 12, 29, 9, 0);
+      final database = UniseerrDatabase.inMemory()
+        ..instances.createInstance(
+          id: 'scryer-1',
+          kind: ServiceInstanceKind.scryer,
+          name: 'Scryer',
+          baseUrl: 'http://scryer:8080',
+          apiKey: 'sc-key',
+          defaultRootFolder: '/default-anime',
+          mediaTypes: const <MediaType>[MediaType.anime],
+        )
+        ..instances.createInstance(
+          id: 'inkarr-1',
+          kind: ServiceInstanceKind.inkarr,
+          name: 'Inkarr',
+          baseUrl: 'http://inkarr:8081',
+          apiKey: 'i-key',
+          mediaTypes: const <MediaType>[MediaType.manga],
+        );
+
+      bool? scryerInputHadRootFolder;
+      var pollReturnClear = false;
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(configDir: tempDir.path, anilistEnabled: false),
+        database: database,
+        clock: () => now,
+        internalHttpClient: MockClient((request) async {
+          if (request.url.host == 'scryer' && request.url.path == '/graphql') {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            final query = body['query'] as String? ?? '';
+            if (query.contains('addTitleAndQueueDownload')) {
+              final variables =
+                  (body['variables'] as Map?)?.cast<String, Object?>() ??
+                  const <String, Object?>{};
+              final input =
+                  (variables['input'] as Map?)?.cast<String, Object?>() ??
+                  variables;
+              scryerInputHadRootFolder = input.containsKey('rootFolderPath');
+              return http.Response(
+                jsonEncode(<String, Object?>{
+                  'data': <String, Object?>{
+                    'addTitleAndQueueDownload': <String, Object?>{
+                      'title': <String, Object?>{
+                        'id': 'scryer-root-1',
+                        'name': 'Custom Root Anime',
+                      },
+                      'downloadJobId': 'job-root-1',
+                    },
+                  },
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'data': <String, Object?>{
+                  'titles': <String, Object?>{'edges': const <Object?>[]},
+                },
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'inkarr' &&
+              request.url.path == '/api/v1/requests') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'remoteRequestId': 'ink-clean-1',
+                'status': 'queued',
+                'progressPercent': 5.0,
+                'stage': 'queued',
+              }),
+              201,
+            );
+          }
+          if (request.url.host == 'inkarr' &&
+              request.url.path == '/api/v1/requests/status') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  if (pollReturnClear)
+                    <String, Object?>{
+                      'remoteRequestId': 'ink-poll-clear',
+                      'status': 'downloading',
+                      'progressPercent': 50.0,
+                      'stage': 'downloading',
+                      'isAdult': false,
+                    },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      addTearDown(app.close);
+
+      final admin = database.users.createInitialAdmin(
+        username: 'admin',
+        displayName: 'Admin',
+        now: now,
+      );
+      final member = database.users.createUser(
+        username: 'member',
+        displayName: 'Member',
+        role: UserRole.user,
+        quotaLimit: 10,
+        now: now,
+      );
+
+      // 1. PortalSerializers.serviceInstance drops apiKeyConfigured / webhookSecretConfigured.
+      final serializedInst = PortalSerializers.serviceInstance(
+        database.instances.getInstanceById('scryer-1')!,
+      );
+      expect(serializedInst['apiKeySet'], isTrue);
+      expect(serializedInst['webhookSecretSet'], isFalse);
+      expect(serializedInst.containsKey('apiKeyConfigured'), isFalse);
+      expect(serializedInst.containsKey('webhookSecretConfigured'), isFalse);
+
+      // 2. externalIds sanitized & emitted on PortalSerializers.mediaRequest and RequestService.
+      final createdWithExt = await app.requestService.createRequest(
+        requester: admin,
+        serverAllowAdult: false,
+        payload: <String, Object?>{
+          'mediaType': 'anime',
+          'providerId': 'anilist',
+          'externalId': '9901',
+          'title': 'Custom Root Anime',
+          'isAdult': false,
+          'rootFolderPath': '/custom-anime',
+          'externalIds': <String, Object?>{
+            'tvdbId': 12345,
+            'imdbId': ' tt9901 ',
+          },
+        },
+      );
+      expect(
+        createdWithExt['externalIds'],
+        equals(<String, Object?>{'tvdbId': 12345, 'imdbId': 'tt9901'}),
+      );
+      expect(createdWithExt.containsKey('progressPercent'), isFalse);
+      expect(createdWithExt['rootFolderPath'], '/custom-anime');
+      // ScryerClient._buildAddTitleInput intentionally omits rootFolderPath from the GraphQL input
+      // (see clients_test.dart), while RequestService stores and passes the resolved value.
+      expect(scryerInputHadRootFolder, isFalse);
+
+      final rawSanitized = PortalSerializers.mediaRequest(
+        MediaRequestRecord(
+          id: 999,
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: '1',
+          title: 'Sanitize Test',
+          isAdult: false,
+          status: RequestStatus.pending,
+          progressPercent: 12,
+          stage: 'pending',
+          options: const <String, Object?>{
+            'externalIds': <String, Object?>{
+              'tmdbId': 42,
+              'imdbId': ' tt001 ',
+              'blank': '   ',
+              'badBool': true,
+              'badMap': <String, Object?>{'a': 1},
+            },
+          },
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      expect(
+        rawSanitized['externalIds'],
+        equals(<String, Object?>{'tmdbId': 42, 'imdbId': 'tt001'}),
+      );
+      expect(rawSanitized['progress'], 12.0);
+      expect(rawSanitized.containsKey('progressPercent'), isFalse);
+
+      // 3. declineRequest & cancelRequest clear error + message and return admin fields for admins.
+      final pendingToDecline = database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'dec-1',
+        ),
+        title: 'Decline Me',
+        isAdult: false,
+        requestedByUserId: member.id,
+        status: RequestStatus.pending,
+        message: 'old message',
+        error: 'old error',
+        options: const <String, Object?>{
+          'targetInstanceId': 'inkarr-1',
+          'rootFolderPath': '/manga-alt',
+        },
+        now: now,
+      );
+      final declined = await app.requestService.declineRequest(
+        admin: admin,
+        serverAllowAdult: false,
+        requestId: pendingToDecline.id,
+      );
+      expect(declined['message'], isNull);
+      expect(declined['error'], isNull);
+      expect(declined['targetInstanceId'], 'inkarr-1');
+      expect(declined['rootFolderPath'], '/manga-alt');
+
+      final pendingToCancel = database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'can-1',
+        ),
+        title: 'Cancel Me',
+        isAdult: false,
+        requestedByUserId: member.id,
+        status: RequestStatus.pending,
+        message: 'stale message',
+        error: 'stale error',
+        options: const <String, Object?>{
+          'targetInstanceId': 'inkarr-1',
+          'rootFolderPath': '/manga-cancel',
+        },
+        now: now,
+      );
+      final cancelledByAdmin = await app.requestService.cancelRequest(
+        actor: admin,
+        serverAllowAdult: false,
+        requestId: pendingToCancel.id,
+      );
+      expect(cancelledByAdmin['message'], isNull);
+      expect(cancelledByAdmin['error'], isNull);
+      expect(cancelledByAdmin['targetInstanceId'], 'inkarr-1');
+      expect(cancelledByAdmin['rootFolderPath'], '/manga-cancel');
+
+      // Idempotent cancel by member must omit admin fields.
+      final cancelledForMember = await app.requestService.cancelRequest(
+        actor: member,
+        serverAllowAdult: false,
+        requestId: pendingToCancel.id,
+      );
+      expect(cancelledForMember.containsKey('targetInstanceId'), isFalse);
+      expect(cancelledForMember.containsKey('rootFolderPath'), isFalse);
+
+      // 4. pollActiveRequests clears stale message/error on Fulfillment update and library reconciliation.
+      final pollClearReq = database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'poll-clear-1',
+        ),
+        title: 'Poll Clear',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'inkarr-1',
+        remoteRequestId: 'ink-poll-clear',
+        message: 'old poll message',
+        error: 'old poll error',
+        now: now,
+      );
+      final libClearReq = database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.anime,
+          providerId: 'anilist',
+          externalId: '7771',
+        ),
+        title: 'Lib Clear',
+        isAdult: false,
+        status: RequestStatus.submitted,
+        fulfillmentInstanceId: 'scryer-1',
+        message: 'old lib message',
+        error: 'old lib error',
+        now: now,
+      );
+      database.library.upsertLibraryItem(
+        id: libClearReq.mediaId,
+        title: 'Lib Clear',
+        isAdult: false,
+        instanceId: 'scryer-1',
+        updatedAt: now,
+      );
+      pollReturnClear = true;
+      await app.requestService.pollActiveRequests();
+      final afterPoll = database.requests.getMediaRequestById(pollClearReq.id)!;
+      expect(afterPoll.status, RequestStatus.downloading);
+      expect(afterPoll.message, isNull);
+      expect(afterPoll.error, isNull);
+      final afterLib = database.requests.getMediaRequestById(libClearReq.id)!;
+      expect(afterLib.status, RequestStatus.available);
+      expect(afterLib.message, isNull);
+      expect(afterLib.error, isNull);
+
+      // 5. updateRequest rejects rows currently in stage == 'dispatching'.
+      final dispatchingReq = database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'prov',
+          externalId: 'disp-1',
+        ),
+        title: 'Dispatching',
+        isAdult: false,
+        status: RequestStatus.approved,
+        stage: 'dispatching',
+        now: now,
+      );
+      expect(
+        () => app.requestService.updateRequest(
+          admin: admin,
+          serverAllowAdult: false,
+          requestId: dispatchingReq.id,
+          payload: const <String, Object?>{'note': 'too late'},
+        ),
+        throwsA(isA<ConflictError>()),
+      );
+    });
+  });
+
+  test('GET /api/v1/requests paginates with SQL adult filtering, retry-after-ratchet, status=active, and bounds validation', () async {
+    final now = DateTime.utc(2026, 12, 29, 10, 0);
+    final database = UniseerrDatabase.inMemory()
+      ..settings.set('allowAdultContent', 'true');
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
+      database: database,
+      clock: () => now,
+    );
+    addTearDown(app.close);
+
+    final admin = database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      allowAdult: true,
+      now: now,
+    );
+    final sfwUser = database.users.createUser(
+      username: 'sfw',
+      displayName: 'SFW',
+      role: UserRole.user,
+      allowAdult: false,
+      now: now,
+    );
+    final adminKey =
+        app.authService.createPersonalApiKey(user: admin, name: 'a')['key']
+            as String;
+    final sfwKey =
+        app.authService.createPersonalApiKey(user: sfwUser, name: 's')['key']
+            as String;
+
+    // Seed 3 SFW requests, 2 already-adult requests, and 1 un-ratcheted request
+    // whose canonical cover is adult (must ratchet and retry without shrinking page).
+    for (var index = 1; index <= 3; index += 1) {
+      database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'sfw-$index',
+        ),
+        title: 'SFW $index',
+        isAdult: false,
+        requestedByUserId: sfwUser.id,
+        status: index == 1
+            ? RequestStatus.available
+            : RequestStatus.downloading,
+        now: now.add(Duration(minutes: index)),
+      );
+    }
+    for (var index = 1; index <= 2; index += 1) {
+      database.requests.createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'anilist',
+          externalId: 'adult-$index',
+        ),
+        title: 'Adult $index',
+        isAdult: true,
+        requestedByUserId: sfwUser.id,
+        status: RequestStatus.pending,
+        now: now.add(Duration(minutes: 10 + index)),
+      );
+    }
+    final ratchetedMedia = CanonicalMediaId(
+      mediaType: MediaType.manga,
+      providerId: 'anilist',
+      externalId: 'ratchet-1',
+    );
+    final ratchetedReq = database.requests.createMediaRequest(
+      mediaId: ratchetedMedia,
+      title: 'Ratcheted On Read',
+      isAdult: false,
+      requestedByUserId: sfwUser.id,
+      status: RequestStatus.pending,
+      now: now.add(const Duration(minutes: 20)),
+    );
+    app.coverStore.registerCover(
+      mediaId: ratchetedMedia,
+      isAdult: true,
+      remoteUrl: 'https://$testCoverHost/ratchet-1.jpg',
+    );
+
+    // Invalid pagination bounds return 400.
+    for (final query in const <String>[
+      'limit=0',
+      'limit=201',
+      'limit=-1',
+      'offset=-1',
+      'limit=abc',
+    ]) {
+      final badResp = await app.handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost:8080/api/v1/requests?$query'),
+          headers: <String, String>{'x-api-key': adminKey},
+        ),
+      );
+      expect(badResp.statusCode, 400, reason: 'Expected 400 for ?$query');
+    }
+
+    // SFW user requesting limit=2 offset=0 gets 2 SFW rows (never shrunk by adult rows)
+    // and exact total=3, hasMore=true, while ratchetedReq is persisted as adult.
+    final sfwPage1Resp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8080/api/v1/requests?limit=2&offset=0'),
+        headers: <String, String>{'x-api-key': sfwKey},
+      ),
+    );
+    expect(sfwPage1Resp.statusCode, 200);
+    final sfwPage1 =
+        jsonDecode(await sfwPage1Resp.readAsString()) as Map<String, Object?>;
+    expect(sfwPage1['total'], 3);
+    expect(sfwPage1['limit'], 2);
+    expect(sfwPage1['offset'], 0);
+    expect(sfwPage1['hasMore'], isTrue);
+    final sfwItems1 = (sfwPage1['items'] as List).cast<Map<String, Object?>>();
+    expect(sfwItems1.map((item) => item['externalId']), <String>[
+      'sfw-3',
+      'sfw-2',
+    ]);
+    expect(
+      database.requests.getMediaRequestById(ratchetedReq.id)!.isAdult,
+      isTrue,
+    );
+
+    final sfwPage2Resp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8080/api/v1/requests?limit=2&offset=2'),
+        headers: <String, String>{'x-api-key': sfwKey},
+      ),
+    );
+    final sfwPage2 =
+        jsonDecode(await sfwPage2Resp.readAsString()) as Map<String, Object?>;
+    expect(sfwPage2['total'], 3);
+    expect(sfwPage2['hasMore'], isFalse);
+    final sfwItems2 = (sfwPage2['items'] as List).cast<Map<String, Object?>>();
+    expect(sfwItems2.map((item) => item['externalId']), <String>['sfw-1']);
+
+    // Default pagination returns limit=100, offset=0, total=6 for adult admin.
+    final adminDefaultResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8080/api/v1/requests'),
+        headers: <String, String>{'x-api-key': adminKey},
+      ),
+    );
+    final adminDefault = jsonDecode(
+      await adminDefaultResp.readAsString(),
+    ) as Map<String, Object?>;
+    expect(adminDefault['total'], 6);
+    expect(adminDefault['limit'], 100);
+    expect(adminDefault['offset'], 0);
+    expect(adminDefault['hasMore'], isFalse);
+
+    // status=active returns only active statuses (downloading/approved/submitted/processing).
+    final activeResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8080/api/v1/requests?status=active&limit=1&offset=0',
+        ),
+        headers: <String, String>{'x-api-key': sfwKey},
+      ),
+    );
+    expect(activeResp.statusCode, 200);
+    final activePage =
+        jsonDecode(await activeResp.readAsString()) as Map<String, Object?>;
+    expect(activePage['total'], 2);
+    expect(activePage['hasMore'], isTrue);
+    expect(
+      ((activePage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'sfw-3',
+    );
+  });
+
+  test('GET /api/v1/requests supports SQL q search across pages, escapes LIKE wildcards, and enforces AdultPolicy', () async {
+    final now = DateTime.utc(2026, 12, 29, 10, 0);
+    final database = UniseerrDatabase.inMemory()
+      ..settings.set('allowAdultContent', 'true');
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
+      database: database,
+      clock: () => now,
+    );
+    addTearDown(app.close);
+
+    final admin = database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      allowAdult: true,
+      now: now,
+    );
+    final sfwUser = database.users.createUser(
+      username: 'sfw',
+      displayName: 'SFW',
+      role: UserRole.user,
+      allowAdult: false,
+      now: now,
+    );
+    final adminKey =
+        app.authService.createPersonalApiKey(user: admin, name: 'a')['key']
+            as String;
+    final sfwKey =
+        app.authService.createPersonalApiKey(user: sfwUser, name: 's')['key']
+            as String;
+
+    // Seed oldest item on page 2 with limit=1 so q must search across pages in SQL.
+    database.requests
+      ..createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'needle-ext-42',
+        ),
+        title: '100%_Literal Title',
+        isAdult: false,
+        requestedByUserId: sfwUser.id,
+        status: RequestStatus.available,
+        now: now,
+      )
+      ..createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'anilist',
+          externalId: 'plain-2',
+        ),
+        title: '1000X Decoy Title',
+        isAdult: false,
+        requestedByUserId: sfwUser.id,
+        status: RequestStatus.pending,
+        now: now.add(const Duration(minutes: 1)),
+      )
+      ..createMediaRequest(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'tmdb',
+          externalId: 'adult-secret',
+        ),
+        title: 'Secret Needle Adult 100%_Literal',
+        isAdult: true,
+        requestedByUserId: sfwUser.id,
+        status: RequestStatus.pending,
+        now: now.add(const Duration(minutes: 2)),
+      );
+
+    // Search matching item on page 2 (limit=1, offset=0) via title, provider_id, external_id.
+    final titleMatchResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8080/api/v1/requests?q=${Uri.encodeQueryComponent('100%_literal')}&limit=1&offset=0',
+        ),
+        headers: <String, String>{'x-api-key': sfwKey},
+      ),
+    );
+    expect(titleMatchResp.statusCode, 200);
+    final titleMatch =
+        jsonDecode(await titleMatchResp.readAsString()) as Map<String, Object?>;
+    expect(titleMatch['total'], 1);
+    expect(titleMatch['hasMore'], isFalse);
+    expect(
+      ((titleMatch['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'needle-ext-42',
+    );
+
+    // Adult user sees both SFW and adult matches for the same escaped LIKE pattern.
+    final adminWildcardResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8080/api/v1/requests?q=${Uri.encodeQueryComponent('100%_literal')}',
+        ),
+        headers: <String, String>{'x-api-key': adminKey},
+      ),
+    );
+    final adminWildcard = jsonDecode(
+      await adminWildcardResp.readAsString(),
+    ) as Map<String, Object?>;
+    expect(adminWildcard['total'], 2);
+
+    // Raw '%' must not act as a wildcard matching decoy rows.
+    final percentResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse(
+          'http://localhost:8080/api/v1/requests?q=${Uri.encodeQueryComponent('%')}',
+        ),
+        headers: <String, String>{'x-api-key': sfwKey},
+      ),
+    );
+    final percentPage =
+        jsonDecode(await percentResp.readAsString()) as Map<String, Object?>;
+    expect(percentPage['total'], 1);
+    expect(
+      ((percentPage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'needle-ext-42',
+    );
+
+    // External ID and provider ID search across pages while hiding adult rows from SFW users.
+    final extIdResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8080/api/v1/requests?q=NEEDLE&limit=1'),
+        headers: <String, String>{'x-api-key': sfwKey},
+      ),
+    );
+    final extIdPage =
+        jsonDecode(await extIdResp.readAsString()) as Map<String, Object?>;
+    expect(extIdPage['total'], 1);
+    expect(
+      ((extIdPage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'needle-ext-42',
+    );
+
+    final providerResp = await app.handler(
+      shelf.Request(
+        'GET',
+        Uri.parse('http://localhost:8080/api/v1/requests?q=ANILIST&limit=1'),
+        headers: <String, String>{'x-api-key': sfwKey},
+      ),
+    );
+    final providerPage =
+        jsonDecode(await providerResp.readAsString()) as Map<String, Object?>;
+    expect(providerPage['total'], 1);
+    expect(
+      ((providerPage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'plain-2',
+    );
   });
 }

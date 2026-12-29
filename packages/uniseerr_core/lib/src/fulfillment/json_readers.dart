@@ -1,3 +1,16 @@
+/// Copies string-keyed entries from [raw] into a mutable `Map<String, Object?>`.
+///
+/// Returns an empty map when [raw] is not a [Map].
+Map<String, Object?> stringKeyMap(Object? raw) {
+  if (raw is! Map) {
+    return const <String, Object?>{};
+  }
+  return <String, Object?>{
+    for (final entry in raw.entries)
+      if (entry.key is String) entry.key as String: entry.value,
+  };
+}
+
 /// Internal JSON field readers shared across Fulfillment Protocol v1 and
 /// Runner RPC v1 models and clients.
 final class JsonReaders {

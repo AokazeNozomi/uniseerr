@@ -7,16 +7,14 @@ import {
   Puzzle,
   Settings,
 } from 'lucide-react';
-import type { NavTab } from './router';
+import { NavLink } from 'react-router-dom';
 import type { AccentTheme } from './ui';
 
-export type { NavTab };
+export type NavTab = 'library' | 'browse' | 'queue' | 'extensions' | 'settings';
 
 export interface LayoutProps {
   appName: string;
   AppIcon: ComponentType<{ className?: string }>;
-  activeTab: NavTab;
-  onSelectTab: (tab: NavTab) => void;
   username?: string | null;
   authMode?: string | null;
   onLogout: () => void;
@@ -30,8 +28,6 @@ export interface LayoutProps {
 export function Layout({
   appName,
   AppIcon,
-  activeTab,
-  onSelectTab,
   username,
   authMode,
   onLogout,
@@ -79,38 +75,35 @@ export function Layout({
         </div>
 
         <nav aria-label="Primary navigation" className="flex-1 space-y-1 p-2.5">
-          {navItems.map(({ id, label, icon: Icon, badge, badgeTone }) => {
-            const active = activeTab === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                aria-current={active ? 'page' : undefined}
-                onClick={() => onSelectTab(id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium transition ${
-                  active
+          {navItems.map(({ id, label, icon: Icon, badge, badgeTone }) => (
+            <NavLink
+              key={id}
+              to={`/${id}`}
+              className={({ isActive }) =>
+                `flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium transition ${
+                  isActive
                     ? 'bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)] ring-1 ring-[var(--arr-accent-ring)]'
                     : 'text-slate-400 hover:bg-[#171C2B] hover:text-slate-100'
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-2.5">
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{label}</span>
+                }`
+              }
+            >
+              <span className="flex min-w-0 items-center gap-2.5">
+                <Icon className="h-4 w-4 shrink-0" />
+                <span className="truncate">{label}</span>
+              </span>
+              {badge !== undefined ? (
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[11px] leading-none font-semibold tabular-nums ${
+                    badgeTone === 'amber'
+                      ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/35'
+                      : 'bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)] ring-1 ring-[var(--arr-accent-ring)]'
+                  }`}
+                >
+                  {badge}
                 </span>
-                {badge !== undefined ? (
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[11px] leading-none font-semibold tabular-nums ${
-                      badgeTone === 'amber'
-                        ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/35'
-                        : 'bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)] ring-1 ring-[var(--arr-accent-ring)]'
-                    }`}
-                  >
-                    {badge}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
+              ) : null}
+            </NavLink>
+          ))}
         </nav>
 
         <div className="space-y-1.5 border-t border-[#1F2638] p-2.5">
@@ -161,36 +154,33 @@ export function Layout({
           aria-label="Mobile navigation"
           className="flex gap-1 overflow-x-auto border-b border-[#1F2638] bg-[#0E111A] px-3 py-2 md:hidden"
         >
-          {navItems.map(({ id, label, icon: Icon, badge, badgeTone }) => {
-            const active = activeTab === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                aria-current={active ? 'page' : undefined}
-                onClick={() => onSelectTab(id)}
-                className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  active
+          {navItems.map(({ id, label, icon: Icon, badge, badgeTone }) => (
+            <NavLink
+              key={id}
+              to={`/${id}`}
+              className={({ isActive }) =>
+                `flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  isActive
                     ? 'bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)]'
                     : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                <span>{label}</span>
-                {badge !== undefined ? (
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none font-semibold tabular-nums ${
-                      badgeTone === 'amber'
-                        ? 'bg-amber-500/20 text-amber-300'
-                        : 'bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)]'
-                    }`}
-                  >
-                    {badge}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
+                }`
+              }
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span>{label}</span>
+              {badge !== undefined ? (
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none font-semibold tabular-nums ${
+                    badgeTone === 'amber'
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : 'bg-[var(--arr-accent-soft)] text-[var(--arr-accent-text)]'
+                  }`}
+                >
+                  {badge}
+                </span>
+              ) : null}
+            </NavLink>
+          ))}
         </nav>
 
         <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5 sm:px-6 lg:px-8">

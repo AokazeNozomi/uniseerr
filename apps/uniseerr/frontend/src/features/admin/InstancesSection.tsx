@@ -1,81 +1,41 @@
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ConfirmDialog, useDebouncedValue, useToast } from '@uniseerr/arr-ui/primitives';
 import { Loader2, PlugZap, Plus, RefreshCw, Search, Server, X } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
-import { apiFetch, ApiError } from '../../core/api/client';
+import { ApiError } from '../../core/api/client';
+import {
+  createInstance,
+  deleteInstance,
+  listInstances,
+  updateInstance,
+} from '../../core/api/instances';
+import { invalidateCatalogQueries, invalidateInstanceMutation } from '../../core/api/invalidate';
+import { queryKeys } from '../../core/api/queryKeys';
+import { syncLibrary } from '../../core/api/requests';
 import type {
-  InstanceOptions,
-  InstanceTestResult,
-  LibrarySyncSummary,
   ServiceInstance,
   ServiceInstanceInput,
   ServiceInstanceKind,
   ServiceInstanceUpdateInput,
 } from '../../core/api/types';
-import { useDebouncedValue } from '../../core/hooks/useDebouncedValue';
-import { ConfirmDialog } from '../../core/ui/ConfirmDialog';
 import { EmptyState } from '../../core/ui/EmptyState';
 import { LoadingState } from '../../core/ui/LoadingState';
-import { ModalDialog } from '../../core/ui/ModalDialog';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
-import { useToast } from '../../core/ui/ToastProvider';
-import { formatInstanceTestMessage, InstanceCard } from './InstanceCard';
+import { InstanceCard } from './InstanceCard';
+import { type InstanceFormValues } from './InstanceForm';
 import {
-  extractOrigin,
-  InstanceForm,
-  type InstanceFormValues,
-} from './InstanceForm';
-
-const INSTANCE_DEPENDENT_QUERY_KEYS = [
-  ['admin-instances'],
-  ['discover'],
-  ['catalog-browse'],
-  ['search'],
-  ['requests'],
-  ['media-detail'],
-] as const;
+  EMPTY_INSTANCE_FORM,
+  formValuesFromInstance,
+  InstanceFormModal,
+  parsePositiveQualityProfileId,
+} from './InstanceFormModal';
+import { useInstanceConnectionTests } from './useInstanceConnectionTests';
 
 const MEDIA_SERVER_KINDS: ReadonlySet<ServiceInstanceKind> = new Set([
   'jellyfin',
   'komga',
   'shoko',
 ]);
-
-function invalidateInstanceDependentQueries(queryClient: QueryClient): Promise<unknown[]> {
-  return Promise.all(
-    INSTANCE_DEPENDENT_QUERY_KEYS.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
-  );
-}
-
-const EMPTY_FORM: InstanceFormValues = {
-  name: '',
-  kind: 'radarr',
-  baseUrl: '',
-  publicUrl: '',
-  apiKey: '',
-  webhookSecret: '',
-  clearApiKey: false,
-  clearWebhookSecret: false,
-  enabled: true,
-  isDefault: false,
-  is4k: false,
-  isAdult: false,
-  defaultRootFolder: '',
-  defaultQualityProfileId: '',
-  defaultScryerQualityProfileId: '',
-  defaultScryerLibraryId: '',
-  defaultTags: '',
-};
-
-const POSITIVE_INTEGER_PATTERN = /^[1-9]\d*$/;
-
-function parsePositiveQualityProfileId(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!POSITIVE_INTEGER_PATTERN.test(trimmed)) {
-    return null;
-  }
-  const parsed = Number(trimmed);
-  return Number.isSafeInteger(parsed) ? parsed : null;
-}
 
 function parseTagsCsv(raw: string): string[] {
   return raw
@@ -87,42 +47,28 @@ function parseTagsCsv(raw: string): string[] {
 export function InstancesSection() {
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
+  const connectionTests = useInstanceConnectionTests();
 
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<ServiceInstance | null>(null);
-  const [values, setValues] = useState<InstanceFormValues>(EMPTY_FORM);
+  const [values, setValues] = useState<InstanceFormValues>(EMPTY_INSTANCE_FORM);
   const [searchInput, setSearchInput] = useState('');
   const debouncedSearch = useDebouncedValue(searchInput, 150);
   const [deleteTarget, setDeleteTarget] = useState<ServiceInstance | null>(null);
-  const [testingIds, setTestingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [testingAll, setTestingAll] = useState(false);
-  const [liveResults, setLiveResults] = useState<Record<string, { ok: boolean; message: string }>>(
-    {},
-  );
-  const [testAllSummary, setTestAllSummary] = useState<{
-    total: number;
-    passed: number;
-    failed: number;
-  } | null>(null);
-  const [fetchedOptions, setFetchedOptions] = useState<InstanceOptions | null>(null);
-  const [fetchingOptions, setFetchingOptions] = useState(false);
-  const [fetchOptionsError, setFetchOptionsError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   const apiKeyInput = useRef<HTMLInputElement>(null);
   const activeEditingIdRef = useRef<string | null>(null);
 
   const instancesQuery = useQuery({
-    queryKey: ['admin-instances'],
-    queryFn: () => apiFetch<{ items: ServiceInstance[] }>('/api/v1/instances'),
+    queryKey: queryKeys.adminInstances,
+    queryFn: ({ signal }) => listInstances(signal),
   });
 
   const resetForm = () => {
     activeEditingIdRef.current = null;
     setEditing(null);
-    setValues(EMPTY_FORM);
-    setFetchedOptions(null);
-    setFetchOptionsError(null);
+    setValues(EMPTY_INSTANCE_FORM);
     setFormError(null);
     setFormOpen(false);
   };
@@ -130,9 +76,7 @@ export function InstancesSection() {
   const openCreateModal = () => {
     activeEditingIdRef.current = null;
     setEditing(null);
-    setValues(EMPTY_FORM);
-    setFetchedOptions(null);
-    setFetchOptionsError(null);
+    setValues(EMPTY_INSTANCE_FORM);
     setFormError(null);
     setFormOpen(true);
   };
@@ -140,67 +84,10 @@ export function InstancesSection() {
   const loadForEdit = (instance: ServiceInstance) => {
     activeEditingIdRef.current = instance.id;
     setEditing(instance);
-    setFetchedOptions(null);
-    setFetchOptionsError(null);
     setFormError(null);
-    setValues({
-      name: instance.name,
-      kind: instance.kind,
-      baseUrl: instance.baseUrl,
-      publicUrl: instance.publicUrl ?? '',
-      apiKey: '',
-      webhookSecret: '',
-      clearApiKey: false,
-      clearWebhookSecret: false,
-      enabled: instance.enabled,
-      isDefault: instance.isDefault,
-      is4k: instance.is4k ?? false,
-      isAdult: instance.isAdult ?? false,
-      defaultRootFolder: instance.defaultRootFolder ?? '',
-      defaultQualityProfileId:
-        instance.defaultQualityProfileId !== undefined
-          ? String(instance.defaultQualityProfileId)
-          : '',
-      defaultScryerQualityProfileId: instance.defaultScryerQualityProfileId ?? '',
-      defaultScryerLibraryId: instance.defaultScryerLibraryId ?? '',
-      defaultTags: (instance.defaultTags ?? []).join(', '),
-    });
+    setValues(formValuesFromInstance(instance));
     setFormOpen(true);
   };
-
-  async function handleFetchOptions() {
-    if (!editing) {
-      return;
-    }
-    const targetId = editing.id;
-    setFetchingOptions(true);
-    setFetchOptionsError(null);
-    try {
-      const options = await apiFetch<InstanceOptions>(
-        `/api/v1/instances/${encodeURIComponent(targetId)}/options`,
-      );
-      if (activeEditingIdRef.current === targetId) {
-        setFetchedOptions(options);
-      }
-    } catch (error) {
-      if (activeEditingIdRef.current === targetId) {
-        setFetchOptionsError(
-          error instanceof ApiError ? error.message : 'Unable to fetch instance options.',
-        );
-      }
-    } finally {
-      if (activeEditingIdRef.current === targetId) {
-        setFetchingOptions(false);
-      }
-    }
-  }
-
-  const originChanged = Boolean(
-    editing &&
-      extractOrigin(editing.baseUrl) !== null &&
-      extractOrigin(values.baseUrl) !== null &&
-      extractOrigin(editing.baseUrl) !== extractOrigin(values.baseUrl),
-  );
 
   const saveMutation = useMutation({
     mutationFn: ({
@@ -273,10 +160,7 @@ export function InstancesSection() {
         } else if (snapshot.webhookSecret.trim().length > 0) {
           payload.webhookSecret = snapshot.webhookSecret.trim();
         }
-        return apiFetch<ServiceInstance>(`/api/v1/instances/${encodeURIComponent(target.id)}`, {
-          method: 'PATCH',
-          body: JSON.stringify(payload),
-        });
+        return updateInstance(target.id, payload);
       }
 
       const payload: ServiceInstanceInput = {
@@ -297,10 +181,7 @@ export function InstancesSection() {
       if (snapshot.webhookSecret.trim().length > 0) {
         payload.webhookSecret = snapshot.webhookSecret.trim();
       }
-      return apiFetch<ServiceInstance>('/api/v1/instances', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
+      return createInstance(payload);
     },
     onSuccess: async (_data, variables) => {
       const submittedTargetId = variables.target?.id ?? null;
@@ -308,31 +189,26 @@ export function InstancesSection() {
       if (activeEditingIdRef.current === submittedTargetId) {
         resetForm();
       }
-      await invalidateInstanceDependentQueries(queryClient);
+      await invalidateInstanceMutation(queryClient);
     },
     onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to save instance', 'error');
+      pushToast(
+        error instanceof Error && error.message ? error.message : 'Unable to save instance',
+        'error',
+      );
     },
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) =>
-      apiFetch(`/api/v1/instances/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    mutationFn: (id: string) => deleteInstance(id),
     onSuccess: async (_data, deletedId) => {
       setDeleteTarget(null);
       if (activeEditingIdRef.current === deletedId) {
         resetForm();
       }
-      setLiveResults((previous) => {
-        if (!(deletedId in previous)) {
-          return previous;
-        }
-        const next = { ...previous };
-        delete next[deletedId];
-        return next;
-      });
+      connectionTests.clearResult(deletedId);
       pushToast('Instance removed', 'success');
-      await invalidateInstanceDependentQueries(queryClient);
+      await invalidateInstanceMutation(queryClient);
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Unable to remove instance', 'error');
@@ -340,7 +216,7 @@ export function InstancesSection() {
   });
 
   const syncMediaServersMutation = useMutation({
-    mutationFn: () => apiFetch<LibrarySyncSummary>('/api/v1/library/sync', { method: 'POST' }),
+    mutationFn: () => syncLibrary(),
     onSuccess: async (result) => {
       const syncedCount = typeof result?.synced === 'number' ? result.synced : 0;
       const failedInstances = Array.isArray(result?.instances)
@@ -356,11 +232,8 @@ export function InstancesSection() {
         pushToast(`Synced ${syncedCount} ${itemLabel}`, 'success');
       }
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['discover'] }),
-        queryClient.invalidateQueries({ queryKey: ['catalog-browse'] }),
-        queryClient.invalidateQueries({ queryKey: ['search'] }),
-        queryClient.invalidateQueries({ queryKey: ['media-detail'] }),
-        queryClient.invalidateQueries({ queryKey: ['requests'] }),
+        invalidateCatalogQueries(queryClient),
+        queryClient.invalidateQueries({ queryKey: queryKeys.requests }),
       ]);
     },
     onError: (error) => {
@@ -370,66 +243,6 @@ export function InstancesSection() {
       );
     },
   });
-
-  async function runSingleTest(instance: ServiceInstance): Promise<{ ok: boolean; message: string }> {
-    setTestingIds((previous) => {
-      const next = new Set(previous);
-      next.add(instance.id);
-      return next;
-    });
-    try {
-      const result = await apiFetch<InstanceTestResult>(
-        `/api/v1/instances/${encodeURIComponent(instance.id)}/test`,
-        { method: 'POST' },
-      );
-      const outcome = { ok: result.ok, message: result.message };
-      setLiveResults((previous) => ({
-        ...previous,
-        [instance.id]: outcome,
-      }));
-      return outcome;
-    } catch (error) {
-      const message = error instanceof ApiError ? error.message : 'Connection test failed';
-      const outcome = { ok: false, message };
-      setLiveResults((previous) => ({
-        ...previous,
-        [instance.id]: outcome,
-      }));
-      return outcome;
-    } finally {
-      setTestingIds((previous) => {
-        const next = new Set(previous);
-        next.delete(instance.id);
-        return next;
-      });
-    }
-  }
-
-  async function handleTestOne(instance: ServiceInstance) {
-    const outcome = await runSingleTest(instance);
-    const tone = outcome.ok ? (instance.kind === 'scryer' ? 'info' : 'success') : 'error';
-    pushToast(formatInstanceTestMessage(instance, outcome.ok, outcome.message), tone);
-    await queryClient.invalidateQueries({ queryKey: ['admin-instances'] });
-  }
-
-  async function handleTestAll() {
-    const targets = instances.filter((instance) => instance.enabled);
-    if (targets.length === 0) {
-      return;
-    }
-    setTestingAll(true);
-    setTestAllSummary(null);
-    const outcomes = await Promise.all(targets.map((instance) => runSingleTest(instance)));
-    const passed = outcomes.filter((outcome) => outcome.ok).length;
-    const failed = outcomes.length - passed;
-    setTestAllSummary({ total: outcomes.length, passed, failed });
-    setTestingAll(false);
-    pushToast(
-      `Tested ${outcomes.length}: ${passed} passed, ${failed} failed`,
-      failed === 0 ? 'success' : 'error',
-    );
-    await queryClient.invalidateQueries({ queryKey: ['admin-instances'] });
-  }
 
   const instances = useMemo(
     () => (Array.isArray(instancesQuery.data?.items) ? instancesQuery.data.items : []),
@@ -492,11 +305,11 @@ export function InstancesSection() {
           {enabledCount > 0 ? (
             <button
               type="button"
-              disabled={testingAll || testingIds.size > 0}
-              onClick={() => void handleTestAll()}
+              disabled={connectionTests.testingAll || connectionTests.testingIds.size > 0}
+              onClick={() => void connectionTests.testAll(instances)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#141c2f] px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
             >
-              {testingAll ? (
+              {connectionTests.testingAll ? (
                 <Loader2 className="h-4 w-4 animate-spin text-sky-300" aria-hidden="true" />
               ) : (
                 <PlugZap className="h-4 w-4 text-sky-300" aria-hidden="true" />
@@ -515,23 +328,24 @@ export function InstancesSection() {
         </div>
       </div>
 
-      {testAllSummary ? (
+      {connectionTests.testAllSummary ? (
         <div
           role="status"
           className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-sm ${
-            testAllSummary.failed === 0
+            connectionTests.testAllSummary.failed === 0
               ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-100'
               : 'border-amber-500/40 bg-amber-950/30 text-amber-100'
           }`}
         >
           <span>
-            Tested {testAllSummary.total} {testAllSummary.total === 1 ? 'instance' : 'instances'}:{' '}
-            <strong>{testAllSummary.passed} passed</strong>,{' '}
-            <strong>{testAllSummary.failed} failed</strong>
+            Tested {connectionTests.testAllSummary.total}{' '}
+            {connectionTests.testAllSummary.total === 1 ? 'instance' : 'instances'}:{' '}
+            <strong>{connectionTests.testAllSummary.passed} passed</strong>,{' '}
+            <strong>{connectionTests.testAllSummary.failed} failed</strong>
           </span>
           <button
             type="button"
-            onClick={() => setTestAllSummary(null)}
+            onClick={connectionTests.dismissSummary}
             aria-label="Dismiss test summary"
             className="rounded p-1 opacity-75 hover:opacity-100"
           >
@@ -599,10 +413,10 @@ export function InstancesSection() {
                   <InstanceCard
                     key={instance.id}
                     instance={instance}
-                    testing={testingIds.has(instance.id)}
+                    testing={connectionTests.testingIds.has(instance.id)}
                     deleting={deleteMutation.isPending}
-                    liveTestResult={liveResults[instance.id]}
-                    onTest={() => void handleTestOne(instance)}
+                    liveTestResult={connectionTests.liveResults[instance.id]}
+                    onTest={() => void connectionTests.testOne(instance)}
                     onEdit={() => loadForEdit(instance)}
                     onFocusApiKey={() => {
                       loadForEdit(instance);
@@ -647,10 +461,10 @@ export function InstancesSection() {
                   <InstanceCard
                     key={instance.id}
                     instance={instance}
-                    testing={testingIds.has(instance.id)}
+                    testing={connectionTests.testingIds.has(instance.id)}
                     deleting={deleteMutation.isPending}
-                    liveTestResult={liveResults[instance.id]}
-                    onTest={() => void handleTestOne(instance)}
+                    liveTestResult={connectionTests.liveResults[instance.id]}
+                    onTest={() => void connectionTests.testOne(instance)}
                     onEdit={() => loadForEdit(instance)}
                     onFocusApiKey={() => {
                       loadForEdit(instance);
@@ -665,56 +479,19 @@ export function InstancesSection() {
         </div>
       )}
 
-      <ModalDialog
+      <InstanceFormModal
         open={formOpen}
-        title={editing ? `Edit Instance: ${editing.name}` : 'Add Service Instance'}
+        editing={editing}
+        values={values}
+        formError={formError}
+        isPending={saveMutation.isPending}
+        apiKeyInputRef={apiKeyInput}
+        onChange={(patch) => setValues((previous) => ({ ...previous, ...patch }))}
+        onClearError={() => setFormError(null)}
+        onValidationError={(message) => setFormError(message)}
         onClose={resetForm}
-        dismissible={!saveMutation.isPending}
-        maxWidthClass="max-w-2xl"
-      >
-        {formError ? (
-          <p
-            role="alert"
-            className="mb-3 rounded-xl border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200"
-          >
-            {formError}
-          </p>
-        ) : null}
-        <InstanceForm
-          editing={editing}
-          values={values}
-          originChanged={originChanged}
-          isPending={saveMutation.isPending}
-          apiKeyInputRef={apiKeyInput}
-          fetchedOptions={fetchedOptions}
-          fetchingOptions={fetchingOptions}
-          fetchOptionsError={fetchOptionsError}
-          onFetchOptions={() => void handleFetchOptions()}
-          onChange={(patch) => {
-            if ('defaultQualityProfileId' in patch || 'kind' in patch) {
-              setFormError(null);
-            }
-            setValues((previous) => ({ ...previous, ...patch }));
-          }}
-          onCancelEdit={resetForm}
-          onSubmit={() => {
-            const supportsNumericQp =
-              values.kind === 'radarr' ||
-              values.kind === 'sonarr' ||
-              values.kind === 'whisparr';
-            if (
-              supportsNumericQp &&
-              values.defaultQualityProfileId.trim().length > 0 &&
-              parsePositiveQualityProfileId(values.defaultQualityProfileId) === null
-            ) {
-              setFormError('Default Quality Profile ID must be a positive integer.');
-              return;
-            }
-            setFormError(null);
-            saveMutation.mutate({ target: editing, snapshot: values });
-          }}
-        />
-      </ModalDialog>
+        onSubmit={(target, snapshot) => saveMutation.mutate({ target, snapshot })}
+      />
 
       <ConfirmDialog
         open={deleteTarget !== null}

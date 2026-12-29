@@ -7,6 +7,8 @@ import '../../errors/domain_errors.dart';
 import '../../openapi/route_coverage.dart';
 import '../auth/auth_service.dart';
 
+export '../../http/http_json.dart' show readListQueryParameter;
+
 typedef RouteHandler1 = FutureOr<shelf.Response> Function(
   shelf.Request request,
   String parameter1,
@@ -121,23 +123,4 @@ final class RouteRegistry {
       context: <String, Object>{principalContextKey: principal},
     );
   }
-}
-
-/// Extracts a list query parameter supporting both repeated (`?ids=a&ids=b`)
-/// and comma-separated (`?ids=a,b`) forms.
-List<String> readListQueryParameter(shelf.Request request, String name) {
-  final values = request.requestedUri.queryParametersAll[name];
-  if (values == null || values.isEmpty) {
-    return const <String>[];
-  }
-  final result = <String>[];
-  for (final raw in values) {
-    for (final segment in raw.split(',')) {
-      final trimmed = segment.trim();
-      if (trimmed.isNotEmpty) {
-        result.add(trimmed);
-      }
-    }
-  }
-  return result;
 }

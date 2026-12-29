@@ -27,10 +27,13 @@ void main() {
         publicIpv6,
         '*.cdn.example.com',
       ]);
-      expect(hostAllowed('[$publicIpv6]', normalized), isTrue);
-      expect(hostAllowed(publicIpv6, normalized), isTrue);
-      expect(hostAllowed('img.cdn.example.com', normalized), isTrue);
-      expect(hostAllowed('notexample.com', normalized), isFalse);
+      expect(isHostAllowedByPatterns('[$publicIpv6]', normalized), isTrue);
+      expect(isHostAllowedByPatterns(publicIpv6, normalized), isTrue);
+      expect(
+        isHostAllowedByPatterns('img.cdn.example.com', normalized),
+        isTrue,
+      );
+      expect(isHostAllowedByPatterns('notexample.com', normalized), isFalse);
 
       final canonical = canonicalizeAllowedHosts(<String>[
         '',

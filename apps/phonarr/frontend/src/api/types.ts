@@ -1,3 +1,5 @@
+import type { ArrIntegrationSummary } from '@uniseerr/arr-ui';
+
 export type {
   ArrAuthStatus as AuthStatus,
   ArrBaseMediaRequest as MediaRequest,
@@ -80,16 +82,11 @@ export interface PhonarrSettings {
   preferLossless: boolean;
   transcodeWavToFlac: boolean;
   defaultLrcMode: 'en-only' | 'bilingual';
-  integrations: import('@uniseerr/arr-ui').ArrIntegrationSummary[];
+  integrations: ArrIntegrationSummary[];
 }
 
 export interface UpdateSettingsInput {
   preferLossless?: boolean;
   transcodeWavToFlac?: boolean;
   defaultLrcMode?: 'en-only' | 'bilingual';
-}
-
-export interface ShellQueueSnapshot {
-  queueCount: number;
-  queuedKeys: ReadonlySet<string>;
 }

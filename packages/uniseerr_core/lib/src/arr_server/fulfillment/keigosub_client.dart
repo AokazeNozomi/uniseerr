@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
 import '../../errors/domain_errors.dart';
+import '../../fulfillment/json_readers.dart';
 import '../../security/secret_redactor.dart';
 import '../../security/service_http_client.dart';
 
@@ -200,6 +201,8 @@ final class KeigoSubClient {
         401 => UnauthorizedError(message),
         403 => ForbiddenError(message),
         404 => NotFoundError(message),
+        409 => ConflictError(message),
+        415 => UnsupportedMediaTypeError(message),
         429 => RateLimitError(message),
         503 => ServiceUnavailableError(message),
         _ => UpstreamError(message),
@@ -217,9 +220,6 @@ final class KeigoSubClient {
     if (decoded is! Map) {
       throw const UpstreamError('Expected JSON object from KeigoSub.');
     }
-    return <String, Object?>{
-      for (final entry in decoded.entries)
-        if (entry.key is String) entry.key as String: entry.value,
-    };
+    return stringKeyMap(decoded);
   }
 }

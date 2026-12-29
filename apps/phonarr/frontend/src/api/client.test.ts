@@ -51,41 +51,44 @@ describe('api client mutating request headers & helpers', () => {
     }
   });
 
-  it('computes active queueCount and queuedKeys from non-terminal queue jobs and requests', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+  it('paginates /api/v1/library via shared fetchPaginatedLibrary, deduplicates entries, and forwards AbortSignal', async () => {
+    const page1Items = Array.from({ length: 200 }, (_, index) => ({
+      externalId: `RJ${String(index + 1).padStart(6, '0')}`,
+      providerId: 'prov-1',
+      title: `Work ${index + 1}`,
+    }));
+    const page2Items = [
+      { externalId: 'RJ000200', providerId: 'prov-1', title: 'Work 200' },
+      { externalId: 'RJ000201', providerId: 'prov-1', title: 'Work 201' },
+      { externalId: 'RJ000202', providerId: 'prov-1', title: 'Work 202' },
+    ];
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/queue') {
-        return jsonResponse({
-          items: [
-            {
-              id: 1,
-              jobType: 'fulfill_request',
-              status: 'running',
-              payload: { request: { providerId: 'prov-1', externalId: 'RJ111' } },
-            },
-            {
-              id: 2,
-              jobType: 'fulfill_request',
-              status: 'completed',
-              payload: { request: { providerId: 'prov-1', externalId: 'RJ222' } },
-            },
-          ],
-        });
+      if (url === '/api/v1/library?page=1&limit=200') {
+        return jsonResponse({ items: page1Items });
       }
-      if (url === '/api/v1/requests') {
-        return jsonResponse({
-          items: [
-            { remoteRequestId: 'r1', status: 'queued' },
-            { remoteRequestId: 'r2', status: 'failed' },
-          ],
-        });
+      if (url === '/api/v1/library?page=2&limit=200') {
+        return jsonResponse({ items: page2Items });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    const snapshot = await api.getShellQueueSnapshot();
-    expect(snapshot.queueCount).toBe(2);
-    expect(snapshot.queuedKeys.has('prov-1:RJ111')).toBe(true);
-    expect(snapshot.queuedKeys.has('prov-1:RJ222')).toBe(false);
+    const controller = new AbortController();
+    const works = await api.getLibrary(controller.signal);
+
+    expect(works).toHaveLength(202);
+    expect(works[0]?.id).toBe('RJ000001');
+    expect(works[201]?.id).toBe('RJ000202');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(controller.signal);
+  });
+
+  it('does not leak raw baseApi helpers (getSystemSummary, getRawSettings, updateRawSettings)', () => {
+    expect('getSystemSummary' in api).toBe(false);
+    expect('getRawSettings' in api).toBe(false);
+    expect('updateRawSettings' in api).toBe(false);
+    expect('getShellQueueSnapshot' in api).toBe(false);
   });
 });

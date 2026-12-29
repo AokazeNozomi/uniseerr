@@ -1,5 +1,83 @@
 import { requestJson } from './http';
 
+export const ARR_UNAUTHORIZED_EVENT = 'arr:unauthorized';
+
+function isAuthPath(path: string): boolean {
+  let pathname = path;
+  if (path.includes('://')) {
+    try {
+      pathname = new URL(path).pathname;
+    } catch {
+      pathname = path;
+    }
+  } else {
+    const queryIndex = path.indexOf('?');
+    const hashIndex = path.indexOf('#');
+    const cutoff =
+      queryIndex === -1
+        ? hashIndex
+        : hashIndex === -1
+          ? queryIndex
+          : Math.min(queryIndex, hashIndex);
+    if (cutoff !== -1) {
+      pathname = path.slice(0, cutoff);
+    }
+  }
+  return pathname.startsWith('/api/v1/auth/');
+}
+
+function dispatchUnauthorizedIfProtected(path: string): void {
+  if (typeof window === 'undefined' || isAuthPath(path)) {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent(ARR_UNAUTHORIZED_EVENT));
+}
+
+export function arrRequestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return requestJson<T>(path, init, { onUnauthorized: dispatchUnauthorizedIfProtected });
+}
+
+export interface FetchPaginatedLibraryOptions<TItem, TRaw = unknown> {
+  mapItem: (raw: TRaw) => TItem;
+  getKey: (item: TItem) => string;
+  pageLimit?: number;
+  maxPages?: number;
+  signal?: AbortSignal;
+}
+
+export async function fetchPaginatedLibrary<TItem, TRaw = unknown>({
+  mapItem,
+  getKey,
+  pageLimit = 200,
+  maxPages = 50,
+  signal,
+}: FetchPaginatedLibraryOptions<TItem, TRaw>): Promise<TItem[]> {
+  const allItems: TItem[] = [];
+  const seen = new Set<string>();
+  for (let page = 1; page <= maxPages; page += 1) {
+    const payload = await arrRequestJson<{ items?: TRaw[] }>(
+      `/api/v1/library?page=${page}&limit=${pageLimit}`,
+      signal ? { signal } : undefined,
+    );
+    const batch = payload.items ?? [];
+    let added = 0;
+    for (const rawItem of batch) {
+      const item = mapItem(rawItem);
+      const key = getKey(item);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      allItems.push(item);
+      added += 1;
+    }
+    if (batch.length < pageLimit || added === 0) {
+      break;
+    }
+  }
+  return allItems;
+}
+
 export interface ArrAuthStatus {
   initialized: boolean;
   authenticated: boolean;
@@ -131,25 +209,6 @@ export interface ArrBaseCreateRequestInput {
   options?: Record<string, unknown>;
 }
 
-export interface ArrExtensionsApi {
-  getExtensionRepos: () => Promise<ArrExtensionRepo[]>;
-  addExtensionRepo: (input: {
-    name?: string;
-    indexUrl: string;
-    ecosystem?: string;
-  }) => Promise<ArrExtensionRepo>;
-  deleteExtensionRepo: (repoId: string) => Promise<void>;
-  syncExtensionRepo: (repoId: string) => Promise<ArrExtensionBundle[]>;
-  getExtensions: () => Promise<ArrExtensionBundle[]>;
-  installExtension: (extensionId: string) => Promise<ArrExtensionBundle>;
-  approveExtension: (extensionId: string, expectedSha256: string) => Promise<ArrExtensionBundle>;
-  disableExtension: (extensionId: string) => Promise<ArrExtensionBundle>;
-  updateExtensionSettings: (
-    extensionId: string,
-    settings: Record<string, unknown>,
-  ) => Promise<ArrExtensionBundle>;
-}
-
 interface RawAuthStatus {
   authMode?: string;
   setupRequired: boolean;
@@ -237,6 +296,11 @@ interface RawInstalledExtension {
 
 interface RawSettingsResponse {
   settings?: Record<string, string>;
+}
+
+function withSignal(init: RequestInit | undefined, signal?: AbortSignal): RequestInit | undefined {
+  if (!signal) return init;
+  return { ...init, signal };
 }
 
 function mapJobRecord(raw: RawJobRecord): ArrBaseQueueJob {
@@ -410,8 +474,11 @@ export function buildCommonIntegrations(summary: RawSystemSummaryBase): ArrInteg
 
 export function createArrBaseApi() {
   return {
-    async getAuthStatus(): Promise<ArrAuthStatus> {
-      const raw = await requestJson<RawAuthStatus>('/api/v1/auth/status');
+    async getAuthStatus(signal?: AbortSignal): Promise<ArrAuthStatus> {
+      const raw = await arrRequestJson<RawAuthStatus>(
+        '/api/v1/auth/status',
+        withSignal(undefined, signal),
+      );
       return {
         initialized: !raw.setupRequired,
         authenticated: Boolean(raw.authenticated),
@@ -421,11 +488,17 @@ export function createArrBaseApi() {
       };
     },
 
-    async setup(credentials: ArrCredentialsInput): Promise<ArrAuthStatus> {
-      const raw = await requestJson<RawAuthSession>('/api/v1/auth/setup', {
-        method: 'POST',
-        body: JSON.stringify(credentials),
-      });
+    async setup(credentials: ArrCredentialsInput, signal?: AbortSignal): Promise<ArrAuthStatus> {
+      const raw = await arrRequestJson<RawAuthSession>(
+        '/api/v1/auth/setup',
+        withSignal(
+          {
+            method: 'POST',
+            body: JSON.stringify(credentials),
+          },
+          signal,
+        ),
+      );
       return {
         initialized: true,
         authenticated: Boolean(raw.authenticated),
@@ -433,11 +506,17 @@ export function createArrBaseApi() {
       };
     },
 
-    async login(credentials: ArrCredentialsInput): Promise<ArrAuthStatus> {
-      const raw = await requestJson<RawAuthSession>('/api/v1/auth/login', {
-        method: 'POST',
-        body: JSON.stringify(credentials),
-      });
+    async login(credentials: ArrCredentialsInput, signal?: AbortSignal): Promise<ArrAuthStatus> {
+      const raw = await arrRequestJson<RawAuthSession>(
+        '/api/v1/auth/login',
+        withSignal(
+          {
+            method: 'POST',
+            body: JSON.stringify(credentials),
+          },
+          signal,
+        ),
+      );
       return {
         initialized: true,
         authenticated: Boolean(raw.authenticated),
@@ -445,29 +524,41 @@ export function createArrBaseApi() {
       };
     },
 
-    async logout(): Promise<void> {
-      await requestJson<{ authenticated: boolean }>('/api/v1/auth/logout', { method: 'POST' });
+    async logout(signal?: AbortSignal): Promise<void> {
+      await arrRequestJson<{ authenticated: boolean }>(
+        '/api/v1/auth/logout',
+        withSignal({ method: 'POST' }, signal),
+      );
     },
 
-    async getQueue(): Promise<ArrBaseQueueJob[]> {
-      const payload = await requestJson<{ items?: RawJobRecord[] }>('/api/v1/queue');
+    async getQueue(signal?: AbortSignal): Promise<ArrBaseQueueJob[]> {
+      const payload = await arrRequestJson<{ items?: RawJobRecord[] }>(
+        '/api/v1/queue',
+        withSignal(undefined, signal),
+      );
       return (payload.items ?? []).map(mapJobRecord);
     },
 
-    async getRequests(): Promise<ArrBaseMediaRequest[]> {
-      const payload = await requestJson<{ items?: RawRequestStatus[] }>('/api/v1/requests');
+    async getRequests(signal?: AbortSignal): Promise<ArrBaseMediaRequest[]> {
+      const payload = await arrRequestJson<{ items?: RawRequestStatus[] }>(
+        '/api/v1/requests',
+        withSignal(undefined, signal),
+      );
       return (payload.items ?? []).map(mapRequestStatus);
     },
 
-    async cancelRequest(requestId: string): Promise<ArrBaseMediaRequest> {
-      const raw = await requestJson<RawRequestStatus>(
+    async cancelRequest(requestId: string, signal?: AbortSignal): Promise<ArrBaseMediaRequest> {
+      const raw = await arrRequestJson<RawRequestStatus>(
         `/api/v1/requests/${encodeURIComponent(requestId)}`,
-        { method: 'DELETE' },
+        withSignal({ method: 'DELETE' }, signal),
       );
       return mapRequestStatus(raw);
     },
 
-    async createRequest(input: ArrBaseCreateRequestInput): Promise<ArrBaseMediaRequest> {
+    async createRequest(
+      input: ArrBaseCreateRequestInput,
+      signal?: AbortSignal,
+    ): Promise<ArrBaseMediaRequest> {
       const body: Record<string, unknown> = {
         externalId: input.externalId,
         title: input.title,
@@ -479,33 +570,47 @@ export function createArrBaseApi() {
       if (input.releaseOverride) body.releaseOverride = input.releaseOverride;
       if (input.options) body.options = input.options;
 
-      const raw = await requestJson<RawRequestStatus>('/api/v1/requests', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      });
+      const raw = await arrRequestJson<RawRequestStatus>(
+        '/api/v1/requests',
+        withSignal(
+          {
+            method: 'POST',
+            body: JSON.stringify(body),
+          },
+          signal,
+        ),
+      );
       return mapRequestStatus(raw);
     },
 
-    async searchReleases(query: string): Promise<ArrBaseReleaseSearchResult[]> {
+    async searchReleases(
+      query: string,
+      signal?: AbortSignal,
+    ): Promise<ArrBaseReleaseSearchResult[]> {
       const params = new URLSearchParams({ query });
-      const payload = await requestJson<{ items?: RawReleaseCandidate[] }>(
+      const payload = await arrRequestJson<{ items?: RawReleaseCandidate[] }>(
         `/api/v1/releases/search?${params.toString()}`,
+        withSignal(undefined, signal),
       );
       return (payload.items ?? []).map(mapReleaseCandidate);
     },
 
-    async getExtensionRepos(): Promise<ArrExtensionRepo[]> {
-      const payload = await requestJson<{ items?: RawExtensionRepository[] }>(
+    async getExtensionRepos(signal?: AbortSignal): Promise<ArrExtensionRepo[]> {
+      const payload = await arrRequestJson<{ items?: RawExtensionRepository[] }>(
         '/api/v1/extensions/repos',
+        withSignal(undefined, signal),
       );
       return (payload.items ?? []).map(mapExtensionRepo);
     },
 
-    async addExtensionRepo(input: {
-      name?: string;
-      indexUrl: string;
-      ecosystem?: string;
-    }): Promise<ArrExtensionRepo> {
+    async addExtensionRepo(
+      input: {
+        name?: string;
+        indexUrl: string;
+        ecosystem?: string;
+      },
+      signal?: AbortSignal,
+    ): Promise<ArrExtensionRepo> {
       const body: Record<string, unknown> = {};
       if (typeof input.name === 'string' && input.name.trim()) {
         body.name = input.name.trim();
@@ -514,56 +619,78 @@ export function createArrBaseApi() {
       if (input.ecosystem) {
         body.ecosystem = input.ecosystem;
       }
-      const raw = await requestJson<RawExtensionRepository>('/api/v1/extensions/repos', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      });
+      const raw = await arrRequestJson<RawExtensionRepository>(
+        '/api/v1/extensions/repos',
+        withSignal(
+          {
+            method: 'POST',
+            body: JSON.stringify(body),
+          },
+          signal,
+        ),
+      );
       return mapExtensionRepo(raw);
     },
 
-    async deleteExtensionRepo(repoId: string): Promise<void> {
-      await requestJson<{ ok: boolean }>(
+    async deleteExtensionRepo(repoId: string, signal?: AbortSignal): Promise<void> {
+      await arrRequestJson<{ ok: boolean }>(
         `/api/v1/extensions/repos/${encodeURIComponent(repoId)}`,
-        { method: 'DELETE' },
+        withSignal({ method: 'DELETE' }, signal),
       );
     },
 
-    async syncExtensionRepo(repoId: string): Promise<ArrExtensionBundle[]> {
-      const payload = await requestJson<{ items?: RawInstalledExtension[] }>(
+    async syncExtensionRepo(repoId: string, signal?: AbortSignal): Promise<ArrExtensionBundle[]> {
+      const payload = await arrRequestJson<{ items?: RawInstalledExtension[] }>(
         `/api/v1/extensions/repos/${encodeURIComponent(repoId)}/sync`,
-        { method: 'POST' },
+        withSignal({ method: 'POST' }, signal),
       );
       return (payload.items ?? []).map(mapExtension);
     },
 
-    async getExtensions(): Promise<ArrExtensionBundle[]> {
-      const payload = await requestJson<{ items?: RawInstalledExtension[] }>('/api/v1/extensions');
+    async getExtensions(signal?: AbortSignal): Promise<ArrExtensionBundle[]> {
+      const payload = await arrRequestJson<{ items?: RawInstalledExtension[] }>(
+        '/api/v1/extensions',
+        withSignal(undefined, signal),
+      );
       return (payload.items ?? []).map(mapExtension);
     },
 
-    async installExtension(extensionId: string): Promise<ArrExtensionBundle> {
-      const raw = await requestJson<RawInstalledExtension>(
+    async installExtension(
+      extensionId: string,
+      signal?: AbortSignal,
+    ): Promise<ArrExtensionBundle> {
+      const raw = await arrRequestJson<RawInstalledExtension>(
         `/api/v1/extensions/${encodeURIComponent(extensionId)}/install`,
-        { method: 'POST' },
+        withSignal({ method: 'POST' }, signal),
       );
       return mapExtension(raw);
     },
 
-    async approveExtension(extensionId: string, expectedSha256: string): Promise<ArrExtensionBundle> {
-      const raw = await requestJson<RawInstalledExtension>(
+    async approveExtension(
+      extensionId: string,
+      expectedSha256: string,
+      signal?: AbortSignal,
+    ): Promise<ArrExtensionBundle> {
+      const raw = await arrRequestJson<RawInstalledExtension>(
         `/api/v1/extensions/${encodeURIComponent(extensionId)}/approve`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ expectedSha256 }),
-        },
+        withSignal(
+          {
+            method: 'POST',
+            body: JSON.stringify({ expectedSha256 }),
+          },
+          signal,
+        ),
       );
       return mapExtension(raw);
     },
 
-    async disableExtension(extensionId: string): Promise<ArrExtensionBundle> {
-      const raw = await requestJson<RawInstalledExtension>(
+    async disableExtension(
+      extensionId: string,
+      signal?: AbortSignal,
+    ): Promise<ArrExtensionBundle> {
+      const raw = await arrRequestJson<RawInstalledExtension>(
         `/api/v1/extensions/${encodeURIComponent(extensionId)}/disable`,
-        { method: 'POST' },
+        withSignal({ method: 'POST' }, signal),
       );
       return mapExtension(raw);
     },
@@ -571,33 +698,49 @@ export function createArrBaseApi() {
     async updateExtensionSettings(
       extensionId: string,
       settings: Record<string, unknown>,
+      signal?: AbortSignal,
     ): Promise<ArrExtensionBundle> {
-      const raw = await requestJson<RawInstalledExtension>(
+      const raw = await arrRequestJson<RawInstalledExtension>(
         `/api/v1/extensions/${encodeURIComponent(extensionId)}/settings`,
-        {
-          method: 'PUT',
-          body: JSON.stringify(settings),
-        },
+        withSignal(
+          {
+            method: 'PUT',
+            body: JSON.stringify(settings),
+          },
+          signal,
+        ),
       );
       return mapExtension(raw);
     },
 
-    async getSystemSummary<
-      TSummary extends RawSystemSummaryBase = RawSystemSummaryBase,
-    >(): Promise<TSummary> {
-      return requestJson<TSummary>('/api/v1/system/summary');
+    async getSystemSummary<TSummary extends RawSystemSummaryBase = RawSystemSummaryBase>(
+      signal?: AbortSignal,
+    ): Promise<TSummary> {
+      return arrRequestJson<TSummary>('/api/v1/system/summary', withSignal(undefined, signal));
     },
 
-    async getRawSettings(): Promise<Record<string, string>> {
-      const response = await requestJson<RawSettingsResponse>('/api/v1/settings');
+    async getRawSettings(signal?: AbortSignal): Promise<Record<string, string>> {
+      const response = await arrRequestJson<RawSettingsResponse>(
+        '/api/v1/settings',
+        withSignal(undefined, signal),
+      );
       return response.settings ?? {};
     },
 
-    async updateRawSettings(settings: Record<string, string>): Promise<Record<string, string>> {
-      const response = await requestJson<RawSettingsResponse>('/api/v1/settings', {
-        method: 'PUT',
-        body: JSON.stringify({ settings }),
-      });
+    async updateRawSettings(
+      settings: Record<string, string>,
+      signal?: AbortSignal,
+    ): Promise<Record<string, string>> {
+      const response = await arrRequestJson<RawSettingsResponse>(
+        '/api/v1/settings',
+        withSignal(
+          {
+            method: 'PUT',
+            body: JSON.stringify({ settings }),
+          },
+          signal,
+        ),
+      );
       return response.settings ?? {};
     },
   };

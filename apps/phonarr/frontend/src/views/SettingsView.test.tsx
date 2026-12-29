@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../test/http_fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
 import { SettingsView } from './SettingsView';
 
 describe('SettingsView', () => {
@@ -9,7 +10,7 @@ describe('SettingsView', () => {
     vi.restoreAllMocks();
   });
 
-  it('uses ToggleSwitches, tracks isDirty state, omits redundant docs link, and persists runtime settings only', async () => {
+  it('uses ToggleSwitches, tracks isDirty state, disables Save when clean, omits redundant docs link, and persists runtime settings only', async () => {
     const user = userEvent.setup();
     let savedBody: unknown = null;
 
@@ -60,7 +61,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SettingsView />);
+    renderWithProviders(<SettingsView />);
 
     expect(await screen.findByText('PROWLARR_URL')).toBeInTheDocument();
     expect(screen.getByText('SABNZBD_URL')).toBeInTheDocument();
@@ -74,6 +75,7 @@ describe('SettingsView', () => {
     expect(screen.queryAllByRole('textbox')).toHaveLength(0);
     expect(screen.queryByRole('link', { name: /Documentation|API Docs/i })).not.toBeInTheDocument();
     expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save Settings' })).toBeDisabled();
 
     const losslessSwitch = screen.getByRole('switch', { name: 'Prefer lossless releases' });
     const transcodeSwitch = screen.getByRole('switch', { name: 'Transcode WAV to FLAC' });
@@ -82,6 +84,7 @@ describe('SettingsView', () => {
 
     await user.click(losslessSwitch);
     expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save Settings' })).toBeEnabled();
     expect(losslessSwitch).toHaveAttribute('aria-checked', 'false');
 
     await user.click(transcodeSwitch);
@@ -99,8 +102,9 @@ describe('SettingsView', () => {
         },
       });
     });
-    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(await screen.findByRole('status')).toHaveTextContent('Settings saved.');
     expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save Settings' })).toBeDisabled();
   });
 
   it('defaults Transcode WAV to FLAC to checked when settings are empty', async () => {
@@ -120,7 +124,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SettingsView />);
+    renderWithProviders(<SettingsView />);
 
     const transcodeSwitch = await screen.findByRole('switch', { name: 'Transcode WAV to FLAC' });
     expect(transcodeSwitch).toHaveAttribute('aria-checked', 'true');
@@ -168,7 +172,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SettingsView />);
+    renderWithProviders(<SettingsView />);
     const modeSelect = await screen.findByLabelText('Default LRC Mode');
     expect(modeSelect).toHaveValue('bilingual');
 
@@ -176,7 +180,7 @@ describe('SettingsView', () => {
     await user.selectOptions(modeSelect, 'en-only');
     await user.click(screen.getByRole('button', { name: 'Save Settings' }));
 
-    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(await screen.findByRole('status')).toHaveTextContent('Settings saved.');
     expect(modeSelect).toHaveValue('en-only');
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
 

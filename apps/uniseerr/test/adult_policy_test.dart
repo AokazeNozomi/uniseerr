@@ -58,9 +58,9 @@ Future<void> main() async {
 
       final database = UniseerrDatabase.inMemory();
       database
-        ..setSetting('allowAdultContent', 'true')
-        ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-        ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult');
+        ..settings.set('allowAdultContent', 'true')
+        ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+        ..settings.set('adultWebhookUrl', 'https://hooks.example.com/adult');
 
       final app = UniseerrApp.create(
         config: UniseerrConfig(
@@ -75,13 +75,13 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      final admin = database.createInitialAdmin(
+      final admin = database.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         passwordHash: 'fake\$x',
         allowAdult: true,
       );
-      final sfwUser = database.createUser(
+      final sfwUser = database.users.createUser(
         username: 'sfwuser',
         displayName: 'SFW User',
         role: UserRole.user,
@@ -112,12 +112,12 @@ Future<void> main() async {
         externalId: '12345',
       );
       database
-        ..upsertLibraryItem(
+        ..library.upsertLibraryItem(
           id: adultId,
           title: 'Adult Library Work',
           isAdult: true,
         )
-        ..upsertLibraryItem(
+        ..library.upsertLibraryItem(
           id: sfwId,
           title: 'SFW Library Work',
           isAdult: false,
@@ -248,14 +248,14 @@ Future<void> main() async {
         ),
       );
       expect(disableAdult.statusCode, 200);
-      expect(database.getSetting('allowAdultContent'), 'false');
+      expect(database.settings.get('allowAdultContent'), 'false');
     });
   });
 
   group('Request and CoverStore adult-policy enforcement', () {
     test('RequestService validates coverUrl and ratchets isAdult from library, prior request, cover token, and instance', () async {
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('allowAdultContent', 'true');
+        ..settings.set('allowAdultContent', 'true');
       final app = UniseerrApp.create(
         config: UniseerrConfig(
           configDir: tempDir.path,
@@ -265,12 +265,12 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      final admin = database.createInitialAdmin(
+      final admin = database.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         allowAdult: true,
       );
-      final sfwUser = database.createUser(
+      final sfwUser = database.users.createUser(
         username: 'sfw',
         displayName: 'SFW',
         role: UserRole.user,
@@ -312,7 +312,7 @@ Future<void> main() async {
       }
 
       // 1. Library item isAdult=true blocks SFW user spoofing isAdult=false.
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'retail',
@@ -341,7 +341,7 @@ Future<void> main() async {
       expect(libRatchet.statusCode, 403);
 
       // 2. Prior adult request ratchets new request to adult.
-      database.createMediaRequest(
+      database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'retail',
@@ -433,8 +433,8 @@ Future<void> main() async {
       });
 
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('allowAdultContent', 'true')
-        ..createInstance(
+        ..settings.set('allowAdultContent', 'true')
+        ..instances.createInstance(
           id: 'jf-1',
           kind: ServiceInstanceKind.jellyfin,
           name: 'Jellyfin',
@@ -442,7 +442,7 @@ Future<void> main() async {
           apiKey: 'jf-secret-token',
           isAdult: false,
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'komga-1',
           kind: ServiceInstanceKind.komga,
           name: 'Komga',
@@ -451,14 +451,9 @@ Future<void> main() async {
           isAdult: false,
         );
 
-      final integrationService = IntegrationService(
-        database: database,
-        httpClient: mockInternal,
-      );
       final coverStore = CoverStore(
         configDir: tempDir.path,
         database: database,
-        integrationService: integrationService,
         internalHttpClient: mockInternal,
         maxTokens: 3,
       );
@@ -501,7 +496,7 @@ Future<void> main() async {
       expect(seenHeaders['komga']?['x-api-key'], 'komga-secret-key');
 
       // Flipping instance.isAdult=true blocks SFW fetch even for previously SFW token.
-      database.updateInstance('jf-1', isAdult: true);
+      database.instances.updateInstance('jf-1', isAdult: true);
       await expectLater(
         () => coverStore.fetchByToken(
           token: jfToken,
@@ -591,7 +586,6 @@ Future<void> main() async {
       final reloadedStore = CoverStore(
         configDir: reloadDir.path,
         database: database,
-        integrationService: integrationService,
       );
       addTearDown(reloadedStore.close);
       await expectLater(
@@ -615,12 +609,10 @@ Future<void> main() async {
         (request) async => http.Response.bytes(validPngBytes, 200),
       );
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('allowAdultContent', 'true');
-      final integrationService = IntegrationService(database: database);
+        ..settings.set('allowAdultContent', 'true');
       final coverStore = CoverStore(
         configDir: tempDir.path,
         database: database,
-        integrationService: integrationService,
         publicHttpClient: mockPublic,
       );
       addTearDown(coverStore.close);
@@ -639,7 +631,7 @@ Future<void> main() async {
           )
           .split('/')
           .last;
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: libMediaId,
         title: 'Library Ratchet',
         isAdult: true,
@@ -668,7 +660,7 @@ Future<void> main() async {
           )
           .split('/')
           .last;
-      database.createMediaRequest(
+      database.requests.createMediaRequest(
         mediaId: reqMediaId,
         title: 'Request Ratchet',
         isAdult: true,
@@ -713,7 +705,7 @@ Future<void> main() async {
       expect(coverStore.isTokenAdult(sfwSiblingToken), isTrue);
 
       // 4. fetchByCanonicalId returns 403 when isMediaAdult(mediaId) is true via flipped instance.
-      database.createInstance(
+      database.instances.createInstance(
         id: 'komga-flip',
         kind: ServiceInstanceKind.komga,
         name: 'Komga Flip',
@@ -738,7 +730,7 @@ Future<void> main() async {
         isAdult: false,
         remoteUrl: 'https://$testCoverHost/cdn-904.jpg',
       );
-      database.updateInstance('komga-flip', isAdult: true);
+      database.instances.updateInstance('komga-flip', isAdult: true);
       expect(coverStore.isMediaAdult(flippedMediaId), isTrue);
       await expectLater(
         () => coverStore.fetchByCanonicalId(
@@ -754,7 +746,7 @@ Future<void> main() async {
   group('CoverStore canonical ratchet & instance flip regressions (R4-L2)', () {
     test('isTokenAdult checks canonical media, fetchByCanonicalId persists ratchet on 403, and PATCH instance isAdult ratchets tokens', () async {
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('allowAdultContent', 'true');
+        ..settings.set('allowAdultContent', 'true');
       final app = UniseerrApp.create(
         config: UniseerrConfig(
           configDir: tempDir.path,
@@ -764,7 +756,7 @@ Future<void> main() async {
       );
       addTearDown(app.close);
 
-      final admin = database.createInitialAdmin(
+      final admin = database.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         allowAdult: true,
@@ -788,7 +780,7 @@ Future<void> main() async {
           .split('/')
           .last;
       expect(app.coverStore.isTokenAdult(sfwToken), isFalse);
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: mediaId,
         title: 'Ratcheted Later',
         isAdult: true,
@@ -796,7 +788,7 @@ Future<void> main() async {
       expect(app.coverStore.isTokenAdult(sfwToken), isTrue);
 
       // 2. fetchByCanonicalId persists ratchet on 403 even if the adult instance is later deleted.
-      database.createInstance(
+      database.instances.createInstance(
         id: 'komga-temp',
         kind: ServiceInstanceKind.komga,
         name: 'Komga Temp',
@@ -827,7 +819,7 @@ Future<void> main() async {
           )
           .split('/')
           .last;
-      database.updateInstance('komga-temp', isAdult: true);
+      database.instances.updateInstance('komga-temp', isAdult: true);
       await expectLater(
         () => app.coverStore.fetchByCanonicalId(
           mediaId: persistMediaId,
@@ -836,13 +828,13 @@ Future<void> main() async {
         ),
         throwsA(isA<ForbiddenError>()),
       );
-      database.deleteInstance('komga-temp');
+      database.instances.deleteInstance('komga-temp');
       expect(app.coverStore.isTokenAdult(instanceToken), isTrue);
       expect(app.coverStore.isTokenAdult(cdnToken), isTrue);
       expect(app.coverStore.isCanonicalMediaAdult(persistMediaId), isTrue);
 
       // 3. PATCH /api/v1/instances/{id} transitioning isAdult false -> true ratchets tokens.
-      database.createInstance(
+      database.instances.createInstance(
         id: 'komga-patch',
         kind: ServiceInstanceKind.komga,
         name: 'Komga Patch',
@@ -879,7 +871,7 @@ Future<void> main() async {
         ),
       );
       expect(patchResp.statusCode, 200);
-      database.deleteInstance('komga-patch');
+      database.instances.deleteInstance('komga-patch');
       expect(app.coverStore.isTokenAdult(patchedToken), isTrue);
     });
   });
@@ -896,12 +888,10 @@ Future<void> main() async {
         return http.Response.bytes(validPngBytes, 200);
       });
       final database = UniseerrDatabase.inMemory()
-        ..setSetting('allowAdultContent', 'true');
-      final integrationService = IntegrationService(database: database);
+        ..settings.set('allowAdultContent', 'true');
       final coverStore = CoverStore(
         configDir: tempDir.path,
         database: database,
-        integrationService: integrationService,
         publicHttpClient: mockPublic,
       );
       addTearDown(coverStore.close);
@@ -929,7 +919,7 @@ Future<void> main() async {
 
       // Wait until the upstream fetch is in flight, then ratchet the media/token adult.
       await downloadStarted.future;
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: mediaId,
         title: 'Concurrently Ratcheted',
         isAdult: true,

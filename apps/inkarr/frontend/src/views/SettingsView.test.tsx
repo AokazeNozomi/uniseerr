@@ -1,8 +1,9 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsView } from './SettingsView';
 import { jsonResponse } from '../test/http_fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
 
 const TOGGLE_LABEL = 'Automatically fetch AniList metadata';
 
@@ -11,7 +12,7 @@ describe('SettingsView', () => {
     vi.restoreAllMocks();
   });
 
-  it('shows env-configured endpoints and paths as read-only, tracks isDirty, uses ToggleSwitch, and persists autoHydrateAniList without hydration copy', async () => {
+  it('shows env-configured endpoints and paths as read-only, tracks isDirty, disables Save when clean, uses ToggleSwitch, and persists autoHydrateAniList without hydration copy', async () => {
     const user = userEvent.setup();
     let savedBody: unknown = null;
 
@@ -57,7 +58,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    const { container } = render(<SettingsView />);
+    const { container } = renderWithProviders(<SettingsView />);
 
     expect(await screen.findByText('RUNNER_URL')).toBeInTheDocument();
     expect(screen.getByText('PROWLARR_URL')).toBeInTheDocument();
@@ -69,11 +70,11 @@ describe('SettingsView', () => {
     expect(screen.getByText('DOUJINSHI_DIR')).toBeInTheDocument();
     expect(screen.getByText('/data/doujinshi')).toBeInTheDocument();
 
-    // No editable text inputs, no redundant API Docs button, no hydration jargon
     expect(screen.queryAllByRole('textbox')).toHaveLength(0);
     expect(screen.queryByRole('link', { name: /API Docs/i })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Prefer CBZ packaging')).not.toBeInTheDocument();
     expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save Settings' })).toBeDisabled();
     expect(container.textContent).not.toMatch(/hydrat/i);
 
     const toggle = screen.getByRole('switch', { name: TOGGLE_LABEL });
@@ -82,6 +83,7 @@ describe('SettingsView', () => {
     await user.click(toggle);
     expect(toggle).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save Settings' })).toBeEnabled();
 
     await user.click(screen.getByRole('button', { name: 'Save Settings' }));
 
@@ -92,8 +94,9 @@ describe('SettingsView', () => {
         },
       });
     });
-    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(await screen.findByRole('status')).toHaveTextContent('Settings saved.');
     expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save Settings' })).toBeDisabled();
   });
 
   it('defaults autoHydrateAniList to enabled when settings are empty', async () => {
@@ -113,7 +116,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SettingsView />);
+    renderWithProviders(<SettingsView />);
 
     expect(await screen.findByRole('switch', { name: TOGGLE_LABEL })).toHaveAttribute(
       'aria-checked',
@@ -141,7 +144,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    const { unmount } = render(<SettingsView />);
+    const { unmount } = renderWithProviders(<SettingsView />);
 
     expect(await screen.findByText('Incomplete')).toBeInTheDocument();
     expect(screen.getByText('http://komga:25600 — KOMGA_LIBRARY_ID missing')).toBeInTheDocument();
@@ -168,7 +171,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SettingsView />);
+    renderWithProviders(<SettingsView />);
 
     expect(await screen.findByText('Connected')).toBeInTheDocument();
     expect(screen.queryByText('Incomplete')).not.toBeInTheDocument();
@@ -200,7 +203,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SettingsView />);
+    renderWithProviders(<SettingsView />);
 
     const toggle = await screen.findByRole('switch', { name: TOGGLE_LABEL });
     const refreshButton = screen.getByRole('button', { name: 'Refresh' });
@@ -213,7 +216,7 @@ describe('SettingsView', () => {
 
     resolveSave(jsonResponse({ settings: { autoHydrateAniList: 'true' } }));
 
-    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(await screen.findByRole('status')).toHaveTextContent('Settings saved.');
     expect(toggle).toBeEnabled();
     expect(refreshButton).toBeEnabled();
   });
@@ -249,7 +252,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SettingsView />);
+    renderWithProviders(<SettingsView />);
 
     const toggle = await screen.findByRole('switch', { name: TOGGLE_LABEL });
     expect(toggle).toHaveAttribute('aria-checked', 'false');
@@ -258,25 +261,12 @@ describe('SettingsView', () => {
     await user.click(toggle);
     await user.click(screen.getByRole('button', { name: 'Save Settings' }));
 
-    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(await screen.findByRole('status')).toHaveTextContent('Settings saved.');
     expect(toggle).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
 
-    let markTextCompleted!: () => void;
-    const textCompleted = new Promise<void>((resolve) => {
-      markTextCompleted = resolve;
-    });
-    const staleResponse = jsonResponse({ settings: { autoHydrateAniList: 'false' } });
-    const originalText = staleResponse.text.bind(staleResponse);
-    staleResponse.text = async () => {
-      const body = await originalText();
-      markTextCompleted();
-      return body;
-    };
-
-    resolveStaleRefresh(staleResponse);
+    resolveStaleRefresh(jsonResponse({ settings: { autoHydrateAniList: 'false' } }));
     await staleRefreshPromise;
-    await textCompleted;
     await Promise.resolve();
     await Promise.resolve();
     expect(toggle).toHaveAttribute('aria-checked', 'true');
@@ -307,7 +297,7 @@ describe('SettingsView', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    const { container } = render(<SettingsView />);
+    const { container } = renderWithProviders(<SettingsView />);
 
     const cadence = await screen.findByLabelText('Chapter Monitor Cadence');
     const autoMonitor = screen.getByRole('switch', {
@@ -330,6 +320,6 @@ describe('SettingsView', () => {
         },
       });
     });
-    expect(await screen.findByText('Settings saved.')).toBeInTheDocument();
+    expect(await screen.findByRole('status')).toHaveTextContent('Settings saved.');
   });
 });

@@ -384,6 +384,7 @@ final class InkarrUnisourceHost {
   /// Resolves an active [UnisourceSession] for [stagedId], coalescing
   /// concurrent opens with identical settings and replacing superseded runtimes
   /// whenever settings change.
+  @visibleForTesting
   Future<UnisourceSession> resolveSession(
     String stagedId, {
     Map<String, Object?> settings = const <String, Object?>{},

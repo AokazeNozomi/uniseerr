@@ -8,6 +8,7 @@ import 'package:meta/meta.dart';
 import '../errors/domain_errors.dart';
 import '../fulfillment/runner_rpc_models.dart';
 import '../security/extension_cookie_jar.dart';
+import '../security/http_io_helpers.dart';
 import '../security/proxy_http_client.dart';
 import '../security/public_http_client.dart';
 import '../security/secret_redactor.dart';
@@ -96,6 +97,77 @@ final class OutboundHttpExecutor {
   static const int defaultMaxRedirects = 5;
   static const Duration defaultTimeout = Duration(seconds: 30);
   static const int defaultDirectClientCeilingBytes = 512 * 1024 * 1024;
+  static const Set<String> _strippedFallbackResponseHeaders = <String>{
+    'content-encoding',
+    'content-length',
+    'transfer-encoding',
+  };
+
+  /// Returns `true` when [statusCode] triggers the `403`/`451` JP proxy
+  /// fallback policy.
+  static bool isProxyFallbackStatus(int statusCode) =>
+      statusCode == HttpStatus.forbidden ||
+      statusCode == HttpStatus.unavailableForLegalReasons;
+
+  /// Sends [request] via [sendDirect] and transparently retries through the
+  /// configured JP proxy when the direct response returns `403` or `451`.
+  Future<http.StreamedResponse> sendWithProxyFallback(
+    http.BaseRequest request, {
+    required Uri validatedUri,
+    required Future<http.StreamedResponse> Function(http.BaseRequest req)
+    sendDirect,
+    required int maxBytes,
+    Duration? timeout,
+  }) async {
+    if (jpProxyUri == null) {
+      return sendDirect(request);
+    }
+    final deadline = DateTime.now().add(timeout ?? this.timeout);
+    final bodyBytes = await readBoundedRequestBody(
+      request,
+      deadline: deadline,
+      maxBytes: maxBufferedRequestBodyBytes,
+    );
+    final directRequest = http.Request(request.method, validatedUri)
+      ..followRedirects = request.followRedirects
+      ..headers.addAll(request.headers);
+    if (bodyBytes.isNotEmpty) {
+      directRequest.bodyBytes = bodyBytes;
+    }
+
+    final directResponse = await sendDirect(directRequest);
+    if (!isProxyFallbackStatus(directResponse.statusCode)) {
+      return directResponse;
+    }
+    await discardResponseStream(directResponse.stream);
+
+    final fallbackResult = await execute(
+      url: validatedUri.toString(),
+      method: request.method,
+      headers: request.headers,
+      bodyBytes: bodyBytes.isEmpty ? null : bodyBytes,
+      allowedHosts: <String>[validatedUri.host],
+      jpProxyPolicy: JpProxyPolicy.always,
+      maxBytes: maxBytes,
+      followRedirects: false,
+    );
+    if (request.followRedirects &&
+        isHttpRedirectStatus(fallbackResult.statusCode)) {
+      throw const UpstreamError('Too many redirects.');
+    }
+    final sanitizedHeaders = <String, String>{
+      for (final entry in fallbackResult.headers.entries)
+        if (!_strippedFallbackResponseHeaders.contains(entry.key.toLowerCase()))
+          entry.key: entry.value,
+    };
+    return http.StreamedResponse(
+      Stream<List<int>>.value(fallbackResult.bodyBytes),
+      fallbackResult.statusCode,
+      contentLength: fallbackResult.bodyBytes.length,
+      headers: sanitizedHeaders,
+      request: request,
+    );
+  }
 
   final Uri? jpProxyUri;
   final bool allowPrivateProxyHost;
@@ -201,10 +273,11 @@ final class OutboundHttpExecutor {
       finalUrl: finalHop.finalUrl,
       headers: finalHop.hop.headers,
       contentLength: finalHop.hop.contentLength,
-      bodyStream: _wrapBoundedStream(
+      bodyStream: readBoundedStream(
         finalHop.hop.stream,
         maxBytes: maxBytes,
         deadline: deadline,
+        timeoutMessage: 'Outbound response timed out.',
       ),
     );
   }
@@ -349,7 +422,7 @@ final class OutboundHttpExecutor {
             'JP proxy routing is required by policy "always", but JP_PROXY_URL is not configured.',
           );
         }
-        await _assertPublicProxyHops(uri, remainingBudget);
+        final resolved = await _assertPublicProxyHops(uri, remainingBudget);
         return _openSingleHop(
           client: proxyClient,
           uri: uri,
@@ -358,6 +431,8 @@ final class OutboundHttpExecutor {
           bodyBytes: bodyBytes,
           maxBytes: maxBytes,
           deadline: deadline,
+          resolvedTargetAddresses: resolved.targetAddresses,
+          resolvedProxyAddresses: resolved.proxyAddresses,
         );
       case JpProxyPolicy.fallback403451:
         final directHop = await _openSingleHop(
@@ -369,12 +444,10 @@ final class OutboundHttpExecutor {
           maxBytes: maxBytes,
           deadline: deadline,
         );
-        if ((directHop.statusCode == HttpStatus.forbidden ||
-                directHop.statusCode ==
-                    HttpStatus.unavailableForLegalReasons) &&
+        if (isProxyFallbackStatus(directHop.statusCode) &&
             _proxyClient != null) {
           await discardResponseStream(directHop.stream);
-          await _assertPublicProxyHops(uri, remainingBudget);
+          final resolved = await _assertPublicProxyHops(uri, remainingBudget);
           return _openSingleHop(
             client: _proxyClient,
             uri: uri,
@@ -383,31 +456,41 @@ final class OutboundHttpExecutor {
             bodyBytes: bodyBytes,
             maxBytes: maxBytes,
             deadline: deadline,
+            resolvedTargetAddresses: resolved.targetAddresses,
+            resolvedProxyAddresses: resolved.proxyAddresses,
           );
         }
         return directHop;
     }
   }
 
-  Future<void> _assertPublicProxyHops(
+  Future<
+    ({
+      List<InternetAddress>? proxyAddresses,
+      List<InternetAddress> targetAddresses,
+    })
+  >
+  _assertPublicProxyHops(
     Uri targetUri,
     Duration Function() remainingBudget,
   ) async {
     final proxyUri = jpProxyUri;
+    List<InternetAddress>? proxyAddresses;
     if (proxyUri != null && !allowPrivateProxyHost) {
-      await assertPublicHostResolution(
+      proxyAddresses = await assertPublicHostResolution(
         proxyUri.host,
         dnsLookup: _dnsLookup,
         timeout: remainingBudget(),
         label: 'JP_PROXY_URL host',
       );
     }
-    await assertPublicHostResolution(
+    final targetAddresses = await assertPublicHostResolution(
       targetUri.host,
       dnsLookup: _dnsLookup,
       timeout: remainingBudget(),
       label: 'Outbound target host',
     );
+    return (proxyAddresses: proxyAddresses, targetAddresses: targetAddresses);
   }
 
   Future<_OpenedHop> _openSingleHop({
@@ -418,11 +501,14 @@ final class OutboundHttpExecutor {
     required Uint8List? bodyBytes,
     required int maxBytes,
     required DateTime deadline,
+    List<InternetAddress>? resolvedTargetAddresses,
+    List<InternetAddress>? resolvedProxyAddresses,
   }) async {
-    final sendRemaining = deadline.difference(DateTime.now());
-    if (sendRemaining <= Duration.zero) {
-      throw const UpstreamError('Outbound request timed out.');
-    }
+    final sendRemaining = remainingDeadlineDuration(
+      deadline,
+      Duration.zero,
+      timeoutMessage: 'Outbound request timed out.',
+    );
     final request = http.Request(method, uri)..followRedirects = false;
     request.headers.addAll(headers);
     if (bodyBytes != null && bodyBytes.isNotEmpty) {
@@ -430,7 +516,18 @@ final class OutboundHttpExecutor {
     }
 
     final http.StreamedResponse response;
-    final sendFuture = client.send(request);
+    final Future<http.StreamedResponse> sendFuture;
+    if (client is ConfiguredProxyHttpClient &&
+        resolvedTargetAddresses != null) {
+      sendFuture = client.sendWithResolvedHosts(
+        request,
+        targetAddresses: resolvedTargetAddresses,
+        proxyAddresses: resolvedProxyAddresses,
+        deadline: deadline,
+      );
+    } else {
+      sendFuture = client.send(request);
+    }
     try {
       response = await sendFuture.timeout(sendRemaining);
     } on TimeoutException {
@@ -469,50 +566,6 @@ final class OutboundHttpExecutor {
       contentLength: declaredLength,
       stream: response.stream,
     );
-  }
-
-  static Stream<List<int>> _wrapBoundedStream(
-    Stream<List<int>> source, {
-    required int maxBytes,
-    required DateTime deadline,
-  }) async* {
-    var totalBytes = 0;
-    final iterator = StreamIterator<List<int>>(source);
-    try {
-      while (true) {
-        final remaining = deadline.difference(DateTime.now());
-        if (remaining <= Duration.zero) {
-          throw const UpstreamError('Outbound response timed out.');
-        }
-        final bool hasNext;
-        try {
-          hasNext = await iterator.moveNext().timeout(remaining);
-        } on TimeoutException {
-          throw const UpstreamError('Outbound response timed out.');
-        }
-        if (!hasNext) {
-          break;
-        }
-        if (DateTime.now().isAfter(deadline)) {
-          throw const UpstreamError('Outbound response timed out.');
-        }
-        final chunk = iterator.current;
-        totalBytes += chunk.length;
-        if (totalBytes > maxBytes) {
-          throw UpstreamError(
-            'Response exceeded maximum allowed size of $maxBytes bytes.',
-            code: 'response_size_exceeded',
-          );
-        }
-        yield chunk;
-      }
-    } finally {
-      try {
-        await iterator.cancel();
-      } on Object {
-        // Ignore cancellation errors so timeout/size-limit errors propagate.
-      }
-    }
   }
 
   static const Set<String> _managedRequestHeaders = <String>{

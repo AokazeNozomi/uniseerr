@@ -1,10 +1,10 @@
+import { ToastProvider } from '@uniseerr/arr-ui/primitives';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthGate } from '../../app/AuthGate';
-import { ToastProvider } from '../../core/ui/ToastProvider';
 import { createTestQueryClient, makeAuthStatus } from '../../test/renderWithAuth';
 import { DiscoverPage } from './DiscoverPage';
 import { MediaDetailPage } from './MediaDetailPage';
@@ -1149,5 +1149,261 @@ describe('DiscoverPage & MediaDetailPage', () => {
     await user.click(season2Box);
     expect(requestBtn).toBeDisabled();
     expect(request4kBtn).toBeDisabled();
+  });
+
+  it('guards Back button using history.state.idx > 0 instead of history.length > 1', async () => {
+    const user = userEvent.setup();
+    const origState = window.history.state;
+    window.history.replaceState({ idx: 0 }, '', '/');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.startsWith('/api/v1/discover/providers')) {
+        return Response.json({ items: [] });
+      }
+      if (url.startsWith('/api/v1/discover?')) {
+        return Response.json({ rails: [], items: [], hasMoreRails: false });
+      }
+      return Response.json({
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '501',
+        title: 'Direct Link Film',
+        availabilityStatus: 'available',
+      });
+    });
+
+    try {
+      // Simulate window.history.length > 1 with router idx === 0.
+      const lengthSpy = vi.spyOn(window.history, 'length', 'get').mockReturnValue(5);
+      renderRoute('/media/movie/tmdb/501', { role: 'user' });
+      expect(await screen.findByRole('heading', { name: 'Direct Link Film' })).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Back' }));
+      expect(await screen.findByRole('heading', { name: 'Discover' })).toBeInTheDocument();
+      lengthSpy.mockRestore();
+    } finally {
+      window.history.replaceState(origState, '', '/');
+    }
+  });
+
+  it('hides Season/Episode inputs for non-episodic titles and prevents dismissing Report Issue modal while pending', async () => {
+    const user = userEvent.setup();
+    let resolveIssue!: (response: Response) => void;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.endsWith('/api/v1/issues') && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveIssue = resolve;
+        });
+      }
+      return Response.json({
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '655',
+        title: 'Playable Film',
+        isAdult: false,
+        availabilityStatus: 'available',
+      });
+    });
+
+    renderRoute('/media/movie/tmdb/655', { role: 'user' });
+    await user.click(await screen.findByRole('button', { name: 'Report Issue' }));
+    expect(screen.getByRole('dialog', { name: 'Report Issue' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Season (optional)')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Episode (optional)')).not.toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('Description'), 'Audio cutout');
+    await user.click(screen.getByRole('button', { name: 'Submit Issue' }));
+
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: 'Report Issue' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close modal' })).toBeDisabled();
+
+    resolveIssue(
+      Response.json(
+        {
+          id: 'issue-2',
+          mediaType: 'movie',
+          providerId: 'tmdb',
+          externalId: '655',
+          title: 'Playable Film',
+          isAdult: false,
+          issueType: 'video',
+          status: 'open',
+          commentCount: 1,
+          createdAt: '2026-12-29T12:00:00Z',
+          updatedAt: '2026-12-29T12:00:00Z',
+        },
+        { status: 201 },
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Report Issue' })).not.toBeInTheDocument(),
+    );
+  });
+
+  it('refetches all loaded useInfiniteQuery discover rails with updated data', async () => {
+    const user = userEvent.setup();
+    let generation = 1;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus());
+      }
+      if (url.startsWith('/api/v1/discover/providers')) {
+        return Response.json({ items: [] });
+      }
+      if (url.startsWith('/api/v1/discover?')) {
+        const parsed = new URL(url, 'http://localhost');
+        const offset = Number(parsed.searchParams.get('railOffset') ?? '0');
+        return Response.json({
+          rails: [
+            {
+              id: offset === 0 ? 'ext:batch1' : 'ext:batch2',
+              title: offset === 0 ? 'Batch 1 Rail' : 'Batch 2 Rail',
+              providerId: 'ext',
+              mediaType: 'movie',
+              items: [
+                {
+                  mediaType: 'movie',
+                  providerId: 'ext',
+                  externalId: offset === 0 ? '1' : '2',
+                  title: `Batch ${offset === 0 ? 1 : 2} Gen ${generation}`,
+                  availabilityStatus: 'none',
+                },
+              ],
+            },
+          ],
+          hasMoreRails: offset === 0,
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const { queryClient } = renderRoute('/');
+    expect(await screen.findByText('Batch 1 Gen 1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(await screen.findByText('Batch 2 Gen 1')).toBeInTheDocument();
+
+    generation = 2;
+    await queryClient.refetchQueries({ queryKey: ['discover'] });
+
+    expect(await screen.findByText('Batch 1 Gen 2')).toBeInTheDocument();
+    expect(await screen.findByText('Batch 2 Gen 2')).toBeInTheDocument();
+    expect(screen.queryByText('Batch 1 Gen 1')).not.toBeInTheDocument();
+    expect(screen.queryByText('Batch 2 Gen 1')).not.toBeInTheDocument();
+  });
+
+  it('enables Search Next on 20-item pages when hasMore is undefined, respects hasMore false, and keeps Previous on empty page 2', async () => {
+    const user = userEvent.setup();
+    const twentyItems = Array.from({ length: 20 }, (_, index) => ({
+      mediaType: 'movie',
+      providerId: 'tmdb',
+      externalId: String(index + 1),
+      title: `TMDB Result ${index + 1}`,
+    }));
+    let explicitHasMore: boolean | undefined = undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus());
+      }
+      if (url.startsWith('/api/v1/discover/providers')) {
+        return Response.json({ items: [] });
+      }
+      if (url.startsWith('/api/v1/search?')) {
+        const page = Number(new URL(url, 'http://localhost').searchParams.get('page') ?? '1');
+        if (page === 1) {
+          return Response.json({
+            items: twentyItems,
+            total: 20,
+            ...(explicitHasMore !== undefined ? { hasMore: explicitHasMore } : {}),
+          });
+        }
+        return Response.json({ items: [], total: 20, hasMore: false });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const { unmount } = renderRoute('/?q=tmdb');
+    expect(await screen.findByText('TMDB Result 1')).toBeInTheDocument();
+    const nextButton = screen.getByRole('button', { name: 'Next' });
+    expect(nextButton).toBeEnabled();
+
+    await user.click(nextButton);
+    expect(await screen.findByText('No matches found')).toBeInTheDocument();
+    const prevButton = screen.getByRole('button', { name: 'Previous' });
+    expect(prevButton).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
+
+    await user.click(prevButton);
+    expect(await screen.findByText('TMDB Result 1')).toBeInTheDocument();
+    unmount();
+
+    explicitHasMore = false;
+    renderRoute('/?q=tmdb');
+    expect(await screen.findByText('TMDB Result 1')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Next' })).not.toBeInTheDocument();
+  });
+
+  it('invalidates auth-status on request creation and fetches admin users lazily only when Advanced Options expands', async () => {
+    const user = userEvent.setup();
+    let usersFetchCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'admin' }));
+      }
+      if (url.startsWith('/api/v1/requests/options?')) {
+        return Response.json({ has4k: false, items: [] });
+      }
+      if (url.endsWith('/api/v1/users')) {
+        usersFetchCount += 1;
+        return Response.json({
+          items: [
+            {
+              id: '2',
+              username: 'alice',
+              displayName: 'Alice',
+              role: 'user',
+              allowAdult: false,
+              autoApprove: false,
+              quotaLimit: 5,
+              enabled: true,
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/requests') && init?.method === 'POST') {
+        return Response.json({ id: 'req-1', status: 'approved' }, { status: 201 });
+      }
+      return Response.json({
+        mediaType: 'movie',
+        providerId: 'tmdb',
+        externalId: '999',
+        title: 'Lazy Users Film',
+        availabilityStatus: 'none',
+      });
+    });
+
+    const { queryClient } = renderRoute('/media/movie/tmdb/999', { role: 'admin' });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    expect(await screen.findByRole('heading', { name: 'Lazy Users Film' })).toBeInTheDocument();
+    expect(usersFetchCount).toBe(0);
+
+    await user.click(screen.getByRole('button', { name: 'Request' }));
+    await waitFor(() =>
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['auth-status'] }),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Advanced Options' }));
+    expect(await screen.findByRole('option', { name: /Alice/i })).toBeInTheDocument();
+    expect(usersFetchCount).toBe(1);
   });
 });

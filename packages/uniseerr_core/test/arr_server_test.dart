@@ -184,12 +184,8 @@ void main() {
       );
     });
 
-    test('markTranslateRequested, isTranslateRequested, and findActiveByMedia work against migrated fulfillment_requests', () {
-      manager.database.execute(
-        'ALTER TABLE fulfillment_requests '
-        'ADD COLUMN translate_requested INTEGER NOT NULL DEFAULT 0 '
-        'CHECK (translate_requested IN (0, 1));',
-      );
+    test('markTranslateRequested, isTranslateRequested, and findActiveByMedia work against fulfillment_requests', () {
+      ensureTranslateRequestedColumn(manager.database);
       final requests = FulfillmentRequestRepository(manager);
       final t1 = formatSqliteUtcTimestamp(DateTime.utc(2026, 1, 1, 0, 0, 1));
       final t2 = formatSqliteUtcTimestamp(DateTime.utc(2026, 1, 1, 0, 0, 2));
@@ -1020,6 +1016,60 @@ void main() {
     expect(html, isNot(contains('<script>alert')));
   });
 
+  test('SwaggerDocsHandler caches OpenAPI YAML and enforces asset allowlist and symlink safety', () async {
+    final tempDir = createPackageTestTempDir('swagger_docs_');
+    final specFile = File(path.join(tempDir.path, 'openapi.yaml'))
+      ..writeAsStringSync('openapi: 3.1.0\ninfo:\n  title: Test\n');
+    final swaggerDir = Directory(path.join(tempDir.path, 'swagger-ui'))
+      ..createSync(recursive: true);
+    File(path.join(swaggerDir.path, 'swagger-ui.css'))
+        .writeAsStringSync('body { color: black; }');
+    File(path.join(swaggerDir.path, 'other.txt')).writeAsStringSync('nope');
+
+    final docs = SwaggerDocsHandler(
+      title: 'Test API',
+      staticDirectory: tempDir.path,
+      openApiSpecPath: specFile.path,
+    );
+
+    final firstYaml = await docs.openApiResponse();
+    expect(await firstYaml.readAsString(), contains('openapi: 3.1.0'));
+    await specFile.delete();
+    final cachedYaml = await docs.openApiResponse();
+    expect(await cachedYaml.readAsString(), contains('openapi: 3.1.0'));
+
+    final css = await docs.assetResponse('swagger-ui.css');
+    expect(css.statusCode, 200);
+    expect(css.headers['content-type'], 'text/css; charset=utf-8');
+    expect(css.headers['x-content-type-options'], 'nosniff');
+
+    await expectLater(
+      docs.assetResponse('other.txt'),
+      throwsA(isA<NotFoundError>()),
+    );
+    await expectLater(
+      docs.assetResponse('..%2fopenapi.yaml'),
+      throwsA(isA<NotFoundError>()),
+    );
+
+    final outsideSecret = File(path.join(tempDir.path, 'secret.js'))
+      ..writeAsStringSync('console.log("secret")');
+    final link = Link(path.join(swaggerDir.path, 'swagger-ui-bundle.js'));
+    var linkCreated = false;
+    try {
+      await link.create(outsideSecret.path);
+      linkCreated = true;
+    } on FileSystemException {
+      // Windows without Developer Mode / elevated symlink privilege may disallow links.
+    }
+    if (linkCreated) {
+      await expectLater(
+        docs.assetResponse('swagger-ui-bundle.js'),
+        throwsA(isA<ForbiddenError>()),
+      );
+    }
+  });
+
   test('registerExtensionSettingsRoutes and ArrRunnerCatalogClient honor shared contracts', () async {
     final manager = SqliteDatabaseManager.inMemory();
     addTearDown(manager.close);
@@ -1675,6 +1725,186 @@ void main() {
           .isAdult,
       isTrue,
     );
+  });
+
+  group('Slice 2 regression tests', () {
+    test(
+      'RunnerCatalogPage parses and emits nextCursor and redacted warnings',
+      () {
+        const secret = 'runner-catalog-secret-token';
+        final redactor = SecretRedactor(<String>[secret]);
+        final transport = ArrRunnerRpcTransport(
+          baseUrl: 'http://runner.local:8093',
+          token: secret,
+          serviceName: 'inkarr-runner',
+          redactor: redactor,
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
+          maxResponseBytes: 1024 * 1024,
+        );
+        addTearDown(transport.close);
+        final catalogClient = ArrRunnerCatalogClient(transport);
+
+        final page = catalogClient.decodeCatalogPage(<String, Object?>{
+          'items': <Map<String, Object?>>[
+            <String, Object?>{
+              'providerId': 'ext-a',
+              'externalId': 'item-1',
+              'title': 'Title 1',
+              'creators': const <String>[],
+              'tags': const <String>[],
+              'contentRating': 'safe',
+              'metrics': const <String, Object?>{},
+            },
+          ],
+          'hasMore': true,
+          'nextCursor': 'cursor-page-2',
+          'warnings': <Object?>['Warning with $secret', '  ', 123],
+        });
+        expect(page.nextCursor, 'cursor-page-2');
+        expect(page.warnings, <String>['Warning with [REDACTED]']);
+        final json = page.toJson();
+        expect(json['nextCursor'], 'cursor-page-2');
+        expect(json['warnings'], <String>['Warning with [REDACTED]']);
+
+        expect(
+          () => catalogClient.decodeCatalogPage(<String, Object?>{
+            'items': <Map<String, Object?>>[
+              <String, Object?>{'providerId': 'ext-a'},
+            ],
+          }),
+          throwsA(isA<UpstreamError>()),
+        );
+      },
+    );
+
+    test(
+      'ArrRunnerRpcTransport wraps malformed DTO responses as UpstreamError',
+      () async {
+        final transport = ArrRunnerRpcTransport(
+          baseUrl: 'http://runner.local:8093',
+          token: 'tok',
+          serviceName: 'test-runner',
+          httpClient: MockClient(
+            (_) async => http.Response('{"bad":true}', 200),
+          ),
+          maxResponseBytes: 1024 * 1024,
+        );
+        addTearDown(transport.close);
+
+        await expectLater(
+          transport.stageArtifact(
+            const StageArtifactRequest(
+              ecosystem: 'aidoku',
+              artifactId: 'ext-1',
+              expectedSha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              base64Bytes: 'AQID',
+            ),
+          ),
+          throwsA(isA<UpstreamError>()),
+        );
+        await expectLater(
+          transport.fetchMedia(
+            const RunnerFetchMediaRequest(
+              url: 'https://example.com/a.jpg',
+              allowedHosts: <String>['example.com'],
+              maxBytes: 1024,
+            ),
+          ),
+          throwsA(isA<UpstreamError>()),
+        );
+      },
+    );
+
+    test('KeigoSubClient maps 409 to ConflictError and 415 to UnsupportedMediaTypeError', () async {
+      var statusCode = 409;
+      final client = KeigoSubClient(
+        baseUrl: 'http://keigosub.local:8080',
+        apiKey: 'ks-secret',
+        httpClient: MockClient((_) async => http.Response('err', statusCode)),
+      );
+      addTearDown(client.close);
+
+      await expectLater(
+        client.submitJob(externalId: 'w1', targetPath: '/data/w1'),
+        throwsA(isA<ConflictError>()),
+      );
+      statusCode = 415;
+      await expectLater(
+        client.submitJob(externalId: 'w1', targetPath: '/data/w1'),
+        throwsA(isA<UnsupportedMediaTypeError>()),
+      );
+    });
+
+    test('CoverCacheService.fetchCover redacts errors and deduplicates concurrent fetches', () async {
+      const secret = 'cover-fetch-secret-xyz';
+      final redactor = SecretRedactor(<String>[secret]);
+      final tempDir = createPackageTestTempDir('cover_dedup_');
+      final failService = CoverCacheService(
+        coversDirectory: Directory(path.join(tempDir.path, 'covers_fail')),
+        fetchRunnerMedia: (_) async => throw UnimplementedError(),
+        directCoverHostsResolver: () async => const <String>{'s4.anilist.co'},
+        redactor: redactor,
+        publicHttpClient: MockClient((_) async {
+          throw SocketException('failed Authorization: Bearer $secret');
+        }),
+      );
+      addTearDown(failService.close);
+      final failToken = failService.registerCover(
+        providerId: 'anilist',
+        url: 'https://s4.anilist.co/fail.jpg',
+      );
+      await expectLater(
+        failService.fetchCover(failToken),
+        throwsA(
+          isA<UpstreamError>().having(
+            (error) => error.message,
+            'message',
+            allOf(contains('[REDACTED]'), isNot(contains(secret))),
+          ),
+        ),
+      );
+
+      final pngBytes = Uint8List.fromList(<int>[
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+      ]);
+      final gate = Completer<void>();
+      var upstreamCalls = 0;
+      final dedupService = CoverCacheService(
+        coversDirectory: Directory(path.join(tempDir.path, 'covers_ok')),
+        fetchRunnerMedia: (_) async {
+          upstreamCalls += 1;
+          await gate.future;
+          return pngBytes;
+        },
+      );
+      addTearDown(dedupService.close);
+      final okToken = dedupService.registerCover(
+        providerId: 'ext-a',
+        url: 'https://cdn.example.com/ok.png',
+        allowedHosts: const <String>['cdn.example.com'],
+        useRunner: true,
+      );
+      final firstFuture = dedupService.fetchCover(okToken);
+      final secondFuture = dedupService.fetchCover(okToken);
+      gate.complete();
+      final results = await Future.wait<CachedCoverImage>(
+        <Future<CachedCoverImage>>[firstFuture, secondFuture],
+      );
+      expect(upstreamCalls, 1);
+      expect(results[0].contentType, 'image/png');
+      expect(results[1].contentType, 'image/png');
+    });
   });
 }
 

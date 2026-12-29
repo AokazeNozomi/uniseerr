@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
+import 'package:uniseerr/src/routes/discover_routes.dart';
 import 'package:uniseerr/uniseerr.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
@@ -80,11 +81,11 @@ _PortalFixture _buildPortal({
 }) {
   final fixedNow = now ?? DateTime.utc(2026, 12, 23, 22, 0);
   final database = UniseerrDatabase.inMemory()
-    ..setSetting('allowAdultContent', allowAdultContent.toString());
+    ..settings.set('allowAdultContent', allowAdultContent.toString());
   if (configureWebhooks) {
     database
-      ..setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw')
-      ..setSetting('adultWebhookUrl', 'https://hooks.example.com/adult');
+      ..settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw')
+      ..settings.set('adultWebhookUrl', 'https://hooks.example.com/adult');
   }
   final app = UniseerrApp.create(
     config: UniseerrConfig(
@@ -101,27 +102,27 @@ _PortalFixture _buildPortal({
   );
   addTearDown(app.close);
 
-  final adminAdult = database.createInitialAdmin(
+  final adminAdult = database.users.createInitialAdmin(
     username: 'admin-adult',
     displayName: 'Adult Admin',
     allowAdult: true,
     now: fixedNow,
   );
-  final adminSfw = database.createUser(
+  final adminSfw = database.users.createUser(
     username: 'admin-sfw',
     displayName: 'SFW Admin',
     role: UserRole.admin,
     allowAdult: false,
     now: fixedNow,
   );
-  final memberAdult = database.createUser(
+  final memberAdult = database.users.createUser(
     username: 'member-adult',
     displayName: 'Adult Member',
     role: UserRole.user,
     allowAdult: true,
     now: fixedNow,
   );
-  final memberSfw = database.createUser(
+  final memberSfw = database.users.createUser(
     username: 'member-sfw',
     displayName: 'SFW Member',
     role: UserRole.user,
@@ -206,7 +207,7 @@ void main() {
             return http.Response('not found', 404);
           }),
         );
-        portal.database.createInstance(
+        portal.database.instances.createInstance(
           id: 'jellyfin-1',
           kind: ServiceInstanceKind.jellyfin,
           name: 'Jellyfin',
@@ -263,7 +264,7 @@ void main() {
         }),
       );
       portal.database
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-seed',
           kind: ServiceInstanceKind.inkarr,
           name: 'Seed Inkarr',
@@ -271,7 +272,7 @@ void main() {
           apiKey: 'i-key',
           enabled: false,
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'jellyfin-1',
           kind: ServiceInstanceKind.jellyfin,
           name: 'Jellyfin',
@@ -279,7 +280,7 @@ void main() {
           publicUrl: 'https://watch.example.com',
           apiKey: 'jf-key',
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'radarr-1',
           kind: ServiceInstanceKind.radarr,
           name: 'Radarr',
@@ -292,7 +293,7 @@ void main() {
         providerId: 'tmdb',
         externalId: '42',
       );
-      portal.database.upsertLibraryItem(
+      portal.database.library.upsertLibraryItem(
         id: movieId,
         title: 'Shared Film',
         isAdult: false,
@@ -303,7 +304,7 @@ void main() {
 
       await portal.app.librarySyncService.syncAll();
       expect(radarrCalls, 0);
-      final item = portal.database.getLibraryItem(movieId)!;
+      final item = portal.database.library.getLibraryItem(movieId)!;
       expect(item.instanceId, 'inkarr-seed');
       expect(
         item.playbackUrl,
@@ -316,7 +317,7 @@ void main() {
     test('rejects disabled instance webhooks, ratchets adult webhooks, and ignores terminal resurrection', () async {
       final portal = _buildPortal(configDir: tempDir);
       portal.database
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-active',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr Active',
@@ -324,7 +325,7 @@ void main() {
           apiKey: 'i-key',
           webhookSecret: 'secret-active',
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-disabled',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr Disabled',
@@ -356,7 +357,7 @@ void main() {
       );
       expect(disabledResp.statusCode, 401);
 
-      final ratchetReq = portal.database.createMediaRequest(
+      final ratchetReq = portal.database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: testStore.key,
@@ -391,11 +392,11 @@ void main() {
       );
       expect(adultHookResp.statusCode, 200);
       expect(
-        portal.database.getMediaRequestById(ratchetReq.id)!.isAdult,
+        portal.database.requests.getMediaRequestById(ratchetReq.id)!.isAdult,
         isTrue,
       );
 
-      final cancelledReq = portal.database.createMediaRequest(
+      final cancelledReq = portal.database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: testStore.key,
@@ -431,11 +432,11 @@ void main() {
       );
       expect(resurrectResp.statusCode, 200);
       expect(
-        portal.database.getMediaRequestById(cancelledReq.id)!.status,
+        portal.database.requests.getMediaRequestById(cancelledReq.id)!.status,
         RequestStatus.cancelled,
       );
       expect(
-        portal.database.getLibraryItem(
+        portal.database.library.getLibraryItem(
           CanonicalMediaId(
             mediaType: MediaType.manga,
             providerId: testStore.key,
@@ -461,7 +462,7 @@ void main() {
         }),
       );
       portal.database
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-active',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr Active',
@@ -469,7 +470,7 @@ void main() {
           apiKey: 'i-key',
           mediaTypes: const <MediaType>[MediaType.manga],
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-disabled',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr Disabled',
@@ -478,7 +479,7 @@ void main() {
           enabled: false,
           mediaTypes: const <MediaType>[MediaType.manga],
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'phonarr-1',
           kind: ServiceInstanceKind.phonarr,
           name: 'Phonarr',
@@ -486,7 +487,7 @@ void main() {
           apiKey: 'p-key',
           mediaTypes: const <MediaType>[MediaType.audio],
         )
-        ..createMediaRequest(
+        ..requests.createMediaRequest(
           mediaId: CanonicalMediaId(
             mediaType: MediaType.movie,
             providerId: 'tmdb',
@@ -613,11 +614,11 @@ void main() {
       );
       expect(clearQuotaResp.statusCode, 200);
       expect(
-        portal.database.getUserById(portal.memberSfw.id)!.quotaLimit,
+        portal.database.users.getUserById(portal.memberSfw.id)!.quotaLimit,
         isNull,
       );
 
-      portal.database.upsertLibraryItem(
+      portal.database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.audio,
           providerId: testStore.key,
@@ -672,7 +673,7 @@ void main() {
         }),
       );
       portal.database
-        ..createInstance(
+        ..instances.createInstance(
           id: 'radarr-1',
           kind: ServiceInstanceKind.radarr,
           name: 'Radarr 1',
@@ -681,7 +682,7 @@ void main() {
           mediaTypes: const <MediaType>[MediaType.movie],
           isAdult: false,
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-sfw',
           kind: ServiceInstanceKind.inkarr,
           name: 'Inkarr SFW',
@@ -712,7 +713,7 @@ void main() {
           },
         },
       );
-      final storedReq = portal.database.getMediaRequestById(
+      final storedReq = portal.database.requests.getMediaRequestById(
         int.parse(createdReq['id'] as String),
       )!;
       expect(storedReq.options['coverUrl'], isNull);
@@ -752,14 +753,14 @@ void main() {
         providerId: testStore.key,
         externalId: 'RJ777002',
       );
-      portal.database.createMediaRequest(
+      portal.database.requests.createMediaRequest(
         mediaId: requestAdultId,
         title: 'Adult Req Only',
         isAdult: true,
         status: RequestStatus.pending,
       );
 
-      final badTypeReq = portal.database.createMediaRequest(
+      final badTypeReq = portal.database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -779,7 +780,7 @@ void main() {
         throwsA(isA<ValidationError>()),
       );
 
-      final flippedReq = portal.database.createMediaRequest(
+      final flippedReq = portal.database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -790,7 +791,7 @@ void main() {
         status: RequestStatus.pending,
         fulfillmentInstanceId: 'radarr-1',
       );
-      portal.database.upsertLibraryItem(
+      portal.database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -821,7 +822,7 @@ void main() {
       );
       expect(portal.app.discoverService.cache.get(discoverCacheKey), isNull);
       expect(
-        portal.database
+        portal.database.library
             .getLibraryItem(
               CanonicalMediaId(
                 mediaType: MediaType.movie,
@@ -833,11 +834,11 @@ void main() {
         isTrue,
       );
       expect(
-        portal.database.getMediaRequestById(flippedReq.id)!.isAdult,
+        portal.database.requests.getMediaRequestById(flippedReq.id)!.isAdult,
         isTrue,
       );
 
-      final optionTargetReq = portal.database.createMediaRequest(
+      final optionTargetReq = portal.database.requests.createMediaRequest(
         mediaId: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -857,7 +858,9 @@ void main() {
         throwsA(isA<ForbiddenError>()),
       );
       expect(
-        portal.database.getMediaRequestById(optionTargetReq.id)!.status,
+        portal.database.requests
+            .getMediaRequestById(optionTargetReq.id)!
+            .status,
         RequestStatus.pending,
       );
       notifiedUrls.clear();
@@ -920,7 +923,7 @@ void main() {
           return http.Response('not found', 404);
         }),
       );
-      portal.database.createInstance(
+      portal.database.instances.createInstance(
         id: 'inkarr-sfw',
         kind: ServiceInstanceKind.inkarr,
         name: 'Inkarr SFW',
@@ -970,13 +973,16 @@ void main() {
       expect(portal.app.discoverService.cache.get(discoverCacheKey), isNull);
 
       final tokenHash = sha256Hex('member-session-token');
-      portal.database.createSession(
+      portal.database.auth.createSession(
         tokenHash: tokenHash,
         userId: portal.memberSfw.id,
         expiresAt: portal.now.add(const Duration(days: 1)),
         now: portal.now,
       );
-      expect(portal.database.getSession(tokenHash, now: portal.now), isNotNull);
+      expect(
+        portal.database.auth.getSession(tokenHash, now: portal.now),
+        isNotNull,
+      );
       expect(
         (await portal.send(
           'PATCH',
@@ -986,7 +992,10 @@ void main() {
         )).statusCode,
         200,
       );
-      expect(portal.database.getSession(tokenHash, now: portal.now), isNull);
+      expect(
+        portal.database.auth.getSession(tokenHash, now: portal.now),
+        isNull,
+      );
 
       final scoped = await portal.app.discoverService.browseCatalog(
         mediaTypeFilter: 'manga',
@@ -1051,7 +1060,7 @@ void main() {
           return http.Response('not found', 404);
         }),
       );
-      portal.database.createInstance(
+      portal.database.instances.createInstance(
         id: 'komga-general',
         kind: ServiceInstanceKind.komga,
         name: 'General Komga',
@@ -1066,7 +1075,7 @@ void main() {
         providerId: 'komga',
         externalId: 'KS-810001',
       );
-      portal.database.createMediaRequest(
+      portal.database.requests.createMediaRequest(
         mediaId: mediaId,
         title: 'Adult Request for General Instance',
         isAdult: true,
@@ -1080,7 +1089,7 @@ void main() {
         body: const <String, Object?>{},
       );
       expect(syncResp.statusCode, 200);
-      expect(portal.database.getLibraryItem(mediaId)!.isAdult, isTrue);
+      expect(portal.database.library.getLibraryItem(mediaId)!.isAdult, isTrue);
 
       final sfwLibraryResp = await portal.send(
         'GET',
@@ -1126,7 +1135,7 @@ void main() {
         }),
       );
       portal.database
-        ..createInstance(
+        ..instances.createInstance(
           id: 'inkarr-general',
           kind: ServiceInstanceKind.inkarr,
           name: 'General Inkarr',
@@ -1136,7 +1145,7 @@ void main() {
           isAdult: false,
           mediaTypes: const <MediaType>[MediaType.manga],
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'phonarr-general',
           kind: ServiceInstanceKind.phonarr,
           name: 'General Phonarr',
@@ -1145,7 +1154,7 @@ void main() {
           isAdult: false,
           mediaTypes: const <MediaType>[MediaType.audio],
         )
-        ..createInstance(
+        ..instances.createInstance(
           id: 'adult-disabled-audio',
           kind: ServiceInstanceKind.phonarr,
           name: 'Disabled Adult Phonarr',
@@ -1156,20 +1165,21 @@ void main() {
           mediaTypes: const <MediaType>[MediaType.audio],
         );
 
-      final completedAdultTargetReq = portal.database.createMediaRequest(
-        mediaId: CanonicalMediaId(
-          mediaType: MediaType.manga,
-          providerId: testStore.key,
-          externalId: 'RJ820001',
-        ),
-        title: 'Completed With Disabled Incompatible Adult Target',
-        isAdult: false,
-        requestedByUserId: portal.memberSfw.id,
-        status: RequestStatus.available,
-        options: const <String, Object?>{
-          'targetInstanceId': 'adult-disabled-audio',
-        },
-      );
+      final completedAdultTargetReq = portal.database.requests
+          .createMediaRequest(
+            mediaId: CanonicalMediaId(
+              mediaType: MediaType.manga,
+              providerId: testStore.key,
+              externalId: 'RJ820001',
+            ),
+            title: 'Completed With Disabled Incompatible Adult Target',
+            isAdult: false,
+            requestedByUserId: portal.memberSfw.id,
+            status: RequestStatus.available,
+            options: const <String, Object?>{
+              'targetInstanceId': 'adult-disabled-audio',
+            },
+          );
       expect(
         (await portal.send(
           'POST',
@@ -1180,7 +1190,7 @@ void main() {
         403,
       );
       expect(
-        portal.database
+        portal.database.requests
             .getMediaRequestById(completedAdultTargetReq.id)!
             .isAdult,
         isTrue,
@@ -1191,7 +1201,7 @@ void main() {
         providerId: testStore.key,
         externalId: 'RJ820002',
       );
-      final locallyAdultPending = portal.database.createMediaRequest(
+      final locallyAdultPending = portal.database.requests.createMediaRequest(
         mediaId: locallyAdultMedia,
         title: 'Locally Ratcheted Pending',
         isAdult: false,
@@ -1221,13 +1231,14 @@ void main() {
         providerId: testStore.key,
         externalId: 'RJ820003',
       );
-      final locallyAdultListPending = portal.database.createMediaRequest(
-        mediaId: locallyAdultListMedia,
-        title: 'Locally Ratcheted For Adult List',
-        isAdult: false,
-        requestedByUserId: portal.memberSfw.id,
-        status: RequestStatus.pending,
-      );
+      final locallyAdultListPending = portal.database.requests
+          .createMediaRequest(
+            mediaId: locallyAdultListMedia,
+            title: 'Locally Ratcheted For Adult List',
+            isAdult: false,
+            requestedByUserId: portal.memberSfw.id,
+            status: RequestStatus.pending,
+          );
       portal.app.coverStore.registerCover(
         mediaId: locallyAdultListMedia,
         isAdult: true,
@@ -1258,7 +1269,9 @@ void main() {
         403,
       );
       expect(
-        portal.database.getMediaRequestById(locallyAdultPending.id)!.status,
+        portal.database.requests
+            .getMediaRequestById(locallyAdultPending.id)!
+            .status,
         RequestStatus.pending,
       );
       expect(
@@ -1271,7 +1284,9 @@ void main() {
         403,
       );
       expect(
-        portal.database.getMediaRequestById(locallyAdultPending.id)!.status,
+        portal.database.requests
+            .getMediaRequestById(locallyAdultPending.id)!
+            .status,
         RequestStatus.pending,
       );
       notifiedUrls.clear();
@@ -1291,7 +1306,7 @@ void main() {
         providerId: testStore.key,
         externalId: 'RJ777001',
       );
-      portal.database.upsertLibraryItem(
+      portal.database.library.upsertLibraryItem(
         id: voiceMediaId,
         title: 'Adult Voice Work',
         isAdult: true,
@@ -1326,7 +1341,7 @@ void main() {
         providerId: testStore.key,
         externalId: 'RJ830001',
       );
-      final webhookTargetReq = portal.database.createMediaRequest(
+      final webhookTargetReq = portal.database.requests.createMediaRequest(
         mediaId: hookMediaId,
         title: 'Webhook Local Ratchet',
         isAdult: false,
@@ -1367,16 +1382,21 @@ void main() {
         200,
       );
       expect(
-        portal.database.getMediaRequestById(webhookTargetReq.id)!.isAdult,
+        portal.database.requests
+            .getMediaRequestById(webhookTargetReq.id)!
+            .isAdult,
         isTrue,
       );
-      expect(portal.database.getLibraryItem(hookMediaId)!.isAdult, isTrue);
+      expect(
+        portal.database.library.getLibraryItem(hookMediaId)!.isAdult,
+        isTrue,
+      );
       expect(notifiedUrls, const <String>['https://hooks.example.com/adult']);
     });
 
     test('rejected approve with adult targetInstanceId override does not ratchet SFW request or media', () async {
       final portal = _buildPortal(configDir: tempDir);
-      portal.database.createInstance(
+      portal.database.instances.createInstance(
         id: 'radarr-adult',
         kind: ServiceInstanceKind.radarr,
         name: 'Adult Radarr',
@@ -1392,7 +1412,7 @@ void main() {
         providerId: 'tmdb',
         externalId: '840001',
       );
-      final pendingSfw = portal.database.createMediaRequest(
+      final pendingSfw = portal.database.requests.createMediaRequest(
         mediaId: pendingMedia,
         title: 'Pending SFW Movie',
         isAdult: false,
@@ -1412,7 +1432,7 @@ void main() {
             as Map<String, Object?>)['code'],
         'adult_policy_denied',
       );
-      final reloadedPending = portal.database.getMediaRequestById(
+      final reloadedPending = portal.database.requests.getMediaRequestById(
         pendingSfw.id,
       )!;
       expect(reloadedPending.status, RequestStatus.pending);
@@ -1427,7 +1447,7 @@ void main() {
         providerId: 'tmdb',
         externalId: '840002',
       );
-      final terminalSfw = portal.database.createMediaRequest(
+      final terminalSfw = portal.database.requests.createMediaRequest(
         mediaId: terminalMedia,
         title: 'Available SFW Movie',
         isAdult: false,
@@ -1442,7 +1462,7 @@ void main() {
       );
       expect(terminalResp.statusCode, 409);
       expect(
-        portal.database.getMediaRequestById(terminalSfw.id)!.isAdult,
+        portal.database.requests.getMediaRequestById(terminalSfw.id)!.isAdult,
         isFalse,
       );
       expect(
@@ -1457,7 +1477,7 @@ void main() {
       final portal = _buildPortal(configDir: tempDir);
       final baseTime = DateTime.utc(2026, 12, 24, 12, 0);
       for (var index = 0; index < 3; index++) {
-        portal.database.upsertLibraryItem(
+        portal.database.library.upsertLibraryItem(
           id: CanonicalMediaId(
             mediaType: MediaType.movie,
             providerId: 'tmdb',
@@ -1468,7 +1488,7 @@ void main() {
           updatedAt: baseTime.add(Duration(minutes: index)),
         );
       }
-      portal.database.upsertLibraryItem(
+      portal.database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -1572,7 +1592,7 @@ void main() {
         (2, sfwWithServiceAdultRequest),
         (3, sfwWithAdultCoverAfter),
       ]) {
-        portal.database.upsertLibraryItem(
+        portal.database.library.upsertLibraryItem(
           id: id,
           title: 'Item ${id.externalId}',
           isAdult: false,
@@ -1581,14 +1601,16 @@ void main() {
       }
 
       // Direct DB insert leaves library_items.is_adult = 0; NOT EXISTS must hide it immediately.
-      portal.database.createMediaRequest(
+      portal.database.requests.createMediaRequest(
         mediaId: sfwWithDirectAdultRequest,
         title: 'Direct Adult Request',
         isAdult: true,
         status: RequestStatus.pending,
       );
       expect(
-        portal.database.getLibraryItem(sfwWithDirectAdultRequest)!.isAdult,
+        portal.database.library
+            .getLibraryItem(sfwWithDirectAdultRequest)!
+            .isAdult,
         isFalse,
       );
 
@@ -1605,7 +1627,9 @@ void main() {
         },
       );
       expect(
-        portal.database.getLibraryItem(sfwWithServiceAdultRequest)!.isAdult,
+        portal.database.library
+            .getLibraryItem(sfwWithServiceAdultRequest)!
+            .isAdult,
         isTrue,
       );
 
@@ -1616,7 +1640,7 @@ void main() {
         remoteUrl: 'https://$testCoverHost/adult-after.jpg',
       );
       expect(
-        portal.database.getLibraryItem(sfwWithAdultCoverAfter)!.isAdult,
+        portal.database.library.getLibraryItem(sfwWithAdultCoverAfter)!.isAdult,
         isTrue,
       );
 
@@ -1626,7 +1650,7 @@ void main() {
         isAdult: true,
         remoteUrl: 'https://$testCoverHost/adult-before.jpg',
       );
-      portal.database.upsertLibraryItem(
+      portal.database.library.upsertLibraryItem(
         id: sfwWithAdultCoverBefore,
         title: 'Item adult-check-cover-before',
         isAdult: false,
@@ -1703,7 +1727,7 @@ void main() {
         ),
       ];
       for (final id in ids) {
-        portal.database.upsertLibraryItem(
+        portal.database.library.upsertLibraryItem(
           id: id,
           title: 'Tie ${id.key}',
           isAdult: false,
@@ -1770,7 +1794,7 @@ void main() {
         );
 
         // Older active request for TV show 777 Season 1
-        portal.database.createMediaRequest(
+        portal.database.requests.createMediaRequest(
           mediaId: CanonicalMediaId(
             mediaType: MediaType.tv,
             providerId: 'tmdb',
@@ -1786,7 +1810,7 @@ void main() {
         );
         // 205 newer active requests for unrelated titles
         for (var index = 0; index < 205; index += 1) {
-          portal.database.createMediaRequest(
+          portal.database.requests.createMediaRequest(
             mediaId: CanonicalMediaId(
               mediaType: MediaType.movie,
               providerId: 'tmdb',
@@ -1844,6 +1868,358 @@ void main() {
         ),
       );
       expect(withoutLang.containsKey('language'), isFalse);
+    });
+
+    test('getItemDetail marks failed requests re-requestable, records lastError on errors, maps FormatException to 502, and gates concurrency', () async {
+      final detailStarted = Completer<void>();
+      final releaseDetail = Completer<void>();
+      var inFlight = 0;
+      var maxInFlight = 0;
+      var mode = 'ok';
+      final database = UniseerrDatabase.inMemory();
+      final app = UniseerrApp.create(
+        config: UniseerrConfig(
+          configDir: tempDir.path,
+          tmdbApiKey: 'tmdb-key',
+          anilistEnabled: false,
+        ),
+        database: database,
+        metadataHttpClient: MockClient((request) async {
+          inFlight += 1;
+          if (inFlight > maxInFlight) {
+            maxInFlight = inFlight;
+          }
+          try {
+            if (mode == 'gate') {
+              if (!detailStarted.isCompleted) {
+                detailStarted.complete();
+              }
+              await releaseDetail.future;
+            }
+            if (mode == 'boom') {
+              return http.Response('upstream boom', 503);
+            }
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'id': 500,
+                'title': 'Retryable Movie',
+                'adult': false,
+                'poster_path': '/ok.jpg',
+              }),
+              200,
+            );
+          } finally {
+            inFlight -= 1;
+          }
+        }),
+      );
+      addTearDown(app.close);
+
+      final movieId = CanonicalMediaId(
+        mediaType: MediaType.movie,
+        providerId: 'tmdb',
+        externalId: '500',
+      );
+      database.requests.createMediaRequest(
+        mediaId: movieId,
+        title: 'Retryable Movie',
+        isAdult: false,
+        status: RequestStatus.failed,
+      );
+      final detail = await app.discoverService.getItemDetail(
+        mediaId: movieId,
+        serverAllowAdult: false,
+        userAllowAdult: false,
+      );
+      expect(detail['availabilityStatus'], 'none');
+
+      // Malformed detail payload from an extension -> UpstreamError (502) and records lastError.
+      const badDetailScript = '''
+function* manifest() {
+  return {
+    id: 'bad_detail',
+    name: 'Bad Detail',
+    version: '1.0.0',
+    apps: ['uniseerr'],
+    hosts: ['api.bad.example.com'],
+    covers: ['cdn.bad.example.com'],
+    media: ['movie'],
+    contentRating: 'safe',
+    languages: ['en'],
+    rails: [],
+    settings: []
+  };
+}
+function* detail(input) {
+  return { items: [{ externalId: input.id, mediaType: 'movie', title: '' }] };
+}
+''';
+      final extDir = Directory(
+        '${tempDir.path}${Platform.pathSeparator}extensions',
+      )..createSync(recursive: true);
+      File('${extDir.path}${Platform.pathSeparator}bad_detail.js')
+          .writeAsStringSync(badDetailScript);
+      final badDetailSha = sha256Hex(badDetailScript);
+      database.metadataExtensions.upsertInstalled(
+        id: 'bad_detail',
+        name: 'Bad Detail',
+        version: '1.0.0',
+        description: 'Returns malformed detail.',
+        manifest: const <String, Object?>{
+          'id': 'bad_detail',
+          'name': 'Bad Detail',
+          'version': '1.0.0',
+          'apps': <String>['uniseerr'],
+          'hosts': <String>['api.bad.example.com'],
+          'covers': <String>['cdn.bad.example.com'],
+          'media': <String>['movie'],
+          'contentRating': 'safe',
+          'languages': <String>['en'],
+          'rails': <Map<String, Object?>>[],
+          'settings': <Map<String, Object?>>[],
+        },
+        scriptPath: 'bad_detail.js',
+        expectedSha256: badDetailSha,
+        approvedSha256: badDetailSha,
+        isBuiltin: false,
+        enabled: true,
+        showInDiscover: false,
+        contentRating: 'safe',
+        languages: const <String>['en'],
+        media: const <String>['movie'],
+        hosts: const <String>['api.bad.example.com'],
+        covers: const <String>['cdn.bad.example.com'],
+      );
+      await expectLater(
+        () => app.discoverService.getItemDetail(
+          mediaId: CanonicalMediaId(
+            mediaType: MediaType.movie,
+            providerId: 'bad_detail',
+            externalId: '501',
+          ),
+          serverAllowAdult: false,
+          userAllowAdult: false,
+        ),
+        throwsA(isA<UpstreamError>()),
+      );
+      expect(
+        database.metadataExtensions.getInstalledById('bad_detail')?.lastError,
+        isNotNull,
+      );
+
+      // Non-timeout HTTP error records lastError.
+      mode = 'boom';
+      await expectLater(
+        () => app.discoverService.getItemDetail(
+          mediaId: CanonicalMediaId(
+            mediaType: MediaType.movie,
+            providerId: 'tmdb',
+            externalId: '502',
+          ),
+          serverAllowAdult: false,
+          userAllowAdult: false,
+        ),
+        throwsA(isA<DomainError>()),
+      );
+      expect(
+        database.metadataExtensions.getInstalledById('tmdb')?.lastError,
+        isNotNull,
+      );
+
+      // Concurrency gate bounds combined detail + provider browse calls.
+      mode = 'gate';
+      final gatedApp = UniseerrApp.create(
+        config: UniseerrConfig(
+          configDir: tempDir.path,
+          tmdbApiKey: 'tmdb-key',
+          anilistEnabled: false,
+        ),
+        database: database,
+        metadataHttpClient: MockClient((request) async {
+          inFlight += 1;
+          if (inFlight > maxInFlight) {
+            maxInFlight = inFlight;
+          }
+          try {
+            if (!detailStarted.isCompleted) {
+              detailStarted.complete();
+            }
+            await releaseDetail.future;
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'id': 500,
+                'title': 'Gated',
+                'adult': false,
+                'results': const <Object?>[],
+              }),
+              200,
+            );
+          } finally {
+            inFlight -= 1;
+          }
+        }),
+      );
+      addTearDown(gatedApp.close);
+      // Create a custom DiscoverService with extensionConcurrency: 1.
+      final limitedDiscover = DiscoverService(
+        database: database,
+        coverStore: gatedApp.coverStore,
+        metadataExtensionService: gatedApp.metadataExtensionService,
+        extensionConcurrency: 1,
+      );
+      inFlight = 0;
+      maxInFlight = 0;
+      final f1 = limitedDiscover.getItemDetail(
+        mediaId: movieId,
+        serverAllowAdult: false,
+        userAllowAdult: false,
+      );
+      final f2 = limitedDiscover.browseCatalog(
+        providerId: 'tmdb',
+        mediaTypeFilter: 'movie',
+        serverAllowAdult: false,
+        userAllowAdult: false,
+      );
+      await detailStarted.future;
+      releaseDetail.complete();
+      await Future.wait(<Future<Object?>>[f1, f2]);
+      expect(maxInFlight, 1);
+    });
+
+    test('repeated GET /api/v1/discover cache hits skip CoverStore index rewrites and chunk batched lookups', () async {
+      var renameCalls = 0;
+      final database = UniseerrDatabase.inMemory()
+        ..settings.set('allowAdultContent', 'true');
+      addTearDown(database.close);
+      final admin = database.users.createInitialAdmin(
+        username: 'admin',
+        displayName: 'Admin',
+        allowAdult: true,
+        now: DateTime.utc(2026, 4, 1),
+      );
+      final coverStore = CoverStore(
+        configDir: tempDir.path,
+        database: database,
+        indexSaveDebounce: Duration.zero,
+        beforeRenameIndexFile: (_) {
+          renameCalls += 1;
+        },
+      );
+      addTearDown(coverStore.close);
+
+      final items = List<Map<String, Object?>>.generate(
+        20,
+        (index) => <String, Object?>{
+          'id': 1000 + index,
+          'title': 'Movie $index',
+          'poster_path': '/poster-$index.jpg',
+          'release_date': '2026-01-01',
+          'vote_average': 7.5,
+          'adult': false,
+        },
+      );
+      final mockMetadata = MockClient((request) async {
+        return http.Response(
+          jsonEncode(<String, Object?>{'results': items, 'total_pages': 1}),
+          200,
+        );
+      });
+      final config = UniseerrConfig(
+        configDir: tempDir.path,
+        allowAdultContent: true,
+        tmdbApiKey: 'tmdb-test-key',
+        anilistEnabled: false,
+      );
+      final extensionService = MetadataExtensionService(
+        database: database,
+        config: config,
+        metadataHttpClient: mockMetadata,
+        clock: () => DateTime.utc(2026, 4, 1),
+      );
+      addTearDown(extensionService.close);
+      final authService = AuthService(
+        database: database,
+        config: config,
+        clock: () => DateTime.utc(2026, 4, 1),
+      );
+      final apiKey =
+          authService.createPersonalApiKey(user: admin, name: 'k')['key']!
+              as String;
+      final discoverService = DiscoverService(
+        database: database,
+        coverStore: coverStore,
+        metadataExtensionService: extensionService,
+      );
+      final registry = RouteRegistry(authService: authService);
+      registerDiscoverRoutes(
+        registry,
+        discoverService: discoverService,
+        coverStore: coverStore,
+      );
+      final handler = const shelf.Pipeline()
+          .addMiddleware(domainErrorMiddleware())
+          .addHandler(registry.router.call);
+
+      final cold = await handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost/api/v1/discover?mediaType=movie'),
+          headers: <String, String>{'x-api-key': apiKey},
+        ),
+      );
+      expect(cold.statusCode, 200);
+      await pumpEventQueue();
+      final pendingAfterCold = coverStore.pendingIndexSave;
+      if (pendingAfterCold != null) {
+        await pendingAfterCold;
+      }
+      final renamesAfterCold = renameCalls;
+      expect(renamesAfterCold, greaterThan(0));
+
+      final warm1 = await handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost/api/v1/discover?mediaType=movie'),
+          headers: <String, String>{'x-api-key': apiKey},
+        ),
+      );
+      final warm2 = await handler(
+        shelf.Request(
+          'GET',
+          Uri.parse('http://localhost/api/v1/discover?mediaType=movie'),
+          headers: <String, String>{'x-api-key': apiKey},
+        ),
+      );
+      expect(warm1.statusCode, 200);
+      expect(warm2.statusCode, 200);
+      await pumpEventQueue();
+      final pendingAfterWarm = coverStore.pendingIndexSave;
+      if (pendingAfterWarm != null) {
+        await pendingAfterWarm;
+      }
+      expect(
+        renameCalls,
+        renamesAfterCold,
+        reason:
+            'Warm Discover cache hits must not rewrite CoverStore index.json',
+      );
+
+      // Verify >200 canonical media IDs chunk cleanly through SQLite repositories.
+      final manyIds = List<CanonicalMediaId>.generate(
+        250,
+        (index) => CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: '${5000 + index}',
+        ),
+      );
+      database.library.upsertLibraryItem(
+        id: manyIds.last,
+        title: 'Last Chunk Movie',
+        isAdult: true,
+      );
+      final libraryBatch = database.library.getLibraryItemsByIds(manyIds);
+      expect(libraryBatch[manyIds.last]?.isAdult, isTrue);
     });
   });
 }

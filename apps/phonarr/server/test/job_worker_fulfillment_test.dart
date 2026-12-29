@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:phonarr/phonarr.dart';
+import 'package:phonarr/src/services/completed_download_importer.dart';
 import 'package:phonarr/src/services/runner_download_executor.dart';
 import 'package:test/test.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
@@ -1980,5 +1981,97 @@ void main() {
         isTrue,
       );
     });
+
+    test('awaits startup recovery webhooks in stop() and natural-sorts archives in CompletedDownloadImporter', () async {
+      final db = PhonarrDatabase.inMemory();
+      addTearDown(db.close);
+      final webhookStarted = Completer<void>();
+      final webhookRelease = Completer<void>();
+      var webhookFinished = false;
+      final harness = JobWorkerHarness.create(
+        tempDir: tempDir,
+        name: 'slice2_phonarr',
+        database: db,
+        webhookUrl: 'http://uniseerr.local:3000/api/v1/webhooks/fulfillment',
+        webhookSecret: 'hook-secret',
+        webhookHttpClient: MockClient((_) async {
+          if (!webhookStarted.isCompleted) {
+            webhookStarted.complete();
+          }
+          await webhookRelease.future;
+          webhookFinished = true;
+          return http.Response('{}', 200);
+        }),
+      );
+      final worker = harness.buildWorker();
+      harness.insertRequest(
+        remoteRequestId: 'req_ph_recover',
+        providerId: 'local',
+        externalId: 'PH-REC-1',
+        title: 'Recover Phonarr',
+        status: 'downloading',
+      );
+      final recoverJob = db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        maxAttempts: 1,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_ph_recover',
+          'request': <String, Object?>{
+            'providerId': 'local',
+            'externalId': 'PH-REC-1',
+            'title': 'Recover Phonarr',
+            'requestedBy': 'tester',
+          },
+        },
+      );
+      expect(db.jobs.claimNextDue()?.id, recoverJob.id);
+
+      worker.start();
+      await webhookStarted.future;
+      final stopFuture = worker.stop();
+      expect(webhookFinished, isFalse);
+      webhookRelease.complete();
+      await stopFuture;
+      expect(webhookFinished, isTrue);
+
+      // Verify natural archive sorting: part2.zip precedes part10.zip.
+      final downloadDir = Directory(path.join(tempDir.path, 'natural_dl'))
+        ..createSync(recursive: true);
+      await File(path.join(downloadDir.path, 'part10.zip'))
+          .writeAsBytes(<int>[1]);
+      await File(path.join(downloadDir.path, 'part2.zip'))
+          .writeAsBytes(<int>[2]);
+      final extractedOrder = <String>[];
+      final importer = CompletedDownloadImporter(
+        dataDirectory: harness.dataDirectory,
+        archiveExtractor: _RecordingArchiveExtractor(
+          onExtract: (archiveFile) async {
+            extractedOrder.add(path.basename(archiveFile.path));
+          },
+        ),
+        archiveQuotas: const ArchiveQuotas(),
+        maxArchiveCount: 10,
+      );
+      await importer.withPreparedDirectory(
+        remoteRequestId: 'req_natural',
+        localPath: downloadDir.path,
+        assertActive: () {},
+        onReady: (_) async {},
+      );
+      expect(extractedOrder, <String>['part2.zip', 'part10.zip']);
+    });
   });
+}
+
+final class _RecordingArchiveExtractor extends ArchiveExtractor {
+  const _RecordingArchiveExtractor({required this.onExtract});
+
+  final Future<void> Function(File archiveFile) onExtract;
+
+  @override
+  Future<void> extract(
+    File archiveFile,
+    Directory targetDirectory, {
+    ArchiveQuotas quotas = const ArchiveQuotas(),
+  }) => onExtract(archiveFile);
 }

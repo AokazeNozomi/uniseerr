@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState, type FormEvent } from 'react';
 import {
+  arrQueryKeys,
   ArrSettingsShell,
-  isAbortError,
+  formatActionError,
   ToggleSwitch,
-  useLatestRequest,
+  useToast,
 } from '@uniseerr/arr-ui';
-import { api, ApiError } from '../api/client';
+import { api } from '../api/client';
 import type { InkarrSettings, UpdateSettingsInput } from '../api/types';
 
 const MONITOR_CADENCE_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
@@ -17,118 +19,101 @@ const MONITOR_CADENCE_OPTIONS: ReadonlyArray<{ value: number; label: string }> =
 ];
 
 export function SettingsView() {
-  const [settings, setSettings] = useState<InkarrSettings | null>(null);
-  const [savedSettings, setSavedSettings] = useState<InkarrSettings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const loadRequest = useLatestRequest();
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  const [draft, setDraft] = useState<UpdateSettingsInput>({});
 
-  const loadSettings = useCallback(async () => {
-    const handle = loadRequest.begin();
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await api.getSettings();
-      if (!handle.isCurrent()) return;
-      setSettings(data);
-      setSavedSettings(data);
-    } catch (caught) {
-      if (!handle.isCurrent() || isAbortError(caught)) return;
-      setError(caught instanceof ApiError ? caught.message : 'Failed to load settings.');
-    } finally {
-      if (handle.isCurrent()) {
-        setLoading(false);
-      }
-    }
-  }, [loadRequest]);
+  const settingsQuery = useQuery({
+    queryKey: arrQueryKeys.settings,
+    queryFn: ({ signal }) => api.getSettings(signal),
+  });
 
-  useEffect(() => {
-    void loadSettings();
-  }, [loadSettings]);
+  const saved = settingsQuery.data ?? null;
+  const effective: InkarrSettings | null = saved ? { ...saved, ...draft } : null;
 
   const isDirty = Boolean(
-    settings &&
-      savedSettings &&
-      (settings.autoHydrateAniList !== savedSettings.autoHydrateAniList ||
-        settings.chapterMonitorIntervalDays !== savedSettings.chapterMonitorIntervalDays ||
-        settings.autoMonitorManga !== savedSettings.autoMonitorManga),
+    saved &&
+      effective &&
+      (effective.autoHydrateAniList !== saved.autoHydrateAniList ||
+        effective.chapterMonitorIntervalDays !== saved.chapterMonitorIntervalDays ||
+        effective.autoMonitorManga !== saved.autoMonitorManga),
   );
 
-  async function handleSave(event: FormEvent<HTMLFormElement>) {
+  const saveMutation = useMutation({
+    mutationFn: (updates: UpdateSettingsInput) => api.updateSettings(updates),
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: arrQueryKeys.settings });
+    },
+    onSuccess: (updated) => {
+      queryClient.setQueryData(arrQueryKeys.settings, updated);
+      setDraft({});
+      toast.success('Settings saved.');
+    },
+    onError: (caught) => {
+      toast.error(formatActionError(caught, 'Failed to save settings.'));
+    },
+  });
+
+  function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!settings) return;
-    loadRequest.cancel();
-    setLoading(false);
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const updates: UpdateSettingsInput = {};
-      if (!savedSettings || settings.autoHydrateAniList !== savedSettings.autoHydrateAniList) {
-        updates.autoHydrateAniList = settings.autoHydrateAniList;
-      }
-      if (
-        !savedSettings ||
-        settings.chapterMonitorIntervalDays !== savedSettings.chapterMonitorIntervalDays
-      ) {
-        updates.chapterMonitorIntervalDays = settings.chapterMonitorIntervalDays;
-      }
-      if (!savedSettings || settings.autoMonitorManga !== savedSettings.autoMonitorManga) {
-        updates.autoMonitorManga = settings.autoMonitorManga;
-      }
-      const updated = await api.updateSettings(updates);
-      setSettings(updated);
-      setSavedSettings(updated);
-      setNotice('Settings saved.');
-    } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : 'Failed to save settings.');
-    } finally {
-      setSaving(false);
+    if (!saved || !effective || !isDirty || saveMutation.isPending) return;
+    const updates: UpdateSettingsInput = {};
+    if (effective.autoHydrateAniList !== saved.autoHydrateAniList) {
+      updates.autoHydrateAniList = effective.autoHydrateAniList;
     }
+    if (effective.chapterMonitorIntervalDays !== saved.chapterMonitorIntervalDays) {
+      updates.chapterMonitorIntervalDays = effective.chapterMonitorIntervalDays;
+    }
+    if (effective.autoMonitorManga !== saved.autoMonitorManga) {
+      updates.autoMonitorManga = effective.autoMonitorManga;
+    }
+    saveMutation.mutate(updates);
   }
 
   return (
     <ArrSettingsShell
-      integrations={settings?.integrations ?? []}
+      integrations={effective?.integrations ?? []}
       paths={
-        settings
+        effective
           ? [
               {
                 id: 'manga-dir',
                 label: 'Manga Library Directory',
                 envVar: 'MANGA_DIR',
-                path: settings.mangaPath,
+                path: effective.mangaPath,
               },
               {
                 id: 'doujinshi-dir',
                 label: 'Doujinshi Library Directory',
                 envVar: 'DOUJINSHI_DIR',
-                path: settings.doujinshiPath,
+                path: effective.doujinshiPath,
               },
             ]
           : []
       }
-      loading={loading}
-      saving={saving}
-      hasData={settings !== null}
+      loading={settingsQuery.isFetching}
+      saving={saveMutation.isPending}
+      hasData={effective !== null}
       isDirty={isDirty}
-      error={error}
-      notice={notice}
-      onRefresh={() => void loadSettings()}
+      error={
+        settingsQuery.error
+          ? formatActionError(settingsQuery.error, 'Failed to load settings.')
+          : null
+      }
+      onRefresh={() => {
+        setDraft({});
+        void settingsQuery.refetch();
+      }}
       onSubmit={handleSave}
       preferencesTitle="Library Pipeline Preferences"
     >
       <div className="grid grid-cols-1 gap-4">
         <ToggleSwitch
           label="Automatically fetch AniList metadata"
-          checked={settings?.autoHydrateAniList ?? true}
-          disabled={saving}
+          checked={effective?.autoHydrateAniList ?? true}
+          disabled={saveMutation.isPending}
           onChange={(checked) =>
-            setSettings((current) =>
-              current ? { ...current, autoHydrateAniList: checked } : current,
-            )
+            setDraft((current) => ({ ...current, autoHydrateAniList: checked }))
           }
         />
 
@@ -141,13 +126,11 @@ export function SettingsView() {
           </label>
           <select
             id="chapter-monitor-cadence"
-            value={String(settings?.chapterMonitorIntervalDays ?? 7)}
-            disabled={saving}
+            value={String(effective?.chapterMonitorIntervalDays ?? 7)}
+            disabled={saveMutation.isPending}
             onChange={(event) => {
               const parsed = Number.parseInt(event.target.value, 10);
-              setSettings((current) =>
-                current ? { ...current, chapterMonitorIntervalDays: parsed } : current,
-              );
+              setDraft((current) => ({ ...current, chapterMonitorIntervalDays: parsed }));
             }}
             className="rounded-lg border border-[#232B40] bg-[#0B0D14] px-3 py-2 text-sm text-white focus:border-[var(--arr-accent-border)] focus:outline-none disabled:opacity-50"
           >
@@ -161,12 +144,10 @@ export function SettingsView() {
 
         <ToggleSwitch
           label="Auto-monitor new multi-chapter manga"
-          checked={settings?.autoMonitorManga ?? false}
-          disabled={saving}
+          checked={effective?.autoMonitorManga ?? false}
+          disabled={saveMutation.isPending}
           onChange={(checked) =>
-            setSettings((current) =>
-              current ? { ...current, autoMonitorManga: checked } : current,
-            )
+            setDraft((current) => ({ ...current, autoMonitorManga: checked }))
           }
         />
       </div>

@@ -5,9 +5,12 @@ import 'arr_records.dart';
 
 /// Persistent SQLite repository for `fulfillment_requests`.
 final class FulfillmentRequestRepository {
-  const FulfillmentRequestRepository(this._manager);
+  const FulfillmentRequestRepository(this._manager, {this.clock});
 
   final SqliteDatabaseManager _manager;
+  final DateTime Function()? clock;
+
+  DateTime _now() => (clock ?? DateTime.now)();
 
   void insert(FulfillmentRequestRecord record) {
     _manager.database.execute(
@@ -85,7 +88,7 @@ final class FulfillmentRequestRepository {
     String? downloadId,
     bool? isAdult,
   }) {
-    final now = formatSqliteUtcTimestamp(DateTime.now());
+    final now = formatSqliteUtcTimestamp(_now());
     _manager.database.execute(
       'UPDATE fulfillment_requests SET '
       '  status = ?, progress_percent = ?, stage = ?, '
@@ -115,7 +118,7 @@ final class FulfillmentRequestRepository {
 
   /// Marks [remoteRequestId] as requiring translation upon completion.
   void markTranslateRequested(String remoteRequestId) {
-    final now = formatSqliteUtcTimestamp(DateTime.now());
+    final now = formatSqliteUtcTimestamp(_now());
     _manager.database.execute(
       'UPDATE fulfillment_requests '
       'SET translate_requested = 1, updated_at = ? '

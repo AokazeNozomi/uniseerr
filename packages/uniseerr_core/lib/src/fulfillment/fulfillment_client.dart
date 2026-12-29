@@ -40,7 +40,10 @@ class FulfillmentClient {
       'system',
       'status',
     ]);
-    return FulfillmentSystemStatus.fromJson(json);
+    return _decodeModel(
+      () => FulfillmentSystemStatus.fromJson(json),
+      'system status',
+    );
   }
 
   /// Submits a new fulfillment request.
@@ -52,7 +55,10 @@ class FulfillmentClient {
       'v1',
       'requests',
     ], body: payload.toJson());
-    return FulfillmentJobStatus.fromJson(json);
+    return _decodeModel(
+      () => FulfillmentJobStatus.fromJson(json),
+      'request status',
+    );
   }
 
   /// Fetches statuses for the specified [remoteRequestIds].
@@ -67,9 +73,13 @@ class FulfillmentClient {
       const <String>['api', 'v1', 'requests', 'status'],
       queryParameters: <String, Object?>{'ids': remoteRequestIds},
     );
-    return _extractItemList(decoded)
-        .map(FulfillmentJobStatus.fromJson)
-        .toList(growable: false);
+    return _decodeModel(
+      () =>
+          _extractItemList(decoded)
+              .map(FulfillmentJobStatus.fromJson)
+              .toList(growable: false),
+      'request status list',
+    );
   }
 
   /// Cancels an active fulfillment request.
@@ -81,7 +91,20 @@ class FulfillmentClient {
       remoteRequestId,
       'cancel',
     ], body: const <String, Object?>{});
-    return FulfillmentJobStatus.fromJson(json);
+    return _decodeModel(
+      () => FulfillmentJobStatus.fromJson(json),
+      'request status',
+    );
+  }
+
+  static T _decodeModel<T>(T Function() parse, String label) {
+    try {
+      return parse();
+    } on FormatException catch (error) {
+      throw UpstreamError(
+        'Malformed $label from fulfillment service: ${error.message}',
+      );
+    }
   }
 
   /// Releases underlying HTTP client resources if owned by this instance.

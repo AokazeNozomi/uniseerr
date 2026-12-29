@@ -1,3 +1,5 @@
+import '../fulfillment/json_readers.dart';
+
 /// Sentinel substituted in serialized API responses for non-empty secret-like
 /// per-extension setting values.
 const String redactedSettingSentinel = '[REDACTED]';
@@ -272,10 +274,7 @@ Map<String, Object?> _mergeSettingMap(
   required int depth,
   required int maxDepth,
 }) {
-  final merged = <String, Object?>{
-    for (final entry in existing.entries)
-      if (entry.key is String) entry.key as String: entry.value,
-  };
+  final merged = stringKeyMap(existing);
   if (depth >= maxDepth) {
     return merged;
   }

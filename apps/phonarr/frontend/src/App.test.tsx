@@ -1,13 +1,13 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from './App';
+import { PhonarrRoutes } from './App';
 import { jsonResponse } from './test/http_fixtures';
+import { renderWithProviders } from './test/renderWithProviders';
 
 describe('App shell & theme', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    window.history.replaceState(null, '', '/');
   });
 
   it('renders external authentication notice with Retry and no password inputs when unauthenticated', async () => {
@@ -27,7 +27,9 @@ describe('App shell & theme', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    const { container } = render(<App />);
+    const { container } = renderWithProviders(<PhonarrRoutes />, {
+      initialEntries: ['/library'],
+    });
 
     expect(
       await screen.findByRole('heading', { name: 'External Authentication Required' }),
@@ -42,7 +44,7 @@ describe('App shell & theme', () => {
     });
   });
 
-  it('applies amber accent, renders nav badges, and wires libraryKeys/queuedKeys into landscape Browse', async () => {
+  it('applies amber accent, renders nav link badges, and wires libraryKeys/queuedKeys into landscape Browse', async () => {
     const user = userEvent.setup();
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -55,7 +57,7 @@ describe('App shell & theme', () => {
           username: 'proxy-user',
         });
       }
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -129,7 +131,7 @@ describe('App shell & theme', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    renderWithProviders(<PhonarrRoutes />, { initialEntries: ['/library'] });
 
     expect(await screen.findByText('proxy-user')).toBeInTheDocument();
     expect(document.documentElement.dataset.accent).toBe('amber');
@@ -137,11 +139,11 @@ describe('App shell & theme', () => {
 
     const primaryNav = screen.getByRole('navigation', { name: 'Primary navigation' });
     await waitFor(() => {
-      expect(within(primaryNav).getByRole('button', { name: /Queue/i })).toHaveTextContent('2');
-      expect(within(primaryNav).getByRole('button', { name: /Extensions/i })).toHaveTextContent('1');
+      expect(within(primaryNav).getByRole('link', { name: /Queue/i })).toHaveTextContent('2');
+      expect(within(primaryNav).getByRole('link', { name: /Extensions/i })).toHaveTextContent('1');
     });
 
-    await user.click(within(primaryNav).getByRole('button', { name: 'Browse' }));
+    await user.click(within(primaryNav).getByRole('link', { name: 'Browse' }));
 
     const ownedCard = (await screen.findByText('Owned Work')).closest('article')!;
     const queuedCard = screen.getByText('Queued Work').closest('article')!;
@@ -167,7 +169,7 @@ describe('App shell & theme', () => {
           username: 'proxy-user',
         });
       }
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({ items: [] });
       }
       if (url === '/api/v1/queue') {
@@ -256,32 +258,31 @@ describe('App shell & theme', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    renderWithProviders(<PhonarrRoutes />, { initialEntries: ['/library'] });
 
     const primaryNav = await screen.findByRole('navigation', { name: 'Primary navigation' });
     await waitFor(() => {
-      expect(within(primaryNav).getByRole('button', { name: /Queue/i })).toHaveTextContent('2');
-      expect(within(primaryNav).getByRole('button', { name: /Extensions/i })).toHaveTextContent('1');
+      expect(within(primaryNav).getByRole('link', { name: /Queue/i })).toHaveTextContent('2');
+      expect(within(primaryNav).getByRole('link', { name: /Extensions/i })).toHaveTextContent('1');
     });
 
-    // Visiting Queue while job is unpromoted must preserve its Queued badge on Browse.
-    await user.click(within(primaryNav).getByRole('button', { name: /Queue/i }));
+    await user.click(within(primaryNav).getByRole('link', { name: /Queue/i }));
     await screen.findByRole('button', { name: 'Cancel request req-1' });
-    await user.click(within(primaryNav).getByRole('button', { name: 'Browse' }));
+    await user.click(within(primaryNav).getByRole('link', { name: 'Browse' }));
     const unpromotedCard = (await screen.findByText('Unpromoted Work')).closest('article')!;
     expect(within(unpromotedCard).getAllByText('Queued').length).toBeGreaterThanOrEqual(1);
 
-    await user.click(within(primaryNav).getByRole('button', { name: /Queue/i }));
+    await user.click(within(primaryNav).getByRole('link', { name: /Queue/i }));
     await user.click(await screen.findByRole('button', { name: 'Cancel request req-1' }));
     await waitFor(() => {
-      expect(within(primaryNav).getByRole('button', { name: 'Queue' })).not.toHaveTextContent('2');
+      expect(within(primaryNav).getByRole('link', { name: 'Queue' })).not.toHaveTextContent('2');
     });
 
-    await user.click(within(primaryNav).getByRole('button', { name: /Extensions/i }));
+    await user.click(within(primaryNav).getByRole('link', { name: /Extensions/i }));
     await user.click(await screen.findByRole('button', { name: 'Review Trust Gate' }));
     await user.click(await screen.findByRole('button', { name: 'Approve' }));
     await waitFor(() => {
-      expect(within(primaryNav).getByRole('button', { name: 'Extensions' })).not.toHaveTextContent(
+      expect(within(primaryNav).getByRole('link', { name: 'Extensions' })).not.toHaveTextContent(
         '1',
       );
     });
@@ -318,7 +319,7 @@ describe('App shell & theme', () => {
           username: 'bob',
         });
       }
-      if (url === '/api/v1/library') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({ items: [] });
       }
       if (url === '/api/v1/requests') {
@@ -345,7 +346,9 @@ describe('App shell & theme', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<App />);
+    const { router } = renderWithProviders(<PhonarrRoutes />, {
+      initialEntries: ['/browse?provider=ext-1'],
+    });
 
     expect(await screen.findByText('alice')).toBeInTheDocument();
     await waitFor(() => {
@@ -356,13 +359,13 @@ describe('App shell & theme', () => {
     await user.click(screen.getAllByRole('button', { name: /sign out/i })[0]);
     expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
 
-    // Sign in as a new user whose queue and review counts are 0.
     await user.type(screen.getByLabelText('Username'), 'bob');
     await user.type(screen.getByLabelText('Password'), 'password-1234');
     await user.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(await screen.findByText('bob')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/browse');
+    expect(router.state.location.search).toBe('?provider=ext-1');
 
-    // Now resolve the stale first-session badge fetches — they must NOT overwrite bob's 0 counts.
     resolveStaleQueue(
       jsonResponse({
         items: [{ id: 1, jobType: 'fulfill_request', status: 'running', payload: {} }],
@@ -392,8 +395,8 @@ describe('App shell & theme', () => {
       expect(queueCalls).toBeGreaterThanOrEqual(2);
       expect(extCalls).toBeGreaterThanOrEqual(2);
     });
-    expect(within(primaryNav).getByRole('button', { name: 'Queue' })).not.toHaveTextContent('1');
-    expect(within(primaryNav).getByRole('button', { name: 'Extensions' })).not.toHaveTextContent(
+    expect(within(primaryNav).getByRole('link', { name: 'Queue' })).not.toHaveTextContent('1');
+    expect(within(primaryNav).getByRole('link', { name: 'Extensions' })).not.toHaveTextContent(
       '1',
     );
   });

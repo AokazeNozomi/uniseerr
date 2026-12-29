@@ -1,10 +1,11 @@
 import {
   ApiError,
+  arrRequestJson,
   buildCommonIntegrations,
   createArrBaseApi,
+  fetchPaginatedLibrary,
   isSafeHttpOrRelativeUrl,
   parseBooleanSetting,
-  requestJson,
   type RawSystemSummaryBase,
 } from '@uniseerr/arr-ui';
 import type {
@@ -49,9 +50,6 @@ interface RawInkarrSystemSummary extends RawSystemSummaryBase {
   komgaPasswordConfigured?: boolean;
   komgaLibraryId?: string | null;
 }
-
-const LIBRARY_PAGE_LIMIT = 50;
-const MAX_LIBRARY_PAGES = 200;
 
 function hasNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -216,45 +214,37 @@ function serializeSettingsInput(input: UpdateSettingsInput): Record<string, stri
 }
 
 const baseApi = createArrBaseApi();
-const {
-  getSystemSummary: _getSystemSummary,
-  getRawSettings: _getRawSettings,
-  updateRawSettings: _updateRawSettings,
-  ...commonApi
-} = baseApi;
 
 export const api = {
-  ...commonApi,
+  getAuthStatus: baseApi.getAuthStatus,
+  setup: baseApi.setup,
+  login: baseApi.login,
+  logout: baseApi.logout,
+  getQueue: baseApi.getQueue,
+  getRequests: baseApi.getRequests,
+  cancelRequest: baseApi.cancelRequest,
+  createRequest: baseApi.createRequest,
+  searchReleases: baseApi.searchReleases,
+  getExtensionRepos: baseApi.getExtensionRepos,
+  addExtensionRepo: baseApi.addExtensionRepo,
+  deleteExtensionRepo: baseApi.deleteExtensionRepo,
+  syncExtensionRepo: baseApi.syncExtensionRepo,
+  getExtensions: baseApi.getExtensions,
+  installExtension: baseApi.installExtension,
+  approveExtension: baseApi.approveExtension,
+  disableExtension: baseApi.disableExtension,
+  updateExtensionSettings: baseApi.updateExtensionSettings,
 
-  async getLibrary(signal?: AbortSignal): Promise<LibraryWork[]> {
-    const allItems: LibraryWork[] = [];
-    const seen = new Set<string>();
-    for (let page = 1; page <= MAX_LIBRARY_PAGES; page += 1) {
-      const payload = await requestJson<{ items?: RawLibraryItem[] }>(
-        `/api/v1/library?page=${page}&limit=${LIBRARY_PAGE_LIMIT}`,
-        signal ? { signal } : undefined,
-      );
-      const batch = payload.items ?? [];
-      let added = 0;
-      for (const rawItem of batch) {
-        const work = mapLibraryItem(rawItem);
-        const key = `${work.providerId}:${work.id}`;
-        if (seen.has(key)) {
-          continue;
-        }
-        seen.add(key);
-        allItems.push(work);
-        added += 1;
-      }
-      if (batch.length < LIBRARY_PAGE_LIMIT || added === 0) {
-        break;
-      }
-    }
-    return allItems;
+  getLibrary(signal?: AbortSignal): Promise<LibraryWork[]> {
+    return fetchPaginatedLibrary<LibraryWork, RawLibraryItem>({
+      mapItem: mapLibraryItem,
+      getKey: (work) => `${work.providerId}:${work.id}`,
+      signal,
+    });
   },
 
   async scanLibrary(): Promise<ActionResult> {
-    const raw = await requestJson<RawActionResult>('/api/v1/library/scan', {
+    const raw = await arrRequestJson<RawActionResult>('/api/v1/library/scan', {
       method: 'POST',
     });
     const scannedWorks =
@@ -275,7 +265,7 @@ export const api = {
   },
 
   async hydrateLibraryWork(workId: string, providerId?: string): Promise<ActionResult> {
-    const raw = await requestJson<RawActionResult>(
+    const raw = await arrRequestJson<RawActionResult>(
       `/api/v1/library/${encodeURIComponent(workId)}/actions/hydrate`,
       {
         method: 'POST',
@@ -291,7 +281,7 @@ export const api = {
   },
 
   async reinjectComicInfo(workId: string, providerId?: string): Promise<ActionResult> {
-    const raw = await requestJson<RawActionResult>(
+    const raw = await arrRequestJson<RawActionResult>(
       `/api/v1/library/${encodeURIComponent(workId)}/actions/reinject_comicinfo`,
       {
         method: 'POST',
@@ -312,7 +302,7 @@ export const api = {
     providerId?: string,
   ): Promise<LibraryWork> {
     const query = providerId ? `?providerId=${encodeURIComponent(providerId)}` : '';
-    const raw = await requestJson<RawLibraryItem>(
+    const raw = await arrRequestJson<RawLibraryItem>(
       `/api/v1/library/${encodeURIComponent(workId)}/monitoring${query}`,
       {
         method: 'PATCH',
@@ -327,7 +317,7 @@ export const api = {
     providerId?: string,
   ): Promise<ChapterSingleCheckResult> {
     const query = providerId ? `?providerId=${encodeURIComponent(providerId)}` : '';
-    return requestJson<ChapterSingleCheckResult>(
+    return arrRequestJson<ChapterSingleCheckResult>(
       `/api/v1/library/${encodeURIComponent(workId)}/check-updates${query}`,
       {
         method: 'POST',
@@ -337,16 +327,16 @@ export const api = {
   },
 
   async checkDueUpdates(): Promise<ChapterCheckSummary> {
-    return requestJson<ChapterCheckSummary>('/api/v1/library/check-updates', {
+    return arrRequestJson<ChapterCheckSummary>('/api/v1/library/check-updates', {
       method: 'POST',
       body: '{}',
     });
   },
 
-  async getSettings(): Promise<InkarrSettings> {
+  async getSettings(signal?: AbortSignal): Promise<InkarrSettings> {
     const [summary, settings] = await Promise.all([
-      baseApi.getSystemSummary<RawInkarrSystemSummary>(),
-      baseApi.getRawSettings(),
+      baseApi.getSystemSummary<RawInkarrSystemSummary>(signal),
+      baseApi.getRawSettings(signal),
     ]);
     return mapSettings(summary, settings);
   },

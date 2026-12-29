@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -15,7 +13,7 @@ import '../domain/adult_policy.dart';
 import '../domain/media_identity.dart';
 import '../storage/uniseerr_database.dart';
 import '../storage/uniseerr_models.dart';
-import 'integration_service.dart';
+import 'cover_index_store.dart';
 
 /// Cached raster image response returned by [CoverStore].
 @immutable
@@ -24,55 +22,6 @@ final class ServedCover {
 
   final Uint8List bytes;
   final String contentType;
-}
-
-final class _CoverMetadata {
-  const _CoverMetadata({
-    required this.token,
-    required this.canonicalKey,
-    required this.isAdult,
-    this.remoteUrl,
-    this.instanceId,
-    this.contentType,
-  });
-
-  factory _CoverMetadata.fromJson(Map<String, Object?> json) {
-    return _CoverMetadata(
-      token: json['token'] as String,
-      canonicalKey: json['canonicalKey'] as String,
-      isAdult: json['isAdult'] == true,
-      remoteUrl: json['remoteUrl'] as String?,
-      instanceId: json['instanceId'] as String?,
-      contentType: json['contentType'] as String?,
-    );
-  }
-
-  final String token;
-  final String canonicalKey;
-  final bool isAdult;
-  final String? remoteUrl;
-  final String? instanceId;
-  final String? contentType;
-
-  _CoverMetadata withRatchetedAdult(bool nextIsAdult, {String? contentType}) {
-    return _CoverMetadata(
-      token: token,
-      canonicalKey: canonicalKey,
-      isAdult: isAdult || nextIsAdult,
-      remoteUrl: remoteUrl,
-      instanceId: instanceId,
-      contentType: contentType ?? this.contentType,
-    );
-  }
-
-  Map<String, Object?> toJson() => <String, Object?>{
-    'token': token,
-    'canonicalKey': canonicalKey,
-    'isAdult': isAdult,
-    if (remoteUrl != null) 'remoteUrl': remoteUrl,
-    if (instanceId != null) 'instanceId': instanceId,
-    if (contentType != null) 'contentType': contentType,
-  };
 }
 
 /// Opaque 64-hex token cover proxy and disk cache under
@@ -88,7 +37,6 @@ class CoverStore {
   CoverStore({
     required String configDir,
     required this.database,
-    required this.integrationService,
     http.Client? publicHttpClient,
     this._internalHttpClient,
     this._allowedCoverHostsProvider,
@@ -98,6 +46,8 @@ class CoverStore {
     this.maxTokens = 10000,
     this.indexSaveDebounce = const Duration(milliseconds: 250),
     @visibleForTesting this.beforeReadCachedFile,
+    @visibleForTesting
+    FutureOr<void> Function(File tempFile)? beforeRenameIndexFile,
   }) : cacheDirectory = Directory(path.join(configDir, 'image_cache')),
        _publicHttpClient =
            publicHttpClient ??
@@ -111,7 +61,15 @@ class CoverStore {
        _ownsPublicClient = publicHttpClient == null,
        redactor = redactor ?? SecretRedactor(),
        _logger = logger ?? Logger('uniseerr.cover_store') {
-    _loadIndexSync();
+    _index = CoverIndexStore(
+      cacheDirectory: cacheDirectory,
+      maxTokens: maxTokens,
+      indexSaveDebounce: indexSaveDebounce,
+      redactor: this.redactor,
+      logger: _logger,
+      onEvictToken: (token) => unawaited(_deleteCachedFileQuietly(token)),
+      beforeRenameIndexFile: beforeRenameIndexFile,
+    );
   }
 
   static const Set<ServiceInstanceKind> _allowedInstanceKinds =
@@ -121,12 +79,11 @@ class CoverStore {
         ServiceInstanceKind.shoko,
       };
 
+  static const String _tokenUrlPrefix = '/api/v1/covers/token/';
   static final RegExp _tokenPattern = RegExp(r'^[0-9a-f]{64}$');
-  static final Random _random = Random.secure();
 
   final Directory cacheDirectory;
   final UniseerrDatabase database;
-  final IntegrationService integrationService;
   final http.Client _publicHttpClient;
   final bool _ownsPublicClient;
   final http.Client? _internalHttpClient;
@@ -139,29 +96,25 @@ class CoverStore {
   @visibleForTesting
   final FutureOr<void> Function(File file)? beforeReadCachedFile;
 
-  final Map<String, _CoverMetadata> _byToken = <String, _CoverMetadata>{};
-  final Map<String, String> _tokenByCanonicalKey = <String, String>{};
-  final Map<String, Set<String>> _tokensByCanonicalKey =
-      <String, Set<String>>{};
+  late final CoverIndexStore _index;
   final Map<String, Future<Uint8List>> _inFlightDownloads =
       <String, Future<Uint8List>>{};
-  Timer? _saveTimer;
-  Future<void>? _activeSave;
-  bool _indexDirty = false;
-  bool _isClosed = false;
 
-  File get _indexFile => File(path.join(cacheDirectory.path, 'index.json'));
+  @visibleForTesting
+  Future<void>? get pendingIndexSave => _index.pendingIndexSave;
 
   /// Registers a remote cover URL or Media Server cover URL and returns its
   /// opaque `/api/v1/covers/token/<64-hex>` URL.
   ///
   /// Adult classification ratchets monotonically so an adult token can never
-  /// be downgraded to SFW.
+  /// be downgraded to SFW. When [skipLibraryRatchet] is `true`, callers that
+  /// already verified library state avoid redundant SQLite lookups/writes.
   String registerCover({
     required CanonicalMediaId mediaId,
     required bool isAdult,
     String? remoteUrl,
     String? instanceId,
+    bool skipLibraryRatchet = false,
   }) {
     final descriptor = instanceId != null
         ? '$instanceId|${remoteUrl ?? ''}'
@@ -172,25 +125,27 @@ class CoverStore {
           '/${Uri.encodeComponent(mediaId.externalId)}';
     }
     final token = sha256Hex('${mediaId.key}|$descriptor');
-    final existing = _byToken[token];
+    final existing = _index[token];
     final nextMetadata = existing != null
         ? existing.withRatchetedAdult(isAdult)
-        : _CoverMetadata(
+        : CoverMetadata(
             token: token,
             canonicalKey: mediaId.key,
             isAdult: isAdult,
             remoteUrl: remoteUrl?.trim(),
             instanceId: instanceId?.trim(),
           );
-    _putToken(nextMetadata);
-    if (isAdult) {
-      database.ratchetLibraryItemAdult(mediaId);
+    final metadataChanged = _index.put(nextMetadata);
+    if (isAdult &&
+        !skipLibraryRatchet &&
+        database.library.getLibraryItem(mediaId)?.isAdult == false) {
+      database.library.ratchetLibraryItemAdult(mediaId);
     }
-    _scheduleIndexSave();
-    return '/api/v1/covers/token/$token';
+    if (metadataChanged) {
+      _index.scheduleSave();
+    }
+    return '$_tokenUrlPrefix$token';
   }
-
-  static const String _tokenUrlPrefix = '/api/v1/covers/token/';
 
   /// Extracts a cover token from a `/api/v1/covers/token/<token>` URL.
   static String? extractTokenFromUrl(String? coverUrl) {
@@ -265,96 +220,100 @@ class CoverStore {
   /// Returns `true` if [mediaId] is marked adult in `library_items`,
   /// `media_requests`, or any registered cover entry.
   bool isCanonicalMediaAdult(CanonicalMediaId mediaId) =>
-      (database.getLibraryItem(mediaId)?.isAdult ?? false) ||
-      _hasAdultRequest(mediaId) ||
+      (database.library.getLibraryItem(mediaId)?.isAdult ?? false) ||
+      database.requests.hasAdultRequestForMedia(mediaId) ||
       isMediaAdult(mediaId);
 
   /// Permanently marks every stored cover token matching [mediaId] as adult
   /// without disturbing LRU order.
   void ratchetCanonicalMediaAdult(CanonicalMediaId mediaId) {
-    database.ratchetLibraryItemAdult(mediaId);
-    final tokens = _tokensByCanonicalKey[mediaId.key];
-    if (tokens == null || tokens.isEmpty) {
-      return;
-    }
-    var changed = false;
-    for (final token in tokens) {
-      final metadata = _byToken[token];
-      if (metadata == null || metadata.isAdult) {
-        continue;
-      }
-      _byToken[token] = metadata.withRatchetedAdult(true);
-      changed = true;
-    }
-    if (changed) {
-      _scheduleIndexSave();
-    }
+    database.library.ratchetLibraryItemAdult(mediaId);
+    _index.ratchetCanonicalKeyAdult(mediaId.key);
   }
 
   /// Permanently marks every stored cover token associated with [instanceId]
   /// as adult without disturbing LRU order.
   void ratchetInstanceAdult(String instanceId) {
-    if (instanceId.isEmpty) {
-      return;
-    }
-    var changed = false;
-    for (final entry in _byToken.entries.toList(growable: false)) {
-      final metadata = entry.value;
-      if (metadata.instanceId != instanceId || metadata.isAdult) {
-        continue;
-      }
-      _byToken[entry.key] = metadata.withRatchetedAdult(true);
-      changed = true;
-    }
-    if (changed) {
-      _scheduleIndexSave();
-    }
+    _index.ratchetInstanceAdult(instanceId);
   }
 
   /// Returns `true` if [token] maps to adult content, an instance currently
   /// marked as adult, or canonical media marked adult locally.
-  bool isTokenAdult(String token) {
+  bool isTokenAdult(
+    String token, {
+    Map<String, ServiceInstanceRecord>? instancesById,
+    bool skipCanonicalDbCheck = false,
+  }) {
     final normalized = token.trim().toLowerCase();
     if (!_tokenPattern.hasMatch(normalized)) {
       return false;
     }
-    final metadata = _byToken[normalized];
+    final metadata = _index[normalized];
     if (metadata == null) {
       return false;
     }
-    if (_isMetadataDirectlyAdult(metadata)) {
+    if (_isMetadataDirectlyAdult(metadata, instancesById: instancesById)) {
       return true;
+    }
+    if (skipCanonicalDbCheck) {
+      return false;
     }
     final mediaId = CanonicalMediaId.tryParse(metadata.canonicalKey);
-    if (mediaId != null && isCanonicalMediaAdult(mediaId)) {
-      return true;
-    }
-    return false;
+    return mediaId != null && isCanonicalMediaAdult(mediaId);
   }
 
   /// Returns `true` if any stored cover entry for [mediaId] is marked adult or
   /// belongs to an instance currently marked as adult.
-  bool isMediaAdult(CanonicalMediaId mediaId) {
-    final tokens = _tokensByCanonicalKey[mediaId.key];
+  bool isMediaAdult(
+    CanonicalMediaId mediaId, {
+    Map<String, ServiceInstanceRecord>? instancesById,
+  }) {
+    final tokens = _index.tokensForCanonicalKey(mediaId.key);
     if (tokens == null || tokens.isEmpty) {
       return false;
     }
     for (final token in tokens) {
-      final metadata = _byToken[token];
-      if (metadata != null && _isMetadataDirectlyAdult(metadata)) {
+      final metadata = _index[token];
+      if (metadata != null &&
+          _isMetadataDirectlyAdult(metadata, instancesById: instancesById)) {
         return true;
       }
     }
     return false;
   }
 
-  bool _isMetadataDirectlyAdult(_CoverMetadata metadata) {
+  /// Collects any `instanceId` referenced by cover tokens registered for
+  /// [mediaIds] so callers can batch-load instances in a single SQLite query.
+  Set<String> instanceIdsForMediaIds(Iterable<CanonicalMediaId> mediaIds) {
+    final result = <String>{};
+    for (final mediaId in mediaIds) {
+      final tokens = _index.tokensForCanonicalKey(mediaId.key);
+      if (tokens == null) {
+        continue;
+      }
+      for (final token in tokens) {
+        final instanceId = _index[token]?.instanceId;
+        if (instanceId != null && instanceId.isNotEmpty) {
+          result.add(instanceId);
+        }
+      }
+    }
+    return result;
+  }
+
+  bool _isMetadataDirectlyAdult(
+    CoverMetadata metadata, {
+    Map<String, ServiceInstanceRecord>? instancesById,
+  }) {
     if (metadata.isAdult) {
       return true;
     }
     final instanceId = metadata.instanceId;
     if (instanceId != null && instanceId.isNotEmpty) {
-      return database.getInstanceById(instanceId)?.isAdult ?? false;
+      final instance = instancesById != null
+          ? instancesById[instanceId]
+          : database.instances.getInstanceById(instanceId);
+      return instance?.isAdult ?? false;
     }
     return false;
   }
@@ -371,21 +330,21 @@ class CoverStore {
       throw const ValidationError('Cover bytes must be a valid raster image.');
     }
     final token = sha256Hex('${mediaId.key}|inline');
-    final existing = _byToken[token];
+    final existing = _index[token];
     final metadata = existing != null
         ? existing.withRatchetedAdult(isAdult, contentType: mimeType)
-        : _CoverMetadata(
+        : CoverMetadata(
             token: token,
             canonicalKey: mediaId.key,
             isAdult: isAdult,
             contentType: mimeType,
           );
     await _writeCachedBytes(token, bytes);
-    _putToken(metadata);
+    _index.put(metadata);
     if (isAdult) {
-      database.ratchetLibraryItemAdult(mediaId);
+      database.library.ratchetLibraryItemAdult(mediaId);
     }
-    _scheduleIndexSave();
+    _index.scheduleSave();
     return token;
   }
 
@@ -400,7 +359,7 @@ class CoverStore {
     if (!_tokenPattern.hasMatch(normalized)) {
       throw const NotFoundError('Cover token not found.');
     }
-    final metadata = _byToken[normalized];
+    final metadata = _index[normalized];
     if (metadata == null) {
       throw const NotFoundError('Cover token not found.');
     }
@@ -412,13 +371,12 @@ class CoverStore {
     if (effectiveIsAdult) {
       if (mediaId != null) {
         ratchetCanonicalMediaAdult(mediaId);
-        activeMetadata = _byToken[normalized] ?? metadata;
+        activeMetadata = _index[normalized] ?? metadata;
       } else if (!metadata.isAdult) {
         // Ratchet in place so a denied 403 probe cannot bump LRU position.
         activeMetadata = metadata.withRatchetedAdult(true);
-        _byToken[normalized] = activeMetadata;
-        _tokenByCanonicalKey[activeMetadata.canonicalKey] = normalized;
-        _scheduleIndexSave();
+        _index.replaceInPlace(activeMetadata);
+        _index.scheduleSave();
       }
     }
     if (!AdultPolicy.canView(
@@ -431,7 +389,7 @@ class CoverStore {
         code: 'adult_policy_denied',
       );
     }
-    _touchToken(normalized, activeMetadata);
+    _index.touch(normalized, activeMetadata);
 
     final cachedFile = _cacheFileForToken(normalized);
     try {
@@ -440,7 +398,7 @@ class CoverStore {
         final cachedBytes = await cachedFile.readAsBytes();
         final mimeType = detectRasterImage(cachedBytes)?.mimeType;
         if (mimeType != null) {
-          final latestMetadata = _byToken[normalized] ?? activeMetadata;
+          final latestMetadata = _index[normalized] ?? activeMetadata;
           final latestMediaId =
               CanonicalMediaId.tryParse(latestMetadata.canonicalKey) ?? mediaId;
           final postReadIsAdult =
@@ -451,9 +409,8 @@ class CoverStore {
             if (latestMediaId != null) {
               ratchetCanonicalMediaAdult(latestMediaId);
             } else if (!latestMetadata.isAdult) {
-              _byToken[normalized] = latestMetadata.withRatchetedAdult(true);
-              _tokenByCanonicalKey[latestMetadata.canonicalKey] = normalized;
-              _scheduleIndexSave();
+              _index.replaceInPlace(latestMetadata.withRatchetedAdult(true));
+              _index.scheduleSave();
             }
           }
           if (!AdultPolicy.canView(
@@ -496,25 +453,23 @@ class CoverStore {
     if (existingDownload == null) {
       await _writeCachedBytes(normalized, downloaded);
     }
-    final latestMetadata = _byToken[normalized] ?? activeMetadata;
+    final latestMetadata = _index[normalized] ?? activeMetadata;
     final latestMediaId =
         CanonicalMediaId.tryParse(latestMetadata.canonicalKey) ?? mediaId;
     final postFetchIsAdult =
         effectiveIsAdult ||
         _isMetadataDirectlyAdult(latestMetadata) ||
         (latestMediaId != null && isCanonicalMediaAdult(latestMediaId));
-    if (postFetchIsAdult) {
-      if (latestMediaId != null) {
-        ratchetCanonicalMediaAdult(latestMediaId);
-      }
+    if (postFetchIsAdult && latestMediaId != null) {
+      ratchetCanonicalMediaAdult(latestMediaId);
     }
-    _putToken(
+    _index.put(
       latestMetadata.withRatchetedAdult(
         postFetchIsAdult,
         contentType: mimeType,
       ),
     );
-    _scheduleIndexSave();
+    _index.scheduleSave();
     if (!AdultPolicy.canView(
       isAdult: postFetchIsAdult,
       serverAllowAdult: serverAllowAdult,
@@ -549,7 +504,7 @@ class CoverStore {
       );
     }
 
-    final token = _tokenByCanonicalKey[mediaId.key];
+    final token = _index.tokenForCanonicalKey(mediaId.key);
     if (token != null) {
       return fetchByToken(
         token: token,
@@ -562,29 +517,16 @@ class CoverStore {
   }
 
   void close() {
-    _isClosed = true;
-    _saveTimer?.cancel();
-    _saveTimer = null;
-    if (_indexDirty) {
-      try {
-        _saveIndexSync();
-        _indexDirty = false;
-      } on Object catch (error) {
-        _logger.warning(
-          'Failed to flush cover cache index during shutdown: '
-          '${redactor.redactString(error.toString())}',
-        );
-      }
-    }
+    _index.close();
     if (_ownsPublicClient) {
       _publicHttpClient.close();
     }
   }
 
-  Future<Uint8List> _downloadCoverBytes(_CoverMetadata metadata) async {
+  Future<Uint8List> _downloadCoverBytes(CoverMetadata metadata) async {
     final instanceId = metadata.instanceId;
     if (instanceId != null && instanceId.isNotEmpty) {
-      final instance = database.getInstanceById(instanceId);
+      final instance = database.instances.getInstanceById(instanceId);
       if (instance == null ||
           !instance.enabled ||
           !_allowedInstanceKinds.contains(instance.kind)) {
@@ -675,53 +617,6 @@ class CoverStore {
     return response.bodyBytes;
   }
 
-  bool _hasAdultRequest(CanonicalMediaId mediaId) =>
-      database.hasAdultRequestForMedia(mediaId);
-
-  void _touchToken(String token, _CoverMetadata metadata) {
-    _byToken.remove(token);
-    _byToken[token] = metadata;
-  }
-
-  void _putToken(_CoverMetadata metadata) {
-    final existing = _byToken[metadata.token];
-    final merged = existing != null
-        ? metadata.withRatchetedAdult(existing.isAdult)
-        : metadata;
-    _byToken.remove(merged.token);
-    _byToken[merged.token] = merged;
-    _tokensByCanonicalKey
-        .putIfAbsent(merged.canonicalKey, () => <String>{})
-        .add(merged.token);
-    final previousForCanonical = _tokenByCanonicalKey[merged.canonicalKey];
-    if (previousForCanonical == null ||
-        _byToken[previousForCanonical]?.isAdult != true ||
-        merged.isAdult) {
-      _tokenByCanonicalKey[merged.canonicalKey] = merged.token;
-    }
-    while (_byToken.length > maxTokens) {
-      final oldestToken = _byToken.keys.first;
-      final evicted = _byToken.remove(oldestToken);
-      if (evicted != null) {
-        final keyTokens = _tokensByCanonicalKey[evicted.canonicalKey];
-        if (keyTokens != null) {
-          keyTokens.remove(oldestToken);
-          if (keyTokens.isEmpty) {
-            _tokensByCanonicalKey.remove(evicted.canonicalKey);
-          }
-        }
-        if (_tokenByCanonicalKey[evicted.canonicalKey] == oldestToken) {
-          if (keyTokens != null && keyTokens.isNotEmpty) {
-            _tokenByCanonicalKey[evicted.canonicalKey] = keyTokens.first;
-          } else {
-            _tokenByCanonicalKey.remove(evicted.canonicalKey);
-          }
-        }
-        unawaited(_deleteCachedFileQuietly(oldestToken));
-      }
-    }
-  }
-
   Future<void> _deleteCachedFileQuietly(String token) async {
     try {
       final file = _cacheFileForToken(token);
@@ -740,135 +635,6 @@ class CoverStore {
     if (!await cacheDirectory.exists()) {
       await cacheDirectory.create(recursive: true);
     }
-    final target = _cacheFileForToken(token);
-    final temp = File('${target.path}.${_randomHex()}.tmp');
-    try {
-      await temp.writeAsBytes(bytes, flush: true);
-      await temp.rename(target.path);
-    } on Object {
-      if (await temp.exists()) {
-        await temp.delete();
-      }
-      rethrow;
-    }
-  }
-
-  void _loadIndexSync() {
-    if (!_indexFile.existsSync()) {
-      return;
-    }
-    try {
-      final decoded = jsonDecode(_indexFile.readAsStringSync());
-      if (decoded is! Map) {
-        return;
-      }
-      for (final entry in decoded.entries) {
-        if (entry.key is! String || entry.value is! Map) {
-          continue;
-        }
-        final metadata = _CoverMetadata.fromJson(
-          Map<String, Object?>.from(entry.value as Map),
-        );
-        final existing = _byToken[metadata.token];
-        final merged = existing != null
-            ? existing.withRatchetedAdult(
-                metadata.isAdult,
-                contentType: metadata.contentType,
-              )
-            : metadata;
-        _putToken(merged);
-      }
-    } on Object catch (error) {
-      _logger.warning(
-        'Ignoring unreadable cover cache index; rebuilding on demand: '
-        '${redactor.redactString(error.toString())}',
-      );
-    }
-  }
-
-  void _scheduleIndexSave() {
-    _indexDirty = true;
-    if (_isClosed || _saveTimer != null) {
-      return;
-    }
-    _saveTimer = Timer(indexSaveDebounce, () {
-      _saveTimer = null;
-      unawaited(_flushIndexAsync());
-    });
-  }
-
-  Future<void> _flushIndexAsync() async {
-    if (_isClosed || !_indexDirty) {
-      return;
-    }
-    if (_activeSave != null) {
-      _scheduleIndexSave();
-      return;
-    }
-    _indexDirty = false;
-    final encoded = _encodeIndexJson();
-    final future = _writeIndexFileAsync(encoded);
-    _activeSave = future;
-    try {
-      await future;
-    } on Object {
-      if (!_isClosed) {
-        _indexDirty = true;
-        _scheduleIndexSave();
-      }
-    } finally {
-      if (identical(_activeSave, future)) {
-        _activeSave = null;
-      }
-      if (!_isClosed && _indexDirty) {
-        _scheduleIndexSave();
-      }
-    }
-  }
-
-  Future<void> _writeIndexFileAsync(String encoded) async {
-    if (_isClosed) {
-      return;
-    }
-    if (!await cacheDirectory.exists()) {
-      await cacheDirectory.create(recursive: true);
-    }
-    final temp = File('${_indexFile.path}.${_randomHex()}.tmp');
-    try {
-      await temp.writeAsString(encoded, flush: true);
-      await temp.rename(_indexFile.path);
-    } on Object {
-      if (await temp.exists()) {
-        await temp.delete();
-      }
-      rethrow;
-    }
-  }
-
-  String _encodeIndexJson() => jsonEncode(<String, Object?>{
-    for (final entry in _byToken.entries) entry.key: entry.value.toJson(),
-  });
-
-  void _saveIndexSync() {
-    if (!cacheDirectory.existsSync()) {
-      cacheDirectory.createSync(recursive: true);
-    }
-    final temp = File('${_indexFile.path}.${_randomHex()}.tmp');
-    try {
-      temp.writeAsStringSync(_encodeIndexJson(), flush: true);
-      temp.renameSync(_indexFile.path);
-    } on Object {
-      if (temp.existsSync()) {
-        temp.deleteSync();
-      }
-      rethrow;
-    }
-  }
-
-  static String _randomHex([int byteCount = 8]) {
-    return List<String>.generate(
-      byteCount,
-      (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-    ).join();
+    await atomicWriteFile(_cacheFileForToken(token), bytes);
   }
 }

@@ -34,10 +34,16 @@ class IntegrationService {
   final http.Client? httpClient;
   final DateTime Function() _clock;
 
+  /// Optional callback fired when an instance transitions from SFW to adult
+  /// so dependent caches (such as [CoverStore]) ratchet consistently from one
+  /// owner.
+  void Function(String instanceId, List<CanonicalMediaId> affectedMediaIds)?
+  onInstanceRatchetedAdult;
+
   /// Registers every stored instance API key and webhook secret with
   /// [redactor] so secrets never leak in logs or error responses.
   void registerAllInstanceSecrets() {
-    for (final instance in database.listInstances()) {
+    for (final instance in database.instances.listInstances()) {
       redactor
         ..register(instance.apiKey)
         ..register(instance.webhookSecret);
@@ -48,7 +54,7 @@ class IntegrationService {
   List<Map<String, Object?>> listInstances({
     ServiceInstanceKind? kind,
     bool? enabled,
-  }) => database
+  }) => database.instances
       .listInstances(kind: kind, enabled: enabled)
       .map(PortalSerializers.serviceInstance)
       .toList(growable: false);
@@ -69,7 +75,7 @@ class IntegrationService {
     final webhookSecret = _optionalNonBlankString(payload, 'webhookSecret');
     final requestedId = PortalSerializers.optionalString(payload, 'id');
     final id = requestedId != null
-        ? _validateInstanceId(requestedId)
+        ? PortalSerializers.validateSafeId(requestedId, label: 'instance id')
         : _generateInstanceId(kind);
     final isAdult =
         _optionalBool(payload, 'isAdult') ??
@@ -94,7 +100,7 @@ class IntegrationService {
       payload,
       'defaultScryerLibraryId',
     );
-    final defaultTags = _parseTagsList(payload, 'defaultTags');
+    final defaultTags = PortalSerializers.parseTagsList(payload, 'defaultTags');
     final extra = <String, Object?>{
       'isDefault': isDefault,
       'is4k': is4k,
@@ -103,7 +109,7 @@ class IntegrationService {
       if (defaultTags.isNotEmpty) 'defaultTags': defaultTags,
     };
 
-    final created = database.createInstance(
+    final created = database.instances.createInstance(
       id: id,
       kind: kind,
       name: name,
@@ -131,7 +137,7 @@ class IntegrationService {
     String instanceId,
     Map<String, Object?> payload,
   ) {
-    final existing = database.getInstanceById(instanceId);
+    final existing = database.instances.getInstanceById(instanceId);
     if (existing == null) {
       throw NotFoundError('Service instance "$instanceId" was not found.');
     }
@@ -180,6 +186,13 @@ class IntegrationService {
         : _optionalNonBlankString(payload, 'defaultRootFolder');
     final clearDefaultQualityProfileId =
         _optionalBool(payload, 'clearDefaultQualityProfileId') ?? false;
+    if (clearDefaultQualityProfileId) {
+      _validateClearConflict(
+        payload,
+        'defaultQualityProfileId',
+        'clearDefaultQualityProfileId',
+      );
+    }
 
     final nextExtra = Map<String, Object?>.from(existing.extra);
     final isDefault = _optionalBool(payload, 'isDefault');
@@ -228,7 +241,7 @@ class IntegrationService {
       }
     }
     if (payload.containsKey('defaultTags')) {
-      final tags = _parseTagsList(payload, 'defaultTags');
+      final tags = PortalSerializers.parseTagsList(payload, 'defaultTags');
       if (tags.isEmpty) {
         nextExtra.remove('defaultTags');
       } else {
@@ -236,7 +249,7 @@ class IntegrationService {
       }
     }
 
-    final updated = database.updateInstance(
+    final updated = database.instances.updateInstance(
       instanceId,
       name: payload.containsKey('name')
           ? PortalSerializers.requireString(payload, 'name')
@@ -263,7 +276,11 @@ class IntegrationService {
       now: _clock(),
     );
     if (!existing.isAdult && updated.isAdult) {
-      database.ratchetInstanceAdultData(instanceId, now: _clock());
+      final affectedMediaIds = database.requests.ratchetInstanceAdultData(
+        instanceId,
+        now: _clock(),
+      );
+      onInstanceRatchetedAdult?.call(instanceId, affectedMediaIds);
     }
     redactor
       ..register(updated.apiKey)
@@ -273,7 +290,7 @@ class IntegrationService {
 
   /// Deletes a service instance by [instanceId].
   void deleteInstance(String instanceId) {
-    final deleted = database.deleteInstance(instanceId);
+    final deleted = database.instances.deleteInstance(instanceId);
     if (!deleted) {
       throw NotFoundError('Service instance "$instanceId" was not found.');
     }
@@ -282,7 +299,7 @@ class IntegrationService {
   /// Tests live connectivity against the configured instance's real status or
   /// health endpoint and records the redacted outcome.
   Future<Map<String, Object?>> testConnection(String instanceId) async {
-    final instance = database.getInstanceById(instanceId);
+    final instance = database.instances.getInstanceById(instanceId);
     if (instance == null) {
       throw NotFoundError('Service instance "$instanceId" was not found.');
     }
@@ -420,13 +437,17 @@ class IntegrationService {
     }
 
     final safeMessage = redactor.redactString(message);
-    final latest = database.getInstanceById(instanceId);
+    final latest = database.instances.getInstanceById(instanceId);
     if (latest != null) {
       final updatedExtra = Map<String, Object?>.from(latest.extra)
         ..['lastTestStatus'] = ok ? 'ok' : 'error'
         ..['lastTestMessage'] = safeMessage
         ..['lastTestedAt'] = _clock().toUtc().toIso8601String();
-      database.updateInstance(instanceId, extra: updatedExtra, now: _clock());
+      database.instances.updateInstance(
+        instanceId,
+        extra: updatedExtra,
+        now: _clock(),
+      );
     }
 
     return <String, Object?>{
@@ -440,7 +461,7 @@ class IntegrationService {
   /// Fetches live root folders, quality profiles, tags (and Scryer libraries)
   /// from an `*arr` v3 or Scryer instance.
   Future<Map<String, Object?>> getInstanceOptions(String instanceId) async {
-    final instance = database.getInstanceById(instanceId);
+    final instance = database.instances.getInstanceById(instanceId);
     if (instance == null) {
       throw NotFoundError('Service instance "$instanceId" was not found.');
     }
@@ -550,7 +571,7 @@ class IntegrationService {
     bool is4k = false,
     MediaType? mediaType,
   }) {
-    final candidates = database
+    final candidates = database.instances
         .listInstances(kind: kind, enabled: true)
         .where(
           (entry) =>
@@ -643,17 +664,6 @@ class IntegrationService {
     };
   }
 
-  static String _validateInstanceId(String rawId) {
-    final normalized = rawId.trim().toLowerCase();
-    final valid = RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$').hasMatch(normalized);
-    if (!valid) {
-      throw const ValidationError(
-        'Instance ID must contain only lowercase letters, digits, hyphens, or underscores.',
-      );
-    }
-    return normalized;
-  }
-
   static String _generateInstanceId(ServiceInstanceKind kind) {
     final hex = List<String>.generate(
       6,
@@ -715,30 +725,5 @@ class IntegrationService {
       throw ValidationError('Field "$key" must be a non-empty string.');
     }
     return value.trim();
-  }
-
-  static List<String> _parseTagsList(Map<String, Object?> json, String key) {
-    if (!json.containsKey(key) || json[key] == null) {
-      return const <String>[];
-    }
-    final raw = json[key];
-    if (raw is! List) {
-      throw ValidationError('Field "$key" must be an array of strings.');
-    }
-    final result = <String>[];
-    final seenLower = <String>{};
-    for (final entry in raw) {
-      if (entry is! String) {
-        throw ValidationError('Field "$key" entries must be strings.');
-      }
-      final trimmed = entry.trim();
-      if (trimmed.isEmpty) {
-        continue;
-      }
-      if (seenLower.add(trimmed.toLowerCase())) {
-        result.add(trimmed);
-      }
-    }
-    return result;
   }
 }

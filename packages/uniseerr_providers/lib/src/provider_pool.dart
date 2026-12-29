@@ -26,6 +26,10 @@ final class ProviderPool {
   final int _maxInactiveEngines;
   final List<_Worker?> _workers;
   int _sequence = 0;
+  bool _closed = false;
+
+  /// Whether [close] has been called on this pool.
+  bool get isClosed => _closed;
 
   Future<Map<String, Object?>> invoke(
     String id,
@@ -34,6 +38,9 @@ final class ProviderPool {
     Map<String, Object?> input, {
     Future<Map<String, Object?>> Function(Map<String, Object?>)? request,
   }) async {
+    if (_closed) {
+      throw StateError('ProviderPool is closed.');
+    }
     final start = (id, source, jsonEncode([operation, input]));
     final index = id.hashCode % _workers.length;
     final worker = _workers[index] ??= _Worker(idle, _maxInactiveEngines, () {
@@ -83,10 +90,30 @@ final class ProviderPool {
   }
 
   void close() {
-    for (final worker in _workers) {
+    if (_closed) return;
+    _closed = true;
+    for (var index = 0; index < _workers.length; index++) {
+      final worker = _workers[index];
+      _workers[index] = null;
       worker?.close();
     }
   }
+}
+
+ProviderPool? _sharedProviderPool;
+
+/// Returns the process-wide default [ProviderPool] shared by
+/// `ProviderExtension`, `CatalogExtension`, and `MetadataExtensionHost` when no
+/// custom pool is injected.
+ProviderPool sharedProviderPool() => _sharedProviderPool ??= ProviderPool();
+
+/// Closes and clears the default shared [ProviderPool], if one has been
+/// created. Subsequent calls to [sharedProviderPool] lazily allocate a fresh
+/// pool.
+void closeSharedProviderPool() {
+  final pool = _sharedProviderPool;
+  _sharedProviderPool = null;
+  pool?.close();
 }
 
 typedef _Start = (String, String, String);

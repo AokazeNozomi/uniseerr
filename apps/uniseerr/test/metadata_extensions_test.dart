@@ -153,7 +153,7 @@ _createApp({
 }) {
   final fixedNow = now ?? DateTime.utc(2026, 12, 28, 12, 0);
   final resolvedDb = database ?? UniseerrDatabase.inMemory()
-    ..setSetting('allowAdultContent', allowAdultContent.toString());
+    ..settings.set('allowAdultContent', allowAdultContent.toString());
   final app = UniseerrApp.create(
     config: UniseerrConfig(
       configDir: configDir.path,
@@ -171,16 +171,16 @@ _createApp({
   addTearDown(app.close);
 
   final admin =
-      resolvedDb.getUserByUsername('admin') ??
-      resolvedDb.createInitialAdmin(
+      resolvedDb.users.getUserByUsername('admin') ??
+      resolvedDb.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         allowAdult: true,
         now: fixedNow,
       );
   final member =
-      resolvedDb.getUserByUsername('member') ??
-      resolvedDb.createUser(
+      resolvedDb.users.getUserByUsername('member') ??
+      resolvedDb.users.createUser(
         username: 'member',
         displayName: 'Member',
         role: UserRole.user,
@@ -207,12 +207,12 @@ void main() {
     test('upgrades v3 database preserving existing data and persists built-in tombstones across reopen', () async {
       final dbPath = path.join(tempDir.path, 'UniSeerr.db');
       final initial = UniseerrDatabase.open(dbPath);
-      final admin = initial.createInitialAdmin(
+      final admin = initial.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         allowAdult: true,
       );
-      initial.upsertLibraryItem(
+      initial.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.movie,
           providerId: 'tmdb',
@@ -253,7 +253,9 @@ void main() {
       final upgradedDb = UniseerrDatabase.open(dbPath);
       expect(upgradedDb.manager.schemaVersion, 5);
       expect(
-        upgradedDb.listLibraryItems(allowAdult: true).map((item) => item.title),
+        upgradedDb.library
+            .listLibraryItems(allowAdult: true)
+            .map((item) => item.title),
         <String>['Preserved Movie'],
       );
       expect(
@@ -1274,7 +1276,7 @@ void main() {
       final base = DateTime.utc(2026, 12, 28, 10, 0);
       final fixture = _createApp(configDir: tempDir);
       fixture.app.database
-        ..upsertLibraryItem(
+        ..library.upsertLibraryItem(
           id: CanonicalMediaId(
             mediaType: MediaType.movie,
             providerId: 'tmdb',
@@ -1284,7 +1286,7 @@ void main() {
           isAdult: false,
           updatedAt: base,
         )
-        ..upsertLibraryItem(
+        ..library.upsertLibraryItem(
           id: CanonicalMediaId(
             mediaType: MediaType.movie,
             providerId: 'tmdb',
@@ -1294,7 +1296,7 @@ void main() {
           isAdult: false,
           updatedAt: base.add(const Duration(minutes: 1)),
         )
-        ..upsertLibraryItem(
+        ..library.upsertLibraryItem(
           id: CanonicalMediaId(
             mediaType: MediaType.movie,
             providerId: 'tmdb',
@@ -1457,7 +1459,7 @@ void main() {
     test('blocks adultOnly rails on mixed extensions during browseCatalog for SFW users with zero upstream calls', () async {
       final db = UniseerrDatabase.inMemory();
       addTearDown(db.close);
-      db.setSetting('allowAdultContent', 'true');
+      db.settings.set('allowAdultContent', 'true');
 
       const extId = 'mixed_rails_ext';
       const safeRail = 'safe_featured';
@@ -1659,7 +1661,7 @@ void main() {
     test('browseCatalog picks the first enabled manifest mediaType when movie is disabled', () async {
       final db = UniseerrDatabase.inMemory();
       addTearDown(db.close);
-      db.setSetting('enabledDomains', 'tv');
+      db.settings.set('enabledDomains', 'tv');
 
       const extId = 'multi_media_ext';
       final manifest = <String, Object?>{
@@ -1841,7 +1843,7 @@ function* provider(operation, input) {
     test('extension-backed search and browse filter returned items by requested mediaType', () async {
       final db = UniseerrDatabase.inMemory();
       addTearDown(db.close);
-      db.setSetting('enabledDomains', 'movie,tv');
+      db.settings.set('enabledDomains', 'movie,tv');
 
       final metadataClient = MockClient((request) async {
         expect(request.url.path, '/3/search/multi');
@@ -1969,7 +1971,7 @@ function* provider(operation, input) {
     test('extension discover rails path skips third-party extension whose manifest media excludes requested or enabled domains', () async {
       final db = UniseerrDatabase.inMemory();
       addTearDown(db.close);
-      db.setSetting('enabledDomains', 'manga');
+      db.settings.set('enabledDomains', 'manga');
 
       const extId = 'movie_only_untyped_rail';
       const rails = <Map<String, Object?>>[
@@ -2086,7 +2088,7 @@ function* provider(operation, input) {
       () async {
         final db = UniseerrDatabase.inMemory();
         addTearDown(db.close);
-        db.setSetting('enabledDomains', 'anime,manga');
+        db.settings.set('enabledDomains', 'anime,manga');
 
         const extId = 'mixed_animanga_ext';
         const rails = <Map<String, Object?>>[
@@ -2230,7 +2232,7 @@ function* provider(operation, input) {
     test('updateFlags and setExtensionError reject stale snapshots, and discover preserves getHost revocation error', () async {
       final db = UniseerrDatabase.inMemory();
       addTearDown(db.close);
-      db.setSetting('enabledDomains', 'movie');
+      db.settings.set('enabledDomains', 'movie');
 
       const extId = 'tamper_cas_ext';
       final script = _sampleExtensionScript(
@@ -2371,7 +2373,7 @@ function* provider(operation, input) {
     test('anilist detail coerces string externalId to int and slow detail does not clear concurrent revocation error', () async {
       final db = UniseerrDatabase.inMemory();
       addTearDown(db.close);
-      db.setSetting('enabledDomains', 'anime');
+      db.settings.set('enabledDomains', 'anime');
 
       final releaseResponse = Completer<void>();
       final requestStarted = Completer<void>();
@@ -2842,7 +2844,7 @@ function* provider(operation, input) {
     test('browseCatalog spreads matched rail params, strips extension prefix, and enforces AdultPolicy override', () async {
       final db = UniseerrDatabase.inMemory();
       addTearDown(db.close);
-      db.setSetting('enabledDomains', 'movie');
+      db.settings.set('enabledDomains', 'movie');
 
       const extId = 'rail_params_ext';
       const railId = 'scifi_top';
@@ -3416,7 +3418,7 @@ function* provider(operation, input) {
       expect(approveAdultResp.statusCode, 200);
 
       // Case 1: Server-level allowAdultContent = false.
-      fixture.app.database.setSetting('allowAdultContent', 'false');
+      fixture.app.database.settings.set('allowAdultContent', 'false');
 
       final listWhenServerOff = jsonDecode(
         await (await _send(
@@ -3577,9 +3579,9 @@ function* provider(operation, input) {
       expect(secondRepoJson['synced'], 2);
 
       // Case 2: Server allowAdultContent = true, but admin user's allowAdult = false.
-      fixture.app.database.setSetting('allowAdultContent', 'true');
-      final adminUser = fixture.app.database.getUserByUsername('admin')!;
-      fixture.app.database.updateUser(adminUser.id, allowAdult: false);
+      fixture.app.database.settings.set('allowAdultContent', 'true');
+      final adminUser = fixture.app.database.users.getUserByUsername('admin')!;
+      fixture.app.database.users.updateUser(adminUser.id, allowAdult: false);
 
       final listWhenUserOff = jsonDecode(
         await (await _send(
@@ -3597,7 +3599,7 @@ function* provider(operation, input) {
       );
 
       // Re-enable admin user's allowAdult: installed adult extension & entries reappear untouched.
-      fixture.app.database.updateUser(adminUser.id, allowAdult: true);
+      fixture.app.database.users.updateUser(adminUser.id, allowAdult: true);
 
       final listRestored = jsonDecode(
         await (await _send(
@@ -3827,7 +3829,7 @@ function* provider(operation, input) {
       final dbPath = path.join(tempDir.path, 'UniSeerr.db');
       final db = UniseerrDatabase.open(dbPath);
       addTearDown(db.close);
-      db.setSetting('allowAdultContent', 'true');
+      db.settings.set('allowAdultContent', 'true');
       final config = UniseerrConfig(
         configDir: tempDir.path,
         allowAdultContent: true,
@@ -3856,7 +3858,7 @@ function* provider(operation, input) {
         clock: () => DateTime.utc(2026, 12, 29, 12, 0),
       );
       addTearDown(app.close);
-      final admin = db.createInitialAdmin(
+      final admin = db.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         allowAdult: true,
@@ -4090,7 +4092,7 @@ function* provider(operation, input) {
       );
 
       // AdultPolicy denies PATCH useProxy, auth/login, and auth/logout for adult extension when adult disabled.
-      db.updateUser(admin.id, allowAdult: false);
+      db.users.updateUser(admin.id, allowAdult: false);
       expect(
         (await _send(
           app,
@@ -4120,7 +4122,7 @@ function* provider(operation, input) {
         )).statusCode,
         403,
       );
-      db.updateUser(admin.id, allowAdult: true);
+      db.users.updateUser(admin.id, allowAdult: true);
 
       // Logout clears the session cookie.
       final logoutResp = await _send(
@@ -4140,9 +4142,9 @@ function* provider(operation, input) {
 
     test('POST /api/v1/extensions/restore-builtins hides adult extensions when allowAdult is false', () async {
       final db = UniseerrDatabase.inMemory();
-      db.setSetting('allowAdultContent', 'true');
+      db.settings.set('allowAdultContent', 'true');
       final fixture = _createApp(configDir: tempDir, database: db);
-      final admin = db.getUserByUsername('admin')!;
+      final admin = db.users.getUserByUsername('admin')!;
       final adultScript = _sampleExtensionScript(
         id: 'adult_restore_check',
         name: 'Adult Restore Check',
@@ -4182,7 +4184,7 @@ function* provider(operation, input) {
       );
 
       // SFW admin must NOT see adult extension in restore-builtins items.
-      db.updateUser(admin.id, allowAdult: false);
+      db.users.updateUser(admin.id, allowAdult: false);
       final sfwResp = await _send(
         fixture.app,
         'POST',
@@ -4199,7 +4201,7 @@ function* provider(operation, input) {
       );
 
       // Adult admin sees adult extension in restore-builtins items.
-      db.updateUser(admin.id, allowAdult: true);
+      db.users.updateUser(admin.id, allowAdult: true);
       final adultResp = await _send(
         fixture.app,
         'POST',
@@ -4214,6 +4216,150 @@ function* provider(operation, input) {
         adultItems.map((item) => item['id']),
         contains('adult_restore_check'),
       );
+    });
+
+    test('streams bounded repo download aborting early when exceeding maxBytes and validates candidate scripts in an isolated pool', () async {
+      final livePool = ProviderPool(workers: 1, maxInactiveEngines: 1);
+      addTearDown(livePool.close);
+      final extId = 'isolated_ext';
+      final script = _sampleExtensionScript(id: extId, name: 'Isolated Ext');
+      final sha = sha256.convert(utf8.encode(script)).toString();
+      // Warm up live pool with extId.
+      await livePool.invoke(
+        extId,
+        script,
+        'manifest',
+        const <String, Object?>{},
+      );
+      expect(await livePool.debugEngineIdsFor(extId), contains(extId));
+
+      var chunksSent = 0;
+      var cancelled = false;
+      final controller = StreamController<List<int>>(
+        onCancel: () {
+          cancelled = true;
+        },
+      );
+      final repoClient = MockClient.streaming((request, bodyStream) async {
+        if (request.url.path == '/oversized.json') {
+          scheduleMicrotask(() {
+            if (!controller.isClosed) {
+              chunksSent += 1;
+              controller.add(List<int>.filled(64, 0x61));
+            }
+            if (!controller.isClosed) {
+              chunksSent += 1;
+              controller.add(List<int>.filled(64, 0x62));
+            }
+            if (!controller.isClosed) {
+              chunksSent += 1;
+              controller.add(List<int>.filled(64, 0x63));
+            }
+            unawaited(controller.close());
+          });
+          return http.StreamedResponse(controller.stream, 200);
+        }
+        return http.StreamedResponse(
+          Stream<List<int>>.value(utf8.encode(script)),
+          200,
+        );
+      });
+
+      final database = UniseerrDatabase.inMemory();
+      addTearDown(database.close);
+      final service = MetadataExtensionService(
+        database: database,
+        config: UniseerrConfig(configDir: tempDir.path, anilistEnabled: false),
+        pool: livePool,
+        publicHttpClient: repoClient,
+        maxRepoResponseBytes: 100,
+      );
+      addTearDown(service.close);
+
+      // 1. Oversized streamed response aborts early without reading all chunks.
+      database.metadataExtensions.createRepo(
+        id: 'oversized',
+        name: 'Oversized',
+        url: 'https://repo.example.com/oversized.json',
+      );
+      await expectLater(
+        () => service.syncRepository('oversized', allowAdult: false),
+        throwsA(isA<ValidationError>()),
+      );
+      expect(cancelled || chunksSent <= 2, isTrue);
+
+      // 2. Installing a script validates its manifest without evicting livePool's extId.
+      database.metadataExtensions.createRepo(
+        id: 'iso-repo',
+        name: 'Iso Repo',
+        url: 'https://repo.example.com/index.json',
+      );
+      database.metadataExtensions.replaceRepoEntries(
+        repoId: 'iso-repo',
+        entries: <MetadataRepoEntryRecord>[
+          MetadataRepoEntryRecord(
+            repoId: 'iso-repo',
+            extensionId: extId,
+            name: 'Isolated Ext',
+            version: '1.0.0',
+            description: 'Test',
+            scriptUrl: 'https://repo.example.com/$extId.js',
+            sha256: sha,
+            contentRating: 'safe',
+            languages: const <String>['en'],
+            media: const <String>['movie'],
+            hosts: const <String>['api.ext.example.com'],
+            covers: const <String>['cdn.ext.example.com'],
+            manifest: const <String, Object?>{},
+            updatedAt: DateTime.utc(2026, 12, 29, 12, 0),
+          ),
+        ],
+      );
+      // Use a second script with a mismatched manifest ID so install fails before _pool.evict.
+      final badScript = _sampleExtensionScript(
+        id: 'different_id',
+        name: 'Wrong ID',
+      );
+      final badSha = sha256.convert(utf8.encode(badScript)).toString();
+      database.metadataExtensions.replaceRepoEntries(
+        repoId: 'iso-repo',
+        entries: <MetadataRepoEntryRecord>[
+          MetadataRepoEntryRecord(
+            repoId: 'iso-repo',
+            extensionId: extId,
+            name: 'Isolated Ext',
+            version: '1.0.0',
+            description: 'Test',
+            scriptUrl: 'https://repo.example.com/bad.js',
+            sha256: badSha,
+            contentRating: 'safe',
+            languages: const <String>['en'],
+            media: const <String>['movie'],
+            hosts: const <String>['api.ext.example.com'],
+            covers: const <String>['cdn.ext.example.com'],
+            manifest: const <String, Object?>{},
+            updatedAt: DateTime.utc(2026, 12, 29, 12, 0),
+          ),
+        ],
+      );
+      final badService = MetadataExtensionService(
+        database: database,
+        config: UniseerrConfig(configDir: tempDir.path, anilistEnabled: false),
+        pool: livePool,
+        publicHttpClient: MockClient(
+          (request) async => http.Response(badScript, 200),
+        ),
+      );
+      addTearDown(badService.close);
+      await expectLater(
+        () => badService.installFromRepo(
+          repoId: 'iso-repo',
+          extensionId: extId,
+          allowAdult: false,
+        ),
+        throwsA(isA<ValidationError>()),
+      );
+      expect(await livePool.debugEngineIdsFor(extId), contains(extId));
     });
   });
 }

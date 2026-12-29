@@ -1,42 +1,13 @@
 import { Check, CheckCircle2, Copy, Download, Loader2, ShieldAlert } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { AvailableRepoEntry, InstalledExtension } from '../../core/api/types';
-import { Badge, type BadgeTone } from '../../core/ui/Badge';
-import { ModalDialog } from '../../core/ui/ModalDialog';
-import { useToast } from '../../core/ui/ToastProvider';
+import { Modal, useToast } from '@uniseerr/arr-ui/primitives';
+import { Badge } from '../../core/ui/Badge';
+import { extensionStatusBadge, formatVersion, ratingTone } from './extensionFormatters';
 
 export type TrustInspectionTarget =
   | { kind: 'installed'; extension: InstalledExtension }
   | { kind: 'available'; entry: AvailableRepoEntry };
-
-function formatVersion(version: string): string {
-  const trimmed = version.trim();
-  if (!trimmed) {
-    return '—';
-  }
-  return trimmed.startsWith('v') || trimmed.startsWith('V') ? trimmed : `v${trimmed}`;
-}
-
-function statusBadge(extension: InstalledExtension): { label: string; tone: BadgeTone } {
-  if (extension.status === 'approved' && extension.enabled) {
-    return { label: 'Approved', tone: 'emerald' };
-  }
-  if (extension.status === 'pending_approval') {
-    return { label: 'Pending Approval', tone: 'amber' };
-  }
-  return { label: 'Disabled', tone: 'neutral' };
-}
-
-function ratingBadgeTone(rating: string): BadgeTone {
-  switch (rating) {
-    case 'safe':
-      return 'sky';
-    case 'adult':
-      return 'rose';
-    default:
-      return 'amber';
-  }
-}
 
 export function ExtensionTrustModal({
   target,
@@ -88,7 +59,7 @@ export function ExtensionTrustModal({
   const digestChanged = Boolean(
     isInstalled && approvedSha256 && sha256 && approvedSha256 !== sha256,
   );
-  const status = isInstalled ? statusBadge(target.extension) : null;
+  const status = isInstalled ? extensionStatusBadge(target.extension) : null;
   const isCopied = Boolean(sha256 && copiedHash === sha256);
 
   async function handleCopySha() {
@@ -105,7 +76,7 @@ export function ExtensionTrustModal({
   }
 
   return (
-    <ModalDialog
+    <Modal
       open={Boolean(target)}
       title={name}
       subtitle={`${formatVersion(version)}${isInstalled && target.extension.isBuiltin ? ' · Built-in' : ''}`}
@@ -126,7 +97,7 @@ export function ExtensionTrustModal({
 
         <div className="flex flex-wrap items-center gap-2">
           {status ? <Badge tone={status.tone}>{status.label}</Badge> : null}
-          <Badge tone={ratingBadgeTone(contentRating)}>{contentRating}</Badge>
+          <Badge tone={ratingTone(contentRating)}>{contentRating}</Badge>
           {media.map((entry) => (
             <Badge key={entry} tone="neutral">
               {entry}
@@ -301,6 +272,6 @@ export function ExtensionTrustModal({
           )}
         </div>
       </div>
-    </ModalDialog>
+    </Modal>
   );
 }

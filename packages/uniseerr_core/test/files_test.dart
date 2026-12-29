@@ -112,6 +112,70 @@ void main() {
       },
     );
 
+    test('resolvePathWithinRootAsync permits children and blocks traversal/escapes', () async {
+      final root = Directory(path.join(tempDirectory.path, 'async_root'))
+        ..createSync(recursive: true);
+      final insideFile = File(path.join(root.path, 'nested', 'page.png'))
+        ..createSync(recursive: true);
+
+      final resolved = await resolvePathWithinRootAsync(
+        root,
+        'nested/page.png',
+      );
+      expect(
+        resolved.toLowerCase(),
+        (await insideFile.resolveSymbolicLinks()).toLowerCase(),
+      );
+
+      for (final badPath in <String>[
+        '',
+        '../outside.txt',
+        'nested/../../outside.txt',
+        '/etc/passwd',
+        r'\windows\system32',
+        r'C:\Windows\System32',
+        'nested\x00file.txt',
+      ]) {
+        await expectLater(
+          resolvePathWithinRootAsync(root, badPath),
+          throwsA(
+            isA<ForbiddenError>().having(
+              (error) => error.message,
+              'message',
+              'Access to path is forbidden.',
+            ),
+          ),
+          reason: 'Should reject "$badPath" with uniform ForbiddenError',
+        );
+      }
+
+      final outsideDirectory = Directory(
+        path.join(tempDirectory.path, 'async_outside'),
+      )..createSync(recursive: true);
+      final outsideFile = File(path.join(outsideDirectory.path, 'secret.txt'))
+        ..writeAsStringSync('top-secret');
+      final link = Link(path.join(root.path, 'escape_link'));
+      var linkCreated = false;
+      try {
+        await link.create(outsideFile.path);
+        linkCreated = true;
+      } on FileSystemException {
+        // Windows without Developer Mode / elevated symlink privilege may disallow links.
+      }
+      if (linkCreated) {
+        await expectLater(
+          resolvePathWithinRootAsync(root, 'escape_link'),
+          throwsA(
+            isA<ForbiddenError>().having(
+              (error) => error.message,
+              'message',
+              'Access to path is forbidden.',
+            ),
+          ),
+        );
+      }
+    });
+
     test('atomicWriteFile writes and replaces files cleanly', () async {
       final destination = File(
         path.join(tempDirectory.path, 'sub', 'data.json'),

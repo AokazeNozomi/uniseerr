@@ -127,6 +127,32 @@ final class UserRepository {
 
   UserRecord? getUserById(int userId) => _selectById(_database, userId);
 
+  /// Batch-loads users matching [userIds] in a single SQLite query.
+  Map<int, UserRecord> getUsersByIds(Iterable<int> userIds) {
+    final unique = userIds.toSet().toList(growable: false);
+    if (unique.isEmpty) {
+      return const <int, UserRecord>{};
+    }
+    final result = <int, UserRecord>{};
+    const chunkSize = 500;
+    for (var start = 0; start < unique.length; start += chunkSize) {
+      final end = start + chunkSize < unique.length
+          ? start + chunkSize
+          : unique.length;
+      final chunk = unique.sublist(start, end);
+      final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+      final rows = _database.select(
+        'SELECT * FROM users WHERE id IN ($placeholders);',
+        chunk,
+      );
+      for (final row in rows) {
+        final record = UserRecord.fromRow(row);
+        result[record.id] = record;
+      }
+    }
+    return result;
+  }
+
   UserRecord? getUserByUsername(String username) {
     final rows = _database.select(
       'SELECT * FROM users WHERE username = ? LIMIT 1;',

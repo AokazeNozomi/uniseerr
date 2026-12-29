@@ -9,8 +9,7 @@ export '../files/path_safety.dart'
         isUnsupportedUnixFileMode,
         validateStrictFilename,
         validateStrictRelativePath;
-export '../security/proxy_http_client.dart'
-    show assertPublicHostResolution, formatProxyAuthority;
+export '../security/proxy_http_client.dart' show assertPublicHostResolution;
 export '../security/url_policy.dart'
     show
         canonicalizeAllowedHosts,
@@ -23,14 +22,6 @@ final RegExp _whitespacePattern = RegExp(r'\s');
 final RegExp _safeIdentifierPattern = RegExp(
   r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$',
 );
-
-/// Returns `true` when [host] is explicitly allowed by [allowedHosts].
-///
-/// Supports exact matches, public IPv4/IPv6 literals, and `*.example.com`
-/// subdomain wildcards. Never matches bare `*`, sibling suffix spoofs like
-/// `notexample.com`, or IP literals against wildcard patterns.
-bool hostAllowed(String host, List<String> allowedHosts) =>
-    isHostAllowedByPatterns(host, allowedHosts);
 
 /// Validates [rawUrl] against public HTTP(S) policy, rejecting single-label
 /// hostnames, reserved internal domains, and non-public IP literals.
@@ -60,7 +51,7 @@ Uri validateAllowedPublicHttpUrl(
     throw const ForbiddenError('Outbound request blocked: empty allowedHosts.');
   }
   final parsed = validatePublicHttpUrlWithDomainPolicy(rawUrl);
-  if (!hostAllowed(parsed.host, allowedHosts)) {
+  if (!isHostAllowedByPatterns(parsed.host, allowedHosts)) {
     throw ForbiddenError(
       'Host "${parsed.host}" is not permitted by allowedHosts.',
     );

@@ -7,6 +7,7 @@ library;
 export 'src/arr_runner/arr_runner_rpc_server.dart';
 export 'src/arr_runner/artifact_stage_helpers.dart';
 export 'src/arr_runner/async_serial_queue.dart';
+export 'src/arr_runner/file_artifact_stage_store.dart';
 export 'src/arr_runner/host_policy.dart';
 export 'src/arr_runner/outbound_http_executor.dart';
 export 'src/arr_runner/runner_media_fetcher.dart';
@@ -14,7 +15,7 @@ export 'src/files/zip_preflight.dart';
 export 'src/fulfillment/media_stream_framing.dart';
 export 'src/fulfillment/runner_rpc_models.dart';
 export 'src/security/extension_cookie_jar.dart';
-export 'src/security/public_http_client.dart'
+export 'src/security/http_io_helpers.dart'
     show
         MultiHeaderStreamedResponse,
         maxBufferedRequestBodyBytes,

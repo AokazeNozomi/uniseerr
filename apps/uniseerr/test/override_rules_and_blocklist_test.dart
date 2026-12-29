@@ -6,6 +6,7 @@ import 'package:test/test.dart';
 import 'package:uniseerr/src/services/blocklist_service.dart';
 import 'package:uniseerr/src/services/override_rule_service.dart';
 import 'package:uniseerr/uniseerr.dart';
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'test_support.dart';
 
@@ -67,21 +68,21 @@ void main() {
       addTearDown(app.close);
 
       final passwordHash = await hasher.hash('Password123!');
-      database.createInitialAdmin(
+      database.users.createInitialAdmin(
         username: 'admin',
         displayName: 'Admin',
         passwordHash: passwordHash,
         allowAdult: false,
         now: fixedNow,
       );
-      final alice = database.createUser(
+      final alice = database.users.createUser(
         username: 'alice',
         displayName: 'Alice',
         passwordHash: passwordHash,
         allowAdult: false,
         now: fixedNow,
       );
-      database.createInstance(
+      database.instances.createInstance(
         id: 'radarr-main',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr Main',
@@ -91,7 +92,7 @@ void main() {
         enabled: true,
         now: fixedNow,
       );
-      database.createInstance(
+      database.instances.createInstance(
         id: 'radarr-4k',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr 4K',
@@ -101,7 +102,7 @@ void main() {
         enabled: true,
         now: fixedNow,
       );
-      database.createInstance(
+      database.instances.createInstance(
         id: 'radarr-disabled',
         kind: ServiceInstanceKind.radarr,
         name: 'Radarr Disabled',
@@ -362,7 +363,7 @@ void main() {
       final fixedNow = DateTime.utc(2026, 12, 29, 12, 0);
       final database = UniseerrDatabase.inMemory();
       final hasher = FakePasswordHasher();
-      database.setSetting('allowAdultContent', 'true');
+      database.settings.set('allowAdultContent', 'true');
 
       final app = UniseerrApp.create(
         config: UniseerrConfig(
@@ -376,14 +377,14 @@ void main() {
       addTearDown(app.close);
 
       final passwordHash = await hasher.hash('Password123!');
-      database.createInitialAdmin(
+      database.users.createInitialAdmin(
         username: 'adult_admin',
         displayName: 'Adult Admin',
         passwordHash: passwordHash,
         allowAdult: true,
         now: fixedNow,
       );
-      database.createUser(
+      database.users.createUser(
         username: 'sfw_admin',
         displayName: 'SFW Admin',
         role: UserRole.admin,
@@ -391,14 +392,14 @@ void main() {
         allowAdult: false,
         now: fixedNow,
       );
-      final viewer = database.createUser(
+      final viewer = database.users.createUser(
         username: 'viewer',
         displayName: 'Viewer',
         passwordHash: passwordHash,
         allowAdult: false,
         now: fixedNow,
       );
-      database.createInstance(
+      database.instances.createInstance(
         id: 'inkarr-adult',
         kind: ServiceInstanceKind.inkarr,
         name: 'Inkarr Adult',
@@ -408,7 +409,7 @@ void main() {
         enabled: true,
         now: fixedNow,
       );
-      database.createInstance(
+      database.instances.createInstance(
         id: 'inkarr-sfw',
         kind: ServiceInstanceKind.inkarr,
         name: 'Inkarr SFW',
@@ -654,7 +655,7 @@ void main() {
       final fixedNow = DateTime.utc(2026, 12, 29, 12, 0);
       final database = UniseerrDatabase.inMemory();
       final hasher = FakePasswordHasher();
-      database.setSetting('allowAdultContent', 'true');
+      database.settings.set('allowAdultContent', 'true');
 
       final app = UniseerrApp.create(
         config: UniseerrConfig(
@@ -668,14 +669,14 @@ void main() {
       addTearDown(app.close);
 
       final passwordHash = await hasher.hash('Password123!');
-      database.createInitialAdmin(
+      database.users.createInitialAdmin(
         username: 'adult_admin',
         displayName: 'Adult Admin',
         passwordHash: passwordHash,
         allowAdult: true,
         now: fixedNow,
       );
-      database.createUser(
+      database.users.createUser(
         username: 'sfw_admin',
         displayName: 'SFW Admin',
         role: UserRole.admin,
@@ -683,7 +684,7 @@ void main() {
         allowAdult: false,
         now: fixedNow,
       );
-      database.createUser(
+      database.users.createUser(
         username: 'alice',
         displayName: 'Alice',
         passwordHash: passwordHash,
@@ -786,7 +787,7 @@ void main() {
       expect(adultAdd.statusCode, 201);
 
       // SFW admin cannot add an item whose local library record is adult
-      database.upsertLibraryItem(
+      database.library.upsertLibraryItem(
         id: CanonicalMediaId(
           mediaType: MediaType.anime,
           providerId: 'anilist',
@@ -929,5 +930,200 @@ void main() {
         isFalse,
       );
     });
+  });
+
+  test('OverrideRuleService rejects read-only media servers (jellyfin, komga, shoko)', () async {
+    final fixedNow = DateTime.utc(2026, 12, 29, 12, 0);
+    final database = UniseerrDatabase.inMemory();
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path),
+      database: database,
+      clock: () => fixedNow,
+    );
+    addTearDown(app.close);
+
+    final admin = database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      now: fixedNow,
+    );
+    for (final kind in const <ServiceInstanceKind>[
+      ServiceInstanceKind.jellyfin,
+      ServiceInstanceKind.komga,
+      ServiceInstanceKind.shoko,
+    ]) {
+      database.instances.createInstance(
+        id: 'ro-${kind.wireValue}',
+        kind: kind,
+        name: kind.wireValue,
+        baseUrl: 'http://${kind.wireValue}:8096',
+        mediaTypes: const <MediaType>[MediaType.movie, MediaType.manga],
+        enabled: true,
+        now: fixedNow,
+      );
+      expect(
+        () => app.overrideRuleService.createRule(
+          admin: admin,
+          serverAllowAdult: false,
+          payload: <String, Object?>{
+            'name': 'Bad ${kind.wireValue}',
+            'actions': <String, Object?>{
+              'targetInstanceId': 'ro-${kind.wireValue}',
+            },
+          },
+        ),
+        throwsA(isA<ValidationError>()),
+        reason: 'Expected ValidationError for ${kind.wireValue}',
+      );
+    }
+  });
+
+  test('GET /api/v1/blocklist paginates with SQL adult filtering, retry-after-ratchet, and bounds validation', () async {
+    final fixedNow = DateTime.utc(2026, 12, 29, 12, 0);
+    final database = UniseerrDatabase.inMemory()
+      ..settings.set('allowAdultContent', 'true');
+    final hasher = FakePasswordHasher();
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
+      database: database,
+      passwordHasher: hasher,
+      clock: () => fixedNow,
+    );
+    addTearDown(app.close);
+
+    final passwordHash = await hasher.hash('Password123!');
+    database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      passwordHash: passwordHash,
+      allowAdult: true,
+      now: fixedNow,
+    );
+    database.users.createUser(
+      username: 'sfw',
+      displayName: 'SFW',
+      passwordHash: passwordHash,
+      allowAdult: false,
+      now: fixedNow,
+    );
+    final adminCookie = await _login(
+      app,
+      username: 'admin',
+      password: 'Password123!',
+    );
+    final sfwCookie = await _login(
+      app,
+      username: 'sfw',
+      password: 'Password123!',
+    );
+
+    for (var index = 1; index <= 3; index += 1) {
+      database.blocklist.upsertItem(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'sfw-$index',
+        ),
+        title: 'SFW Block $index',
+        isAdult: false,
+        now: fixedNow.add(Duration(minutes: index)),
+      );
+    }
+    for (var index = 1; index <= 2; index += 1) {
+      database.blocklist.upsertItem(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'anilist',
+          externalId: 'adult-$index',
+        ),
+        title: 'Adult Block $index',
+        isAdult: true,
+        now: fixedNow.add(Duration(minutes: 10 + index)),
+      );
+    }
+    final ratchetedMedia = CanonicalMediaId(
+      mediaType: MediaType.anime,
+      providerId: 'anilist',
+      externalId: 'ratchet-block',
+    );
+    database.blocklist.upsertItem(
+      mediaId: ratchetedMedia,
+      title: 'Ratcheted Block',
+      isAdult: false,
+      now: fixedNow.add(const Duration(minutes: 20)),
+    );
+    database.library.upsertLibraryItem(
+      id: ratchetedMedia,
+      title: 'Ratcheted Block',
+      isAdult: true,
+    );
+
+    for (final query in const <String>[
+      'limit=0',
+      'limit=201',
+      'limit=-1',
+      'offset=-1',
+      'limit=abc',
+    ]) {
+      final badResp = await _sendJson(
+        app,
+        'GET',
+        '/api/v1/blocklist?$query',
+        cookie: adminCookie,
+      );
+      expect(badResp.statusCode, 400, reason: 'Expected 400 for ?$query');
+    }
+
+    final sfwPage1Resp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/blocklist?limit=2&offset=0',
+      cookie: sfwCookie,
+    );
+    expect(sfwPage1Resp.statusCode, 200);
+    final sfwPage1 =
+        jsonDecode(await sfwPage1Resp.readAsString()) as Map<String, Object?>;
+    expect(sfwPage1['total'], 3);
+    expect(sfwPage1['limit'], 2);
+    expect(sfwPage1['offset'], 0);
+    expect(sfwPage1['hasMore'], isTrue);
+    expect(
+      (sfwPage1['items'] as List).cast<Map<String, Object?>>().map(
+        (item) => item['externalId'],
+      ),
+      <String>['sfw-3', 'sfw-2'],
+    );
+    expect(database.blocklist.getItem(ratchetedMedia)!.isAdult, isTrue);
+
+    final sfwPage2Resp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/blocklist?limit=2&offset=2',
+      cookie: sfwCookie,
+    );
+    final sfwPage2 =
+        jsonDecode(await sfwPage2Resp.readAsString()) as Map<String, Object?>;
+    expect(sfwPage2['total'], 3);
+    expect(sfwPage2['hasMore'], isFalse);
+    expect(
+      (sfwPage2['items'] as List).cast<Map<String, Object?>>().map(
+        (item) => item['externalId'],
+      ),
+      <String>['sfw-1'],
+    );
+
+    final adminDefaultResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/blocklist',
+      cookie: adminCookie,
+    );
+    final adminDefault = jsonDecode(
+      await adminDefaultResp.readAsString(),
+    ) as Map<String, Object?>;
+    expect(adminDefault['total'], 6);
+    expect(adminDefault['limit'], 100);
+    expect(adminDefault['offset'], 0);
+    expect(adminDefault['hasMore'], isFalse);
   });
 }

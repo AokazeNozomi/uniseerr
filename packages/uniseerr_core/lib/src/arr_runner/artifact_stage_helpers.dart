@@ -3,7 +3,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../errors/domain_errors.dart';
-import 'host_policy.dart';
+
+export '../fulfillment/runner_rpc_models.dart' show deriveStagedArtifactId;
 
 final RegExp _sha256HexPattern = RegExp(r'^[0-9a-fA-F]{64}$');
 
@@ -49,24 +50,6 @@ Uint8List decodeBoundedBase64Artifact(
     );
   }
   return decoded;
-}
-
-/// Derives a safe staged identifier capped at 128 characters.
-String deriveStagedArtifactId(
-  String ecosystem,
-  String artifactId,
-  String sha256HexDigest,
-) {
-  final digestPrefix = sha256HexDigest.substring(0, 12);
-  final maxPrefixLength = 128 - digestPrefix.length - 1;
-  final rawPrefix = '${ecosystem}_$artifactId';
-  final safePrefix = rawPrefix.length <= maxPrefixLength
-      ? rawPrefix
-      : rawPrefix.substring(0, maxPrefixLength);
-  return validateSafeIdentifier(
-    '${safePrefix}_$digestPrefix',
-    fieldName: 'stagedId',
-  );
 }
 
 /// Removes stale entries inside [directory] without following symlinks.

@@ -9,9 +9,10 @@ import 'package:path/path.dart' as path;
 
 import '../../errors/domain_errors.dart';
 import '../../files/path_safety.dart';
+import '../../fulfillment/json_readers.dart';
 import '../../fulfillment/media_stream_framing.dart';
 import '../../fulfillment/runner_rpc_models.dart';
-import '../../security/public_http_client.dart';
+import '../../security/http_io_helpers.dart';
 import '../../security/secret_redactor.dart';
 import '../../security/service_http_client.dart';
 import '../../security/url_policy.dart';
@@ -108,10 +109,7 @@ final class ArrRunnerRpcTransport {
     if (decoded is! Map) {
       throw UpstreamError('Expected JSON object response from $serviceName.');
     }
-    return <String, Object?>{
-      for (final entry in decoded.entries)
-        if (entry.key is String) entry.key as String: entry.value,
-    };
+    return stringKeyMap(decoded);
   }
 
   /// Stages a verified extension artifact inside the runner sidecar.
@@ -124,7 +122,13 @@ final class ArrRunnerRpcTransport {
       'artifacts',
       'stage',
     ], request.toJson());
-    return StageArtifactResponse.fromJson(json);
+    try {
+      return StageArtifactResponse.fromJson(json);
+    } on FormatException catch (error) {
+      throw UpstreamError(
+        'Malformed stage response from $serviceName: ${error.message}',
+      );
+    }
   }
 
   /// Deletes a previously staged artifact from the runner sidecar.
@@ -160,7 +164,13 @@ final class ArrRunnerRpcTransport {
       'media',
       'fetch',
     ], request.toJson());
-    return RunnerFetchMediaResponse.fromJson(json);
+    try {
+      return RunnerFetchMediaResponse.fromJson(json);
+    } on FormatException catch (error) {
+      throw UpstreamError(
+        'Malformed media fetch response from $serviceName: ${error.message}',
+      );
+    }
   }
 
   /// Streams remote media bytes from `POST /rpc/v1/media/stream` directly into

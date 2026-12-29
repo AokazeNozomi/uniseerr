@@ -1,100 +1,79 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from 'react';
-import { ArrAuthView, type ArrAuthStatusLike } from './AuthView';
+import { Outlet, useLocation } from 'react-router-dom';
+import { ARR_UNAUTHORIZED_EVENT } from './api';
+import { ArrAuthView } from './AuthView';
 import { ExternalAuthScreen } from './ExternalAuthScreen';
 import { ApiError } from './http';
 import { Layout } from './Layout';
-import { useAppRoute } from './router';
-import { ToastProvider } from './Toast';
+import { RouteErrorBoundary } from './primitives/RouteErrorBoundary';
+import {
+  arrQueryKeys,
+  formatActionError,
+  resetArrSessionQueries,
+  useArrApi,
+  useArrAuthStatus,
+  useArrShellBadges,
+} from './queries';
 import { ErrorBanner, type AccentTheme } from './ui';
 
-export interface ArrShellAuthStatus extends ArrAuthStatusLike {
-  authMode?: string | null;
-}
-
-export interface ArrAppShellProps<TStatus extends ArrShellAuthStatus> {
+export interface ArrAppShellProps {
   appName: string;
   libraryNoun: string;
   AppIcon: ComponentType<{ className?: string }>;
   accent?: AccentTheme;
-  queueCount?: number;
-  reviewCount?: number;
-  getAuthStatus: () => Promise<TStatus>;
-  setup: (credentials: { username: string; password: string }) => Promise<TStatus>;
-  login: (credentials: { username: string; password: string }) => Promise<TStatus>;
-  logout: () => Promise<void>;
-  renderLibrary: () => ReactNode;
-  renderBrowse?: (username: string | null | undefined, openExtensions: () => void) => ReactNode;
-  renderQueue: (username: string | null | undefined) => ReactNode;
-  renderExtensions: () => ReactNode;
-  renderSettings: () => ReactNode;
+  showBrowse?: boolean;
+  children?: ReactNode;
 }
 
-export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
+export function ArrAppShell({
   appName,
   libraryNoun,
   AppIcon,
   accent = 'emerald',
-  queueCount,
-  reviewCount,
-  getAuthStatus,
-  setup,
-  login,
-  logout,
-  renderLibrary,
-  renderBrowse,
-  renderQueue,
-  renderExtensions,
-  renderSettings,
-}: ArrAppShellProps<TStatus>) {
-  const [authStatus, setAuthStatus] = useState<TStatus | null>(null);
-  const [loadingAuth, setLoadingAuth] = useState(true);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const { activeTab, navigate } = useAppRoute();
+  showBrowse = true,
+  children,
+}: ArrAppShellProps) {
+  const api = useArrApi();
+  const queryClient = useQueryClient();
+  const location = useLocation();
+  const authQuery = useArrAuthStatus();
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+
+  const authStatus = authQuery.data ?? null;
+  const isAuthenticated = Boolean(
+    !authQuery.isError && authStatus?.initialized && authStatus.authenticated,
+  );
+  const { queueCount, reviewCount } = useArrShellBadges({ enabled: isAuthenticated });
 
   useEffect(() => {
     document.documentElement.dataset.accent = accent;
   }, [accent]);
 
-  const checkAuth = useCallback(async () => {
-    setLoadingAuth(true);
-    setAuthError(null);
-    try {
-      const status = await getAuthStatus();
-      setAuthStatus(status);
-    } catch (caught) {
-      setAuthError(caught instanceof ApiError ? caught.message : `Unable to reach ${appName} API.`);
-    } finally {
-      setLoadingAuth(false);
-    }
-  }, [appName, getAuthStatus]);
-
   useEffect(() => {
-    void checkAuth();
-  }, [checkAuth]);
+    const handleUnauthorized = () => {
+      void resetArrSessionQueries(queryClient);
+    };
+    window.addEventListener(ARR_UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => {
+      window.removeEventListener(ARR_UNAUTHORIZED_EVENT, handleUnauthorized);
+    };
+  }, [queryClient]);
 
-  const effectiveTab = activeTab === 'browse' && !renderBrowse ? 'library' : activeTab;
-
-  useEffect(() => {
-    if (activeTab === 'browse' && !renderBrowse) {
-      navigate('library', undefined, { replace: true });
-    }
-  }, [activeTab, navigate, renderBrowse]);
-
-  async function handleLogout() {
-    setAuthError(null);
+  const handleLogout = useCallback(async () => {
+    setLogoutError(null);
     try {
-      await logout();
-      setAuthStatus((current) =>
-        current
-          ? { ...current, authenticated: false, username: null }
-          : ({ initialized: true, authenticated: false } as TStatus),
-      );
+      await api.logout();
     } catch (caught) {
-      setAuthError(caught instanceof ApiError ? caught.message : 'Unable to sign out.');
+      if (!(caught instanceof ApiError && caught.status === 401)) {
+        setLogoutError(formatActionError(caught, 'Unable to sign out.'));
+        return;
+      }
     }
-  }
+    await resetArrSessionQueries(queryClient);
+  }, [api, queryClient]);
 
-  if (loadingAuth) {
+  if (authQuery.isPending) {
     return (
       <div
         data-accent={accent}
@@ -105,17 +84,17 @@ export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
     );
   }
 
-  if (authError && !authStatus) {
+  if (authQuery.isError) {
     return (
       <div
         data-accent={accent}
         className="flex min-h-screen items-center justify-center bg-[#0B0D14] px-4"
       >
         <div className="w-full max-w-md space-y-4">
-          <ErrorBanner message={authError} />
+          <ErrorBanner message={formatActionError(authQuery.error, `Unable to reach ${appName} API.`)} />
           <button
             type="button"
-            onClick={() => void checkAuth()}
+            onClick={() => void authQuery.refetch()}
             className="w-full rounded-lg bg-[var(--arr-accent-btn-bg)] px-4 py-2 text-sm font-semibold text-[var(--arr-accent-btn-fg)] transition hover:bg-[var(--arr-accent-btn-hover)]"
           >
             Retry
@@ -126,7 +105,13 @@ export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
   }
 
   if (authStatus?.authMode === 'external' && !authStatus.authenticated) {
-    return <ExternalAuthScreen appName={appName} accent={accent} onRetry={() => void checkAuth()} />;
+    return (
+      <ExternalAuthScreen
+        appName={appName}
+        accent={accent}
+        onRetry={() => void authQuery.refetch()}
+      />
+    );
   }
 
   if (!authStatus?.initialized || !authStatus.authenticated) {
@@ -137,45 +122,37 @@ export function ArrAppShell<TStatus extends ArrShellAuthStatus>({
         AppIcon={AppIcon}
         accent={accent}
         mode={authStatus?.initialized ? 'login' : 'setup'}
-        onSubmitSetup={setup}
-        onSubmitLogin={login}
+        onSubmitSetup={api.setup}
+        onSubmitLogin={api.login}
         onAuthenticated={(next) => {
-          setAuthStatus(next);
-          navigate('library');
+          setLogoutError(null);
+          queryClient.setQueryData(arrQueryKeys.authStatus, next);
         }}
-        formatError={(caught) => (caught instanceof ApiError ? caught.message : 'Authentication failed.')}
+        formatError={(caught) => formatActionError(caught, 'Authentication failed.')}
       />
     );
   }
 
   return (
-    <ToastProvider>
-      <Layout
-        appName={appName}
-        AppIcon={AppIcon}
-        accent={accent}
-        activeTab={effectiveTab}
-        onSelectTab={(tab) => navigate(tab)}
-        username={authStatus.username}
-        authMode={authStatus.authMode}
-        onLogout={() => void handleLogout()}
-        showBrowse={Boolean(renderBrowse)}
-        queueCount={queueCount}
-        reviewCount={reviewCount}
-      >
-        {authError ? (
-          <div className="mb-4">
-            <ErrorBanner message={authError} />
-          </div>
-        ) : null}
-        {effectiveTab === 'library' ? renderLibrary() : null}
-        {effectiveTab === 'browse' && renderBrowse
-          ? renderBrowse(authStatus.username, () => navigate('extensions'))
-          : null}
-        {effectiveTab === 'queue' ? renderQueue(authStatus.username) : null}
-        {effectiveTab === 'extensions' ? renderExtensions() : null}
-        {effectiveTab === 'settings' ? renderSettings() : null}
-      </Layout>
-    </ToastProvider>
+    <Layout
+      appName={appName}
+      AppIcon={AppIcon}
+      accent={accent}
+      username={authStatus.username}
+      authMode={authStatus.authMode}
+      onLogout={() => void handleLogout()}
+      showBrowse={showBrowse}
+      queueCount={queueCount}
+      reviewCount={reviewCount}
+    >
+      {logoutError ? (
+        <div className="mb-4">
+          <ErrorBanner message={logoutError} />
+        </div>
+      ) : null}
+      <RouteErrorBoundary resetKey={location.pathname} title={`Failed to render ${appName} view`}>
+        {children ?? <Outlet />}
+      </RouteErrorBoundary>
+    </Layout>
   );
 }

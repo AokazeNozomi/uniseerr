@@ -1,31 +1,10 @@
+import { Badge as BaseBadge, type BadgeProps, type BadgeTone } from '@uniseerr/arr-ui/primitives';
 import type { AvailabilityStatus, RequestStatus } from '../api/types';
 
-export type BadgeTone = 'neutral' | 'sky' | 'emerald' | 'amber' | 'rose';
+export type { BadgeTone };
 
-const TONE_CLASSES: Record<BadgeTone, string> = {
-  neutral: 'bg-slate-800/90 text-slate-200 border-slate-600/50',
-  sky: 'bg-sky-500/20 text-sky-200 border-sky-400/40',
-  emerald: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40',
-  amber: 'bg-amber-500/20 text-amber-200 border-amber-400/40',
-  rose: 'bg-rose-500/20 text-rose-200 border-rose-400/40',
-};
-
-export function Badge({
-  children,
-  tone = 'neutral',
-  className = '',
-}: {
-  children: React.ReactNode;
-  tone?: BadgeTone;
-  className?: string;
-}) {
-  return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold tracking-wide ${TONE_CLASSES[tone]} ${className}`}
-    >
-      {children}
-    </span>
-  );
+export function Badge({ size = 'sm', ...props }: BadgeProps) {
+  return <BaseBadge size={size} {...props} />;
 }
 
 export function AvailabilityBadge({ status }: { status?: AvailabilityStatus }) {

@@ -1407,4 +1407,116 @@ Future<void> main() async {
       200,
     );
   });
+
+  test(
+    'catalog browse and search preserve nextCursor and warnings from runner',
+    () async {
+      final db = InkarrDatabase.inMemory();
+      final configDirPath = path.join(tempDir.path, 'config_cursor');
+      final extDir = Directory(path.join(configDirPath, 'extensions'));
+      await extDir.create(recursive: true);
+      final extFile = File(path.join(extDir.path, 'cursor.aix'));
+      final extBytes = utf8.encode('cursor-ext');
+      await extFile.writeAsBytes(extBytes);
+      final sha = sha256Hex('cursor-ext');
+      db.extensions.upsertRepository(
+        ExtensionRepository(
+          id: 'repo-cursor',
+          name: 'Cursor Repo',
+          ecosystem: ExtensionEcosystem.aidoku,
+          indexUrl: 'https://repo.example.com/cursor/index.json',
+          enabled: true,
+          createdAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ),
+      );
+      db.extensions.upsertDiscoveredExtension(
+        repoId: 'repo-cursor',
+        entry: DiscoveredExtensionInput(
+          id: 'cursor-ext',
+          ecosystem: ExtensionEcosystem.aidoku,
+          name: 'Cursor Ext',
+          version: '1.0.0',
+          downloadUrl: 'https://repo.example.com/cursor.aix',
+          sha256: sha,
+          languages: const <String>['en'],
+          contentRating: 'safe',
+          allowedHosts: const <String>['manga.example.com'],
+        ),
+      );
+      db.extensions.setInstalledArtifact(
+        id: 'cursor-ext',
+        artifactPath: extFile.path,
+        sha256: sha,
+      );
+      db.extensions.approveExtension('cursor-ext', sha);
+
+      final app = InkarrApp.create(
+        config: InkarrConfig(
+          configDir: configDirPath,
+          dataDir: path.join(tempDir.path, 'data_cursor'),
+          mangaDir: path.join(tempDir.path, 'data_cursor', 'media', 'manga'),
+          doujinshiDir: path.join(tempDir.path, 'data_cursor', 'doujinshi'),
+          apiKey: 'inkarr-api-key-test',
+          runnerUrl: 'http://runner.internal:8093',
+          runnerToken: 'runner-secret',
+        ),
+        database: db,
+        runnerHttpClient: MockClient((http.Request request) async {
+          if (request.url.path == '/rpc/v1/artifacts/stage') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'staged-cursor',
+                'sha256': sha,
+                'sizeBytes': extBytes.length,
+              }),
+              200,
+            );
+          }
+          if (request.url.path == '/rpc/v1/sessions/browse' ||
+              request.url.path == '/rpc/v1/sessions/search') {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'items': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'providerId': 'cursor-ext',
+                    'externalId': 'm-1',
+                    'title': 'Manga One',
+                    'creators': const <String>[],
+                    'tags': const <String>[],
+                    'contentRating': 'safe',
+                    'metrics': const <String, Object?>{},
+                  },
+                ],
+                'hasMore': true,
+                'nextCursor': 'next-abc',
+                'warnings': const <String>['partial upstream timeout'],
+              }),
+              200,
+            );
+          }
+          return http.Response('unexpected', 404);
+        }),
+      );
+      addTearDown(app.close);
+
+      final authHeaders = issueTestSessionHeaders(db);
+      for (final endpoint in const <String>[
+        '/api/v1/catalog/browse?providerId=cursor-ext',
+        '/api/v1/catalog/search?providerId=cursor-ext&query=manga',
+      ]) {
+        final response = await app.handler(
+          shelf.Request(
+            'GET',
+            Uri.parse('http://localhost:8092$endpoint'),
+            headers: authHeaders,
+          ),
+        );
+        expect(response.statusCode, 200);
+        final json =
+            jsonDecode(await response.readAsString()) as Map<String, Object?>;
+        expect(json['nextCursor'], 'next-abc');
+        expect(json['warnings'], const <String>['partial upstream timeout']);
+      }
+    },
+  );
 }

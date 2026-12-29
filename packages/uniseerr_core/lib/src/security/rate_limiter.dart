@@ -38,32 +38,43 @@ class BoundedRateLimiter {
   /// Number of currently tracked buckets.
   int get bucketCount => _buckets.length;
 
-  /// Records a request against [rawKey] and throws [RateLimitError] when the
-  /// sliding-window limit is exceeded.
-  void check(String rawKey) {
-    final key = normalizeIpKeys ? normalizeRateLimitIp(rawKey) : rawKey;
-    final now = _clock().toUtc();
-    final cutoff = now.subtract(window);
+  String _normalizeKey(String rawKey) =>
+      normalizeIpKeys ? normalizeRateLimitIp(rawKey) : rawKey;
 
-    var timestamps = _buckets.remove(key);
+  Queue<DateTime>? _pruneExisting(String key, DateTime cutoff) {
+    final timestamps = _buckets.remove(key);
     if (timestamps == null) {
+      return null;
+    }
+    while (timestamps.isNotEmpty && !timestamps.first.isAfter(cutoff)) {
+      timestamps.removeFirst();
+    }
+    if (timestamps.isEmpty) {
+      return null;
+    }
+    _buckets[key] = timestamps;
+    return timestamps;
+  }
+
+  Queue<DateTime> _getOrCreateBucket(String key, DateTime cutoff) {
+    final existing = _pruneExisting(key, cutoff);
+    if (existing != null) {
+      return existing;
+    }
+    if (_buckets.length >= maxBuckets) {
+      _buckets.removeWhere(
+        (_, bucket) => bucket.isEmpty || !bucket.last.isAfter(cutoff),
+      );
       if (_buckets.length >= maxBuckets) {
-        _buckets.removeWhere(
-          (_, bucket) => bucket.isEmpty || !bucket.last.isAfter(cutoff),
-        );
-        if (_buckets.length >= maxBuckets) {
-          _buckets.remove(_buckets.keys.first);
-        }
-      }
-      timestamps = Queue<DateTime>();
-    } else {
-      while (timestamps.isNotEmpty && !timestamps.first.isAfter(cutoff)) {
-        timestamps.removeFirst();
+        _buckets.remove(_buckets.keys.first);
       }
     }
+    final created = Queue<DateTime>();
+    _buckets[key] = created;
+    return created;
+  }
 
-    _buckets[key] = timestamps;
-
+  void _throwIfExceeded(Queue<DateTime> timestamps, DateTime now) {
     if (timestamps.length >= maxRequests) {
       final retryAfter = timestamps.first.add(window).difference(now);
       throw RateLimitError(
@@ -71,7 +82,39 @@ class BoundedRateLimiter {
         retryAfter: retryAfter.isNegative ? Duration.zero : retryAfter,
       );
     }
+  }
 
+  /// Throws [RateLimitError] when [rawKey] has already reached [maxRequests]
+  /// within [window] without recording a new attempt.
+  void ensureAllowed(String rawKey) {
+    final key = _normalizeKey(rawKey);
+    final now = _clock().toUtc();
+    final timestamps = _pruneExisting(key, now.subtract(window));
+    if (timestamps != null) {
+      _throwIfExceeded(timestamps, now);
+    }
+  }
+
+  /// Records an event against [rawKey] without rejecting it.
+  void record(String rawKey) {
+    final key = _normalizeKey(rawKey);
+    final now = _clock().toUtc();
+    final timestamps = _getOrCreateBucket(key, now.subtract(window));
+    timestamps.addLast(now);
+  }
+
+  /// Clears any tracked history for [rawKey].
+  void reset(String rawKey) {
+    _buckets.remove(_normalizeKey(rawKey));
+  }
+
+  /// Records a request against [rawKey] and throws [RateLimitError] when the
+  /// sliding-window limit is exceeded.
+  void check(String rawKey) {
+    final key = _normalizeKey(rawKey);
+    final now = _clock().toUtc();
+    final timestamps = _getOrCreateBucket(key, now.subtract(window));
+    _throwIfExceeded(timestamps, now);
     timestamps.addLast(now);
   }
 

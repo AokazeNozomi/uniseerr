@@ -1,15 +1,23 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { ToastProvider } from '@uniseerr/arr-ui';
+import { ArrExtensionsView, arrQueryKeys, countActionableReviews } from '@uniseerr/arr-ui';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ExtensionsView } from './ExtensionsView';
+import { EXTENSION_ECOSYSTEMS } from '../api/types';
 import { jsonResponse } from '../test/http_fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
 
 function renderExtensionsView() {
-  return render(
-    <ToastProvider>
-      <ExtensionsView />
-    </ToastProvider>,
+  return renderWithProviders(
+    <ArrExtensionsView
+      runnerName="inkarr-runner"
+      trustGateName="UnisourceTrustGate"
+      ecosystems={EXTENSION_ECOSYSTEMS}
+      defaultEcosystem="aidoku"
+      awaitingReviewHint="Bundles cannot execute inside inkarr-runner until you verify their SHA-256 digest, ecosystem, and content rating."
+      repoUrlPlaceholder="https://example.org/extensions/index.json"
+      emptyBundlesMessage="No extension bundles found. Add a repository above to browse available bundles."
+    />,
+    { initialEntries: ['/extensions'] },
   );
 }
 
@@ -106,10 +114,8 @@ describe('ExtensionsView UnisourceTrustGate', () => {
     expect(screen.getByText('Digest Changed')).toBeInTheDocument();
     expect(screen.queryByText(/JP Proxy:/i)).not.toBeInTheDocument();
 
-    // Defaults to Installed tab when >0 installed
     expect(screen.getByRole('tab', { name: /Installed/i })).toHaveAttribute('aria-selected', 'true');
 
-    // Open Add Repo modal and add a paperback repository
     await user.click(screen.getByRole('button', { name: 'Add Repo' }));
     const repoDialog = screen.getByRole('dialog', { name: 'Add Repository' });
     await user.type(within(repoDialog).getByLabelText('Repository name'), 'Paperback Index');
@@ -143,7 +149,6 @@ describe('ExtensionsView UnisourceTrustGate', () => {
     const dialog = screen.getByRole('dialog', {
       name: 'UnisourceTrustGate — Sample Manga Source',
     });
-    expect(dialog).toBeInTheDocument();
     expect(within(dialog).getByText('Version 1.2.0 · Status: Digest Changed')).toBeInTheDocument();
     expect(within(dialog).getByText(sha)).toBeInTheDocument();
     expect(within(dialog).getByText(prevSha)).toBeInTheDocument();
@@ -243,12 +248,10 @@ describe('ExtensionsView UnisourceTrustGate', () => {
 
     expect(await screen.findByText('Second Bundle')).toBeInTheDocument();
 
-    // Switch to All tab to verify both bundles
     await user.click(screen.getByRole('tab', { name: /^All\s*2$/i }));
     expect(screen.getByText('First Bundle')).toBeInTheDocument();
     expect(screen.getByText('Second Bundle')).toBeInTheDocument();
 
-    // Expand collapsible Repositories section
     await user.click(screen.getByRole('button', { name: /Repositories\s+2/i }));
     await user.click(screen.getByRole('button', { name: 'Remove repository First Repo' }));
 
@@ -419,9 +422,8 @@ describe('ExtensionsView UnisourceTrustGate', () => {
     expect(await screen.findByText('Saved settings for "Configurable Source".')).toBeInTheDocument();
   });
 
-  it('prunes removed uninstalled pending_approval bundles on repo sync while keeping digest_changed bundles and updating review count', async () => {
+  it('prunes removed uninstalled pending_approval bundles on repo sync while keeping digest_changed bundles and updating cached review count', async () => {
     const user = userEvent.setup();
-    const onReviewCountChange = vi.fn();
     const sha = 'd'.repeat(64);
     const prevSha = 'e'.repeat(64);
 
@@ -498,14 +500,10 @@ describe('ExtensionsView UnisourceTrustGate', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(
-      <ToastProvider>
-        <ExtensionsView onReviewCountChange={onReviewCountChange} />
-      </ToastProvider>,
-    );
+    const { queryClient } = renderExtensionsView();
 
     await screen.findByText('Digest Changed Ext');
-    expect(onReviewCountChange).toHaveBeenLastCalledWith(1);
+    expect(countActionableReviews(queryClient.getQueryData(arrQueryKeys.extensions) ?? [])).toBe(1);
 
     await user.click(screen.getByRole('button', { name: /Repositories/i }));
     await user.click(await screen.findByRole('button', { name: 'Sync repository Manga Repo' }));
@@ -515,6 +513,6 @@ describe('ExtensionsView UnisourceTrustGate', () => {
       expect(screen.getByText('Kept Pending Ext')).toBeInTheDocument();
       expect(screen.queryByText('Removed Pending Ext')).not.toBeInTheDocument();
     });
-    expect(onReviewCountChange).toHaveBeenLastCalledWith(1);
+    expect(countActionableReviews(queryClient.getQueryData(arrQueryKeys.extensions) ?? [])).toBe(1);
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Plus, Save } from 'lucide-react';
 import { ErrorBanner, Modal } from './ui';
 
@@ -97,14 +97,6 @@ function parseEntryValue(entry: SettingDraftEntry): { ok: true; value: unknown }
   }
 }
 
-function serializeSettingsSnapshot(settings: Record<string, unknown>): string | null {
-  try {
-    return JSON.stringify(settings);
-  } catch {
-    return null;
-  }
-}
-
 export function ExtensionSettingsModal({
   extensionName,
   settings,
@@ -122,35 +114,6 @@ export function ExtensionSettingsModal({
   const [newKey, setNewKey] = useState('');
   const [newValue, setNewValue] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const previousPropsRef = useRef<{
-    extensionName: string;
-    settings: Record<string, unknown>;
-    settingsSnapshot: string | null;
-  }>({
-    extensionName,
-    settings,
-    settingsSnapshot: serializeSettingsSnapshot(settings),
-  });
-
-  useEffect(() => {
-    const previous = previousPropsRef.current;
-    const nextSnapshot = serializeSettingsSnapshot(settings);
-    const settingsChanged =
-      previous.settingsSnapshot !== null && nextSnapshot !== null
-        ? previous.settingsSnapshot !== nextSnapshot
-        : !Object.is(previous.settings, settings);
-    if (previous.extensionName !== extensionName || settingsChanged) {
-      previousPropsRef.current = {
-        extensionName,
-        settings,
-        settingsSnapshot: nextSnapshot,
-      };
-      setEntries(toDraftEntries(settings));
-      setNewKey('');
-      setNewValue('');
-      setError(null);
-    }
-  }, [extensionName, settings]);
 
   function handleEntryChange(targetKey: string, nextValue: string) {
     setError(null);

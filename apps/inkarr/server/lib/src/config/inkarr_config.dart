@@ -7,7 +7,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Immutable runtime configuration loaded from environment variables.
 @immutable
-final class InkarrConfig implements ArrAuthConfig {
+final class InkarrConfig implements ArrServerConfig {
   InkarrConfig({
     this.port = 8092,
     this.bindHost = '0.0.0.0',
@@ -156,20 +156,34 @@ final class InkarrConfig implements ArrAuthConfig {
   final String? komgaUsername;
   final String? komgaPassword;
   final String? komgaLibraryId;
+  @override
   final String? keigosubUrl;
+  @override
   final String? keigosubApiKey;
+  @override
   final String? prowlarrUrl;
+  @override
   final String? prowlarrApiKey;
+  @override
   final String? sabnzbdUrl;
+  @override
   final String? sabnzbdApiKey;
+  @override
   final String? qbittorrentUrl;
+  @override
   final String? qbittorrentUsername;
+  @override
   final String? qbittorrentPassword;
   final String? remotePathMappingsJson;
+  @override
   final List<RemotePathMapping> remotePathMappings;
+  @override
   final String? webhookUrl;
+  @override
   final String? webhookSecret;
+  @override
   final String webhookInstanceId;
+  @override
   final String? staticDir;
   final bool anilistEnabled;
   final int chapterMonitorTickMinutes;

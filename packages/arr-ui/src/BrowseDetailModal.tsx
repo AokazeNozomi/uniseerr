@@ -99,7 +99,7 @@ export function BrowseDetailModal({
             ) : null}
 
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <Badge tone={isAdultContentRating(detail.contentRating) ? 'amber' : 'sky'}>
+              <Badge tone={isAdultContentRating(detail.contentRating) ? 'rose' : 'sky'}>
                 {detail.contentRating}
               </Badge>
               {inLibrary ? <Badge tone="emerald">In Library</Badge> : null}

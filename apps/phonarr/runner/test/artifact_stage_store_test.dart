@@ -204,7 +204,7 @@ void main() {
   });
 
   test(
-    'fails closed when staged file lacks expected SHA-256 metadata',
+    'returns NotFoundError when staged file lacks expected SHA-256 metadata',
     () async {
       final store = ArtifactStageStore(stageDirectory: tempDirectory);
       final bytes = buildPxZip(
@@ -216,7 +216,7 @@ void main() {
 
       await expectLater(
         store.loadPackage(unstagedId),
-        throwsA(isA<ForbiddenError>()),
+        throwsA(isA<NotFoundError>()),
       );
     },
   );

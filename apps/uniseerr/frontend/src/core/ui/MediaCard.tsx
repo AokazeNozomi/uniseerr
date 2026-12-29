@@ -1,13 +1,13 @@
-import { BookOpen, Film, Headphones, Sparkles, Tv } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  buildMediaDetailPath,
   mediaDomainLabel,
   safeCoverUrl,
   type AvailabilityStatus,
-  type MediaDomain,
   type MediaItem,
 } from '../api/types';
+import { DomainIcon } from './DomainIcon';
 
 const STATUS_DOT_META: Record<
   Exclude<AvailabilityStatus, 'none'>,
@@ -20,35 +20,18 @@ const STATUS_DOT_META: Record<
   blocklisted: { className: 'bg-rose-500 shadow-rose-950/80', label: 'Blocklisted' },
 };
 
-function DomainFallbackIcon({ mediaType }: { mediaType: MediaDomain }) {
-  switch (mediaType) {
-    case 'movie':
-      return <Film className="h-8 w-8 text-slate-500" aria-hidden="true" />;
-    case 'tv':
-      return <Tv className="h-8 w-8 text-slate-500" aria-hidden="true" />;
-    case 'anime':
-      return <Sparkles className="h-8 w-8 text-slate-500" aria-hidden="true" />;
-    case 'manga':
-      return <BookOpen className="h-8 w-8 text-slate-500" aria-hidden="true" />;
-    case 'audio':
-      return <Headphones className="h-8 w-8 text-slate-500" aria-hidden="true" />;
-  }
-}
-
 export function MediaCard({
   item,
   effectiveAllowAdult,
   showSourceLabel = false,
   showDomainLabel = false,
   className = '',
-  onSelect,
 }: {
   item: MediaItem;
   effectiveAllowAdult: boolean;
   showSourceLabel?: boolean;
   showDomainLabel?: boolean;
   className?: string;
-  onSelect?: (item: MediaItem) => void;
 }) {
   const [imageFailed, setImageFailed] = useState(false);
   const coverSrc = safeCoverUrl(item);
@@ -58,10 +41,14 @@ export function MediaCard({
       ? STATUS_DOT_META[item.availabilityStatus]
       : null;
   const isAudio = item.mediaType === 'audio';
-  const detailPath = `/media/${encodeURIComponent(item.mediaType)}/${encodeURIComponent(item.providerId)}/${encodeURIComponent(item.externalId)}`;
+  const detailPath = buildMediaDetailPath(item);
 
-  const cardBody = (
-    <>
+  return (
+    <Link
+      to={detailPath}
+      state={{ item }}
+      className={`group flex flex-col text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b0f19] rounded-xl ${className}`}
+    >
       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl border border-slate-800/90 bg-[#141c2f] transition duration-200 group-hover:border-sky-400/60 group-hover:shadow-lg group-hover:shadow-sky-950/40">
         {!imageFailed ? (
           isAudio ? (
@@ -95,7 +82,7 @@ export function MediaCard({
           )
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-800/90 via-[#141c2f] to-[#0b0f19] p-4 text-center">
-            <DomainFallbackIcon mediaType={item.mediaType} />
+            <DomainIcon mediaType={item.mediaType} className="h-8 w-8 text-slate-500" />
             <span className="line-clamp-3 text-xs font-medium text-slate-400">{item.title}</span>
           </div>
         )}
@@ -131,22 +118,6 @@ export function MediaCard({
           </div>
         ) : null}
       </div>
-    </>
-  );
-
-  const wrapperClasses = `group flex flex-col text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b0f19] rounded-xl ${className}`;
-
-  if (onSelect) {
-    return (
-      <button type="button" onClick={() => onSelect(item)} className={wrapperClasses}>
-        {cardBody}
-      </button>
-    );
-  }
-
-  return (
-    <Link to={detailPath} state={{ item }} className={wrapperClasses}>
-      {cardBody}
     </Link>
   );
 }

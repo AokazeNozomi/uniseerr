@@ -157,13 +157,13 @@ void main() {
     addTearDown(uniseerrApp.close);
     final uniseerrServer = await startLoopbackServer(uniseerrApp.handler);
 
-    final admin = uniseerrDb.createInitialAdmin(
+    final admin = uniseerrDb.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
       allowAdult: true,
       now: now,
     );
-    final user = uniseerrDb.createUser(
+    final user = uniseerrDb.users.createUser(
       username: 'reader',
       displayName: 'Reader',
       role: UserRole.user,
@@ -442,7 +442,7 @@ void main() {
     });
 
     // 4. Register real Inkarr and Phonarr instances inside UniSeerr.
-    uniseerrDb
+    uniseerrDb.instances
       ..createInstance(
         id: inkarrInstanceId,
         kind: ServiceInstanceKind.inkarr,
@@ -521,7 +521,7 @@ void main() {
     expect(phonarrKeigoCalls.single['source'], 'phonarr');
     expect(phonarrKeigoCalls.single['external_id'], 'RJ01000011');
     expect(
-      uniseerrDb.getMediaRequestById(audioOnId)!.status,
+      uniseerrDb.requests.getMediaRequestById(audioOnId)!.status,
       RequestStatus.available,
       reason:
           'Phonarr WebhookDispatcher must deliver signed callback to UniSeerr',
@@ -585,7 +585,7 @@ void main() {
     expect(inkarrKeigoCalls.single['source'], 'inkarr');
     expect(inkarrKeigoCalls.single['external_id'], 'MANGA-KS-1');
     expect(
-      uniseerrDb.getMediaRequestById(mangaOnId)!.status,
+      uniseerrDb.requests.getMediaRequestById(mangaOnId)!.status,
       RequestStatus.available,
       reason:
           'Inkarr WebhookDispatcher must deliver signed callback to UniSeerr',
@@ -611,7 +611,7 @@ void main() {
     );
     expect(inkarrKeigoCalls, hasLength(1));
     expect(
-      uniseerrDb.getMediaRequestById(mangaOffId)!.status,
+      uniseerrDb.requests.getMediaRequestById(mangaOffId)!.status,
       RequestStatus.available,
       reason:
           'Inkarr WebhookDispatcher must deliver signed callback to UniSeerr',
@@ -628,7 +628,7 @@ void main() {
       })).body,
     ) as Map<String, Object?>;
     final cancelId = cancelCreated['id'] as String;
-    final cancelRemoteId = uniseerrDb
+    final cancelRemoteId = uniseerrDb.requests
         .getMediaRequestById(int.parse(cancelId))!
         .remoteRequestId!;
     final cancelResp = await httpClient.post(
@@ -683,7 +683,7 @@ void main() {
     addTearDown(inkarrApp.close);
     final inkarrServer = await startLoopbackServer(inkarrApp.handler);
 
-    final user = uniseerrApp.database.createInitialAdmin(
+    final user = uniseerrApp.database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
       now: now,
@@ -694,7 +694,7 @@ void main() {
               name: 'poll-key',
             )['key']!
             as String;
-    uniseerrApp.database.createInstance(
+    uniseerrApp.database.instances.createInstance(
       id: instanceId,
       kind: ServiceInstanceKind.inkarr,
       name: 'No-Webhook Inkarr',
@@ -724,7 +724,7 @@ void main() {
     final reqId = int.parse(
       (jsonDecode(createResp.body) as Map<String, Object?>)['id'] as String,
     );
-    final remoteId = uniseerrApp.database
+    final remoteId = uniseerrApp.database.requests
         .getMediaRequestById(reqId)!
         .remoteRequestId!;
 
@@ -758,7 +758,7 @@ void main() {
       providerId: 'prov-a',
       externalId: 'POLL-ADULT-1',
     );
-    final adultLocalReq = uniseerrApp.database.createMediaRequest(
+    final adultLocalReq = uniseerrApp.database.requests.createMediaRequest(
       mediaId: adultMediaId,
       title: 'Adult Polled Manga',
       isAdult: false,
@@ -788,11 +788,11 @@ void main() {
 
     await uniseerrApp.portalScheduler.runRequestPollTick();
     expect(
-      uniseerrApp.database.getMediaRequestById(reqId)!.status,
+      uniseerrApp.database.requests.getMediaRequestById(reqId)!.status,
       RequestStatus.available,
     );
     expect(
-      uniseerrApp.database.getLibraryItem(
+      uniseerrApp.database.library.getLibraryItem(
         CanonicalMediaId(
           mediaType: MediaType.manga,
           providerId: 'prov-a',
@@ -801,11 +801,14 @@ void main() {
       ),
       isNotNull,
     );
-    final adultAfterPoll = uniseerrApp.database.getMediaRequestById(
+    final adultAfterPoll = uniseerrApp.database.requests.getMediaRequestById(
       adultLocalReq.id,
     )!;
     expect(adultAfterPoll.status, RequestStatus.available);
     expect(adultAfterPoll.isAdult, isTrue);
-    expect(uniseerrApp.database.getLibraryItem(adultMediaId)!.isAdult, isTrue);
+    expect(
+      uniseerrApp.database.library.getLibraryItem(adultMediaId)!.isAdult,
+      isTrue,
+    );
   });
 }

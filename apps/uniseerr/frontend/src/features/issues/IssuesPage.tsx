@@ -1,40 +1,27 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  AlertCircle,
-  CheckCircle2,
-  MessageSquare,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Send,
-  Trash2,
-  X,
-} from 'lucide-react';
-import { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { ConfirmDialog, useDebouncedValue, useToast } from '@uniseerr/arr-ui/primitives';
+import { AlertCircle, RefreshCw, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../app/AuthGate';
 import { ApiError } from '../../core/api/client';
 import {
-  addIssueComment,
   deleteIssue,
-  getIssue,
   ISSUE_TYPES,
-  issueTypeLabel,
   listIssues,
   updateIssueStatus,
   type IssueStatus,
   type IssueType,
   type MediaIssue,
 } from '../../core/api/issues';
-import { mediaDomainLabel } from '../../core/api/types';
-import { useDebouncedValue } from '../../core/hooks/useDebouncedValue';
-import { Badge } from '../../core/ui/Badge';
-import { ConfirmDialog } from '../../core/ui/ConfirmDialog';
+import { queryKeys } from '../../core/api/queryKeys';
+import { DEFAULT_LIST_PAGE_LIMIT } from '../../core/api/types';
 import { EmptyState } from '../../core/ui/EmptyState';
 import { LoadingState } from '../../core/ui/LoadingState';
-import { ModalDialog } from '../../core/ui/ModalDialog';
+import { PaginationBar } from '../../core/ui/PaginationBar';
 import { QueryErrorBanner } from '../../core/ui/QueryErrorBanner';
-import { useToast } from '../../core/ui/ToastProvider';
+import { IssueRow } from './IssueRow';
+import { IssueThreadModal } from './IssueThreadModal';
 
 type IssueStatusTab = 'open' | 'resolved' | 'all';
 type IssueTypeFilter = 'all' | IssueType;
@@ -45,47 +32,23 @@ const STATUS_TABS: readonly { id: IssueStatusTab; label: string }[] = [
   { id: 'all', label: 'All' },
 ];
 
-const MAX_COMMENT_LENGTH = 2000;
-
-function formatTimestamp(raw?: string): string | null {
-  if (!raw) {
-    return null;
-  }
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) {
-    return null;
-  }
-  return date.toLocaleString(undefined, {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  });
+function parsePositivePage(raw: string | null): number {
+  const parsed = raw ? Number.parseInt(raw, 10) : 1;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
 }
 
-function formatEpisodeScope(issue: Pick<MediaIssue, 'problemSeason' | 'problemEpisode'>): string | null {
-  const hasSeason = typeof issue.problemSeason === 'number' && issue.problemSeason > 0;
-  const hasEpisode = typeof issue.problemEpisode === 'number' && issue.problemEpisode > 0;
-  if (hasSeason && hasEpisode) {
-    return `S${issue.problemSeason} E${issue.problemEpisode}`;
+function parseStatusTab(raw: string | null): IssueStatusTab {
+  if (raw === 'open' || raw === 'resolved') {
+    return raw;
   }
-  if (hasSeason) {
-    return `S${issue.problemSeason}`;
-  }
-  if (hasEpisode) {
-    return `E${issue.problemEpisode}`;
-  }
-  return null;
+  return 'all';
 }
 
-function issueTypeTone(type: IssueType): 'sky' | 'amber' | 'neutral' {
-  switch (type) {
-    case 'video':
-    case 'audio':
-      return 'amber';
-    case 'subtitles':
-      return 'sky';
-    case 'other':
-      return 'neutral';
+function parseTypeFilter(raw: string | null): IssueTypeFilter {
+  if (raw === 'video' || raw === 'audio' || raw === 'subtitles' || raw === 'other') {
+    return raw;
   }
+  return 'all';
 }
 
 export function IssuesPage() {
@@ -93,26 +56,66 @@ export function IssuesPage() {
   const isAdmin = auth.user?.role === 'admin';
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [statusTab, setStatusTab] = useState<IssueStatusTab>('all');
-  const [typeFilter, setTypeFilter] = useState<IssueTypeFilter>('all');
-  const [searchInput, setSearchInput] = useState('');
+  const statusTab = parseStatusTab(searchParams.get('status'));
+  const typeFilter = parseTypeFilter(searchParams.get('type'));
+  const page = parsePositivePage(searchParams.get('page'));
+  const limit = DEFAULT_LIST_PAGE_LIMIT;
+  const offset = (page - 1) * limit;
+  const urlQuery = searchParams.get('q') ?? '';
+  const activeIssueId = searchParams.get('issue')?.trim() || null;
+
+  const [searchInput, setSearchInput] = useState(urlQuery);
   const debouncedSearch = useDebouncedValue(searchInput, 150);
-
-  const [activeIssueId, setActiveIssueId] = useState<string | null>(null);
-  const [replyText, setReplyText] = useState('');
+  const effectiveSearch = searchInput.length === 0 ? '' : debouncedSearch;
+  const serverQuery = effectiveSearch.trim() || undefined;
+  const effectiveOffset = (serverQuery ?? '') !== urlQuery.trim() ? 0 : offset;
   const [pendingDelete, setPendingDelete] = useState<MediaIssue | null>(null);
 
+  useEffect(() => {
+    setSearchInput(urlQuery);
+  }, [urlQuery]);
+
+  useEffect(() => {
+    if (debouncedSearch !== searchInput) {
+      return;
+    }
+    const trimmed = debouncedSearch.trim();
+    if (trimmed === urlQuery.trim()) {
+      return;
+    }
+    const next = new URLSearchParams(searchParams);
+    next.delete('page');
+    if (trimmed) {
+      next.set('q', trimmed);
+    } else {
+      next.delete('q');
+    }
+    setSearchParams(next, { replace: true });
+  }, [debouncedSearch, searchInput, searchParams, setSearchParams, urlQuery]);
+
+  const serverFilters = useMemo(
+    () => ({
+      ...(statusTab !== 'all' ? { status: statusTab as IssueStatus } : {}),
+      ...(typeFilter !== 'all' ? { issueType: typeFilter as IssueType } : {}),
+      ...(serverQuery ? { query: serverQuery } : {}),
+      limit,
+      offset: effectiveOffset,
+    }),
+    [statusTab, typeFilter, serverQuery, limit, effectiveOffset],
+  );
+
   const issuesQuery = useQuery({
-    queryKey: ['issues'],
-    queryFn: ({ signal }) => listIssues(undefined, signal),
+    queryKey: queryKeys.issues(serverFilters),
+    queryFn: ({ signal }) => listIssues(serverFilters, signal),
   });
 
-  const activeIssueQuery = useQuery({
-    queryKey: ['issue', activeIssueId],
-    enabled: activeIssueId !== null,
-    queryFn: ({ signal }) => getIssue(activeIssueId!, signal),
-  });
+  function updateParams(mutator: (params: URLSearchParams) => void, replace = true) {
+    const next = new URLSearchParams(searchParams);
+    mutator(next);
+    setSearchParams(next, { replace });
+  }
 
   const statusMutation = useMutation({
     mutationFn: ({ id, status }: { id: string; status: IssueStatus }) =>
@@ -123,8 +126,8 @@ export function IssuesPage() {
         'success',
       );
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['issues'] }),
-        queryClient.invalidateQueries({ queryKey: ['issue', variables.id] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issuesAll }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issue(variables.id) }),
       ]);
     },
     onError: (error) => {
@@ -135,30 +138,16 @@ export function IssuesPage() {
     },
   });
 
-  const commentMutation = useMutation({
-    mutationFn: ({ id, message }: { id: string; message: string }) => addIssueComment(id, message),
-    onSuccess: async (_comment, variables) => {
-      setReplyText('');
-      pushToast('Comment posted', 'success');
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['issue', variables.id] }),
-        queryClient.invalidateQueries({ queryKey: ['issues'] }),
-      ]);
-    },
-    onError: (error) => {
-      pushToast(error instanceof ApiError ? error.message : 'Unable to post comment.', 'error');
-    },
-  });
-
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteIssue(id),
     onSuccess: async (_void, deletedId) => {
       setPendingDelete(null);
       if (activeIssueId === deletedId) {
-        setActiveIssueId(null);
+        updateParams((params) => params.delete('issue'));
       }
+      queryClient.removeQueries({ queryKey: queryKeys.issue(deletedId), exact: true });
       pushToast('Issue deleted', 'success');
-      await queryClient.invalidateQueries({ queryKey: ['issues'] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.issuesAll });
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Unable to delete issue.', 'error');
@@ -169,8 +158,15 @@ export function IssuesPage() {
     () => (Array.isArray(issuesQuery.data?.items) ? issuesQuery.data.items : []),
     [issuesQuery.data],
   );
+  const total = issuesQuery.data?.total ?? issues.length;
+  const hasMore = Boolean(issuesQuery.data?.hasMore);
+
+  const isFiltered = statusTab !== 'all' || typeFilter !== 'all' || Boolean(serverQuery);
 
   const tabCounts = useMemo(() => {
+    if (isFiltered || hasMore || page > 1) {
+      return null;
+    }
     let open = 0;
     let resolved = 0;
     for (const issue of issues) {
@@ -178,50 +174,18 @@ export function IssuesPage() {
       else if (issue.status === 'resolved') resolved += 1;
     }
     return { open, resolved, all: issues.length };
-  }, [issues]);
-
-  const filteredIssues = useMemo(() => {
-    const normalizedQuery = debouncedSearch.trim().toLowerCase();
-    return issues.filter((issue) => {
-      if (statusTab !== 'all' && issue.status !== statusTab) {
-        return false;
-      }
-      if (typeFilter !== 'all' && issue.issueType !== typeFilter) {
-        return false;
-      }
-      if (!normalizedQuery) {
-        return true;
-      }
-      const haystack = [
-        issue.title,
-        issue.providerId,
-        issue.createdByUsername ?? '',
-        issue.issueType,
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(normalizedQuery);
-    });
-  }, [issues, statusTab, typeFilter, debouncedSearch]);
+  }, [isFiltered, hasMore, page, issues]);
 
   const selectedSummary = useMemo(
     () => issues.find((entry) => entry.id === activeIssueId) ?? null,
     [issues, activeIssueId],
   );
 
-  const threadIssue = activeIssueQuery.data ?? selectedSummary;
   const busy = statusMutation.isPending || deleteMutation.isPending;
 
-  function handleReplySubmit(event: React.FormEvent) {
-    event.preventDefault();
-    if (!activeIssueId) {
-      return;
-    }
-    const trimmed = replyText.trim();
-    if (!trimmed) {
-      return;
-    }
-    commentMutation.mutate({ id: activeIssueId, message: trimmed });
+  function clearFilters() {
+    setSearchInput('');
+    setSearchParams(new URLSearchParams(), { replace: true });
   }
 
   return (
@@ -250,14 +214,23 @@ export function IssuesPage() {
         >
           {STATUS_TABS.map((tab) => {
             const active = statusTab === tab.id;
-            const count = tabCounts[tab.id];
+            const count = tabCounts ? tabCounts[tab.id] : active ? total : null;
             return (
               <button
                 key={tab.id}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setStatusTab(tab.id)}
+                onClick={() =>
+                  updateParams((params) => {
+                    params.delete('page');
+                    if (tab.id === 'all') {
+                      params.delete('status');
+                    } else {
+                      params.set('status', tab.id);
+                    }
+                  })
+                }
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
                   active
                     ? 'bg-sky-600 text-white'
@@ -265,13 +238,15 @@ export function IssuesPage() {
                 }`}
               >
                 {tab.label}
-                <span
-                  className={`rounded-full px-1.5 py-0.2 text-[10px] ${
-                    active ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-400'
-                  }`}
-                >
-                  {count}
-                </span>
+                {count !== null ? (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[10px] ${
+                      active ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -293,7 +268,13 @@ export function IssuesPage() {
           {searchInput ? (
             <button
               type="button"
-              onClick={() => setSearchInput('')}
+              onClick={() => {
+                setSearchInput('');
+                updateParams((params) => {
+                  params.delete('q');
+                  params.delete('page');
+                });
+              }}
               aria-label="Clear issue search"
               className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-white"
             >
@@ -303,10 +284,18 @@ export function IssuesPage() {
         </div>
       </div>
 
-      <div className="scrollbar-thin flex flex-wrap items-center gap-1.5" aria-label="Issue type filter">
+      <div
+        className="scrollbar-thin flex flex-wrap items-center gap-1.5"
+        aria-label="Issue type filter"
+      >
         <button
           type="button"
-          onClick={() => setTypeFilter('all')}
+          onClick={() =>
+            updateParams((params) => {
+              params.delete('page');
+              params.delete('type');
+            })
+          }
           className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
             typeFilter === 'all'
               ? 'bg-slate-700 text-white'
@@ -321,7 +310,12 @@ export function IssuesPage() {
             <button
               key={entry.value}
               type="button"
-              onClick={() => setTypeFilter(entry.value)}
+              onClick={() =>
+                updateParams((params) => {
+                  params.delete('page');
+                  params.set('type', entry.value);
+                })
+              }
               className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 active
                   ? 'bg-slate-700 text-white'
@@ -342,229 +336,84 @@ export function IssuesPage() {
           fallbackMessage="Unable to load issues."
           onRetry={() => void issuesQuery.refetch()}
         />
-      ) : issues.length === 0 ? (
+      ) : issues.length === 0 && effectiveOffset === 0 && !isFiltered ? (
         <EmptyState
           icon={AlertCircle}
           title="No issues reported"
           description="Playback, subtitle, and metadata issues reported by users will appear here."
         />
-      ) : filteredIssues.length === 0 ? (
-        <EmptyState
-          icon={AlertCircle}
-          title="No matching issues"
-          description="Try another status tab, issue type filter, or search term."
-          action={
-            <button
-              type="button"
-              onClick={() => {
-                setStatusTab('all');
-                setTypeFilter('all');
-                setSearchInput('');
-              }}
-              className="rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
-            >
-              Clear filters
-            </button>
-          }
-        />
       ) : (
-        <div className="space-y-3">
-          {filteredIssues.map((issue) => {
-            const detailPath = `/media/${encodeURIComponent(issue.mediaType)}/${encodeURIComponent(issue.providerId)}/${encodeURIComponent(issue.externalId)}`;
-            const episodeScope = formatEpisodeScope(issue);
-            const showAdultBadge = auth.effectiveAllowAdult && issue.isAdult;
-            const timestampLabel = formatTimestamp(issue.updatedAt ?? issue.createdAt);
-
-            return (
-              <div
-                key={issue.id}
-                className="flex flex-col gap-4 rounded-2xl border border-slate-800/90 bg-[#141c2f] p-4 transition hover:border-slate-700/80 md:flex-row md:items-center md:justify-between"
-              >
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Link
-                      to={detailPath}
-                      className="truncate text-base font-semibold text-white transition hover:text-sky-300 focus:outline-none focus-visible:underline"
-                    >
-                      {issue.title}
-                    </Link>
-                    <Badge tone="neutral">{mediaDomainLabel(issue.mediaType)}</Badge>
-                    <Badge tone={issueTypeTone(issue.issueType)}>
-                      {issueTypeLabel(issue.issueType)}
-                    </Badge>
-                    {episodeScope ? <Badge tone="neutral">{episodeScope}</Badge> : null}
-                    {showAdultBadge ? <Badge tone="rose">18+</Badge> : null}
-                    <Badge tone={issue.status === 'resolved' ? 'emerald' : 'amber'}>
-                      {issue.status === 'resolved' ? 'Resolved' : 'Open'}
-                    </Badge>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400">
-                    <span>{issue.providerId.toUpperCase()}</span>
-                    {issue.createdByUsername ? <span>By {issue.createdByUsername}</span> : null}
-                    {issue.resolvedByUsername && issue.status === 'resolved' ? (
-                      <span>Resolved by {issue.resolvedByUsername}</span>
-                    ) : null}
-                    {timestampLabel ? <span>{timestampLabel}</span> : null}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 md:shrink-0 md:justify-end">
+        <div className="space-y-4">
+          {issues.length === 0 ? (
+            <EmptyState
+              icon={AlertCircle}
+              title={effectiveOffset > 0 ? 'No issues on this page' : 'No matching issues'}
+              description={
+                effectiveOffset > 0
+                  ? 'Use Previous to return to an earlier page.'
+                  : 'Try another status tab, issue type filter, or search term.'
+              }
+              action={
+                effectiveOffset === 0 ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setReplyText('');
-                      setActiveIssueId(issue.id);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
+                    onClick={clearFilters}
+                    className="rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
                   >
-                    <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                    Comments ({issue.commentCount})
+                    Clear filters
                   </button>
-
-                  {isAdmin ? (
-                    issue.status === 'open' ? (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => statusMutation.mutate({ id: issue.id, status: 'resolved' })}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        Resolve
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => statusMutation.mutate({ id: issue.id, status: 'open' })}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                        Reopen
-                      </button>
-                    )
-                  ) : null}
-
-                  {isAdmin ? (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setPendingDelete(issue)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      Delete
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <ModalDialog
-        open={activeIssueId !== null}
-        title={threadIssue?.title ?? 'Issue Comments'}
-        subtitle={
-          threadIssue
-            ? `${mediaDomainLabel(threadIssue.mediaType)} • ${issueTypeLabel(threadIssue.issueType)}${
-                formatEpisodeScope(threadIssue) ? ` • ${formatEpisodeScope(threadIssue)}` : ''
-              }`
-            : undefined
-        }
-        onClose={() => {
-          setActiveIssueId(null);
-          setReplyText('');
-        }}
-        maxWidthClass="max-w-2xl"
-      >
-        <div className="space-y-5">
-          {threadIssue ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0b0f19]/60 px-3.5 py-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge tone={threadIssue.status === 'resolved' ? 'emerald' : 'amber'}>
-                  {threadIssue.status === 'resolved' ? 'Resolved' : 'Open'}
-                </Badge>
-                {auth.effectiveAllowAdult && threadIssue.isAdult ? (
-                  <Badge tone="rose">18+</Badge>
-                ) : null}
-                <Link
-                  to={`/media/${encodeURIComponent(threadIssue.mediaType)}/${encodeURIComponent(threadIssue.providerId)}/${encodeURIComponent(threadIssue.externalId)}`}
-                  className="text-xs font-medium text-sky-300 hover:text-sky-200 hover:underline"
-                >
-                  Open media page
-                </Link>
-              </div>
-            </div>
-          ) : null}
-
-          {activeIssueQuery.isLoading ? (
-            <LoadingState label="Loading comments…" className="py-8" />
-          ) : activeIssueQuery.isError ? (
-            <QueryErrorBanner
-              error={activeIssueQuery.error}
-              fallbackMessage="Unable to load issue comments."
-              onRetry={() => void activeIssueQuery.refetch()}
+                ) : undefined
+              }
             />
           ) : (
             <div className="space-y-3">
-              {(activeIssueQuery.data?.comments ?? []).length === 0 ? (
-                <p className="text-sm text-slate-400">No comments yet.</p>
-              ) : (
-                (activeIssueQuery.data?.comments ?? []).map((comment) => {
-                  const author = comment.displayName || comment.username || 'Deleted user';
-                  const createdLabel = formatTimestamp(comment.createdAt);
-                  return (
-                    <div
-                      key={comment.id}
-                      className="rounded-xl border border-slate-800 bg-[#0b0f19]/70 p-3.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-                        <span className="font-semibold text-slate-200">{author}</span>
-                        {createdLabel ? <span>{createdLabel}</span> : null}
-                      </div>
-                      <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-slate-200">
-                        {comment.message}
-                      </p>
-                    </div>
-                  );
-                })
-              )}
+              {issues.map((issue) => (
+                <IssueRow
+                  key={issue.id}
+                  issue={issue}
+                  isAdmin={isAdmin}
+                  effectiveAllowAdult={auth.effectiveAllowAdult}
+                  busy={busy}
+                  onOpenComments={() =>
+                    updateParams((params) => params.set('issue', issue.id), false)
+                  }
+                  onSetStatus={(status) => statusMutation.mutate({ id: issue.id, status })}
+                  onDelete={() => setPendingDelete(issue)}
+                />
+              ))}
             </div>
           )}
 
-          <form onSubmit={handleReplySubmit} className="space-y-3 border-t border-slate-800 pt-4">
-            <label htmlFor="issue-reply-input" className="block text-xs font-semibold text-slate-300">
-              Reply
-            </label>
-            <textarea
-              id="issue-reply-input"
-              aria-label="Reply"
-              rows={3}
-              maxLength={MAX_COMMENT_LENGTH}
-              value={replyText}
-              onChange={(event) => setReplyText(event.target.value)}
-              placeholder="Write a comment or status update…"
-              className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 transition focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
-            />
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-[11px] text-slate-500">
-                {replyText.length}/{MAX_COMMENT_LENGTH}
-              </span>
-              <button
-                type="submit"
-                disabled={commentMutation.isPending || replyText.trim().length === 0}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                Post Comment
-              </button>
-            </div>
-          </form>
+          <PaginationBar
+            offset={effectiveOffset}
+            limit={limit}
+            total={total}
+            itemCount={issues.length}
+            hasMore={hasMore}
+            isFetching={issuesQuery.isFetching}
+            onPageChange={(nextPage) =>
+              updateParams((params) => {
+                if (nextPage <= 1) {
+                  params.delete('page');
+                } else {
+                  params.set('page', String(nextPage));
+                }
+              })
+            }
+          />
         </div>
-      </ModalDialog>
+      )}
+
+      {activeIssueId ? (
+        <IssueThreadModal
+          key={activeIssueId}
+          issueId={activeIssueId}
+          summary={selectedSummary}
+          effectiveAllowAdult={auth.effectiveAllowAdult}
+          statusBusy={statusMutation.isPending}
+          onClose={() => updateParams((params) => params.delete('issue'))}
+        />
+      ) : null}
 
       <ConfirmDialog
         open={pendingDelete !== null}

@@ -36,27 +36,12 @@ void registerExtensionAndSettingsRoutes({
       } on FormatException catch (error) {
         throw ValidationError(error.message);
       }
-      final repo = extensionService.addRepository(
+      return extensionService.addAndSyncRepository(
         name: rawName is String ? rawName : null,
         ecosystem: ecosystem,
         indexUrl: indexUrl,
         id: body['id'] is String ? body['id'] as String : null,
       );
-      try {
-        final entries = await extensionService.syncRepository(repo.id);
-        final syncedRepo =
-            extensionService.database.extensions.getRepository(repo.id) ?? repo;
-        return <String, Object?>{
-          ...syncedRepo.toJson(),
-          'synced': entries.length,
-        };
-      } on Object catch (error) {
-        return <String, Object?>{
-          ...repo.toJson(),
-          'synced': 0,
-          'syncError': extensionService.formatSafeSyncError(error),
-        };
-      }
     },
     deleteRepository: extensionService.deleteRepository,
     syncRepository: (repoId) async =>
@@ -76,8 +61,8 @@ void registerExtensionAndSettingsRoutes({
         )).toJson(),
     disableExtension: (extensionId) async =>
         (await extensionService.disableExtension(extensionId)).toJson(),
-    updateExtensionSettings: (extensionId, updates) =>
-        extensionService.updateSettings(extensionId, updates).toJson(),
+    updateExtensionSettings: (extensionId, updates) async =>
+        (await extensionService.updateSettings(extensionId, updates)).toJson(),
     getSettings: extensionService.getAppSettings,
     saveSettings: extensionService.saveAppSettings,
   );

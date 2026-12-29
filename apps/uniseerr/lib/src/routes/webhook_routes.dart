@@ -1,4 +1,4 @@
-import 'package:shelf/shelf.dart' as shelf;
+import 'package:uniseerr_core/uniseerr_core.dart';
 
 import '../services/webhook_service.dart';
 import 'route_registry.dart';
@@ -8,9 +8,9 @@ void registerWebhookRoutes(
   RouteRegistry routes, {
   required WebhookService webhookService,
 }) {
-  routes.post('/api/v1/webhooks/fulfillment/<instanceId>', (
-    shelf.Request request,
-    String instanceId,
+  routes.addPublic1('POST', '/api/v1/webhooks/fulfillment/<instanceId>', (
+    request,
+    instanceId,
   ) async {
     final rawBody = await readBoundedBytes(request, maxBytes: 1024 * 1024);
     // Select a complete header family. Never combine different signers' fields.
@@ -18,7 +18,7 @@ void registerWebhookRoutes(
         request.headers.containsKey('x-webhook-signature') ||
         request.headers.containsKey('x-webhook-timestamp');
     final result = await webhookService.handleFulfillmentWebhook(
-      instanceId: decodePathParam(instanceId, 'instanceId'),
+      instanceId: decodeRouteParam(instanceId, 'instanceId'),
       signatureHeader:
           request.headers[useWebhook
               ? 'x-webhook-signature'
@@ -29,6 +29,6 @@ void registerWebhookRoutes(
               : WebhookService.timestampHeaderName],
       rawBody: rawBody,
     );
-    return jsonResponse(result);
+    return jsonResponse(200, result);
   });
 }

@@ -10,6 +10,12 @@ export class ApiError extends Error {
   }
 }
 
+export interface ApiRequestResult {
+  ok: boolean;
+  status: number;
+  payload: unknown;
+}
+
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH']);
 
 function parseApiError(payload: unknown, status: number): { code: string; message: string } {
@@ -33,7 +39,12 @@ function parseApiError(payload: unknown, status: number): { code: string; messag
   };
 }
 
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+export function throwApiError(payload: unknown, status: number): never {
+  const parsed = parseApiError(payload, status);
+  throw new ApiError(parsed.message, status, parsed.code);
+}
+
+export async function apiRequest(path: string, init: RequestInit = {}): Promise<ApiRequestResult> {
   const method = (init.method ?? 'GET').toUpperCase();
   const isMutating = MUTATING_METHODS.has(method);
   const headers = new Headers(init.headers);
@@ -53,7 +64,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   });
 
   if (response.status === 204) {
-    return undefined as T;
+    return { ok: true, status: 204, payload: undefined };
   }
 
   const text = await response.text();
@@ -70,10 +81,13 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     window.dispatchEvent(new CustomEvent('uniseerr:unauthorized'));
   }
 
-  if (!response.ok) {
-    const parsed = parseApiError(payload, response.status);
-    throw new ApiError(parsed.message, response.status, parsed.code);
-  }
+  return { ok: response.ok, status: response.status, payload };
+}
 
-  return payload as T;
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const result = await apiRequest(path, init);
+  if (!result.ok) {
+    throwApiError(result.payload, result.status);
+  }
+  return result.payload as T;
 }

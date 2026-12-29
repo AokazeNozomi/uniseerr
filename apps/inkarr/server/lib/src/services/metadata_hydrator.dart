@@ -46,6 +46,7 @@ final class MetadataHydrator {
     required this.runnerClient,
     required this.komgaNotifier,
     this.coverCacheService,
+    this.redactor,
     this.logger,
     this.clock,
   });
@@ -57,6 +58,7 @@ final class MetadataHydrator {
   final RunnerRpcClient runnerClient;
   final KomgaNotifier komgaNotifier;
   final CoverCacheService? coverCacheService;
+  final SecretRedactor? redactor;
   final Logger? logger;
   final DateTime Function()? clock;
 
@@ -254,8 +256,11 @@ final class MetadataHydrator {
       await cache.fetchCover(token);
       return token;
     } on Object catch (error) {
+      final safeMessage = (redactor ?? SecretRedactor()).redactString(
+        error.toString(),
+      );
       _logger.warning(
-        'Failed to cache hydrated cover from "$providerId": $error',
+        'Failed to cache hydrated cover from "$providerId": $safeMessage',
       );
       return null;
     }

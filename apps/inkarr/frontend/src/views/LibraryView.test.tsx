@@ -1,16 +1,12 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { ToastProvider } from '@uniseerr/arr-ui';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { LibraryView } from './LibraryView';
 import { jsonResponse } from '../test/http_fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
 
 function renderLibraryView() {
-  return render(
-    <ToastProvider>
-      <LibraryView />
-    </ToastProvider>,
-  );
+  return renderWithProviders(<LibraryView />, { initialEntries: ['/library'] });
 }
 
 describe('LibraryView', () => {
@@ -24,7 +20,7 @@ describe('LibraryView', () => {
     let hasComicInfo = false;
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -83,7 +79,6 @@ describe('LibraryView', () => {
     expect(within(table).getByText('12')).toBeInTheDocument();
     expect(within(table).getByText('248')).toBeInTheDocument();
     expect(within(table).getByText('No Metadata')).toBeInTheDocument();
-    // No raw local IDs or file paths cluttering table rows
     expect(within(table).queryByText(/local:/i)).not.toBeInTheDocument();
     expect(within(table).queryByText('Manga/Sample Manga Volume')).not.toBeInTheDocument();
     expect(container.textContent).not.toMatch(/hydrat/i);
@@ -99,7 +94,6 @@ describe('LibraryView', () => {
     expect(within(drawer).getByText('slice-of-life')).toBeInTheDocument();
 
     await user.click(within(drawer).getByRole('button', { name: 'Refresh Metadata' }));
-    // Server message containing "hydrated" is sanitized so UI never displays hydration jargon.
     expect(
       await screen.findByText('Refreshed metadata for "Sample Manga Volume".'),
     ).toBeInTheDocument();
@@ -135,11 +129,43 @@ describe('LibraryView', () => {
     expect(await screen.findByText('Library scan completed (3 works).')).toBeInTheDocument();
   });
 
+  it('preserves dynamic work titles containing "hydrat" in refresh metadata toast without regex filtering', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/library?page=1&limit=200') {
+        return jsonResponse({
+          items: [
+            {
+              externalId: 'hyd-1',
+              providerId: 'local',
+              canonicalIds: {},
+              title: 'Dehydration Diaries',
+              capabilitiesState: { chapterCount: 1, pageCount: 10 },
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/library/hyd-1/actions/hydrate' && init?.method === 'POST') {
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderLibraryView();
+    await user.click(await screen.findByText('Dehydration Diaries'));
+    const drawer = screen.getByRole('dialog', { name: 'Dehydration Diaries' });
+    await user.click(within(drawer).getByRole('button', { name: 'Refresh Metadata' }));
+    expect(
+      await screen.findByText('Refreshed metadata for "Dehydration Diaries".'),
+    ).toBeInTheDocument();
+  });
+
   it('supports grid toggle, column sorting, status filters, and debounced search', async () => {
     const user = userEvent.setup();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -210,7 +236,6 @@ describe('LibraryView', () => {
       'Gamma Unmatched',
     ]);
 
-    // Sort by Chapters (first click desc)
     await user.click(within(table).getByRole('button', { name: 'Chapters' }));
     expect(getRowTitles()).toEqual([
       'Beta Missing',
@@ -219,7 +244,6 @@ describe('LibraryView', () => {
       'Gamma Unmatched',
     ]);
 
-    // Sort by Pages (first click desc, second asc)
     await user.click(within(table).getByRole('button', { name: 'Pages' }));
     await user.click(within(table).getByRole('button', { name: 'Pages' }));
     expect(getRowTitles()).toEqual([
@@ -229,7 +253,6 @@ describe('LibraryView', () => {
       'Beta Missing',
     ]);
 
-    // Status filter chips
     const filters = screen.getByRole('group', { name: 'Status filters' });
     await user.click(within(filters).getByRole('button', { name: /^Matched\s*1$/i }));
     expect(getRowTitles()).toEqual(['Alpha Matched']);
@@ -249,7 +272,6 @@ describe('LibraryView', () => {
     await user.click(within(filters).getByRole('button', { name: /^All\s*4$/i }));
     expect(getRowTitles()).toHaveLength(4);
 
-    // Debounced search
     await user.type(screen.getByLabelText('Filter library'), 'delta');
     await waitFor(() => {
       expect(getRowTitles()).toEqual(['Delta Error']);
@@ -260,7 +282,6 @@ describe('LibraryView', () => {
       expect(getRowTitles()).toHaveLength(4);
     });
 
-    // Grid toggle
     await user.click(screen.getByRole('button', { name: 'Grid view' }));
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
     expect(screen.getByText('Alpha Matched').closest('article')).not.toBeNull();
@@ -270,7 +291,7 @@ describe('LibraryView', () => {
     const user = userEvent.setup();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -315,7 +336,6 @@ describe('LibraryView', () => {
     expect(
       await screen.findByText('Refreshed metadata for 1 of 2 works (1 failed).'),
     ).toBeInTheDocument();
-    // Failed item stays selected for retry
     expect(within(screen.getByRole('region', { name: 'Bulk actions' })).getByText('1 selected')).toBeInTheDocument();
 
     await user.click(
@@ -339,7 +359,7 @@ describe('LibraryView', () => {
 
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -383,7 +403,9 @@ describe('LibraryView', () => {
 
     resolveRefresh(jsonResponse({ ok: true, message: 'Refreshed A.' }));
 
-    expect(await screen.findByText('Refreshed A.')).toBeInTheDocument();
+    expect(
+      await screen.findByText('Refreshed metadata for "Work From Provider A".'),
+    ).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/v1/library/shared-100/actions/hydrate',
       expect.objectContaining({
@@ -402,7 +424,7 @@ describe('LibraryView', () => {
     let matched = false;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -454,7 +476,7 @@ describe('LibraryView', () => {
     let monitored = true;
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url === '/api/v1/library?page=1&limit=50') {
+      if (url === '/api/v1/library?page=1&limit=200') {
         return jsonResponse({
           items: [
             {
@@ -520,9 +542,7 @@ describe('LibraryView', () => {
     expect(container.textContent).not.toMatch(/hydrat/i);
 
     await user.click(screen.getByRole('button', { name: 'Check Due Updates' }));
-    expect(
-      await screen.findByText(/Checked 1 work.*1 update queued/i),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/Checked 1 work.*1 update queued/i)).toBeInTheDocument();
 
     await user.click(within(table).getByText('Ongoing Series'));
     const drawer = await screen.findByRole('dialog', { name: 'Ongoing Series' });

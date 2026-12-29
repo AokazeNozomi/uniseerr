@@ -7,12 +7,10 @@ import {
   deleteExtensionRepo,
   syncExtensionRepo,
 } from '../../core/api/extensions';
-import { invalidateExtensionQueries } from '../../core/api/invalidate';
+import { invalidateExtensionMutation } from '../../core/api/invalidate';
 import type { ExtensionRepo } from '../../core/api/types';
+import { ConfirmDialog, Modal, useToast } from '@uniseerr/arr-ui/primitives';
 import { Badge } from '../../core/ui/Badge';
-import { ConfirmDialog } from '../../core/ui/ConfirmDialog';
-import { ModalDialog } from '../../core/ui/ModalDialog';
-import { useToast } from '../../core/ui/ToastProvider';
 
 function formatSyncTime(value: string | undefined): string {
   if (!value) {
@@ -67,7 +65,7 @@ export function ExtensionReposModal({
       setUrl('');
       setAddError(null);
       setShowAddForm(false);
-      await invalidateExtensionQueries(queryClient);
+      await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
       setAddError(error instanceof ApiError ? error.message : 'Unable to add repository.');
@@ -85,7 +83,7 @@ export function ExtensionReposModal({
     },
     onSuccess: async (result) => {
       pushToast(`Synced "${result.repo.name}" (${result.synced} entries)`, 'success');
-      await invalidateExtensionQueries(queryClient);
+      await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
       pushToast(error instanceof ApiError ? error.message : 'Repository sync failed.', 'error');
@@ -108,7 +106,7 @@ export function ExtensionReposModal({
       const deletedName = pendingDelete?.id === repoId ? pendingDelete.name : 'Repository';
       pushToast(`Deleted "${deletedName}"`, 'success');
       setPendingDelete(null);
-      await invalidateExtensionQueries(queryClient);
+      await invalidateExtensionMutation(queryClient);
     },
     onError: (error) => {
       pushToast(
@@ -130,7 +128,7 @@ export function ExtensionReposModal({
 
   return (
     <>
-      <ModalDialog
+      <Modal
         open={open}
         title="Extension Repositories"
         onClose={onClose}
@@ -275,7 +273,7 @@ export function ExtensionReposModal({
             </ul>
           )}
         </div>
-      </ModalDialog>
+      </Modal>
 
       <ConfirmDialog
         open={Boolean(pendingDelete)}

@@ -1,5 +1,9 @@
 import { apiFetch } from './client';
-import type { MediaDomain } from './types';
+import {
+  DEFAULT_LIST_PAGE_LIMIT,
+  type MediaDomain,
+  type PaginatedResponse,
+} from './types';
 
 export type IssueType = 'video' | 'audio' | 'subtitles' | 'other';
 export type IssueStatus = 'open' | 'resolved';
@@ -69,9 +73,15 @@ export function issueTypeLabel(type: IssueType): string {
 }
 
 export function listIssues(
-  filters?: { status?: IssueStatus; issueType?: IssueType },
+  filters?: {
+    status?: IssueStatus;
+    issueType?: IssueType;
+    query?: string;
+    limit?: number;
+    offset?: number;
+  },
   signal?: AbortSignal,
-): Promise<{ items: MediaIssue[] }> {
+): Promise<PaginatedResponse<MediaIssue>> {
   const params = new URLSearchParams();
   if (filters?.status) {
     params.set('status', filters.status);
@@ -79,10 +89,26 @@ export function listIssues(
   if (filters?.issueType) {
     params.set('issueType', filters.issueType);
   }
+  const trimmedQuery = filters?.query?.trim();
+  if (trimmedQuery) {
+    params.set('q', trimmedQuery);
+  }
+  const limit = filters?.limit;
+  const offset = filters?.offset;
+  if (
+    typeof limit === 'number' &&
+    (limit !== DEFAULT_LIST_PAGE_LIMIT || (typeof offset === 'number' && offset > 0))
+  ) {
+    params.set('limit', String(limit));
+  }
+  if (typeof offset === 'number' && offset > 0) {
+    params.set('offset', String(offset));
+  }
   const suffix = params.toString();
-  return apiFetch<{ items: MediaIssue[] }>(suffix ? `/api/v1/issues?${suffix}` : '/api/v1/issues', {
-    signal,
-  });
+  return apiFetch<PaginatedResponse<MediaIssue>>(
+    suffix ? `/api/v1/issues?${suffix}` : '/api/v1/issues',
+    { signal },
+  );
 }
 
 export function getIssue(issueId: string, signal?: AbortSignal): Promise<MediaIssue> {

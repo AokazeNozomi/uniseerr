@@ -7,7 +7,7 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 /// Immutable runtime configuration loaded from environment variables.
 @immutable
-final class PhonarrConfig implements ArrAuthConfig {
+final class PhonarrConfig implements ArrServerConfig {
   PhonarrConfig({
     this.port = 8090,
     this.bindHost = '0.0.0.0',
@@ -130,20 +130,34 @@ final class PhonarrConfig implements ArrAuthConfig {
   final String? jellyfinUrl;
   final String? jellyfinApiKey;
   final String? jellyfinAsmrLibraryId;
+  @override
   final String? keigosubUrl;
+  @override
   final String? keigosubApiKey;
+  @override
   final String? prowlarrUrl;
+  @override
   final String? prowlarrApiKey;
+  @override
   final String? sabnzbdUrl;
+  @override
   final String? sabnzbdApiKey;
+  @override
   final String? qbittorrentUrl;
+  @override
   final String? qbittorrentUsername;
+  @override
   final String? qbittorrentPassword;
   final String? remotePathMappingsJson;
+  @override
   final List<RemotePathMapping> remotePathMappings;
+  @override
   final String? webhookUrl;
+  @override
   final String? webhookSecret;
+  @override
   final String webhookInstanceId;
+  @override
   final String? staticDir;
 
   String get databasePath => path.join(configDir, 'Phonarr.db');

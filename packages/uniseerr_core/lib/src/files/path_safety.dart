@@ -7,27 +7,19 @@ import 'package:path/path.dart' as path;
 import '../errors/domain_errors.dart';
 import '../security/url_policy.dart';
 
-/// Default POSIX permission mode for promoted media directories (`0775`).
-const int containerDirectoryMode = 0x1FD; // 0o775
+export 'atomic_fs.dart';
 
-/// Default POSIX permission mode for promoted media files (`0664`).
-const int containerFileMode = 0x1B4; // 0o664
-
-/// Restrictive POSIX permission mode for secret-bearing files (`0600`).
-const int privateFileMode = 0x180; // 0o600
-
-const int _chmodBatchSize = 500;
 const ForbiddenError _uniformForbiddenPathError = ForbiddenError(
   'Access to path is forbidden.',
 );
 
+final RegExp _naturalNamePattern = RegExp(r'(\d+|\D+)');
 final RegExp _forbiddenSegmentCharacters = RegExp(r'[<>:"/\\|?*\x00-\x1f\x7f]');
 final RegExp _whitespaceRun = RegExp(r'\s+');
 final RegExp _windowsDrivePrefix = RegExp(r'^[A-Za-z]:');
 final RegExp _safeExtensionPattern = RegExp(
   r'^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$',
 );
-final Random _secureRandom = Random.secure();
 
 /// Sanitizes a single directory or path segment for cross-platform safety.
 ///
@@ -104,12 +96,7 @@ String sanitizeFilename(
   );
 }
 
-/// Resolves [relativePath] strictly within [root], rejecting null bytes,
-/// absolute paths, drive prefixes, `..` traversal, and symlink escapes.
-///
-/// Always throws [ForbiddenError] uniformly so callers never leak filesystem
-/// existence details.
-String resolvePathWithinRoot(Directory root, String relativePath) {
+List<String> _parseSafeRelativeSegments(String relativePath) {
   if (relativePath.contains('\x00')) {
     throw _uniformForbiddenPathError;
   }
@@ -121,9 +108,8 @@ String resolvePathWithinRoot(Directory root, String relativePath) {
     throw _uniformForbiddenPathError;
   }
 
-  final rawSegments = normalizedInput.split('/');
   final safeSegments = <String>[];
-  for (final segment in rawSegments) {
+  for (final segment in normalizedInput.split('/')) {
     if (segment.isEmpty || segment == '.') {
       continue;
     }
@@ -132,8 +118,17 @@ String resolvePathWithinRoot(Directory root, String relativePath) {
     }
     safeSegments.add(segment);
   }
+  return safeSegments;
+}
 
-  final canonicalRoot = _canonicalizeExistingRoot(root);
+/// Resolves [relativePath] strictly within [root], rejecting null bytes,
+/// absolute paths, drive prefixes, `..` traversal, and symlink escapes.
+///
+/// Always throws [ForbiddenError] uniformly so callers never leak filesystem
+/// existence details.
+String resolvePathWithinRoot(Directory root, String relativePath) {
+  final safeSegments = _parseSafeRelativeSegments(relativePath);
+  final canonicalRoot = _canonicalizeExistingRootSync(root);
   final candidate = safeSegments.isEmpty
       ? canonicalRoot
       : path.normalize(path.joinAll(<String>[canonicalRoot, ...safeSegments]));
@@ -149,7 +144,7 @@ String resolvePathWithinRoot(Directory root, String relativePath) {
     current = path.join(current, segment);
     final entityType = FileSystemEntity.typeSync(current, followLinks: false);
     if (entityType == FileSystemEntityType.link) {
-      final resolvedTarget = _resolveSymlinkOrThrow(current);
+      final resolvedTarget = _resolveSymlinkOrThrowSync(current);
       if (!_isWithinRoot(canonicalRoot, resolvedTarget)) {
         throw _uniformForbiddenPathError;
       }
@@ -161,7 +156,7 @@ String resolvePathWithinRoot(Directory root, String relativePath) {
 
   if (FileSystemEntity.typeSync(candidate, followLinks: false) !=
       FileSystemEntityType.notFound) {
-    final resolvedCandidate = _resolveSymlinkOrThrow(candidate);
+    final resolvedCandidate = _resolveSymlinkOrThrowSync(candidate);
     if (!_isWithinRoot(canonicalRoot, resolvedCandidate)) {
       throw _uniformForbiddenPathError;
     }
@@ -171,313 +166,54 @@ String resolvePathWithinRoot(Directory root, String relativePath) {
   return candidate;
 }
 
-/// Applies container-compatible POSIX permissions using `chmod`.
+/// Asynchronously resolves [relativePath] strictly within [root], rejecting
+/// null bytes, absolute paths, drive prefixes, `..` traversal, and symlink
+/// escapes without blocking the event loop.
 ///
-/// Defaults to `0775` for directories and `0664` for files. Throws
-/// [FileSystemException] on non-zero `chmod` exit or invocation failure when
-/// [failOnError] is `true` or [mode] is [privateFileMode] (`0600`). No-op on
-/// Windows.
-void applyContainerPermissions(
-  String targetPath, {
-  bool isDirectory = false,
-  int? mode,
-  bool failOnError = false,
-}) {
-  final effectiveMode =
-      mode ?? (isDirectory ? containerDirectoryMode : containerFileMode);
-  applyBatchContainerPermissions(
-    <String>[targetPath],
-    mode: effectiveMode,
-    failOnError: failOnError,
-  );
-}
+/// Always throws [ForbiddenError] uniformly so callers never leak filesystem
+/// existence details.
+Future<String> resolvePathWithinRootAsync(
+  Directory root,
+  String relativePath,
+) async {
+  final safeSegments = _parseSafeRelativeSegments(relativePath);
+  final canonicalRoot = await _canonicalizeExistingRootAsync(root);
+  final candidate = safeSegments.isEmpty
+      ? canonicalRoot
+      : path.normalize(path.joinAll(<String>[canonicalRoot, ...safeSegments]));
 
-/// Applies [mode] to [targetPaths] in bounded `chmod` batches on POSIX.
-///
-/// Throws [FileSystemException] on failure when [failOnError] is `true` or
-/// [mode] is [privateFileMode] (`0600`). No-op on Windows.
-void applyBatchContainerPermissions(
-  List<String> targetPaths, {
-  required int mode,
-  bool failOnError = false,
-}) {
-  if (Platform.isWindows || targetPaths.isEmpty) {
-    return;
-  }
-  final mustFailOnError = failOnError || mode == privateFileMode;
-  final octalMode = _formatOctalMode(mode);
-  for (final chunk in _chunkPaths(targetPaths)) {
-    try {
-      final result = Process.runSync('chmod', _chmodArgs(octalMode, chunk));
-      _checkChmodResult(result, octalMode, chunk, mustFailOnError);
-    } on ProcessException catch (error) {
-      if (mustFailOnError) {
-        throw _chmodInvocationException(octalMode, chunk, error);
-      }
-    }
-  }
-}
-
-/// Applies container-compatible POSIX permissions asynchronously using `chmod`.
-///
-/// Defaults to `0775` for directories and `0664` for files. Throws
-/// [FileSystemException] on non-zero `chmod` exit or invocation failure when
-/// [failOnError] is `true` or [mode] is [privateFileMode] (`0600`). No-op on
-/// Windows.
-Future<void> applyContainerPermissionsAsync(
-  String targetPath, {
-  bool isDirectory = false,
-  int? mode,
-  bool failOnError = false,
-}) {
-  final effectiveMode =
-      mode ?? (isDirectory ? containerDirectoryMode : containerFileMode);
-  return applyBatchContainerPermissionsAsync(
-    <String>[targetPath],
-    mode: effectiveMode,
-    failOnError: failOnError,
-  );
-}
-
-/// Applies [mode] to [targetPaths] asynchronously in bounded `chmod` batches
-/// on POSIX.
-///
-/// Throws [FileSystemException] on failure when [failOnError] is `true` or
-/// [mode] is [privateFileMode] (`0600`). No-op on Windows.
-Future<void> applyBatchContainerPermissionsAsync(
-  List<String> targetPaths, {
-  required int mode,
-  bool failOnError = false,
-}) async {
-  if (Platform.isWindows || targetPaths.isEmpty) {
-    return;
-  }
-  final mustFailOnError = failOnError || mode == privateFileMode;
-  final octalMode = _formatOctalMode(mode);
-  for (final chunk in _chunkPaths(targetPaths)) {
-    try {
-      final result = await Process.run('chmod', _chmodArgs(octalMode, chunk));
-      _checkChmodResult(result, octalMode, chunk, mustFailOnError);
-    } on ProcessException catch (error) {
-      if (mustFailOnError) {
-        throw _chmodInvocationException(octalMode, chunk, error);
-      }
-    }
-  }
-}
-
-String _formatOctalMode(int mode) => mode.toRadixString(8).padLeft(4, '0');
-
-Iterable<List<String>> _chunkPaths(List<String> targetPaths) sync* {
-  for (var start = 0; start < targetPaths.length; start += _chmodBatchSize) {
-    final end = start + _chmodBatchSize < targetPaths.length
-        ? start + _chmodBatchSize
-        : targetPaths.length;
-    yield targetPaths.sublist(start, end);
-  }
-}
-
-List<String> _chmodArgs(String octalMode, List<String> chunk) => <String>[
-  octalMode,
-  '--',
-  ...chunk,
-];
-
-void _checkChmodResult(
-  ProcessResult result,
-  String octalMode,
-  List<String> chunk,
-  bool mustFailOnError,
-) {
-  if (result.exitCode != 0 && mustFailOnError) {
-    final details = '${result.stderr}'.trim();
-    throw FileSystemException(
-      details.isEmpty
-          ? 'chmod $octalMode failed with exit code ${result.exitCode}.'
-          : 'chmod $octalMode failed: $details',
-      chunk.length == 1 ? chunk.first : null,
-    );
-  }
-}
-
-FileSystemException _chmodInvocationException(
-  String octalMode,
-  List<String> chunk,
-  ProcessException error,
-) => FileSystemException(
-  'Failed to execute chmod $octalMode: ${error.message}',
-  chunk.length == 1 ? chunk.first : null,
-);
-
-/// Writes [bytes] atomically to [destination] via an exclusively created
-/// sibling temporary file.
-///
-/// Rejects symlinks at [destination] and `destination.parent`. When [posixMode]
-/// is [privateFileMode] (`0600`), restricts the empty temporary file to `0600`
-/// (failing closed on `chmod` error) before writing any bytes and does not
-/// widen `destination.parent` to `0775`.
-Future<File> atomicWriteFile(
-  File destination,
-  List<int> bytes, {
-  int posixMode = containerFileMode,
-}) async {
-  final parent = destination.parent;
-  if (await FileSystemEntity.type(parent.path, followLinks: false) ==
-          FileSystemEntityType.link ||
-      await FileSystemEntity.type(destination.path, followLinks: false) ==
-          FileSystemEntityType.link) {
+  if (!_isWithinRoot(canonicalRoot, candidate)) {
     throw _uniformForbiddenPathError;
   }
 
-  final isPrivate = posixMode == privateFileMode;
-  await parent.create(recursive: true);
-  if (!isPrivate) {
-    await applyContainerPermissionsAsync(parent.path, isDirectory: true);
-  }
-
-  final temporaryName =
-      '.${path.basename(destination.path)}.${_randomToken()}.tmp';
-  final temporaryFile = File(path.join(parent.path, temporaryName));
-  var temporaryCreated = false;
-  try {
-    await temporaryFile.create(exclusive: true);
-    temporaryCreated = true;
-    if (isPrivate) {
-      await applyContainerPermissionsAsync(
-        temporaryFile.path,
-        mode: privateFileMode,
-        failOnError: true,
-      );
-    }
-
-    final sink = await temporaryFile.open(mode: FileMode.writeOnly);
-    try {
-      await sink.writeFrom(bytes);
-      await sink.flush();
-    } finally {
-      await sink.close();
-    }
-
-    if (!isPrivate) {
-      await applyContainerPermissionsAsync(temporaryFile.path, mode: posixMode);
-    }
-    final promoted = await temporaryFile.rename(destination.path);
-    await applyContainerPermissionsAsync(
-      promoted.path,
-      mode: posixMode,
-      failOnError: isPrivate,
-    );
-    return promoted;
-  } catch (_) {
-    if (temporaryCreated && await temporaryFile.exists()) {
-      try {
-        await temporaryFile.delete();
-      } on FileSystemException {
-        // Best-effort cleanup of staging file.
+  var current = canonicalRoot;
+  for (final segment in safeSegments) {
+    current = path.join(current, segment);
+    final entityType = await FileSystemEntity.type(current, followLinks: false);
+    if (entityType == FileSystemEntityType.link) {
+      final resolvedTarget = await _resolveSymlinkOrThrowAsync(current);
+      if (!_isWithinRoot(canonicalRoot, resolvedTarget)) {
+        throw _uniformForbiddenPathError;
       }
+      current = resolvedTarget;
+    } else if (entityType == FileSystemEntityType.notFound) {
+      break;
     }
-    rethrow;
   }
+
+  if (await FileSystemEntity.type(candidate, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    final resolvedCandidate = await _resolveSymlinkOrThrowAsync(candidate);
+    if (!_isWithinRoot(canonicalRoot, resolvedCandidate)) {
+      throw _uniformForbiddenPathError;
+    }
+    return resolvedCandidate;
+  }
+
+  return candidate;
 }
 
-/// Atomically promotes [stagedDirectory] into [finalDirectory] with `0775`
-/// directories and `0664` files on POSIX.
-///
-/// If [finalDirectory] already exists, swaps it aside to a sibling backup
-/// directory first and rolls back cleanly if moving the replacement fails.
-Future<Directory> atomicPromoteDirectory(
-  Directory stagedDirectory,
-  Directory finalDirectory,
-) async {
-  await _rejectSymlinksInTree(stagedDirectory);
-  final parent = finalDirectory.parent;
-  await parent.create(recursive: true);
-  await applyContainerPermissionsAsync(parent.path, isDirectory: true);
-  await _applyTreePermissions(stagedDirectory);
-
-  final token = _randomToken();
-  final baseName = path.basename(finalDirectory.path);
-  var replacementDirectory = stagedDirectory;
-  var copiedAcrossDevices = false;
-
-  if (!await finalDirectory.exists()) {
-    try {
-      final promoted = await stagedDirectory.rename(finalDirectory.path);
-      await applyContainerPermissionsAsync(promoted.path, isDirectory: true);
-      return promoted;
-    } on FileSystemException catch (error) {
-      if (!_isCrossDeviceError(error)) {
-        rethrow;
-      }
-    }
-
-    final sibling = Directory(path.join(parent.path, '.$baseName.new.$token'));
-    try {
-      await _copyDirectoryRecursive(stagedDirectory, sibling);
-      await _applyTreePermissions(sibling);
-      final promoted = await sibling.rename(finalDirectory.path);
-      await applyContainerPermissionsAsync(promoted.path, isDirectory: true);
-      await _deleteDirectoryQuietly(stagedDirectory);
-      return promoted;
-    } catch (_) {
-      await _deleteDirectoryQuietly(sibling);
-      rethrow;
-    }
-  }
-
-  final backupDirectory = Directory(
-    path.join(parent.path, '.$baseName.bak.$token'),
-  );
-  final candidateSibling = Directory(
-    path.join(parent.path, '.$baseName.new.$token'),
-  );
-
-  try {
-    try {
-      replacementDirectory = await stagedDirectory.rename(
-        candidateSibling.path,
-      );
-    } on FileSystemException catch (error) {
-      if (!_isCrossDeviceError(error)) {
-        rethrow;
-      }
-      copiedAcrossDevices = true;
-      replacementDirectory = candidateSibling;
-      await _copyDirectoryRecursive(stagedDirectory, candidateSibling);
-    }
-
-    await _applyTreePermissions(replacementDirectory);
-    await finalDirectory.rename(backupDirectory.path);
-    try {
-      await replacementDirectory.rename(finalDirectory.path);
-    } catch (_) {
-      await backupDirectory.rename(finalDirectory.path);
-      rethrow;
-    }
-  } catch (_) {
-    if (replacementDirectory.path != stagedDirectory.path &&
-        await replacementDirectory.exists()) {
-      if (copiedAcrossDevices) {
-        await _deleteDirectoryQuietly(replacementDirectory);
-      } else {
-        try {
-          await replacementDirectory.rename(stagedDirectory.path);
-        } on FileSystemException {
-          // Preserve replacementDirectory so staged data is never lost.
-        }
-      }
-    }
-    rethrow;
-  }
-
-  await _deleteDirectoryQuietly(backupDirectory);
-  if (copiedAcrossDevices) {
-    await _deleteDirectoryQuietly(stagedDirectory);
-  }
-  return finalDirectory;
-}
-
-String _canonicalizeExistingRoot(Directory root) {
+String _canonicalizeExistingRootSync(Directory root) {
   final normalized = path.normalize(root.absolute.path);
   try {
     return path.normalize(root.resolveSymbolicLinksSync());
@@ -486,9 +222,26 @@ String _canonicalizeExistingRoot(Directory root) {
   }
 }
 
-String _resolveSymlinkOrThrow(String entityPath) {
+Future<String> _canonicalizeExistingRootAsync(Directory root) async {
+  final normalized = path.normalize(root.absolute.path);
+  try {
+    return path.normalize(await root.resolveSymbolicLinks());
+  } on FileSystemException {
+    return normalized;
+  }
+}
+
+String _resolveSymlinkOrThrowSync(String entityPath) {
   try {
     return path.normalize(File(entityPath).resolveSymbolicLinksSync());
+  } on FileSystemException {
+    throw _uniformForbiddenPathError;
+  }
+}
+
+Future<String> _resolveSymlinkOrThrowAsync(String entityPath) async {
+  try {
+    return path.normalize(await File(entityPath).resolveSymbolicLinks());
   } on FileSystemException {
     throw _uniformForbiddenPathError;
   }
@@ -510,92 +263,6 @@ bool _isWithinRoot(String canonicalRoot, String candidate) {
 String _normalizeForComparison(String rawPath) {
   final normalized = path.normalize(rawPath);
   return Platform.isWindows ? normalized.toLowerCase() : normalized;
-}
-
-Future<void> _rejectSymlinksInTree(Directory root) async {
-  if (await FileSystemEntity.type(root.path, followLinks: false) ==
-      FileSystemEntityType.link) {
-    throw const ForbiddenError('Refusing to promote symlink.');
-  }
-  if (!await root.exists()) {
-    return;
-  }
-  await for (final entity in root.list(recursive: true, followLinks: false)) {
-    final entityType = await FileSystemEntity.type(
-      entity.path,
-      followLinks: false,
-    );
-    if (entityType == FileSystemEntityType.link) {
-      throw const ForbiddenError('Refusing to promote symlink.');
-    }
-  }
-}
-
-Future<void> _applyTreePermissions(Directory root) async {
-  if (Platform.isWindows || !await root.exists()) {
-    return;
-  }
-  final directoryPaths = <String>[root.path];
-  final filePaths = <String>[];
-  await for (final entity in root.list(recursive: true, followLinks: false)) {
-    final entityType = await FileSystemEntity.type(
-      entity.path,
-      followLinks: false,
-    );
-    if (entityType == FileSystemEntityType.directory) {
-      directoryPaths.add(entity.path);
-    } else if (entityType == FileSystemEntityType.file) {
-      filePaths.add(entity.path);
-    }
-  }
-  await applyBatchContainerPermissionsAsync(
-    directoryPaths,
-    mode: containerDirectoryMode,
-  );
-  await applyBatchContainerPermissionsAsync(filePaths, mode: containerFileMode);
-}
-
-Future<void> _copyDirectoryRecursive(
-  Directory source,
-  Directory destination,
-) async {
-  await destination.create(recursive: true);
-  await for (final entity in source.list(
-    recursive: false,
-    followLinks: false,
-  )) {
-    final name = path.basename(entity.path);
-    final entityType = await FileSystemEntity.type(
-      entity.path,
-      followLinks: false,
-    );
-    if (entityType == FileSystemEntityType.link) {
-      throw const ForbiddenError('Refusing to promote symlink.');
-    }
-    if (entityType == FileSystemEntityType.directory) {
-      await _copyDirectoryRecursive(
-        Directory(entity.path),
-        Directory(path.join(destination.path, name)),
-      );
-    } else if (entityType == FileSystemEntityType.file) {
-      await File(entity.path).copy(path.join(destination.path, name));
-    }
-  }
-}
-
-Future<void> _deleteDirectoryQuietly(Directory directory) async {
-  try {
-    if (await directory.exists()) {
-      await directory.delete(recursive: true);
-    }
-  } on FileSystemException {
-    // Best-effort cleanup.
-  }
-}
-
-bool _isCrossDeviceError(FileSystemException error) {
-  // EXDEV is 18 on Linux/macOS/BSD.
-  return error.osError?.errorCode == 18;
 }
 
 String _trimSpacesAndDots(String value) {
@@ -633,11 +300,6 @@ String _truncateUtf8(String value, int maxBytes) {
     usedBytes += byteLength;
   }
   return buffer.toString();
-}
-
-String _randomToken() {
-  final bytes = List<int>.generate(8, (_) => _secureRandom.nextInt(256));
-  return bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 }
 
 /// Validates a relative path inside an archive or staged tree.
@@ -694,4 +356,35 @@ bool isUnixSymlinkMode(int stMode) => (stMode & 0xF000) == 0xA000;
 bool isUnsupportedUnixFileMode(int stMode) {
   final fileType = stMode & 0xF000;
   return fileType != 0 && fileType != 0x8000 && fileType != 0x4000;
+}
+
+/// Compares path or title segments in natural numeric order (e.g. `2` before
+/// `10`).
+int compareNaturalNames(String left, String right) {
+  final leftMatches = _naturalNamePattern
+      .allMatches(left.toLowerCase())
+      .map((match) => match.group(0)!)
+      .toList(growable: false);
+  final rightMatches = _naturalNamePattern
+      .allMatches(right.toLowerCase())
+      .map((match) => match.group(0)!)
+      .toList(growable: false);
+  final limit = min(leftMatches.length, rightMatches.length);
+  for (var index = 0; index < limit; index++) {
+    final leftPart = leftMatches[index];
+    final rightPart = rightMatches[index];
+    if (leftPart == rightPart) {
+      continue;
+    }
+    final leftNumber = BigInt.tryParse(leftPart);
+    final rightNumber = BigInt.tryParse(rightPart);
+    if (leftNumber != null && rightNumber != null) {
+      final compared = leftNumber.compareTo(rightNumber);
+      if (compared != 0) {
+        return compared;
+      }
+    }
+    return leftPart.compareTo(rightPart);
+  }
+  return leftMatches.length.compareTo(rightMatches.length);
 }

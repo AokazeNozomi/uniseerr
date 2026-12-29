@@ -17,7 +17,7 @@ final class PortalSerializers {
     UniseerrDatabase database,
     UniseerrConfig config,
   ) {
-    final stored = database.getSetting('allowAdultContent');
+    final stored = database.settings.get('allowAdultContent');
     if (stored == null) {
       return config.allowAdultContent;
     }
@@ -29,7 +29,7 @@ final class PortalSerializers {
   /// Returns all domains only when the setting has never been stored (`null`);
   /// an explicitly empty stored value disables all domains.
   static List<MediaType> readEnabledDomains(UniseerrDatabase database) {
-    final raw = database.getSetting('enabledDomains');
+    final raw = database.settings.get('enabledDomains');
     if (raw == null) {
       return MediaType.values;
     }
@@ -48,7 +48,7 @@ final class PortalSerializers {
 
   /// Reads the default weekly request quota from `app_settings`.
   static int readDefaultQuota(UniseerrDatabase database) {
-    final raw = database.getSetting('defaultQuota');
+    final raw = database.settings.get('defaultQuota');
     if (raw == null) {
       return defaultWeeklyQuotaSetting;
     }
@@ -114,9 +114,7 @@ final class PortalSerializers {
           .map((type) => type.wireValue)
           .toList(growable: false),
       'apiKeySet': apiKeySet,
-      'apiKeyConfigured': apiKeySet,
       'webhookSecretSet': webhookSecretSet,
-      'webhookSecretConfigured': webhookSecretSet,
       if (instance.defaultRootFolder != null)
         'defaultRootFolder': instance.defaultRootFolder,
       if (instance.defaultQualityProfileId != null)
@@ -230,6 +228,7 @@ final class PortalSerializers {
         rawMonitorType is String && rawMonitorType.trim().isNotEmpty
         ? rawMonitorType.trim()
         : null;
+    final externalIds = sanitizeExternalIds(request.options['externalIds']);
     return <String, Object?>{
       'id': '${request.id}',
       'mediaType': request.mediaType.wireValue,
@@ -240,7 +239,6 @@ final class PortalSerializers {
         'coverUrl': resolvedCover,
       'status': requestStatusForClient(request.status),
       'progress': request.progressPercent,
-      'progressPercent': request.progressPercent,
       'stage': request.stage,
       'isAdult': request.isAdult,
       'is4k': request.options['is4k'] == true,
@@ -255,6 +253,7 @@ final class PortalSerializers {
       if (note != null && note.isNotEmpty) 'note': note,
       if (request.message != null) 'message': request.message,
       if (request.error != null) 'error': request.error,
+      'externalIds': ?externalIds,
       if (seasons != null && seasons.isNotEmpty) 'seasons': seasons,
       'monitorType': ?monitorType,
       'createdAt': request.createdAt.toUtc().toIso8601String(),
@@ -364,9 +363,9 @@ final class PortalSerializers {
     UniseerrDatabase database,
     UniseerrConfig config,
   ) {
-    final sfwWebhookUrl = database.getSetting('sfwWebhookUrl');
-    final adultWebhookUrl = database.getSetting('adultWebhookUrl');
-    final webhookSecret = database.getSetting('webhookSecret');
+    final sfwWebhookUrl = database.settings.get('sfwWebhookUrl');
+    final adultWebhookUrl = database.settings.get('adultWebhookUrl');
+    final webhookSecret = database.settings.get('webhookSecret');
     return <String, Object?>{
       'allowAdultContent': readServerAllowAdult(database, config),
       'enabledDomains': readEnabledDomains(database)
@@ -400,6 +399,47 @@ final class PortalSerializers {
     return value;
   }
 
+  /// Validates an identifier against lowercase alphanumeric, hyphen, and
+  /// underscore characters (max 64 chars) and returns the normalized value.
+  static final RegExp safeIdPattern = RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$');
+
+  static String validateSafeId(String rawId, {required String label}) {
+    final normalized = rawId.trim().toLowerCase();
+    if (!safeIdPattern.hasMatch(normalized)) {
+      throw ValidationError(
+        'Invalid $label "$rawId". Must contain only lowercase letters, digits, hyphens, or underscores.',
+      );
+    }
+    return normalized;
+  }
+
+  /// Parses and deduplicates (case-insensitively) an optional string tag list
+  /// from [json] under [key].
+  static List<String> parseTagsList(Map<String, Object?> json, String key) {
+    if (!json.containsKey(key) || json[key] == null) {
+      return const <String>[];
+    }
+    final raw = json[key];
+    if (raw is! List) {
+      throw ValidationError('Field "$key" must be an array of strings.');
+    }
+    final result = <String>[];
+    final seenLower = <String>{};
+    for (final entry in raw) {
+      if (entry is! String) {
+        throw ValidationError('Field "$key" entries must be strings.');
+      }
+      final trimmed = entry.trim();
+      if (trimmed.isEmpty) {
+        continue;
+      }
+      if (seenLower.add(trimmed.toLowerCase())) {
+        result.add(trimmed);
+      }
+    }
+    return result;
+  }
+
   /// Reads an optional trimmed string from a JSON map.
   static String? optionalString(Map<String, Object?> json, String key) {
     final value = json[key];
@@ -417,6 +457,31 @@ final class PortalSerializers {
     return int.tryParse(releaseDate.substring(0, 4));
   }
 
+  /// Returns a sanitized `externalIds` map containing only non-empty string
+  /// keys mapped to `int` or non-empty trimmed `String` values.
+  static Map<String, Object?>? sanitizeExternalIds(Object? raw) {
+    if (raw is! Map) {
+      return null;
+    }
+    final sanitized = <String, Object?>{};
+    for (final entry in raw.entries) {
+      if (entry.key is! String) {
+        continue;
+      }
+      final key = (entry.key as String).trim();
+      if (key.isEmpty) {
+        continue;
+      }
+      final value = entry.value;
+      if (value is int) {
+        sanitized[key] = value;
+      } else if (value is String && value.trim().isNotEmpty) {
+        sanitized[key] = value.trim();
+      }
+    }
+    return sanitized.isEmpty ? null : sanitized;
+  }
+
   static Map<String, Object?> _extractCapabilities(
     Map<String, Object?> capabilitiesState,
   ) {
@@ -427,23 +492,6 @@ final class PortalSerializers {
         if (entry.key is String) {
           capabilities[entry.key as String] = entry.value;
         }
-      }
-    }
-    for (final key in const <String>[
-      'hydrate',
-      'generateSubtitles',
-      'lrcToggle',
-      'extrasGallery',
-    ]) {
-      if (capabilitiesState[key] is bool && !capabilities.containsKey(key)) {
-        capabilities[key] = capabilitiesState[key];
-      }
-    }
-    if (!capabilities.containsKey('extrasGallery')) {
-      final rawExtrasCount = capabilitiesState['extrasCount'];
-      final extrasCount = rawExtrasCount is num ? rawExtrasCount : 0;
-      if (capabilitiesState['hasExtras'] == true || extrasCount > 0) {
-        capabilities['extrasGallery'] = true;
       }
     }
     return capabilities;

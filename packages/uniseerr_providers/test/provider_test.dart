@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -290,5 +291,285 @@ function* provider() {
       },
       {'seasonNumber': 2, 'name': 'Season Two', 'episodeCount': 12},
     ]);
+  });
+
+  test('CatalogExtension rejects query/fragment/scheme in path, invalid credential, query control chars, and bad content-type', () async {
+    final dir = createPackageTestTempDir('catalog_hardening_');
+    for (final entry in <String, String>{
+      'query_path': '/3/search?admin=1',
+      'frag_path': '/3/search#frag',
+      'scheme_path': '/3/http://evil.example',
+    }.entries) {
+      File('${dir.path}/ext_${entry.key}.js').writeAsStringSync('''
+function* provider() {
+  yield { path: ${jsonEncode(entry.value)}, query: {}, credential: 'api_key' };
+  return { items: [] };
+}
+''');
+    }
+    File('${dir.path}/ext_bad_cred.js').writeAsStringSync('''
+function* provider() {
+  yield { path: '/3/ok', query: {}, credential: 123 };
+  return { items: [] };
+}
+''');
+    File('${dir.path}/ext_missing_cred.js').writeAsStringSync('''
+function* provider() {
+  yield { path: '/3/ok', query: {} };
+  return { items: [] };
+}
+''');
+    File('${dir.path}/ext_bad_query.js').writeAsStringSync('''
+function* provider() {
+  yield { path: '/3/ok', query: { a: "bad\\r\\nval" }, credential: 'api_key' };
+  return { items: [] };
+}
+''');
+    File('${dir.path}/ext_ok.js').writeAsStringSync('''
+function* provider() {
+  yield { path: '/3/ok', query: {}, credential: 'api_key' };
+  return { items: [] };
+}
+''');
+    ProviderExtension.setDirectoryOverride(dir);
+    addTearDown(() => ProviderExtension.setDirectoryOverride(null));
+
+    final mockClient = MockClient(
+      (_) async => http.Response(
+        '{"ok":true}',
+        200,
+        headers: const <String, String>{'content-type': 'application/json'},
+      ),
+    );
+    for (final key in <String>[
+      'query_path',
+      'frag_path',
+      'scheme_path',
+      'bad_cred',
+      'missing_cred',
+      'bad_query',
+    ]) {
+      final ext = CatalogExtension(
+        'ext_$key',
+        'api.example.com',
+        client: mockClient,
+        querySecret: 'fixture-key',
+      );
+      await expectLater(
+        ext.items('search', const <String, Object?>{}),
+        throwsA(isA<ForbiddenError>()),
+        reason: 'Should reject $key',
+      );
+    }
+
+    final binaryClient = MockClient(
+      (_) async => http.Response.bytes(
+        const <int>[0x00, 0x01, 0x02],
+        200,
+        headers: const <String, String>{
+          'content-type': 'application/octet-stream',
+        },
+      ),
+    );
+    final binaryExt = CatalogExtension(
+      'ext_ok',
+      'api.example.com',
+      client: binaryClient,
+      querySecret: 'fixture-key',
+    );
+    await expectLater(
+      binaryExt.items('search', const <String, Object?>{}),
+      throwsA(isA<UpstreamError>()),
+    );
+    final controlContentTypeClient = MockClient(
+      (_) async => http.Response(
+        '{}',
+        200,
+        headers: const <String, String>{
+          'content-type': 'application/json\r\nX-Test: 1',
+        },
+      ),
+    );
+    final controlContentTypeExt = CatalogExtension(
+      'ext_ok',
+      'api.example.com',
+      client: controlContentTypeClient,
+      querySecret: 'fixture-key',
+    );
+    await expectLater(
+      controlContentTypeExt.items('search', const <String, Object?>{}),
+      throwsA(isA<UpstreamError>()),
+    );
+  });
+
+  test('CatalogExtension enforces shared request_transport host, method, header, body, size, and status checks', () async {
+    final dir = createPackageTestTempDir('catalog_transport_');
+    for (final entry in <String, String>{
+      'bad_host': "{ host: 'other.example.com', path: '/3/ok', query: {}, credential: 'api_key' }",
+      'bad_method': "{ method: 'DELETE', path: '/3/ok', query: {}, credential: 'api_key' }",
+      'bad_header': "{ path: '/3/ok', headers: { 'Proxy-Authorization': 'Basic x' }, query: {}, credential: 'api_key' }",
+      'get_body': "{ method: 'GET', path: '/3/ok', body: { a: 1 }, query: {}, credential: 'api_key' }",
+    }.entries) {
+      File('${dir.path}/tx_${entry.key}.js').writeAsStringSync('''
+function* provider() {
+  yield ${entry.value};
+  return { items: [] };
+}
+''');
+    }
+    File('${dir.path}/tx_ok.js').writeAsStringSync('''
+function* provider() {
+  const response = yield { path: '/3/ok', query: {}, credential: 'api_key' };
+  return { items: [{ body: response.body }] };
+}
+''');
+    ProviderExtension.setDirectoryOverride(dir);
+    addTearDown(() => ProviderExtension.setDirectoryOverride(null));
+
+    final okClient = MockClient(
+      (_) async => http.Response(
+        '{"ok":true}',
+        200,
+        headers: const <String, String>{'content-type': 'application/json'},
+      ),
+    );
+    for (final key in <String>[
+      'bad_host',
+      'bad_method',
+      'bad_header',
+      'get_body',
+    ]) {
+      final ext = CatalogExtension(
+        'tx_$key',
+        'api.example.com',
+        client: okClient,
+        querySecret: 'fixture-key',
+      );
+      await expectLater(
+        ext.items('search', const <String, Object?>{}),
+        throwsA(isA<ForbiddenError>()),
+        reason: 'Expected $key to be rejected',
+      );
+    }
+
+    final oversizedClient = MockClient(
+      (_) async => http.Response(
+        '{"data":"${'x' * 64}"}',
+        200,
+        headers: const <String, String>{'content-type': 'application/json'},
+      ),
+    );
+    final oversizedExt = CatalogExtension(
+      'tx_ok',
+      'api.example.com',
+      client: oversizedClient,
+      querySecret: 'fixture-key',
+      maxResponseBytes: 32,
+    );
+    await expectLater(
+      oversizedExt.items('search', const <String, Object?>{}),
+      throwsA(isA<UpstreamError>()),
+    );
+
+    for (final entry in <int, Matcher>{
+      404: isA<NotFoundError>(),
+      429: isA<RateLimitError>(),
+      500: isA<UpstreamError>(),
+    }.entries) {
+      final statusClient = MockClient(
+        (_) async => http.Response('err', entry.key),
+      );
+      final statusExt = CatalogExtension(
+        'tx_ok',
+        'api.example.com',
+        client: statusClient,
+        querySecret: 'fixture-key',
+      );
+      await expectLater(
+        statusExt.items('search', const <String, Object?>{}),
+        throwsA(entry.value),
+        reason: 'Expected HTTP ${entry.key} mapping',
+      );
+    }
+  });
+
+  test('CatalogExtension guards cancelResponseStream against async stream and cancel errors (P3-B2)', () async {
+    final dir = createPackageTestTempDir('catalog_cancel_stream_');
+    File('${dir.path}/tx_cancel_ok.js').writeAsStringSync('''
+function* provider() {
+  yield { path: '/3/ok', query: {}, credential: 'api_key' };
+  return { items: [] };
+}
+''');
+    ProviderExtension.setDirectoryOverride(dir);
+    addTearDown(() => ProviderExtension.setDirectoryOverride(null));
+
+    final uncaughtErrors = <Object>[];
+    await runZonedGuarded(() async {
+      final non2xxErrorStreamClient = MockClient.streaming(
+        (_, _) async => http.StreamedResponse(
+          Stream<List<int>>.error(StateError('async reset on 500')),
+          500,
+        ),
+      );
+      final non2xxExt = CatalogExtension(
+        'tx_cancel_ok',
+        'api.example.com',
+        client: non2xxErrorStreamClient,
+        querySecret: 'fixture-key',
+      );
+      await expectLater(
+        non2xxExt.items('search', const <String, Object?>{}),
+        throwsA(isA<UpstreamError>()),
+      );
+      await pumpEventQueue();
+
+      final failingCancelController = StreamController<List<int>>(
+        onCancel: () => Future<void>.error(StateError('cancel boom')),
+      );
+      addTearDown(() async {
+        if (!failingCancelController.isClosed) {
+          await failingCancelController.close();
+        }
+      });
+      final badContentTypeClient = MockClient.streaming(
+        (_, _) async => http.StreamedResponse(
+          Stream<List<int>>.error(StateError('async reset on bad type')),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/octet-stream',
+          },
+        ),
+      );
+      final badContentTypeExt = CatalogExtension(
+        'tx_cancel_ok',
+        'api.example.com',
+        client: badContentTypeClient,
+        querySecret: 'fixture-key',
+      );
+      await expectLater(
+        badContentTypeExt.items('search', const <String, Object?>{}),
+        throwsA(isA<UpstreamError>()),
+      );
+      await pumpEventQueue();
+
+      final failingCancelClient = MockClient.streaming(
+        (_, _) async =>
+            http.StreamedResponse(failingCancelController.stream, 502),
+      );
+      final failingCancelExt = CatalogExtension(
+        'tx_cancel_ok',
+        'api.example.com',
+        client: failingCancelClient,
+        querySecret: 'fixture-key',
+      );
+      await expectLater(
+        failingCancelExt.items('search', const <String, Object?>{}),
+        throwsA(isA<UpstreamError>()),
+      );
+      await pumpEventQueue();
+    }, (error, _) => uncaughtErrors.add(error));
+
+    expect(uncaughtErrors, isEmpty);
   });
 }

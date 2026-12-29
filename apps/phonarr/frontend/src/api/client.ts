@@ -1,12 +1,13 @@
 import {
   ApiError,
+  arrRequestJson,
   buildCommonIntegrations,
   createArrBaseApi,
+  fetchPaginatedLibrary,
   formatBytes,
   formatShortSha,
   isSafeHttpOrRelativeUrl,
   parseBooleanSetting,
-  requestJson,
   type ArrIntegrationSummary,
   type RawSystemSummaryBase,
 } from '@uniseerr/arr-ui';
@@ -19,7 +20,6 @@ import type {
   LrcMode,
   PhonarrSettings,
   ScanLibraryResult,
-  ShellQueueSnapshot,
   UpdateSettingsInput,
   WorkExtrasResponse,
 } from './types';
@@ -53,20 +53,6 @@ interface RawExtraFileEntry {
   contentType: string;
 }
 
-interface RawQueueEntry {
-  status?: string;
-  payload?: {
-    request?: {
-      providerId?: unknown;
-      externalId?: unknown;
-    };
-  };
-}
-
-interface RawRequestEntry {
-  status?: string;
-}
-
 interface RawSystemSummary extends RawSystemSummaryBase {
   asmrDir?: string;
   jellyfinUrl?: string | null;
@@ -74,16 +60,6 @@ interface RawSystemSummary extends RawSystemSummaryBase {
   keigosubUrl?: string | null;
   keigosubApiKeyConfigured?: boolean;
 }
-
-const TERMINAL_STATUSES = new Set([
-  'cancelled',
-  'canceled',
-  'completed',
-  'done',
-  'error',
-  'failed',
-  'ready',
-]);
 
 const TEXT_EXTENSIONS = new Set([
   '.txt',
@@ -107,11 +83,6 @@ const AUDIO_EXTENSIONS = new Set([
   '.opus',
   '.wma',
 ]);
-
-function isTerminalStatus(status: string | undefined): boolean {
-  if (!status) return false;
-  return TERMINAL_STATUSES.has(status.trim().toLowerCase());
-}
 
 function getFileExtension(filename: string): string {
   const index = filename.lastIndexOf('.');
@@ -296,15 +267,35 @@ function serializeSettingsInput(input: UpdateSettingsInput): Record<string, stri
 const baseApi = createArrBaseApi();
 
 export const api = {
-  ...baseApi,
+  getAuthStatus: baseApi.getAuthStatus,
+  setup: baseApi.setup,
+  login: baseApi.login,
+  logout: baseApi.logout,
+  getQueue: baseApi.getQueue,
+  getRequests: baseApi.getRequests,
+  cancelRequest: baseApi.cancelRequest,
+  createRequest: baseApi.createRequest,
+  searchReleases: baseApi.searchReleases,
+  getExtensionRepos: baseApi.getExtensionRepos,
+  addExtensionRepo: baseApi.addExtensionRepo,
+  deleteExtensionRepo: baseApi.deleteExtensionRepo,
+  syncExtensionRepo: baseApi.syncExtensionRepo,
+  getExtensions: baseApi.getExtensions,
+  installExtension: baseApi.installExtension,
+  approveExtension: baseApi.approveExtension,
+  disableExtension: baseApi.disableExtension,
+  updateExtensionSettings: baseApi.updateExtensionSettings,
 
-  async getLibrary(): Promise<LibraryWork[]> {
-    const payload = await requestJson<{ items?: RawLibraryItem[] }>('/api/v1/library');
-    return (payload.items ?? []).map(mapLibraryItem);
+  getLibrary(signal?: AbortSignal): Promise<LibraryWork[]> {
+    return fetchPaginatedLibrary<LibraryWork, RawLibraryItem>({
+      mapItem: mapLibraryItem,
+      getKey: (work) => `${work.providerId}:${work.id}`,
+      signal,
+    });
   },
 
   async scanLibrary(): Promise<ScanLibraryResult> {
-    const raw = await requestJson<{ ok?: boolean; scannedWorks?: number }>(
+    const raw = await arrRequestJson<{ ok?: boolean; scannedWorks?: number }>(
       '/api/v1/library/scan',
       { method: 'POST' },
     );
@@ -314,36 +305,8 @@ export const api = {
     };
   },
 
-  async getShellQueueSnapshot(): Promise<ShellQueueSnapshot> {
-    const [queuePayload, requestsPayload] = await Promise.all([
-      requestJson<{ items?: RawQueueEntry[] }>('/api/v1/queue'),
-      requestJson<{ items?: RawRequestEntry[] }>('/api/v1/requests'),
-    ]);
-    const activeJobs = (queuePayload.items ?? []).filter((job) => !isTerminalStatus(job.status));
-    const activeRequests = (requestsPayload.items ?? []).filter(
-      (request) => !isTerminalStatus(request.status),
-    );
-    const queuedKeys = new Set<string>();
-    for (const job of activeJobs) {
-      const req = job.payload?.request;
-      if (
-        req &&
-        typeof req.providerId === 'string' &&
-        req.providerId.trim() &&
-        typeof req.externalId === 'string' &&
-        req.externalId.trim()
-      ) {
-        queuedKeys.add(`${req.providerId}:${req.externalId}`);
-      }
-    }
-    return {
-      queueCount: activeJobs.length + activeRequests.length,
-      queuedKeys,
-    };
-  },
-
   async generateSubtitles(workId: string, providerId?: string): Promise<ActionResult> {
-    const raw = await requestJson<RawActionResult>(
+    const raw = await arrRequestJson<RawActionResult>(
       withProviderIdQuery(
         `/api/v1/library/${encodeURIComponent(workId)}/actions/generate_subtitles`,
         providerId,
@@ -363,7 +326,7 @@ export const api = {
     lrcMode: 'en-only' | 'bilingual',
     providerId?: string,
   ): Promise<ActionResult> {
-    const raw = await requestJson<RawActionResult>(
+    const raw = await arrRequestJson<RawActionResult>(
       withProviderIdQuery(
         `/api/v1/library/${encodeURIComponent(workId)}/actions/set_lrc_mode`,
         providerId,
@@ -382,12 +345,17 @@ export const api = {
     };
   },
 
-  async getWorkExtras(workId: string, providerId?: string): Promise<WorkExtrasResponse> {
-    const payload = await requestJson<{ items?: RawExtraFileEntry[] }>(
+  async getWorkExtras(
+    workId: string,
+    providerId?: string,
+    signal?: AbortSignal,
+  ): Promise<WorkExtrasResponse> {
+    const payload = await arrRequestJson<{ items?: RawExtraFileEntry[] }>(
       withProviderIdQuery(
         `/api/v1/library/${encodeURIComponent(workId)}/extras`,
         providerId,
       ),
+      signal ? { signal } : undefined,
     );
     const items = (payload.items ?? []).map((entry) => mapExtraEntry(workId, entry, providerId));
     return {
@@ -402,7 +370,7 @@ export const api = {
   },
 
   async exportExtrasCbz(workId: string, providerId?: string): Promise<ActionResult> {
-    const raw = await requestJson<RawActionResult>(
+    const raw = await arrRequestJson<RawActionResult>(
       withProviderIdQuery(
         `/api/v1/library/${encodeURIComponent(workId)}/actions/export_extras_cbz`,
         providerId,
@@ -416,10 +384,10 @@ export const api = {
     };
   },
 
-  async getSettings(): Promise<PhonarrSettings> {
+  async getSettings(signal?: AbortSignal): Promise<PhonarrSettings> {
     const [summary, settings] = await Promise.all([
-      baseApi.getSystemSummary<RawSystemSummary>(),
-      baseApi.getRawSettings(),
+      baseApi.getSystemSummary<RawSystemSummary>(signal),
+      baseApi.getRawSettings(signal),
     ]);
     return mapSettings(summary, settings);
   },

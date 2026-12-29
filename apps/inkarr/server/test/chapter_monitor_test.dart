@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -538,6 +539,110 @@ void main() {
         expect(options['chapterIds'], <String>['new-3']);
       },
     );
+
+    test('ignores Comiket event tags like (C103) and [C99] and uses canonicalIds for extension lookup', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'data_comiket'));
+      final extDir = Directory(path.join(tempDir.path, 'ext_comiket'));
+      await _seedApprovedExtension(db: db, extensionsDir: extDir);
+      final libService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+
+      final mangaDir = Directory(
+        path.join(dataDir.path, 'media', 'manga', 'Comiket Series'),
+      )..createSync(recursive: true);
+      final minimalCbz = ZipEncoder().encodeBytes(
+        Archive()..addFile(ArchiveFile.bytes('0001.jpg', jpegBytes)),
+      );
+      for (final fileName in const <String>[
+        '(C99) Comiket Series.cbz',
+        '(C103) Comiket Series Ch. 1.cbz',
+        '[C100] Comiket Series.cbz',
+        '(C103) Comiket Series c05.cbz',
+      ]) {
+        await File(path.join(mangaDir.path, fileName)).writeAsBytes(minimalCbz);
+      }
+
+      db.works.upsert(
+        MangaWorkRecord(
+          externalId: 'anilist-555',
+          providerId: 'ext-manga',
+          canonicalIds: const <String, String>{
+            'anilist': '555',
+            'ext-manga': 'ext-canonical-99',
+          },
+          title: 'Comiket Series',
+          authors: const <String>['Author C'],
+          artists: const <String>[],
+          tags: const <String>[],
+          isAdult: false,
+          relativePath: 'manga/Comiket Series',
+          pageCount: 4,
+          chapterCount: 4,
+          monitored: true,
+          updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ),
+      );
+
+      final queriedIds = <String>[];
+      final fakeRunner = _buildMockRunnerClient(
+        onGetItem: (externalId) async {
+          queriedIds.add(externalId);
+          return _itemPayload(
+            providerId: 'ext-manga',
+            externalId: externalId,
+            title: 'Comiket Series',
+            chapters: const <Map<String, Object?>>[
+              <String, Object?>{
+                'chapterId': 'ch-1',
+                'sourceOrder': 0,
+                'chapterNumber': 1,
+              },
+              <String, Object?>{
+                'chapterId': 'ch-5',
+                'sourceOrder': 1,
+                'chapterNumber': 5,
+              },
+              <String, Object?>{
+                'chapterId': 'ch-99',
+                'sourceOrder': 2,
+                'chapterNumber': 99,
+              },
+              <String, Object?>{
+                'chapterId': 'ch-100',
+                'sourceOrder': 3,
+                'chapterNumber': 100,
+              },
+              <String, Object?>{
+                'chapterId': 'ch-103',
+                'sourceOrder': 4,
+                'chapterNumber': 103,
+              },
+            ],
+          );
+        },
+      );
+
+      final monitor = _buildMonitor(
+        db: db,
+        dataDir: dataDir,
+        extDir: extDir,
+        runnerClient: fakeRunner,
+        libraryService: libService,
+      );
+      final summary = await monitor.checkDueWorks(now: fixedTestUtcNow);
+      expect(queriedIds, <String>['ext-canonical-99']);
+      expect(summary.enqueued, 1);
+
+      final jobRequest =
+          db.jobs.listRecent().single.payload['request']
+              as Map<Object?, Object?>;
+      final options = jobRequest['options'] as Map<Object?, Object?>;
+      expect(options['chapterIds'], <String>['ch-99', 'ch-100', 'ch-103']);
+    });
 
     test('triggers 429 circuit breaker (1h min cooldown) and 3-error circuit breaker per extension', () async {
       final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
@@ -1202,6 +1307,215 @@ void main() {
         );
       }
       expect(getPagesCalls, 0);
+    });
+
+    test('monitor-enqueued request resolves canonical extension ID in JobWorker while merging onto work composite key (P4-B1)', () async {
+      final db = InkarrDatabase.inMemory(clock: () => fixedTestUtcNow);
+      addTearDown(db.close);
+      final dataDir = Directory(path.join(tempDir.path, 'data_p4b1_canon'));
+      final extDir = Directory(path.join(tempDir.path, 'ext_p4b1_canon'));
+      await _seedApprovedExtension(db: db, extensionsDir: extDir);
+      final libService = buildTestLibraryService(
+        database: db,
+        dataDirectory: dataDir,
+      );
+
+      db.works.upsert(
+        MangaWorkRecord(
+          externalId: 'anilist-555',
+          providerId: 'ext-manga',
+          canonicalIds: const <String, String>{
+            'anilist': '555',
+            'ext-manga': 'ext-canonical-99',
+          },
+          title: 'Canonical Series',
+          authors: const <String>['Author C'],
+          artists: const <String>[],
+          tags: const <String>['action'],
+          isAdult: false,
+          relativePath: 'manga/Canonical Series',
+          pageCount: 1,
+          chapterCount: 1,
+          monitored: true,
+          downloadedChapterIds: const <String>['ch-1'],
+          updatedAt: formatSqliteUtcTimestamp(fixedTestUtcNow),
+        ),
+      );
+
+      final getItemIds = <String>[];
+      final getPagesIds = <String>[];
+      final runnerClient = RunnerRpcClient(
+        baseUrl: 'http://runner.local:8093',
+        token: 'test-token',
+        httpClient: MockClient((http.Request request) async {
+          final pathName = request.url.path;
+          if (pathName == '/rpc/v1/artifacts/stage') {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            final rawBytes = base64Decode(body['base64Bytes'] as String);
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'stagedId': 'staged-${body['artifactId']}',
+                'sha256': body['expectedSha256'],
+                'ecosystem': body['ecosystem'],
+                'sizeBytes': rawBytes.length,
+              }),
+              200,
+              headers: const <String, String>{
+                'content-type': 'application/json',
+              },
+            );
+          }
+          if (pathName.startsWith('/rpc/v1/artifacts/') &&
+              request.method == 'DELETE') {
+            return http.Response('', 204);
+          }
+          if (pathName == '/rpc/v1/sessions/item') {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            final extId = body['externalId'] as String;
+            getItemIds.add(extId);
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'detail': <String, Object?>{
+                  'providerId': 'ext-manga',
+                  'externalId': extId,
+                  'title': 'Canonical Series',
+                  'contentRating': 'safe',
+                  'metrics': const <String, Object?>{},
+                },
+                'chapters': const <Map<String, Object?>>[
+                  <String, Object?>{
+                    'chapterId': 'ch-1',
+                    'sourceOrder': 0,
+                    'chapterNumber': 1,
+                  },
+                  <String, Object?>{
+                    'chapterId': 'ch-2',
+                    'sourceOrder': 1,
+                    'chapterNumber': 2,
+                  },
+                ],
+              }),
+              200,
+              headers: const <String, String>{
+                'content-type': 'application/json',
+              },
+            );
+          }
+          if (pathName == '/rpc/v1/sessions/pages') {
+            final body = jsonDecode(request.body) as Map<String, Object?>;
+            getPagesIds.add(body['externalId'] as String);
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'pages': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'index': 0,
+                    'base64Data': base64Encode(jpegBytes),
+                  },
+                ],
+              }),
+              200,
+              headers: const <String, String>{
+                'content-type': 'application/json',
+              },
+            );
+          }
+          return http.Response('unhandled', 404);
+        }),
+      );
+      addTearDown(runnerClient.close);
+
+      final extService = ExtensionService(
+        database: db,
+        extensionsDirectory: extDir,
+        runnerClient: runnerClient,
+        clock: () => fixedTestUtcNow,
+      );
+      final monitor = _buildMonitor(
+        db: db,
+        dataDir: dataDir,
+        extDir: extDir,
+        runnerClient: runnerClient,
+        libraryService: libService,
+      );
+      final summary = await monitor.checkDueWorks(now: fixedTestUtcNow);
+      expect(summary.enqueued, 1);
+      expect(getItemIds, <String>['ext-canonical-99']);
+
+      final queuedRequest =
+          db.jobs.listRecent().single.payload['request']
+              as Map<Object?, Object?>;
+      expect(queuedRequest['externalId'], 'anilist-555');
+
+      final worker = JobWorker(
+        database: db,
+        dataDirectory: dataDir,
+        extensionService: extService,
+        runnerClient: runnerClient,
+        libraryService: libService,
+        webhookDispatcher: WebhookDispatcher(
+          webhookUrl: null,
+          webhookSecret: null,
+          instanceId: 'inkarr',
+          clock: () => fixedTestUtcNow,
+        ),
+        clock: () => fixedTestUtcNow,
+      );
+
+      getItemIds.clear();
+      getPagesIds.clear();
+      expect(await worker.processNextAvailable(now: fixedTestUtcNow), isTrue);
+      expect(getItemIds, <String>['ext-canonical-99']);
+      expect(getPagesIds, <String>['ext-canonical-99']);
+
+      final updatedWork = db.works.findByKey('ext-manga', 'anilist-555')!;
+      expect(
+        updatedWork.downloadedChapterIds,
+        containsAll(<String>['ch-1', 'ch-2']),
+      );
+      expect(updatedWork.canonicalIds['anilist'], '555');
+      expect(updatedWork.canonicalIds['ext-manga'], 'ext-canonical-99');
+      expect(db.works.findByKey('ext-manga', 'ext-canonical-99'), isNull);
+
+      // Also verify untrusted options.resolvedExternalId cannot override DB canonicalIds.
+      final nowStr = formatSqliteUtcTimestamp(fixedTestUtcNow);
+      db.requests.insert(
+        FulfillmentRequestRecord(
+          remoteRequestId: 'req_canon_fallback',
+          providerId: 'ext-manga',
+          externalId: 'anilist-555',
+          title: 'Canonical Series',
+          requestedBy: 'tester',
+          status: 'queued',
+          progressPercent: 0,
+          stage: 'queued',
+          isAdult: false,
+          createdAt: nowStr,
+          updatedAt: nowStr,
+        ),
+      );
+      db.jobs.enqueue(
+        jobType: 'fulfill_request',
+        nextRunAt: fixedTestUtcNow,
+        payload: const <String, Object?>{
+          'remoteRequestId': 'req_canon_fallback',
+          'request': <String, Object?>{
+            'providerId': 'ext-manga',
+            'externalId': 'anilist-555',
+            'title': 'Canonical Series',
+            'requestedBy': 'tester',
+            'options': <String, Object?>{
+              'chapterIds': <String>['ch-2'],
+              'isOneshot': false,
+              'resolvedExternalId': 'spoofed-external-id',
+            },
+          },
+        },
+      );
+      getItemIds.clear();
+      getPagesIds.clear();
+      expect(await worker.processNextAvailable(now: fixedTestUtcNow), isTrue);
+      expect(getItemIds, <String>['ext-canonical-99']);
+      expect(getPagesIds, <String>['ext-canonical-99']);
     });
   });
 

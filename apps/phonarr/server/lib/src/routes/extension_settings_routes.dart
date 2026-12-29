@@ -28,30 +28,11 @@ void registerExtensionAndSettingsRoutes({
       if (indexUrl is! String) {
         throw const ValidationError('Field "indexUrl" is required.');
       }
-      final explicitName = rawName is String ? rawName.trim() : '';
-      final repo = extensionService.addRepository(
-        name: explicitName.isEmpty ? null : explicitName,
+      return extensionService.addAndSyncRepository(
+        name: rawName is String ? rawName : null,
         indexUrl: indexUrl,
         id: body['id'] is String ? body['id'] as String : null,
       );
-      try {
-        final extensions = await extensionService.syncRepository(
-          repo.id,
-          overwriteNameFromIndex: explicitName.isEmpty,
-        );
-        final updatedRepo =
-            extensionService.database.extensions.getRepository(repo.id) ?? repo;
-        return <String, Object?>{
-          ...updatedRepo.toJson(),
-          'synced': extensions.length,
-        };
-      } on Object catch (error) {
-        return <String, Object?>{
-          ...repo.toJson(),
-          'synced': 0,
-          'syncError': extensionService.formatSafeSyncError(error),
-        };
-      }
     },
     deleteRepository: extensionService.deleteRepository,
     syncRepository: (repoId) async {

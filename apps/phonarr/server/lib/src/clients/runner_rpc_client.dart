@@ -98,7 +98,13 @@ final class RunnerRpcClient {
         'settings': settings,
       },
     );
-    return FulfillmentCatalogDetail.fromJson(json);
+    try {
+      return FulfillmentCatalogDetail.fromJson(json);
+    } on FormatException catch (error) {
+      throw UpstreamError(
+        'Malformed item response from phonarr-runner: ${error.message}',
+      );
+    }
   }
 
   /// Resolves a [DownloadPlan] from a staged `.px` extension.
@@ -116,7 +122,13 @@ final class RunnerRpcClient {
         'settings': settings,
       },
     );
-    return DownloadPlan.fromJson(json);
+    try {
+      return DownloadPlan.fromJson(json);
+    } on FormatException catch (error) {
+      throw UpstreamError(
+        'Malformed download plan from phonarr-runner: ${error.message}',
+      );
+    }
   }
 
   /// Fetches remote media bytes through the runner's SSRF-hardened proxy.

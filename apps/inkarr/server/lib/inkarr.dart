@@ -12,6 +12,7 @@ export 'src/clients/komga_notifier.dart';
 export 'src/clients/runner_rpc_client.dart';
 export 'src/config/inkarr_config.dart';
 export 'src/domain/inkarr_models.dart';
+export 'src/domain/runner_rpc_models.dart';
 export 'src/pipeline/cbz_archive.dart';
 export 'src/pipeline/cbz_packager.dart';
 export 'src/pipeline/comicinfo_builder.dart';

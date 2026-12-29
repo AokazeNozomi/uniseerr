@@ -1,26 +1,30 @@
 import 'package:sqlite3/sqlite3.dart';
 import 'package:uniseerr_core/uniseerr_core.dart';
 
-import '../domain/media_identity.dart';
 import 'auth_repository.dart';
+import 'blocklist_repository.dart';
+import 'issue_repository.dart';
 import 'library_repository.dart';
 import 'metadata_extension_repository.dart';
+import 'override_rule_repository.dart';
 import 'request_repository.dart';
 import 'service_instance_repository.dart';
-import 'settings_repository.dart';
-import 'uniseerr_models.dart';
 import 'user_repository.dart';
 
 /// SQLite WAL database and repository facade for UniSeerr.
 class UniseerrDatabase {
-  UniseerrDatabase._(this.manager);
+  UniseerrDatabase._(this.manager, {this._clock});
 
   /// Maximum number of concurrent ephemeral OIDC flow states retained.
   static const int maxOidcAuthStates = AuthRepository.maxOidcAuthStates;
 
   final SqliteDatabaseManager manager;
+  final DateTime Function()? _clock;
   late final AuthRepository auth = AuthRepository(manager);
-  late final SettingsRepository settings = SettingsRepository(manager);
+  late final SettingsRepository settings = SettingsRepository(
+    manager,
+    clock: _clock,
+  );
   late final UserRepository users = UserRepository(manager);
   late final ServiceInstanceRepository instances = ServiceInstanceRepository(
     manager,
@@ -32,6 +36,11 @@ class UniseerrDatabase {
   );
   late final MetadataExtensionRepository metadataExtensions =
       MetadataExtensionRepository(manager);
+  late final IssueRepository issues = IssueRepository(manager);
+  late final OverrideRuleRepository overrideRules = OverrideRuleRepository(
+    manager,
+  );
+  late final BlocklistRepository blocklist = BlocklistRepository(manager);
 
   static final List<DatabaseMigration> _migrations = <DatabaseMigration>[
     DatabaseMigration(
@@ -66,6 +75,7 @@ class UniseerrDatabase {
   factory UniseerrDatabase.open(
     String filePath, {
     int busyTimeoutMilliseconds = 5000,
+    DateTime Function()? clock,
   }) {
     final manager = SqliteDatabaseManager.open(
       filePath,
@@ -77,14 +87,18 @@ class UniseerrDatabase {
       manager.close();
       rethrow;
     }
-    return UniseerrDatabase._(manager);
+    return UniseerrDatabase._(manager, clock: clock);
   }
 
   /// Opens an isolated in-memory database with current schema applied.
-  factory UniseerrDatabase.inMemory({int busyTimeoutMilliseconds = 5000}) {
+  factory UniseerrDatabase.inMemory({
+    int busyTimeoutMilliseconds = 5000,
+    DateTime Function()? clock,
+  }) {
     return UniseerrDatabase.open(
       ':memory:',
       busyTimeoutMilliseconds: busyTimeoutMilliseconds,
+      clock: clock,
     );
   }
 
@@ -467,566 +481,4 @@ class UniseerrDatabase {
 
   /// Closes the underlying SQLite connection.
   void close() => manager.close();
-
-  // ---------------------------------------------------------------------------
-  // Users
-  // ---------------------------------------------------------------------------
-
-  int countUsers() => users.countUsers();
-
-  UserRecord createInitialAdmin({
-    required String username,
-    required String displayName,
-    String? email,
-    String? passwordHash,
-    bool allowAdult = false,
-    String? oidcIssuer,
-    String? oidcSubject,
-    DateTime? now,
-  }) => users.createInitialAdmin(
-    username: username,
-    displayName: displayName,
-    email: email,
-    passwordHash: passwordHash,
-    allowAdult: allowAdult,
-    oidcIssuer: oidcIssuer,
-    oidcSubject: oidcSubject,
-    now: now,
-  );
-
-  UserRecord createUser({
-    required String username,
-    required String displayName,
-    String? email,
-    String? passwordHash,
-    UserRole role = UserRole.user,
-    bool allowAdult = false,
-    String? oidcIssuer,
-    String? oidcSubject,
-    bool autoApprove = false,
-    int? quotaLimit,
-    int quotaWindowDays = 7,
-    bool isActive = true,
-    DateTime? now,
-  }) => users.createUser(
-    username: username,
-    displayName: displayName,
-    email: email,
-    passwordHash: passwordHash,
-    role: role,
-    allowAdult: allowAdult,
-    oidcIssuer: oidcIssuer,
-    oidcSubject: oidcSubject,
-    autoApprove: autoApprove,
-    quotaLimit: quotaLimit,
-    quotaWindowDays: quotaWindowDays,
-    isActive: isActive,
-    now: now,
-  );
-
-  UserRecord? getUserById(int userId) => users.getUserById(userId);
-
-  UserRecord? getUserByUsername(String username) =>
-      users.getUserByUsername(username);
-
-  UserRecord? getUserByOidcIdentity({
-    required String issuer,
-    required String subject,
-  }) => users.getUserByOidcIdentity(issuer: issuer, subject: subject);
-
-  List<UserRecord> listUsers() => users.listUsers();
-
-  UserRecord updateUser(
-    int userId, {
-    String? displayName,
-    String? email,
-    bool clearEmail = false,
-    String? passwordHash,
-    UserRole? role,
-    bool? allowAdult,
-    bool? autoApprove,
-    int? quotaLimit,
-    bool clearQuotaLimit = false,
-    int? quotaWindowDays,
-    bool? isActive,
-    DateTime? now,
-  }) => users.updateUser(
-    userId,
-    displayName: displayName,
-    email: email,
-    clearEmail: clearEmail,
-    passwordHash: passwordHash,
-    role: role,
-    allowAdult: allowAdult,
-    autoApprove: autoApprove,
-    quotaLimit: quotaLimit,
-    clearQuotaLimit: clearQuotaLimit,
-    quotaWindowDays: quotaWindowDays,
-    isActive: isActive,
-    now: now,
-  );
-
-  // ---------------------------------------------------------------------------
-  // Sessions
-  // ---------------------------------------------------------------------------
-
-  SessionRecord createSession({
-    required String tokenHash,
-    required int userId,
-    required DateTime expiresAt,
-    DateTime? now,
-  }) => auth.createSession(
-    tokenHash: tokenHash,
-    userId: userId,
-    expiresAt: expiresAt,
-    now: now,
-  );
-
-  SessionRecord? getSession(String tokenHash, {DateTime? now}) =>
-      auth.getSession(tokenHash, now: now);
-
-  void deleteSession(String tokenHash) => auth.deleteSession(tokenHash);
-
-  void deleteSessionsForUser(int userId) => auth.deleteSessionsForUser(userId);
-
-  int deleteExpiredSessions({DateTime? now}) =>
-      auth.deleteExpiredSessions(now: now);
-
-  // ---------------------------------------------------------------------------
-  // API Keys
-  // ---------------------------------------------------------------------------
-
-  ApiKeyRecord createApiKey({
-    required int userId,
-    required String name,
-    required String keyPrefix,
-    required String keyHash,
-    DateTime? now,
-  }) => auth.createApiKey(
-    userId: userId,
-    name: name,
-    keyPrefix: keyPrefix,
-    keyHash: keyHash,
-    now: now,
-  );
-
-  ApiKeyRecord? getApiKeyByHash(String keyHash) =>
-      auth.getApiKeyByHash(keyHash);
-
-  List<ApiKeyRecord> listApiKeysForUser(int userId) =>
-      auth.listApiKeysForUser(userId);
-
-  void touchApiKeyLastUsed(int apiKeyId, {DateTime? now}) =>
-      auth.touchApiKeyLastUsed(apiKeyId, now: now);
-
-  bool deleteApiKey(int apiKeyId, {int? userId}) =>
-      auth.deleteApiKey(apiKeyId, userId: userId);
-
-  // ---------------------------------------------------------------------------
-  // OIDC Auth States (capped at 1,000 rows)
-  // ---------------------------------------------------------------------------
-
-  /// Stores an ephemeral OIDC flow state while pruning expired rows and
-  /// enforcing the [maxOidcAuthStates] ceiling by evicting the oldest entries.
-  OidcAuthStateRecord insertOidcAuthState({
-    required String stateHash,
-    required String nonce,
-    required String codeVerifier,
-    required String browserBindingHash,
-    required String redirectPath,
-    required DateTime expiresAt,
-    DateTime? now,
-  }) => auth.insertOidcAuthState(
-    stateHash: stateHash,
-    nonce: nonce,
-    codeVerifier: codeVerifier,
-    browserBindingHash: browserBindingHash,
-    redirectPath: redirectPath,
-    expiresAt: expiresAt,
-    now: now,
-  );
-
-  /// Atomically consumes and removes an OIDC flow state, returning `null` if
-  /// missing or expired.
-  OidcAuthStateRecord? consumeOidcAuthState(
-    String stateHash, {
-    DateTime? now,
-  }) => auth.consumeOidcAuthState(stateHash, now: now);
-
-  /// Returns the current number of stored OIDC auth states.
-  int countOidcAuthStates() => auth.countOidcAuthStates();
-
-  // ---------------------------------------------------------------------------
-  // Application Settings
-  // ---------------------------------------------------------------------------
-
-  String? getSetting(String key) => settings.getSetting(key);
-
-  void setSetting(String key, String value, {DateTime? now}) =>
-      settings.setSetting(key, value, now: now);
-
-  void deleteSetting(String key) => settings.deleteSetting(key);
-
-  // ---------------------------------------------------------------------------
-  // Service Instances (with Origin-Change Secret Guard)
-  // ---------------------------------------------------------------------------
-
-  ServiceInstanceRecord createInstance({
-    required String id,
-    required ServiceInstanceKind kind,
-    required String name,
-    required String baseUrl,
-    String? publicUrl,
-    String? apiKey,
-    String? webhookSecret,
-    List<MediaType> mediaTypes = const <MediaType>[],
-    bool isAdult = false,
-    bool enabled = true,
-    String? defaultRootFolder,
-    int? defaultQualityProfileId,
-    Map<String, Object?> extra = const <String, Object?>{},
-    DateTime? now,
-  }) => instances.createInstance(
-    id: id,
-    kind: kind,
-    name: name,
-    baseUrl: baseUrl,
-    publicUrl: publicUrl,
-    apiKey: apiKey,
-    webhookSecret: webhookSecret,
-    mediaTypes: mediaTypes,
-    isAdult: isAdult,
-    enabled: enabled,
-    defaultRootFolder: defaultRootFolder,
-    defaultQualityProfileId: defaultQualityProfileId,
-    extra: extra,
-    now: now,
-  );
-
-  ServiceInstanceRecord? getInstanceById(String id) =>
-      instances.getInstanceById(id);
-
-  List<ServiceInstanceRecord> listInstances({
-    ServiceInstanceKind? kind,
-    bool? enabled,
-  }) => instances.listInstances(kind: kind, enabled: enabled);
-
-  ServiceInstanceRecord updateInstance(
-    String id, {
-    String? name,
-    String? baseUrl,
-    String? publicUrl,
-    bool clearPublicUrl = false,
-    String? apiKey,
-    bool clearApiKey = false,
-    String? webhookSecret,
-    bool clearWebhookSecret = false,
-    List<MediaType>? mediaTypes,
-    bool? isAdult,
-    bool? enabled,
-    String? defaultRootFolder,
-    bool clearDefaultRootFolder = false,
-    int? defaultQualityProfileId,
-    bool clearDefaultQualityProfileId = false,
-    Map<String, Object?>? extra,
-    DateTime? now,
-  }) => instances.updateInstance(
-    id,
-    name: name,
-    baseUrl: baseUrl,
-    publicUrl: publicUrl,
-    clearPublicUrl: clearPublicUrl,
-    apiKey: apiKey,
-    clearApiKey: clearApiKey,
-    webhookSecret: webhookSecret,
-    clearWebhookSecret: clearWebhookSecret,
-    mediaTypes: mediaTypes,
-    isAdult: isAdult,
-    enabled: enabled,
-    defaultRootFolder: defaultRootFolder,
-    clearDefaultRootFolder: clearDefaultRootFolder,
-    defaultQualityProfileId: defaultQualityProfileId,
-    clearDefaultQualityProfileId: clearDefaultQualityProfileId,
-    extra: extra,
-    now: now,
-  );
-
-  bool deleteInstance(String id) => instances.deleteInstance(id);
-
-  // ---------------------------------------------------------------------------
-  // Library Items
-  // ---------------------------------------------------------------------------
-
-  void upsertLibraryItem({
-    required CanonicalMediaId id,
-    Map<String, String> canonicalIds = const <String, String>{},
-    required String title,
-    String? subtitle,
-    required bool isAdult,
-    String? instanceId,
-    String? playbackUrl,
-    String? coverRef,
-    Map<String, Object?> capabilitiesState = const <String, Object?>{},
-    DateTime? updatedAt,
-  }) => library.upsertLibraryItem(
-    id: id,
-    canonicalIds: canonicalIds,
-    title: title,
-    subtitle: subtitle,
-    isAdult: isAdult,
-    instanceId: instanceId,
-    playbackUrl: playbackUrl,
-    coverRef: coverRef,
-    capabilitiesState: capabilitiesState,
-    updatedAt: updatedAt,
-  );
-
-  void ratchetLibraryItemAdult(CanonicalMediaId mediaId, {DateTime? now}) =>
-      library.ratchetLibraryItemAdult(mediaId, now: now);
-
-  LibraryItemRecord? getLibraryItem(CanonicalMediaId id) =>
-      library.getLibraryItem(id);
-
-  LibraryItemRecord? findMatchingLibraryItemForRequest(
-    MediaRequestRecord request,
-  ) => library.findMatchingLibraryItemForRequest(request);
-
-  int countLibraryItems({
-    required bool allowAdult,
-    MediaType? mediaType,
-    String? instanceId,
-    String? query,
-  }) => library.countLibraryItems(
-    allowAdult: allowAdult,
-    mediaType: mediaType,
-    instanceId: instanceId,
-    query: query,
-  );
-
-  List<LibraryItemRecord> listLibraryItems({
-    required bool allowAdult,
-    MediaType? mediaType,
-    String? instanceId,
-    String? query,
-    String sort = 'recent',
-    int limit = 100,
-    int offset = 0,
-  }) => library.listLibraryItems(
-    allowAdult: allowAdult,
-    mediaType: mediaType,
-    instanceId: instanceId,
-    query: query,
-    sort: sort,
-    limit: limit,
-    offset: offset,
-  );
-
-  // ---------------------------------------------------------------------------
-  // Media Requests
-  // ---------------------------------------------------------------------------
-
-  MediaRequestRecord createMediaRequestWithQuota({
-    required CanonicalMediaId mediaId,
-    required String title,
-    required bool isAdult,
-    required bool allowAdult,
-    required int requestedByUserId,
-    required bool enforceQuota,
-    required int quotaLimit,
-    required DateTime quotaWindowStartUtc,
-    RequestStatus status = RequestStatus.pending,
-    String? fulfillmentInstanceId,
-    String? remoteRequestId,
-    double progressPercent = 0,
-    String stage = 'queued',
-    String? message,
-    String? error,
-    Map<String, Object?>? releaseOverride,
-    Map<String, Object?> options = const <String, Object?>{},
-    DateTime? now,
-  }) => requests.createMediaRequestWithQuota(
-    mediaId: mediaId,
-    title: title,
-    isAdult: isAdult,
-    allowAdult: allowAdult,
-    requestedByUserId: requestedByUserId,
-    enforceQuota: enforceQuota,
-    quotaLimit: quotaLimit,
-    quotaWindowStartUtc: quotaWindowStartUtc,
-    status: status,
-    fulfillmentInstanceId: fulfillmentInstanceId,
-    remoteRequestId: remoteRequestId,
-    progressPercent: progressPercent,
-    stage: stage,
-    message: message,
-    error: error,
-    releaseOverride: releaseOverride,
-    options: options,
-    now: now,
-  );
-
-  MediaRequestRecord approvePendingMediaRequest(
-    int requestId, {
-    DateTime? now,
-  }) => requests.approvePendingMediaRequest(requestId, now: now);
-
-  MediaRequestRecord createMediaRequest({
-    required CanonicalMediaId mediaId,
-    required String title,
-    required bool isAdult,
-    int? requestedByUserId,
-    RequestStatus status = RequestStatus.pending,
-    String? fulfillmentInstanceId,
-    String? remoteRequestId,
-    double progressPercent = 0,
-    String stage = 'queued',
-    String? message,
-    String? error,
-    Map<String, Object?>? releaseOverride,
-    Map<String, Object?> options = const <String, Object?>{},
-    DateTime? now,
-  }) => requests.createMediaRequest(
-    mediaId: mediaId,
-    title: title,
-    isAdult: isAdult,
-    requestedByUserId: requestedByUserId,
-    status: status,
-    fulfillmentInstanceId: fulfillmentInstanceId,
-    remoteRequestId: remoteRequestId,
-    progressPercent: progressPercent,
-    stage: stage,
-    message: message,
-    error: error,
-    releaseOverride: releaseOverride,
-    options: options,
-    now: now,
-  );
-
-  MediaRequestRecord? getMediaRequestById(int requestId) =>
-      requests.getMediaRequestById(requestId);
-
-  MediaRequestRecord? getMediaRequestByRemote({
-    required String fulfillmentInstanceId,
-    required String remoteRequestId,
-  }) => requests.getMediaRequestByRemote(
-    fulfillmentInstanceId: fulfillmentInstanceId,
-    remoteRequestId: remoteRequestId,
-  );
-
-  MediaRequestRecord? findActiveRequestForMedia(
-    CanonicalMediaId mediaId, {
-    required bool allowAdult,
-  }) => requests.findActiveRequestForMedia(mediaId, allowAdult: allowAdult);
-
-  bool hasAdultRequestForMedia(CanonicalMediaId mediaId) =>
-      requests.hasAdultRequestForMedia(mediaId);
-
-  void ratchetRequestAdult(int requestId, {DateTime? now}) =>
-      requests.ratchetRequestAdult(requestId, now: now);
-
-  void ratchetInstanceAdultData(String instanceId, {DateTime? now}) =>
-      requests.ratchetInstanceAdultData(instanceId, now: now);
-
-  List<MediaRequestRecord> listActiveRequestsForMedia(
-    CanonicalMediaId mediaId, {
-    required bool allowAdult,
-  }) => requests.listActiveRequestsForMedia(mediaId, allowAdult: allowAdult);
-
-  List<MediaRequestRecord> listActiveMediaRequests() =>
-      requests.listActiveMediaRequests();
-
-  List<MediaRequestRecord> listMediaRequests({
-    required bool allowAdult,
-    int? requestedByUserId,
-    RequestStatus? status,
-    int limit = 100,
-    int offset = 0,
-  }) => requests.listMediaRequests(
-    allowAdult: allowAdult,
-    requestedByUserId: requestedByUserId,
-    status: status,
-    limit: limit,
-    offset: offset,
-  );
-
-  MediaRequestRecord updateMediaRequest(
-    int requestId, {
-    RequestStatus? status,
-    String? fulfillmentInstanceId,
-    String? remoteRequestId,
-    double? progressPercent,
-    String? stage,
-    String? message,
-    bool clearMessage = false,
-    String? error,
-    bool clearError = false,
-    DateTime? now,
-  }) => requests.updateMediaRequest(
-    requestId,
-    status: status,
-    fulfillmentInstanceId: fulfillmentInstanceId,
-    remoteRequestId: remoteRequestId,
-    progressPercent: progressPercent,
-    stage: stage,
-    message: message,
-    clearMessage: clearMessage,
-    error: error,
-    clearError: clearError,
-    now: now,
-  );
-
-  MediaRequestRecord? transitionIfAccepted(
-    int requestId, {
-    required bool Function(MediaRequestRecord current) predicate,
-    RequestStatus? status,
-    String? fulfillmentInstanceId,
-    bool clearFulfillmentInstanceId = false,
-    String? remoteRequestId,
-    double? progressPercent,
-    String? stage,
-    String? message,
-    bool clearMessage = false,
-    String? error,
-    bool clearError = false,
-    Map<String, Object?>? options,
-    Map<String, Object?> Function(MediaRequestRecord current)? optionsTransform,
-    bool ratchetAdult = false,
-    DateTime? now,
-  }) => requests.transitionIfAccepted(
-    requestId,
-    predicate: predicate,
-    status: status,
-    fulfillmentInstanceId: fulfillmentInstanceId,
-    clearFulfillmentInstanceId: clearFulfillmentInstanceId,
-    remoteRequestId: remoteRequestId,
-    progressPercent: progressPercent,
-    stage: stage,
-    message: message,
-    clearMessage: clearMessage,
-    error: error,
-    clearError: clearError,
-    options: options,
-    optionsTransform: optionsTransform,
-    ratchetAdult: ratchetAdult,
-    now: now,
-  );
-
-  // ---------------------------------------------------------------------------
-  // Quota Usage Events
-  // ---------------------------------------------------------------------------
-
-  QuotaUsageEventRecord recordQuotaEvent({
-    required int userId,
-    required MediaType mediaType,
-    int? requestId,
-    DateTime? now,
-  }) => requests.recordQuotaEvent(
-    userId: userId,
-    mediaType: mediaType,
-    requestId: requestId,
-    now: now,
-  );
-
-  int countQuotaEventsSince(int userId, DateTime sinceUtc) =>
-      requests.countQuotaEventsSince(userId, sinceUtc);
 }

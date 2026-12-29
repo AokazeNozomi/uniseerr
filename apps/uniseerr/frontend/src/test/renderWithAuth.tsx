@@ -1,9 +1,9 @@
+import { ToastProvider } from '@uniseerr/arr-ui/primitives';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, type RenderResult } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { AuthGate } from '../app/AuthGate';
 import type { AuthStatus, UserRole } from '../core/api/types';
-import { ToastProvider } from '../core/ui/ToastProvider';
 
 export function createTestQueryClient(): QueryClient {
   return new QueryClient({

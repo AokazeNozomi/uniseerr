@@ -449,5 +449,45 @@ void main() {
         );
       }
     });
+
+    test(
+      'wraps malformed model JSON FormatException into UpstreamError',
+      () async {
+        final client = FulfillmentClient(
+          baseUrl: 'http://inkarr.local:8080',
+          apiKey: 'secret-api-key',
+          httpClient: MockClient((request) async {
+            if (request.url.path == '/api/v1/requests/status') {
+              return http.Response('[{"broken":true}]', 200);
+            }
+            return http.Response('{"broken":true}', 200);
+          }),
+        );
+        addTearDown(client.close);
+
+        await expectLater(
+          client.getSystemStatus(),
+          throwsA(isA<UpstreamError>()),
+        );
+        await expectLater(
+          client.createRequest(
+            const FulfillmentRequestPayload(
+              externalId: 'RJ1',
+              title: 'Work',
+              requestedBy: 'alice',
+            ),
+          ),
+          throwsA(isA<UpstreamError>()),
+        );
+        await expectLater(
+          client.getRequestsStatus(const <String>['req-1']),
+          throwsA(isA<UpstreamError>()),
+        );
+        await expectLater(
+          client.cancelRequest('req-1'),
+          throwsA(isA<UpstreamError>()),
+        );
+      },
+    );
   });
 }

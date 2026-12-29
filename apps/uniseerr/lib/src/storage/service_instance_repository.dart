@@ -81,6 +81,34 @@ final class ServiceInstanceRepository {
   ServiceInstanceRecord? getInstanceById(String id) =>
       _selectById(_database, id);
 
+  /// Batch-loads service instances matching [instanceIds] in bounded queries.
+  Map<String, ServiceInstanceRecord> getInstancesByIds(
+    Iterable<String> instanceIds,
+  ) {
+    final unique = instanceIds.toSet().toList(growable: false);
+    if (unique.isEmpty) {
+      return const <String, ServiceInstanceRecord>{};
+    }
+    final result = <String, ServiceInstanceRecord>{};
+    const chunkSize = 500;
+    for (var start = 0; start < unique.length; start += chunkSize) {
+      final end = start + chunkSize < unique.length
+          ? start + chunkSize
+          : unique.length;
+      final chunk = unique.sublist(start, end);
+      final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+      final rows = _database.select(
+        'SELECT * FROM service_instances WHERE id IN ($placeholders);',
+        chunk,
+      );
+      for (final row in rows) {
+        final record = ServiceInstanceRecord.fromRow(row);
+        result[record.id] = record;
+      }
+    }
+    return result;
+  }
+
   List<ServiceInstanceRecord> listInstances({
     ServiceInstanceKind? kind,
     bool? enabled,

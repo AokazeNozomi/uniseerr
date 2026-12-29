@@ -42,51 +42,73 @@ describe('RequestsPage', () => {
           ],
         });
       }
-      if (url.endsWith('/api/v1/requests')) {
+      if (url.startsWith('/api/v1/requests') && !url.includes('/requests/')) {
+        const parsed = new URL(url, 'http://localhost');
+        const statusParam = parsed.searchParams.get('status');
+        const queryParam = parsed.searchParams.get('q')?.trim().toLowerCase() ?? '';
+        const allItems = [
+          {
+            id: 'req-pending',
+            mediaType: 'movie',
+            providerId: 'tmdb',
+            externalId: '100',
+            title: 'Pending Movie',
+            status: 'pending',
+            note: 'Prefer remux release',
+            createdAt: '2026-01-01T12:00:00Z',
+          },
+          {
+            id: 'req-active',
+            mediaType: 'tv',
+            providerId: 'tmdb',
+            externalId: '150',
+            title: 'Downloading Show',
+            status: 'downloading',
+            progress: 45,
+            createdAt: '2026-01-02T12:00:00Z',
+          },
+          {
+            id: 'req-done',
+            mediaType: 'anime',
+            providerId: 'anilist',
+            externalId: '200',
+            title: 'Completed Anime',
+            status: 'available',
+            createdAt: '2026-01-03T12:00:00Z',
+          },
+          {
+            id: 'req-failed',
+            mediaType: 'manga',
+            providerId: 'anilist',
+            externalId: '300',
+            title: 'Failed Manga',
+            sourceUrl: 'https://catalog.example.com/manga/300',
+            translate: true,
+            status: 'failed',
+            isAdult: false,
+            createdAt: '2026-01-04T12:00:00Z',
+          },
+        ];
+        const items = allItems.filter((item) => {
+          const matchesStatus = statusParam
+            ? statusParam === 'active'
+              ? ['approved', 'queued', 'downloading', 'processing'].includes(item.status)
+              : item.status === statusParam
+            : true;
+          const matchesQuery = queryParam
+            ? [item.title, item.providerId, item.externalId]
+                .join(' ')
+                .toLowerCase()
+                .includes(queryParam)
+            : true;
+          return matchesStatus && matchesQuery;
+        });
         return Response.json({
-          items: [
-            {
-              id: 'req-pending',
-              mediaType: 'movie',
-              providerId: 'tmdb',
-              externalId: '100',
-              title: 'Pending Movie',
-              status: 'pending',
-              note: 'Prefer remux release',
-              createdAt: '2026-01-01T12:00:00Z',
-            },
-            {
-              id: 'req-active',
-              mediaType: 'tv',
-              providerId: 'tmdb',
-              externalId: '150',
-              title: 'Downloading Show',
-              status: 'downloading',
-              progress: 45,
-              createdAt: '2026-01-02T12:00:00Z',
-            },
-            {
-              id: 'req-done',
-              mediaType: 'anime',
-              providerId: 'anilist',
-              externalId: '200',
-              title: 'Completed Anime',
-              status: 'available',
-              createdAt: '2026-01-03T12:00:00Z',
-            },
-            {
-              id: 'req-failed',
-              mediaType: 'manga',
-              providerId: 'anilist',
-              externalId: '300',
-              title: 'Failed Manga',
-              sourceUrl: 'https://catalog.example.com/manga/300',
-              translate: true,
-              status: 'failed',
-              isAdult: false,
-              createdAt: '2026-01-04T12:00:00Z',
-            },
-          ],
+          items,
+          total: items.length,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
         });
       }
       return Response.json({ ok: true });
@@ -450,5 +472,390 @@ describe('RequestsPage', () => {
         seasons: [1, 3],
       });
     });
+  });
+
+  it('forwards externalIds in Request Again and tracks busy state per request ID', async () => {
+    const user = userEvent.setup();
+    let resolveFirstApprove!: (response: Response) => void;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ id: 'a1', username: 'admin', role: 'admin' }));
+      }
+      if (url.endsWith('/api/v1/instances')) {
+        return Response.json({ items: [] });
+      }
+      if (url.endsWith('/api/v1/requests/req-a/approve') && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveFirstApprove = resolve;
+        });
+      }
+      if (url.endsWith('/api/v1/requests') && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          items: [
+            {
+              id: 'req-a',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '11',
+              title: 'Pending Alpha',
+              status: 'pending',
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+            {
+              id: 'req-b',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '22',
+              title: 'Pending Beta',
+              status: 'pending',
+              createdAt: '2026-01-02T00:00:00Z',
+            },
+            {
+              id: 'req-ext',
+              mediaType: 'tv',
+              providerId: 'tmdb',
+              externalId: '33',
+              title: 'Failed External Series',
+              status: 'failed',
+              externalIds: { tmdbId: 33, tvdbId: 9988 },
+              createdAt: '2026-01-03T00:00:00Z',
+            },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const { queryClient } = renderWithAuth(<RequestsPage />);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    expect(await screen.findByText('Pending Alpha')).toBeVisible();
+
+    const approveButtons = screen.getAllByRole('button', { name: 'Approve' });
+    expect(approveButtons).toHaveLength(2);
+    await user.click(approveButtons[0]!);
+
+    // Only row A is locked; row B stays enabled.
+    await waitFor(() => expect(approveButtons[0]).toBeDisabled());
+    expect(approveButtons[1]).toBeEnabled();
+
+    resolveFirstApprove(Response.json({ id: 'req-a', status: 'approved' }));
+    await waitFor(() => expect(approveButtons[0]).toBeEnabled());
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['requests'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['discover'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['catalog-browse'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['search'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['media-detail'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['auth-status'] });
+
+    // Request Again forwards externalIds.
+    await user.click(screen.getByRole('button', { name: 'Request Again' }));
+    await waitFor(() => {
+      const retryCall = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).endsWith('/api/v1/requests') && init?.method === 'POST',
+      );
+      expect(retryCall).toBeDefined();
+      expect(JSON.parse(String(retryCall?.[1]?.body))).toMatchObject({
+        externalId: '33',
+        externalIds: { tmdbId: 33, tvdbId: 9988 },
+      });
+    });
+  });
+
+  it('syncs status tab and search query with URL search params', async () => {
+    const user = userEvent.setup();
+    const { QueryClientProvider } = await import('@tanstack/react-query');
+    const { ToastProvider } = await import('@uniseerr/arr-ui/primitives');
+    const { render } = await import('@testing-library/react');
+    const { MemoryRouter, useLocation } = await import('react-router-dom');
+    const { AuthGate } = await import('../../app/AuthGate');
+    const { createTestQueryClient } = await import('../../test/renderWithAuth');
+
+    function SearchProbe() {
+      const location = useLocation();
+      return <div data-testid="requests-search">{location.search}</div>;
+    }
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      const parsed = new URL(url, 'http://localhost');
+      const statusParam = parsed.searchParams.get('status');
+      const queryParam = parsed.searchParams.get('q')?.trim().toLowerCase() ?? '';
+      const allItems = [
+        {
+          id: 'req-1',
+          mediaType: 'movie',
+          providerId: 'tmdb',
+          externalId: '1',
+          title: 'Active Alpha',
+          status: 'downloading',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+        {
+          id: 'req-2',
+          mediaType: 'movie',
+          providerId: 'tmdb',
+          externalId: '2',
+          title: 'Pending Beta',
+          status: 'pending',
+          createdAt: '2026-01-02T00:00:00Z',
+        },
+      ];
+      const items = allItems.filter((item) => {
+        const matchesStatus = statusParam
+          ? statusParam === 'active'
+            ? ['approved', 'queued', 'downloading', 'processing'].includes(item.status)
+            : item.status === statusParam
+          : true;
+        const matchesQuery = queryParam
+          ? [item.title, item.providerId, item.externalId]
+              .join(' ')
+              .toLowerCase()
+              .includes(queryParam)
+          : true;
+        return matchesStatus && matchesQuery;
+      });
+      return Response.json({
+        items,
+        total: items.length,
+        limit: 100,
+        offset: 0,
+        hasMore: false,
+      });
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/requests?status=active&q=Alpha']}>
+            <AuthGate>
+              <RequestsPage />
+              <SearchProbe />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Active Alpha')).toBeVisible();
+    expect(screen.queryByText('Pending Beta')).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /Active/i })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByLabelText('Filter requests')).toHaveValue('Alpha');
+
+    await user.click(screen.getByRole('button', { name: 'Clear request search' }));
+    await user.click(screen.getByRole('tab', { name: /Pending/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('requests-search')).toHaveTextContent('?status=pending');
+    });
+    expect(screen.getByText('Pending Beta')).toBeVisible();
+  });
+
+  it('paginates with Previous/Next controls using limit/offset and resets to page 1 on status change', async () => {
+    const user = userEvent.setup();
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.includes('/api/v1/requests')) {
+        const parsed = new URL(url, 'http://localhost');
+        const offset = Number(parsed.searchParams.get('offset') ?? '0');
+        const status = parsed.searchParams.get('status');
+        if (status === 'active') {
+          return Response.json({
+            items: [
+              {
+                id: 'req-act-1',
+                mediaType: 'movie',
+                providerId: 'tmdb',
+                externalId: 'a1',
+                title: 'Active Server Filtered',
+                status: 'downloading',
+                createdAt: '2026-01-01T00:00:00Z',
+              },
+            ],
+            total: 1,
+            limit: 100,
+            offset: 0,
+            hasMore: false,
+          });
+        }
+        if (offset === 100) {
+          return Response.json({
+            items: [
+              {
+                id: 'req-p2',
+                mediaType: 'movie',
+                providerId: 'tmdb',
+                externalId: '101',
+                title: 'Page Two Request',
+                status: 'available',
+                createdAt: '2026-01-01T00:00:00Z',
+              },
+            ],
+            total: 101,
+            limit: 100,
+            offset: 100,
+            hasMore: false,
+          });
+        }
+        return Response.json({
+          items: [
+            {
+              id: 'req-p1',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '1',
+              title: 'Page One Request',
+              status: 'available',
+              createdAt: '2026-01-02T00:00:00Z',
+            },
+          ],
+          total: 101,
+          limit: 100,
+          offset: 0,
+          hasMore: true,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    renderWithAuth(<RequestsPage />);
+    expect(await screen.findByText('Page One Request')).toBeVisible();
+    expect(screen.getByText(/Showing 1–1 of 101/i)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('Page Two Request')).toBeVisible();
+    expect(requestedUrls.some((url) => url.includes('offset=100'))).toBe(true);
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
+
+    await user.click(screen.getByRole('tab', { name: /Active/i }));
+    expect(await screen.findByText('Active Server Filtered')).toBeVisible();
+    expect(
+      requestedUrls.some(
+        (url) => url.includes('/api/v1/requests?status=active') && !url.includes('offset=100'),
+      ),
+    ).toBe(true);
+  });
+
+  it('sends server-side q parameter without page-local filtering and resets page to 1 when search changes', async () => {
+    const user = userEvent.setup();
+    const { QueryClientProvider } = await import('@tanstack/react-query');
+    const { ToastProvider } = await import('@uniseerr/arr-ui/primitives');
+    const { render } = await import('@testing-library/react');
+    const { MemoryRouter, useLocation } = await import('react-router-dom');
+    const { AuthGate } = await import('../../app/AuthGate');
+    const { createTestQueryClient } = await import('../../test/renderWithAuth');
+
+    function SearchProbe() {
+      const location = useLocation();
+      return <div data-testid="requests-search">{location.search}</div>;
+    }
+
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json(makeAuthStatus({ role: 'user' }));
+      }
+      if (url.includes('/api/v1/requests')) {
+        const parsed = new URL(url, 'http://localhost');
+        const q = parsed.searchParams.get('q');
+        const offset = Number(parsed.searchParams.get('offset') ?? '0');
+        if (q === 'Needle') {
+          return Response.json({
+            items: [
+              {
+                id: 'req-server-match',
+                mediaType: 'movie',
+                providerId: 'tmdb',
+                externalId: '999',
+                title: 'Server Matched Result',
+                status: 'available',
+                createdAt: '2026-01-03T00:00:00Z',
+              },
+            ],
+            total: 1,
+            limit: 100,
+            offset,
+            hasMore: false,
+          });
+        }
+        if (offset === 100) {
+          return Response.json({
+            items: [
+              {
+                id: 'req-p2',
+                mediaType: 'movie',
+                providerId: 'tmdb',
+                externalId: '101',
+                title: 'Page Two Request',
+                status: 'available',
+                createdAt: '2026-01-01T00:00:00Z',
+              },
+            ],
+            total: 101,
+            limit: 100,
+            offset: 100,
+            hasMore: false,
+          });
+        }
+        return Response.json({
+          items: [
+            {
+              id: 'req-p1',
+              mediaType: 'movie',
+              providerId: 'tmdb',
+              externalId: '1',
+              title: 'Page One Request',
+              status: 'available',
+              createdAt: '2026-01-02T00:00:00Z',
+            },
+          ],
+          total: 101,
+          limit: 100,
+          offset: 0,
+          hasMore: true,
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/requests?page=2']}>
+            <AuthGate>
+              <RequestsPage />
+              <SearchProbe />
+            </AuthGate>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Page Two Request')).toBeVisible();
+    await user.type(screen.getByLabelText('Filter requests'), 'Needle');
+
+    // Displays server-returned row directly even though its fields do not contain "Needle".
+    expect(await screen.findByText('Server Matched Result')).toBeVisible();
+    await waitFor(() => {
+      expect(screen.getByTestId('requests-search')).toHaveTextContent('?q=Needle');
+    });
+    expect(
+      requestedUrls.some(
+        (url) => url.includes('/api/v1/requests?q=Needle') && !url.includes('offset=100'),
+      ),
+    ).toBe(true);
+    expect(requestedUrls.some((url) => url.includes('q=Needle') && url.includes('offset=100'))).toBe(
+      false,
+    );
   });
 });

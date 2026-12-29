@@ -1,13 +1,26 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { ArrQueueView } from '@uniseerr/arr-ui';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../test/http_fixtures';
-import { QueueView } from './QueueView';
+import { renderWithProviders } from '../test/renderWithProviders';
+
+function renderQueueView() {
+  return renderWithProviders(
+    <ArrQueueView
+      searchPlaceholder="Search by work title, circle, or RJ code…"
+      grabLabel="Queue"
+    />,
+    {
+      initialEntries: ['/queue'],
+      authStatus: { initialized: true, authenticated: true, username: 'alice' },
+    },
+  );
+}
 
 describe('QueueView (Wave 1 tabs & Prowlarr grab)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    window.history.replaceState(null, '', '/queue');
   });
 
   it('extracts RJ/BJ/VJ work code as externalId on the Prowlarr Search tab and falls back to release guid', async () => {
@@ -58,10 +71,10 @@ describe('QueueView (Wave 1 tabs & Prowlarr grab)', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<QueueView username="alice" />);
+    const { router } = renderQueueView();
 
     await user.click(await screen.findByRole('tab', { name: 'Prowlarr Search' }));
-    expect(window.location.search).toContain('tab=search');
+    expect(router.state.location.search).toContain('tab=search');
 
     const searchInput = await screen.findByPlaceholderText(
       'Search by work title, circle, or RJ code…',
@@ -124,14 +137,14 @@ describe('QueueView (Wave 1 tabs & Prowlarr grab)', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<QueueView username="alice" />);
+    const { router } = renderQueueView();
 
     expect(await screen.findByRole('button', { name: 'Cancel request RJ000004' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Cancel request RJ000005' })).toBeEnabled();
     expect(screen.queryByRole('button', { name: 'Cancel request RJ000001' })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: /History & Requests/i }));
-    expect(window.location.search).toContain('tab=history');
+    expect(router.state.location.search).toContain('tab=history');
 
     expect((await screen.findAllByText('RJ000001')).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByRole('button', { name: 'Cancel request RJ000001' })).not.toBeInTheDocument();

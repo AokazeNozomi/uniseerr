@@ -11,22 +11,28 @@ import 'portal_serializers.dart';
 /// [AdultPolicy] fail-closed target instance guards.
 class OverrideRuleService {
   OverrideRuleService({required this.database, DateTime Function()? clock})
-    : _repository = OverrideRuleRepository(database.manager),
-      _clock = clock ?? DateTime.now;
+    : _clock = clock ?? DateTime.now;
 
   static const int maxNameLength = 200;
   static const int defaultPriority = 100;
 
   final UniseerrDatabase database;
-  final OverrideRuleRepository _repository;
   final DateTime Function() _clock;
+
+  OverrideRuleRepository get _repository => database.overrideRules;
 
   /// Lists override rules ordered by ascending priority, then ID, hiding
   /// adult-scoped rules when [allowAdult] is `false`.
   List<Map<String, Object?>> listRules({required bool allowAdult}) {
-    return _repository
-        .listRules()
-        .where((rule) => allowAdult || !_isRuleAdult(rule))
+    final rules = _repository.listRules();
+    final instancesById = database.instances.getInstancesByIds(
+      rules
+          .map((rule) => rule.actions.targetInstanceId)
+          .whereType<String>()
+          .where((id) => id.isNotEmpty),
+    );
+    return rules
+        .where((rule) => allowAdult || !_isRuleAdult(rule, instancesById))
         .map(_serializeRule)
         .toList(growable: false);
   }
@@ -64,7 +70,7 @@ class OverrideRuleService {
       }
       final targetId = rule.actions.targetInstanceId;
       if (targetId != null) {
-        final instance = database.getInstanceById(targetId);
+        final instance = database.instances.getInstanceById(targetId);
         if (instance == null || !instance.enabled) {
           continue;
         }
@@ -212,7 +218,10 @@ class OverrideRuleService {
     }
   }
 
-  bool _isRuleAdult(OverrideRuleRecord rule) {
+  bool _isRuleAdult(
+    OverrideRuleRecord rule, [
+    Map<String, ServiceInstanceRecord>? instancesById,
+  ]) {
     if (rule.conditions.isAdult == true) {
       return true;
     }
@@ -220,7 +229,10 @@ class OverrideRuleService {
     if (targetId == null) {
       return false;
     }
-    return database.getInstanceById(targetId)?.isAdult ?? false;
+    final instance = instancesById != null
+        ? instancesById[targetId]
+        : database.instances.getInstanceById(targetId);
+    return instance?.isAdult ?? false;
   }
 
   void _guardAdultCondition(
@@ -265,7 +277,7 @@ class OverrideRuleService {
     if (targetInstanceId == null) {
       return;
     }
-    final instance = database.getInstanceById(targetInstanceId);
+    final instance = database.instances.getInstanceById(targetInstanceId);
     if (instance == null) {
       throw ValidationError(
         'Target service instance "$targetInstanceId" was not found.',
@@ -284,6 +296,13 @@ class OverrideRuleService {
       throw const ForbiddenError(
         'Adult content is disabled for this account.',
         code: 'adult_policy_denied',
+      );
+    }
+    if (instance.kind == ServiceInstanceKind.jellyfin ||
+        instance.kind == ServiceInstanceKind.komga ||
+        instance.kind == ServiceInstanceKind.shoko) {
+      throw ValidationError(
+        'Read-only media server "${instance.kind.wireValue}" cannot accept requests.',
       );
     }
   }

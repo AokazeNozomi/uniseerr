@@ -78,7 +78,7 @@ final class PhonarrApp {
     config.registerSecrets(effectiveRedactor);
     final effectiveLogger = logger ?? Logger('phonarr');
     final effectiveDatabase =
-        database ?? PhonarrDatabase.open(config.databasePath);
+        database ?? PhonarrDatabase.open(config.databasePath, clock: clock);
 
     final asmrDirectory = Directory(config.asmrDir);
     final doujinshiDirectory = Directory(config.doujinshiDir);
@@ -102,72 +102,31 @@ final class PhonarrApp {
       logger: effectiveLogger,
     );
 
-    final keigoSubClient = KeigoSubClient(
-      baseUrl: config.keigosubUrl,
-      apiKey: config.keigosubApiKey,
-      httpClient: keigoSubHttpClient,
-      redactor: effectiveRedactor,
-    );
-
-    final webhookDispatcher = WebhookDispatcher(
-      webhookUrl: config.webhookUrl,
-      webhookSecret: config.webhookSecret,
-      instanceId: config.webhookInstanceId,
-      httpClient: webhookHttpClient,
-      redactor: effectiveRedactor,
-      logger: logger ?? Logger('phonarr.webhook'),
-      clock: clock,
-    );
-
-    final prowlarrClient =
-        config.prowlarrUrl != null && config.prowlarrApiKey != null
-        ? ProwlarrClient(
-            baseUrl: config.prowlarrUrl!,
-            apiKey: config.prowlarrApiKey!,
-            httpClient: prowlarrHttpClient,
-            redactor: effectiveRedactor,
-          )
-        : null;
-
-    final sabnzbdClient =
-        config.sabnzbdUrl != null && config.sabnzbdApiKey != null
-        ? SabnzbdClient(
-            baseUrl: config.sabnzbdUrl!,
-            apiKey: config.sabnzbdApiKey!,
-            httpClient: sabnzbdHttpClient,
-            redactor: effectiveRedactor,
-          )
-        : null;
-
-    final qbittorrentClient =
-        config.qbittorrentUrl != null &&
-            config.qbittorrentUsername != null &&
-            config.qbittorrentPassword != null
-        ? QbittorrentClient(
-            baseUrl: config.qbittorrentUrl!,
-            username: config.qbittorrentUsername!,
-            password: config.qbittorrentPassword!,
-            httpClient: qbittorrentHttpClient,
-            redactor: effectiveRedactor,
-          )
-        : null;
-
-    final remotePathMapper = config.remotePathMappings.isNotEmpty
-        ? RemotePathMapper(
-            mappings: config.remotePathMappings,
-            allowedLocalRoot: dataDirectory,
-          )
-        : null;
-
-    final authService = AuthService(
+    final integrations = ArrServerIntegrations.create(
       config: config,
       authRepository: effectiveDatabase.auth,
+      dataDirectory: dataDirectory,
       sessionCookieName: 'phonarr_session',
+      webhookLoggerName: 'phonarr.webhook',
+      redactor: effectiveRedactor,
       passwordHasher: passwordHasher,
       rateLimiter: rateLimiter,
+      keigoSubHttpClient: keigoSubHttpClient,
+      prowlarrHttpClient: prowlarrHttpClient,
+      sabnzbdHttpClient: sabnzbdHttpClient,
+      qbittorrentHttpClient: qbittorrentHttpClient,
+      webhookHttpClient: webhookHttpClient,
       directHostResolver: directHostResolver,
+      webhookLogger: logger,
       clock: clock,
     );
+    final keigoSubClient = integrations.keigoSubClient;
+    final webhookDispatcher = integrations.webhookDispatcher;
+    final prowlarrClient = integrations.prowlarrClient;
+    final sabnzbdClient = integrations.sabnzbdClient;
+    final qbittorrentClient = integrations.qbittorrentClient;
+    final remotePathMapper = integrations.remotePathMapper;
+    final authService = integrations.authService;
 
     final extensionService = ExtensionService(
       database: effectiveDatabase,
@@ -175,6 +134,7 @@ final class PhonarrApp {
       runnerClient: runnerClient,
       publicHttpClient: extensionHttpClient,
       secretRedactor: effectiveRedactor,
+      clock: clock,
     );
 
     final coverCacheService = CoverCacheService(
@@ -182,6 +142,7 @@ final class PhonarrApp {
       fetchRunnerMedia: (request) async =>
           base64Decode((await runnerClient.fetchMedia(request)).base64Bytes),
       publicHttpClient: coverHttpClient,
+      redactor: effectiveRedactor,
     );
 
     final audioProcessor = AudioProcessor(commandRunner: commandRunner);
@@ -196,7 +157,9 @@ final class PhonarrApp {
       asmrImporter: asmrImporter,
       jellyfinNotifier: jellyfinNotifier,
       keigoSubClient: keigoSubClient,
+      redactor: effectiveRedactor,
       logger: effectiveLogger,
+      clock: clock,
     );
 
     final extrasService = ExtrasService(
@@ -217,6 +180,7 @@ final class PhonarrApp {
       jellyfinNotifier: jellyfinNotifier,
       keigoSubClient: keigoSubClient,
       webhookDispatcher: webhookDispatcher,
+      redactor: effectiveRedactor,
       clock: clock,
     );
 
@@ -270,28 +234,13 @@ final class PhonarrApp {
       extensionService: extensionService,
     );
 
-    final handler = const shelf.Pipeline()
-        .addMiddleware(
-          domainErrorMiddleware(
-            redactor: effectiveRedactor,
-            logger: effectiveLogger,
-          ),
-        )
-        .addMiddleware(
-          securityHeadersMiddleware(
-            preserveStricterCsp: true,
-            preserveExplicitCacheControl: true,
-          ),
-        )
-        .addMiddleware(
-          sameOriginCsrfMiddleware(
-            proxyPolicy: config.trustedProxyPolicy,
-            publicBaseUrl: config.publicBaseUrl,
-            directHostResolver: directHostResolver,
-            redactor: effectiveRedactor,
-          ),
-        )
-        .addHandler(router.call);
+    final handler = createArrShelfPipeline(
+      config: config,
+      routerHandler: router.call,
+      redactor: effectiveRedactor,
+      logger: effectiveLogger,
+      directHostResolver: directHostResolver,
+    );
 
     return PhonarrApp._(
       config: config,

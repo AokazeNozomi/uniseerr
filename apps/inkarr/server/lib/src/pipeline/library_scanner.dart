@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:math';
 
 import 'package:logging/logging.dart';
 import 'package:meta/meta.dart';
@@ -9,8 +8,6 @@ import 'package:uniseerr_core/uniseerr_core.dart';
 
 import 'cbz_archive.dart';
 import 'comicinfo_builder.dart';
-
-final RegExp _naturalNamePattern = RegExp(r'(\d+|\D+)');
 
 /// Pure filesystem description of a discovered `.cbz` work or series directory.
 @immutable
@@ -44,36 +41,6 @@ final class ScannedLibraryWork {
   final String relativePath;
   final int pageCount;
   final int chapterCount;
-}
-
-/// Compares path/title segments in natural numeric order (e.g. `2` before `10`).
-int compareNaturalNames(String left, String right) {
-  final leftMatches = _naturalNamePattern
-      .allMatches(left.toLowerCase())
-      .map((match) => match.group(0)!)
-      .toList(growable: false);
-  final rightMatches = _naturalNamePattern
-      .allMatches(right.toLowerCase())
-      .map((match) => match.group(0)!)
-      .toList(growable: false);
-  final limit = min(leftMatches.length, rightMatches.length);
-  for (var index = 0; index < limit; index++) {
-    final leftPart = leftMatches[index];
-    final rightPart = rightMatches[index];
-    if (leftPart == rightPart) {
-      continue;
-    }
-    final leftNumber = BigInt.tryParse(leftPart);
-    final rightNumber = BigInt.tryParse(rightPart);
-    if (leftNumber != null && rightNumber != null) {
-      final compared = leftNumber.compareTo(rightNumber);
-      if (compared != 0) {
-        return compared;
-      }
-    }
-    return leftPart.compareTo(rightPart);
-  }
-  return leftMatches.length.compareTo(rightMatches.length);
 }
 
 /// Pure filesystem scanner inspecting `DOUJINSHI_DIR` and `MANGA_DIR` for

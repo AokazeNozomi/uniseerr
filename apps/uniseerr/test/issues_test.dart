@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:test/test.dart';
+import 'package:uniseerr/src/storage/issue_repository.dart';
 import 'package:uniseerr/uniseerr.dart';
 
 import 'test_support.dart';
@@ -66,9 +67,9 @@ void main() {
 
     final database = UniseerrDatabase.inMemory();
     final hasher = FakePasswordHasher();
-    database.setSetting('allowAdultContent', 'true');
-    database.setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw');
-    database.setSetting('adultWebhookUrl', 'https://hooks.example.com/adult');
+    database.settings.set('allowAdultContent', 'true');
+    database.settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw');
+    database.settings.set('adultWebhookUrl', 'https://hooks.example.com/adult');
 
     final app = UniseerrApp.create(
       config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
@@ -80,14 +81,14 @@ void main() {
     addTearDown(app.close);
 
     final passwordHash = await hasher.hash('Password123!');
-    database.createInitialAdmin(
+    database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
       passwordHash: passwordHash,
       allowAdult: true,
       now: fixedNow,
     );
-    database.createUser(
+    database.users.createUser(
       username: 'alice',
       displayName: 'Alice',
       passwordHash: passwordHash,
@@ -323,19 +324,19 @@ void main() {
     addTearDown(app.close);
 
     final passwordHash = await hasher.hash('Password123!');
-    database.createInitialAdmin(
+    database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
       passwordHash: passwordHash,
       now: fixedNow,
     );
-    database.createUser(
+    database.users.createUser(
       username: 'alice',
       displayName: 'Alice',
       passwordHash: passwordHash,
       now: fixedNow,
     );
-    database.createUser(
+    database.users.createUser(
       username: 'bob',
       displayName: 'Bob',
       passwordHash: passwordHash,
@@ -459,8 +460,8 @@ void main() {
 
     final database = UniseerrDatabase.inMemory();
     final hasher = FakePasswordHasher();
-    database.setSetting('allowAdultContent', 'true');
-    database.setSetting('sfwWebhookUrl', 'https://hooks.example.com/sfw');
+    database.settings.set('allowAdultContent', 'true');
+    database.settings.set('sfwWebhookUrl', 'https://hooks.example.com/sfw');
     // Intentionally omit adultWebhookUrl first to verify NO fallback to SFW.
 
     final app = UniseerrApp.create(
@@ -473,14 +474,14 @@ void main() {
     addTearDown(app.close);
 
     final passwordHash = await hasher.hash('Password123!');
-    database.createInitialAdmin(
+    database.users.createInitialAdmin(
       username: 'admin',
       displayName: 'Admin',
       passwordHash: passwordHash,
       allowAdult: true,
       now: fixedNow,
     );
-    database.createUser(
+    database.users.createUser(
       username: 'sfw_user',
       displayName: 'SFW User',
       passwordHash: passwordHash,
@@ -544,7 +545,7 @@ void main() {
     expect(notifications, isEmpty);
 
     // Configure adultWebhookUrl and verify comment + resolve go ONLY to /adult
-    database.setSetting('adultWebhookUrl', 'https://hooks.example.com/adult');
+    database.settings.set('adultWebhookUrl', 'https://hooks.example.com/adult');
     final adultComment = await _sendJson(
       app,
       'POST',
@@ -590,7 +591,7 @@ void main() {
     final ratchetedId =
         (jsonDecode(await sfwCreated.readAsString()) as Map)['id'] as String;
 
-    database.upsertLibraryItem(
+    database.library.upsertLibraryItem(
       id: CanonicalMediaId(
         mediaType: MediaType.anime,
         providerId: 'anilist',
@@ -628,6 +629,341 @@ void main() {
       ((jsonDecode(await deniedGet.readAsString()) as Map)['error']
           as Map)['code'],
       'adult_policy_denied',
+    );
+  });
+
+  test('GET /api/v1/issues paginates with SQL adult filtering, retry-after-ratchet, and bounds validation', () async {
+    final fixedNow = DateTime.utc(2026, 12, 29, 10, 0);
+    final database = UniseerrDatabase.inMemory()
+      ..settings.set('allowAdultContent', 'true');
+    final hasher = FakePasswordHasher();
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
+      database: database,
+      passwordHasher: hasher,
+      clock: () => fixedNow,
+    );
+    addTearDown(app.close);
+
+    final passwordHash = await hasher.hash('Password123!');
+    database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      passwordHash: passwordHash,
+      allowAdult: true,
+      now: fixedNow,
+    );
+    final sfwUser = database.users.createUser(
+      username: 'sfw',
+      displayName: 'SFW',
+      passwordHash: passwordHash,
+      allowAdult: false,
+      now: fixedNow,
+    );
+    final adminCookie = await _login(
+      app,
+      username: 'admin',
+      password: 'Password123!',
+    );
+    final sfwCookie = await _login(
+      app,
+      username: 'sfw',
+      password: 'Password123!',
+    );
+
+    for (var index = 1; index <= 3; index += 1) {
+      database.issues.createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'sfw-$index',
+        ),
+        title: 'SFW Issue $index',
+        isAdult: false,
+        issueType: IssueType.audio,
+        createdByUserId: sfwUser.id,
+        message: 'Issue $index',
+        now: fixedNow.add(Duration(minutes: index)),
+      );
+    }
+    for (var index = 1; index <= 2; index += 1) {
+      database.issues.createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'anilist',
+          externalId: 'adult-$index',
+        ),
+        title: 'Adult Issue $index',
+        isAdult: true,
+        issueType: IssueType.video,
+        createdByUserId: sfwUser.id,
+        message: 'Adult $index',
+        now: fixedNow.add(Duration(minutes: 10 + index)),
+      );
+    }
+    final ratchetedMedia = CanonicalMediaId(
+      mediaType: MediaType.anime,
+      providerId: 'anilist',
+      externalId: 'ratchet-issue',
+    );
+    final ratchetedCreated = database.issues.createIssueWithComment(
+      mediaId: ratchetedMedia,
+      title: 'Ratcheted Issue',
+      isAdult: false,
+      issueType: IssueType.other,
+      createdByUserId: sfwUser.id,
+      message: 'Will ratchet',
+      now: fixedNow.add(const Duration(minutes: 20)),
+    );
+    database.library.upsertLibraryItem(
+      id: ratchetedMedia,
+      title: 'Ratcheted Issue',
+      isAdult: true,
+    );
+
+    for (final query in const <String>[
+      'limit=0',
+      'limit=201',
+      'limit=-1',
+      'offset=-1',
+      'limit=abc',
+    ]) {
+      final badResp = await _sendJson(
+        app,
+        'GET',
+        '/api/v1/issues?$query',
+        cookie: adminCookie,
+      );
+      expect(badResp.statusCode, 400, reason: 'Expected 400 for ?$query');
+    }
+
+    final sfwPage1Resp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?limit=2&offset=0',
+      cookie: sfwCookie,
+    );
+    expect(sfwPage1Resp.statusCode, 200);
+    final sfwPage1 =
+        jsonDecode(await sfwPage1Resp.readAsString()) as Map<String, Object?>;
+    expect(sfwPage1['total'], 3);
+    expect(sfwPage1['limit'], 2);
+    expect(sfwPage1['offset'], 0);
+    expect(sfwPage1['hasMore'], isTrue);
+    expect(
+      (sfwPage1['items'] as List).cast<Map<String, Object?>>().map(
+        (item) => item['externalId'],
+      ),
+      <String>['sfw-3', 'sfw-2'],
+    );
+    expect(
+      database.issues.getIssueById(ratchetedCreated.issue.id)!.isAdult,
+      isTrue,
+    );
+
+    final sfwPage2Resp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?limit=2&offset=2',
+      cookie: sfwCookie,
+    );
+    final sfwPage2 =
+        jsonDecode(await sfwPage2Resp.readAsString()) as Map<String, Object?>;
+    expect(sfwPage2['total'], 3);
+    expect(sfwPage2['hasMore'], isFalse);
+    expect(
+      (sfwPage2['items'] as List).cast<Map<String, Object?>>().map(
+        (item) => item['externalId'],
+      ),
+      <String>['sfw-1'],
+    );
+
+    final adminDefaultResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues',
+      cookie: adminCookie,
+    );
+    final adminDefault = jsonDecode(
+      await adminDefaultResp.readAsString(),
+    ) as Map<String, Object?>;
+    expect(adminDefault['total'], 6);
+    expect(adminDefault['limit'], 100);
+    expect(adminDefault['offset'], 0);
+    expect(adminDefault['hasMore'], isFalse);
+  });
+
+  test('GET /api/v1/issues supports SQL q search across pages, escapes LIKE wildcards, and enforces AdultPolicy', () async {
+    final fixedNow = DateTime.utc(2026, 12, 29, 10, 0);
+    final database = UniseerrDatabase.inMemory()
+      ..settings.set('allowAdultContent', 'true');
+    final hasher = FakePasswordHasher();
+    final app = UniseerrApp.create(
+      config: UniseerrConfig(configDir: tempDir.path, allowAdultContent: true),
+      database: database,
+      passwordHasher: hasher,
+      clock: () => fixedNow,
+    );
+    addTearDown(app.close);
+
+    final passwordHash = await hasher.hash('Password123!');
+    database.users.createInitialAdmin(
+      username: 'admin',
+      displayName: 'Admin',
+      passwordHash: passwordHash,
+      allowAdult: true,
+      now: fixedNow,
+    );
+    final sfwUser = database.users.createUser(
+      username: 'sfw',
+      displayName: 'SFW',
+      passwordHash: passwordHash,
+      allowAdult: false,
+      now: fixedNow,
+    );
+    final adminCookie = await _login(
+      app,
+      username: 'admin',
+      password: 'Password123!',
+    );
+    final sfwCookie = await _login(
+      app,
+      username: 'sfw',
+      password: 'Password123!',
+    );
+
+    // Seed oldest item on page 2 (with limit=1) containing wildcard chars and unique comment text.
+    database.issues
+      ..createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'tmdb',
+          externalId: 'needle-iss-42',
+        ),
+        title: '100%_Literal Issue',
+        isAdult: false,
+        issueType: IssueType.audio,
+        createdByUserId: sfwUser.id,
+        message: 'Out of sync dialogue track',
+        now: fixedNow,
+      )
+      ..createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.movie,
+          providerId: 'anilist',
+          externalId: 'decoy-2',
+        ),
+        title: '1000X Decoy Issue',
+        isAdult: false,
+        issueType: IssueType.video,
+        createdByUserId: sfwUser.id,
+        message: 'Minor banding artifact',
+        now: fixedNow.add(const Duration(minutes: 1)),
+      )
+      ..createIssueWithComment(
+        mediaId: CanonicalMediaId(
+          mediaType: MediaType.manga,
+          providerId: 'tmdb',
+          externalId: 'adult-secret',
+        ),
+        title: 'Secret Needle Adult 100%_Literal',
+        isAdult: true,
+        issueType: IssueType.other,
+        createdByUserId: sfwUser.id,
+        message: 'Out of sync adult track',
+        now: fixedNow.add(const Duration(minutes: 2)),
+      );
+
+    // Title wildcard escape across pages while hiding adult rows from SFW users.
+    final titleResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?q=${Uri.encodeQueryComponent('100%_literal')}&limit=1&offset=0',
+      cookie: sfwCookie,
+    );
+    expect(titleResp.statusCode, 200);
+    final titlePage =
+        jsonDecode(await titleResp.readAsString()) as Map<String, Object?>;
+    expect(titlePage['total'], 1);
+    expect(titlePage['hasMore'], isFalse);
+    expect(
+      ((titlePage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'needle-iss-42',
+    );
+
+    final adminWildcardResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?q=${Uri.encodeQueryComponent('100%_literal')}',
+      cookie: adminCookie,
+    );
+    final adminWildcard = jsonDecode(
+      await adminWildcardResp.readAsString(),
+    ) as Map<String, Object?>;
+    expect(adminWildcard['total'], 2);
+
+    // Raw '%' must not match decoy rows.
+    final percentResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?q=${Uri.encodeQueryComponent('%')}',
+      cookie: sfwCookie,
+    );
+    final percentPage =
+        jsonDecode(await percentResp.readAsString()) as Map<String, Object?>;
+    expect(percentPage['total'], 1);
+    expect(
+      ((percentPage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'needle-iss-42',
+    );
+
+    // Comment message (issue description) search across pages respects AdultPolicy.
+    final commentResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?q=${Uri.encodeQueryComponent('out of sync')}&limit=1',
+      cookie: sfwCookie,
+    );
+    final commentPage =
+        jsonDecode(await commentResp.readAsString()) as Map<String, Object?>;
+    expect(commentPage['total'], 1);
+    expect(
+      ((commentPage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'needle-iss-42',
+    );
+
+    // Provider ID and external ID searches.
+    final providerResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?q=ANILIST&limit=1',
+      cookie: sfwCookie,
+    );
+    final providerPage =
+        jsonDecode(await providerResp.readAsString()) as Map<String, Object?>;
+    expect(providerPage['total'], 1);
+    expect(
+      ((providerPage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'decoy-2',
+    );
+
+    final extIdResp = await _sendJson(
+      app,
+      'GET',
+      '/api/v1/issues?q=NEEDLE&limit=1',
+      cookie: sfwCookie,
+    );
+    final extIdPage =
+        jsonDecode(await extIdResp.readAsString()) as Map<String, Object?>;
+    expect(extIdPage['total'], 1);
+    expect(
+      ((extIdPage['items'] as List).single
+          as Map<String, Object?>)['externalId'],
+      'needle-iss-42',
     );
   });
 }

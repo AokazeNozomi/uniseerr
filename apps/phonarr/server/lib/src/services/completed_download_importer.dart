@@ -57,7 +57,7 @@ final class CompletedDownloadImporter {
           'Completed download file "$localPath" is not a supported archive.',
         );
       }
-      await _deleteDirectoryBestEffort(extractDir);
+      await deleteDirectoryBestEffort(extractDir);
       await extractDir.create(recursive: true);
       try {
         final session = ArchiveExtractionSession(
@@ -73,7 +73,7 @@ final class CompletedDownloadImporter {
         );
         await onReady(extractDir);
       } finally {
-        await _deleteDirectoryBestEffort(extractDir);
+        await deleteDirectoryBestEffort(extractDir);
       }
       return;
     }
@@ -112,8 +112,10 @@ final class CompletedDownloadImporter {
       return;
     }
 
-    archiveFiles.sort((left, right) => left.path.compareTo(right.path));
-    await _deleteDirectoryBestEffort(extractDir);
+    archiveFiles.sort(
+      (left, right) => compareNaturalNames(left.path, right.path),
+    );
+    await deleteDirectoryBestEffort(extractDir);
     await extractDir.create(recursive: true);
     try {
       var copiedFiles = 0;
@@ -170,17 +172,7 @@ final class CompletedDownloadImporter {
       );
       await onReady(extractDir);
     } finally {
-      await _deleteDirectoryBestEffort(extractDir);
-    }
-  }
-
-  static Future<void> _deleteDirectoryBestEffort(Directory directory) async {
-    if (await directory.exists()) {
-      try {
-        await directory.delete(recursive: true);
-      } on FileSystemException {
-        // Best-effort cleanup of temporary extraction directory.
-      }
+      await deleteDirectoryBestEffort(extractDir);
     }
   }
 }

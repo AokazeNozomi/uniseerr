@@ -9,9 +9,10 @@ import { AuthGate } from './AuthGate';
 
 function renderWithAuth(
   status: AuthStatus,
-  options: { renderShell?: boolean; onRedirect?: (url: string) => void } = {},
+  options: { renderShell?: boolean; onRedirect?: (url: string) => void; initialEntry?: string } = {},
 ) {
-  const { renderShell = false, onRedirect } = options;
+  const { renderShell = false, onRedirect, initialEntry } = options;
+  const entry = initialEntry ?? `${window.location.pathname}${window.location.search}`;
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -25,7 +26,7 @@ function renderWithAuth(
 
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[entry]}>
         <AuthGate onRedirect={onRedirect}>
           {renderShell ? <AppShell><div>Portal</div></AppShell> : <div>Authenticated</div>}
         </AuthGate>
@@ -71,7 +72,7 @@ describe('AuthGate', () => {
     });
 
     const ssoLink = await screen.findByRole('link', { name: 'Sign in with SSO' });
-    expect(ssoLink).toHaveAttribute('href', '/api/v1/auth/oidc/login');
+    expect(ssoLink).toHaveAttribute('href', '/api/v1/auth/oidc/login?redirect=%2F');
     expect(screen.getByLabelText('Password')).toBeInTheDocument();
   });
 
@@ -102,7 +103,7 @@ describe('AuthGate', () => {
     });
 
     const ssoLink = await screen.findByRole('link', { name: 'Sign in with SSO' });
-    expect(ssoLink).toHaveAttribute('href', '/api/v1/auth/oidc/login');
+    expect(ssoLink).toHaveAttribute('href', '/api/v1/auth/oidc/login?redirect=%2F');
     expect(screen.queryByText('Create the initial administrator account')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Create Admin Account' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
@@ -120,7 +121,7 @@ describe('AuthGate', () => {
     });
 
     const ssoLink = await screen.findByRole('link', { name: 'Sign in with SSO' });
-    expect(ssoLink).toHaveAttribute('href', '/api/v1/auth/oidc/login');
+    expect(ssoLink).toHaveAttribute('href', '/api/v1/auth/oidc/login?redirect=%2F');
     expect(screen.getByText('Create the initial administrator account')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Create Admin Account' })).toBeInTheDocument();
     expect(screen.getByLabelText('Password')).toBeInTheDocument();
@@ -139,7 +140,7 @@ describe('AuthGate', () => {
     });
 
     const ssoLink = await screen.findByRole('link', { name: 'Sign in with Authelia' });
-    expect(ssoLink).toHaveAttribute('href', '/api/v1/auth/oidc/login');
+    expect(ssoLink).toHaveAttribute('href', '/api/v1/auth/oidc/login?redirect=%2F');
   });
 
   it('auto-redirects once when oidcAutoLogin is true without fallback or error', async () => {
@@ -160,7 +161,7 @@ describe('AuthGate', () => {
 
     await waitFor(() => {
       expect(onRedirect).toHaveBeenCalledTimes(1);
-      expect(onRedirect).toHaveBeenCalledWith('/api/v1/auth/oidc/login');
+      expect(onRedirect).toHaveBeenCalledWith('/api/v1/auth/oidc/login?redirect=%2F');
     });
   });
 
@@ -595,5 +596,387 @@ describe('AuthGate', () => {
     expect(userMobileLinks).toEqual(['Discover', 'Requests', 'Issues', 'Account']);
     expect(screen.queryByRole('link', { name: 'Library' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Watch Rules' })).not.toBeInTheDocument();
+  });
+
+  it('appends encoded redirect query param to OIDC link and auto-login redirect', async () => {
+    const onRedirect = vi.fn();
+    renderWithAuth(
+      {
+        initialized: true,
+        authMode: 'oidc',
+        authenticated: false,
+        oidcEnabled: true,
+        oidcAutoLogin: true,
+        allowLocalFallback: false,
+        user: null,
+        effectiveAllowAdult: false,
+      },
+      { onRedirect, initialEntry: '/requests?tab=pending' },
+    );
+
+    const expectedUrl = '/api/v1/auth/oidc/login?redirect=%2Frequests%3Ftab%3Dpending';
+    const ssoLink = await screen.findByRole('link', { name: 'Sign in with SSO' });
+    expect(ssoLink).toHaveAttribute('href', expectedUrl);
+    await waitFor(() => {
+      expect(onRedirect).toHaveBeenCalledWith(expectedUrl);
+    });
+  });
+
+  it('strips ?error= from URL after successful local sign-in', async () => {
+    const user = userEvent.setup();
+    let authenticated = false;
+    function SearchProbe() {
+      const location = useLocation();
+      return <div data-testid="post-login-search">{location.search}</div>;
+    }
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json({
+          initialized: true,
+          authMode: 'local',
+          authenticated,
+          oidcEnabled: false,
+          user: authenticated
+            ? {
+                id: 'u1',
+                username: 'alice',
+                role: 'user',
+                allowAdult: false,
+                autoApprove: false,
+                quotaLimit: 5,
+                enabled: true,
+              }
+            : null,
+          effectiveAllowAdult: false,
+        } satisfies AuthStatus);
+      }
+      if (url.endsWith('/api/v1/auth/login') && init?.method === 'POST') {
+        authenticated = true;
+        return Response.json({ ok: true });
+      }
+      return Response.json({ ok: true });
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/?error=access_denied&keep=1']}>
+          <AuthGate>
+            <SearchProbe />
+          </AuthGate>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Sign-in was denied by the identity provider.',
+    );
+    await user.type(screen.getByLabelText('Username'), 'alice');
+    await user.type(screen.getByLabelText('Password'), 'password-1234');
+    await user.click(screen.getByRole('button', { name: 'Sign In' }));
+
+    expect(await screen.findByTestId('post-login-search')).toHaveTextContent('?keep=1');
+    expect(screen.getByTestId('post-login-search').textContent).not.toContain('error=');
+  });
+
+  it('does not auto-navigate from non-/ routes while typing or clearing global search, and navigates only on Enter', async () => {
+    function NavProbe() {
+      const location = useLocation();
+      return (
+        <div>
+          <Link to="/">Go Discover</Link>
+          <Link to="/requests">Go Requests</Link>
+          <div data-testid="current-path">
+            {location.pathname}
+            {location.search}
+          </div>
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Response.json({
+          initialized: true,
+          authMode: 'local',
+          authenticated: true,
+          oidcEnabled: false,
+          user: {
+            id: 'u1',
+            username: 'alice',
+            role: 'user',
+            allowAdult: false,
+            autoApprove: false,
+            quotaLimit: 5,
+            enabled: true,
+          },
+          effectiveAllowAdult: false,
+        } satisfies AuthStatus);
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/requests']}>
+          <AuthGate>
+            <AppShell>
+              <Routes>
+                <Route path="/" element={<NavProbe />} />
+                <Route path="/requests" element={<NavProbe />} />
+              </Routes>
+            </AppShell>
+          </AuthGate>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const searchBox = await screen.findByPlaceholderText(/search/i);
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(searchBox, { target: { value: 'dune' } });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      // Must remain on /requests — no hijack on typing!
+      expect(screen.getByTestId('current-path')).toHaveTextContent('/requests');
+
+      // Clearing on /requests clears locally without navigating away.
+      fireEvent.click(screen.getByRole('button', { name: 'Clear global search' }));
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(searchBox).toHaveValue('');
+      expect(screen.getByTestId('current-path')).toHaveTextContent('/requests');
+
+      // Explicit submit (Enter) navigates to /?q=matrix.
+      fireEvent.change(searchBox, { target: { value: 'matrix' } });
+      fireEvent.submit(searchBox.closest('form')!);
+      expect(screen.getByTestId('current-path')).toHaveTextContent('/?q=matrix');
+
+      // Navigating away from / clears stale / query text from the input.
+      fireEvent.click(screen.getByRole('link', { name: 'Go Requests' }));
+      expect(screen.getByTestId('current-path')).toHaveTextContent('/requests');
+      expect(searchBox).toHaveValue('');
+
+      // Typing on /requests then navigating back to / must not race or push stale input.
+      fireEvent.change(searchBox, { target: { value: 'stale' } });
+      fireEvent.click(screen.getByRole('link', { name: 'Go Discover' }));
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(screen.getByTestId('current-path')).toHaveTextContent(/^\/$/);
+      expect(searchBox).toHaveValue('');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('deduplicates concurrent uniseerr:unauthorized events into a single in-flight auth-status refetch', async () => {
+    let statusCalls = 0;
+    let resolveSecondStatus!: (response: Response) => void;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/status')) {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return Response.json({
+            initialized: true,
+            authMode: 'local',
+            authenticated: true,
+            oidcEnabled: false,
+            user: {
+              id: 'u1',
+              username: 'alice',
+              role: 'user',
+              allowAdult: false,
+              autoApprove: false,
+              quotaLimit: 5,
+              enabled: true,
+            },
+            effectiveAllowAdult: false,
+          } satisfies AuthStatus);
+        }
+        return new Promise<Response>((resolve) => {
+          resolveSecondStatus = resolve;
+        });
+      }
+      return Response.json({ items: [] });
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <AuthGate>
+            <div>Authenticated</div>
+          </AuthGate>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Authenticated')).toBeInTheDocument();
+    expect(statusCalls).toBe(1);
+
+    window.dispatchEvent(new CustomEvent('uniseerr:unauthorized'));
+    window.dispatchEvent(new CustomEvent('uniseerr:unauthorized'));
+    window.dispatchEvent(new CustomEvent('uniseerr:unauthorized'));
+
+    await waitFor(() => expect(statusCalls).toBe(2));
+    resolveSecondStatus(
+      Response.json({
+        initialized: true,
+        authMode: 'local',
+        authenticated: false,
+        oidcEnabled: false,
+        user: null,
+        effectiveAllowAdult: false,
+      } satisfies AuthStatus),
+    );
+    expect(await screen.findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
+    expect(statusCalls).toBe(2);
+  });
+
+  it('fetches /api/v1/requests active and pending counts in parallel with limit=1 in AppShell', async () => {
+    const requestedUrls: string[] = [];
+    let activeResolved = false;
+    let pendingResolved = false;
+    let resolveActive!: (response: Response) => void;
+    let resolvePending!: (response: Response) => void;
+    let bothStartedResolve!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      bothStartedResolve = resolve;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/api/v1/auth/status')) {
+        return Promise.resolve(
+          Response.json({
+            initialized: true,
+            authMode: 'local',
+            authenticated: true,
+            oidcEnabled: false,
+            user: {
+              id: 'u1',
+              username: 'alice',
+              role: 'user',
+              allowAdult: false,
+              autoApprove: false,
+              quotaLimit: 5,
+              enabled: true,
+            },
+            effectiveAllowAdult: false,
+          } satisfies AuthStatus),
+        );
+      }
+      if (url.includes('/api/v1/requests')) {
+        const parsed = new URL(url, 'http://localhost');
+        const status = parsed.searchParams.get('status');
+        const limit = parsed.searchParams.get('limit');
+        if (limit !== '1' || (status !== 'active' && status !== 'pending')) {
+          return Promise.resolve(
+            Response.json({
+              items: [],
+              total: 0,
+              limit: Number(limit ?? '100'),
+              offset: 0,
+              hasMore: false,
+            }),
+          );
+        }
+        if (status === 'active') {
+          activeResolved = true;
+          if (activeResolved && pendingResolved) {
+            bothStartedResolve();
+          }
+          return new Promise<Response>((resolve) => {
+            resolveActive = resolve;
+          });
+        }
+        if (status === 'pending') {
+          pendingResolved = true;
+          if (activeResolved && pendingResolved) {
+            bothStartedResolve();
+          }
+          return new Promise<Response>((resolve) => {
+            resolvePending = resolve;
+          });
+        }
+      }
+      return Promise.resolve(Response.json({ items: [] }));
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <AuthGate>
+            <AppShell>
+              <div>Portal</div>
+            </AppShell>
+          </AuthGate>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(requestedUrls.some((url) => url.includes('/api/v1/requests?status=active&limit=1'))).toBe(true);
+      expect(requestedUrls.some((url) => url.includes('/api/v1/requests?status=pending&limit=1'))).toBe(true);
+    });
+    await bothStarted;
+    resolveActive(
+      Response.json({
+        items: [
+          {
+            id: 'r-active-1',
+            mediaType: 'movie',
+            providerId: 'tmdb',
+            externalId: '1',
+            title: 'Active 1',
+            status: 'downloading',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        total: 25400,
+        limit: 1,
+        offset: 0,
+        hasMore: true,
+      }),
+    );
+    resolvePending(
+      Response.json({
+        items: [
+          {
+            id: 'r-pending-1',
+            mediaType: 'movie',
+            providerId: 'tmdb',
+            externalId: '2',
+            title: 'Pending 1',
+            status: 'pending',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        total: 123,
+        limit: 1,
+        offset: 0,
+        hasMore: true,
+      }),
+    );
+
+    expect(await screen.findByLabelText('25523 active requests')).toHaveTextContent('25523');
+    expect(requestedUrls.some((url) => url.includes('limit=200'))).toBe(false);
   });
 });

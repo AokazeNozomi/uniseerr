@@ -7,6 +7,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf_static/shelf_static.dart';
 
 import '../errors/domain_errors.dart';
+import '../http/error_response.dart';
 import 'proxy_trust.dart';
 import 'secret_redactor.dart';
 import 'url_policy.dart';
@@ -226,7 +227,8 @@ shelf.Handler createSpaFallbackHandler({
 }
 
 /// Enforces same-origin CSRF protection and JSON `Content-Type` validation on
-/// mutating HTTP requests unless exempted via [webhookExemptPaths].
+/// mutating HTTP requests unless exempted via [webhookExemptPaths] or
+/// [isWebhookExempt].
 ///
 /// Requests carrying `X-Api-Key` or `Authorization: Bearer` skip the
 /// Origin/Referer CSRF check, but JSON `Content-Type` validation (`415`) is
@@ -240,6 +242,7 @@ shelf.Middleware sameOriginCsrfMiddleware({
   required TrustedProxyPolicy proxyPolicy,
   String? publicBaseUrl,
   Set<String> webhookExemptPaths = const <String>{},
+  bool Function(shelf.Request request)? isWebhookExempt,
   bool Function(String path)? requireJsonContentType,
   String? Function(shelf.Request request)? directHostResolver,
   SecretRedactor? redactor,
@@ -253,7 +256,8 @@ shelf.Middleware sameOriginCsrfMiddleware({
       }
 
       final path = _normalizedPath(request);
-      if (webhookExemptPaths.contains(path)) {
+      if (webhookExemptPaths.contains(path) ||
+          (isWebhookExempt?.call(request) ?? false)) {
         return innerHandler(request);
       }
 
